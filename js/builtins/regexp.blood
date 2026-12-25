@@ -54,7 +54,9 @@ priv fn make_regexp(mut vm: Vm, code: Code, proto: ObjId, pattern: Value, flags:
         let c: str = "dgimsuvy"[i..i + 1]
         if fl.contains(c) { sorted.push(c) }
     }
-    let row = vm.heap.regexps.add(RegExpData { source: move source, flags: move sorted, program: move program })
+    let data = RegExpData { source: move source, flags: move sorted, program: move program }
+    grow(mut vm.heap, regexp_bytes(data))
+    let row = vm.heap.regexps.add(move data)
     let o = add_obj(mut vm.heap, .Some(proto), .RegExp(row))
     add_prop(mut vm.heap, o, K_LAST_INDEX, .Num(0.0), Flags { bits: WRITABLE })
     .Object(o)
@@ -463,7 +465,7 @@ priv fn reg_exp_replace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     }
     let n = str_len(vm.heap, s)
     out.push_range(text_of(vm.heap, s), from, n)
-    text_value(mut vm, out.finish())
+    made_text(mut vm, code, out.finish())?
 }
 
 priv fn reg_exp_search(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -587,13 +589,13 @@ priv fn escape_pattern(t: Text) -> Text {
 priv fn reg_exp_escape(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let .Str(s) = arg(vm, a, 0) else { fail type_error(mut vm, code, "RegExp.escape expects a string.") }
     let t = escape_pattern(flat_text(mut vm, s))
-    text_value(mut vm, move t)
+    made_text(mut vm, code, move t)?
 }
 
 priv fn reg_exp_source(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     if is_same_obj(this_of(vm, a), .Object(vm.realm.regexp)) { return str_value(mut vm.heap, "(?:)") }
     let (_, row) = this_regexp(mut vm, code, a, "source")?
-    text_value(mut vm, shown_source(vm.heap.regexps.rows[row].source))
+    made_text(mut vm, code, shown_source(vm.heap.regexps.rows[row].source))?
 }
 
 priv fn reg_exp_flags(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
@@ -624,5 +626,5 @@ priv fn reg_exp_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     out.push_text(source)
     out.push_unit('/')
     out.push_str(flags_of(mut vm, code, o)?)
-    text_value(mut vm, out.finish())
+    made_text(mut vm, code, out.finish())?
 }

@@ -263,7 +263,7 @@ priv fn big_int_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     match v {
         .Num(n) => {
             if n.trunc() != n || n.is_nan() || n.is_infinite() { fail range_error(mut vm, code, "The number ${num_to_str(n)} cannot be converted to a BigInt because it is not an integer.") }
-            big_value(mut vm, num_to_bigint(n))
+            add_big(mut vm, num_to_bigint(n))
         }
         _ => to_big(mut vm, code, v)?
     }
@@ -273,11 +273,11 @@ priv fn big_int_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
 priv fn to_big(mut vm: Vm, code: Code, v: Value) -> Value needs { Host } fails { Fault } {
     match to_primitive(mut vm, code, v, .Number)? {
         .BigInt(b) => .BigInt(b)
-        .Bool(b) => big_value(mut vm, std.bigint.BigInt.from_u64(if b { 1 } else { 0 }))
+        .Bool(b) => add_big(mut vm, std.bigint.BigInt.from_u64(if b { 1 } else { 0 }))
         .Str(s) => {
-            let t = flat_text(mut vm, s).clone()
-            let .Some(b) = text_to_bigint(t) else { fail throw_error(mut vm, code, .SyntaxError, "Cannot convert \"${t.to_utf8()}\" to a BigInt.") }
-            big_value(mut vm, move b)
+            let t = flat_text(mut vm, s).to_owned()
+            let .Some(b) = text_to_bigint(mut vm, code, t)? else { fail throw_error(mut vm, code, .SyntaxError, "Cannot convert \"${t.to_utf8()}\" to a BigInt.") }
+            big_value(mut vm, code, move b)?
         }
         other => {
             fail type_error(mut vm, code, "Cannot convert ${describe(vm, other)} to a BigInt.")
@@ -299,13 +299,16 @@ priv fn big_int_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault
 priv fn big_int_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let b = this_big(mut vm, code, a)?
     let r = radix(mut vm, code, a)?
-    let s = vm.heap.bigs.get(b).to_str_radix(r.to_u32())
+    let s = if r == 10 { big_text(mut vm, b) } else {
+        spend_digits(mut vm.heap, b)
+        vm.heap.bigs.get(b).to_str_radix(r.to_u32())
+    }
     str_value(mut vm.heap, s)
 }
 
 priv fn big_int_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let b = this_big(mut vm, code, a)?
-    let s = grouped(vm.heap.bigs.get(b).to_str())
+    let s = grouped(big_text(mut vm, b))
     str_value(mut vm.heap, s)
 }
 
@@ -314,13 +317,13 @@ priv fn big_int_wrap(mut vm: Vm, code: Code, a: Args, signed: bool) -> Value nee
     if bits < 0.0 || bits > MAX_SAFE_INTEGER { fail range_error(mut vm, code, "Invalid value: not (convertible to) a safe integer.") }
     let .BigInt(id) = to_big(mut vm, code, arg(vm, a, 1))? else { return .Undefined }
     let x = vm.heap.bigs.get(id).clone()
-    if bits == 0.0 { return big_value(mut vm, std.bigint.BigInt.zero()) }
+    if bits == 0.0 { return add_big(mut vm, std.bigint.BigInt.zero()) }
     if bits > x.bit_len().to_f64() + 1.0 && (signed || !x.is_neg()) { return .BigInt(id) }
-    if bits > MAX_BIG_BITS.to_f64() { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
+    if bits > MAX_BIG_BITS.to_f64() { fail too_big(mut vm, code) }
     let m = std.bigint.BigInt.one().shl(bits.to_u64())
     let r = x.bit_and(m.sub(std.bigint.BigInt.one()))
     if signed && r.bit_len() == bits.to_u64() { r = r.sub(m) }
-    big_value(mut vm, move r)
+    big_value(mut vm, code, move r)?
 }
 
 priv fn big_int_as_int_n(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { big_int_wrap(mut vm, code, a, true)? }
@@ -352,6 +355,7 @@ priv fn symbol_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
 
 priv fn symbol_for(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let t = to_text(mut vm, code, arg(vm, a, 0))?
+    spend(mut vm.heap, vm.heap.symbols.len() / 8)
     for i in SYMBOLS.len()..vm.heap.symbols.len() {
         let s = vm.heap.symbols[i]
         if s.registered && s.text is .Some(x) && x == t { return .Symbol(SymbolId { at: i.to_u32() }) }
@@ -379,7 +383,7 @@ priv fn this_symbol(mut vm: Vm, code: Code, a: Args) -> SymbolId fails { Fault }
 
 priv fn symbol_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let s = this_symbol(mut vm, code, a)?
-    str_value(mut vm.heap, symbol_show(vm.heap, s))
+    made_text(mut vm, code, Text.of(symbol_show(vm.heap, s)))?
 }
 
 priv fn symbol_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Symbol(this_symbol(mut vm, code, a)?) }

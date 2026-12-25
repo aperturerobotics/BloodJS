@@ -30,7 +30,7 @@ priv fn string_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
     let s = key_str(K_EMPTY)
     if a.count > 0 {
         let v = arg(vm, a, 0)
-        if v is .Symbol(y) && a.target is .Undefined { return str_value(mut vm.heap, symbol_show(vm.heap, y)) }
+        if v is .Symbol(y) && a.target is .Undefined { return made_text(mut vm, code, Text.of(symbol_show(vm.heap, y)))? }
         s = arg_str(mut vm, code, a, 0)?
     }
     if a.target is .Undefined { return .Str(s) }
@@ -92,7 +92,7 @@ priv fn string_raw(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
         tick(mut vm, code)?
         if (i + 1).to_f64() < n && i + 1 < a.count.to_u64() { out.push_text(to_text(mut vm, code, arg(vm, a, i.to_u32() + 1))?) }
     }
-    text_value(mut vm, out.finish())
+    made_text(mut vm, code, out.finish())?
 }
 
 // Reading units.
@@ -361,14 +361,14 @@ priv fn padded(mut vm: Vm, code: Code, a: Args, start: bool, name: str) -> Value
     }
     if need > 0 { out.push_text(fill.slice(0, need)) }
     if start { out.push_text(text_of(vm.heap, s)) }
-    text_value(mut vm, out.finish())
+    made_text(mut vm, code, out.finish())?
 }
 
 priv fn string_pad_start(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { padded(mut vm, code, a, true, "padStart")? }
 priv fn string_pad_end(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { padded(mut vm, code, a, false, "padEnd")? }
 
 /// `s` in upper or lower case.
-priv fn change_case(mut vm: Vm, s: StrId, upper: bool) -> Value {
+priv fn change_case(mut vm: Vm, code: Code, s: StrId, upper: bool) -> Value fails { Fault } {
     let t = text_of(vm.heap, s).to_owned()
     match t {
         .Ascii(x) => text_value(mut vm, .Ascii(if upper { std.text.ascii_upper_str(x) } else { std.text.ascii_lower_str(x) }))
@@ -376,19 +376,19 @@ priv fn change_case(mut vm: Vm, s: StrId, upper: bool) -> Value {
             if vm.tables.case is .None { vm.tables.case = .Some(CaseTables.new()) }
             let out = Text.empty()
             if vm.tables.case is .Some(k) { out = k.change(t, upper) }
-            text_value(mut vm, move out)
+            made_text(mut vm, code, move out)?
         }
     }
 }
 
 priv fn string_to_upper_case(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = this_str(mut vm, code, a, "toUpperCase")?
-    change_case(mut vm, s, true)
+    change_case(mut vm, code, s, true)?
 }
 
 priv fn string_to_lower_case(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = this_str(mut vm, code, a, "toLowerCase")?
-    change_case(mut vm, s, false)
+    change_case(mut vm, code, s, false)?
 }
 
 priv fn string_normalize(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -407,7 +407,7 @@ priv fn string_normalize(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     if vm.tables.normal is .None { vm.tables.normal = .Some(Normalizer.new()) }
     let out = Text.empty()
     if vm.tables.normal is .Some(n) { out = n.text(text_of(vm.heap, s), form) }
-    text_value(mut vm, move out)
+    made_text(mut vm, code, move out)?
 }
 
 /// Whether every surrogate in `t` is half of a pair.
@@ -476,14 +476,15 @@ priv fn replace_text(mut vm: Vm, code: Code, a: Args, all: bool) -> Value needs 
         if at > n { break }
     }
     out.push_range(text_of(vm.heap, s), from, n)
-    text_value(mut vm, out.finish())
+    made_text(mut vm, code, out.finish())?
 }
 
-/// GetSubstitution: appends `template` with its `$` forms filled in for the match from `from` to `to`.
+/// GetSubstitution: appends `template` with its `$` forms filled in for the match from `from` to `to`. It
+/// stops once `out` is longer than a string may be, which the caller refuses.
 priv fn expand(mut out: TextBuilder, template: Text, s: Text, from: u64, to: u64, groups: [Option<Text>], names: [(Text, Option<Text>)]) {
     let n = template.len()
     let i: u64 = 0
-    while i < n {
+    while i < n && out.len() <= MAX_STRING {
         let u = template.unit(i)
         if u != '$' || i + 1 >= n {
             out.push_unit(u)

@@ -21,7 +21,7 @@ priv fn settle(mut vm: Vm, p: ObjId, state: Settled, v: Value) {
     vm.heap.promises.rows[row].state = state
     vm.heap.promises.rows[row].value = v
     let waiting = std.mem.take(mut vm.heap.promises.rows[row].reactions)
-    for r in waiting { vm.jobs.push_back(.React { with: r, state, value: v }) }
+    for r in waiting { add_job(mut vm, .React { with: r, state, value: v }) }
 }
 
 priv fn reject_promise(mut vm: Vm, p: ObjId, v: Value) { settle(mut vm, p, .Rejected, v) }
@@ -44,7 +44,7 @@ priv fn resolve_promise(mut vm: Vm, code: Code, p: ObjId, v: Value) needs { Host
         }
         Fault.Halt(k) => fail .Halt(k)
     }
-    if is_callable(vm, then) { vm.jobs.push_back(.Adopt { to: p, from: o, then }) } else { settle(mut vm, p, .Fulfilled, v) }
+    if is_callable(vm, then) { add_job(mut vm, .Adopt { to: p, from: o, then }) } else { settle(mut vm, p, .Fulfilled, v) }
 }
 
 /// PromiseResolve: `v` itself when it is a promise, else one resolved with it.
@@ -69,9 +69,10 @@ priv fn add_reaction(mut vm: Vm, p: ObjId, r: Reaction) {
     vm.heap.promises.rows[row].handled = true
     let state = vm.heap.promises.rows[row].state
     if state == .Pending {
+        grow(mut vm.heap, REACTION_BYTES)
         vm.heap.promises.rows[row].reactions.push(r)
     } else {
-        vm.jobs.push_back(.React { with: r, state, value: vm.heap.promises.rows[row].value })
+        add_job(mut vm, .React { with: r, state, value: vm.heap.promises.rows[row].value })
     }
 }
 
@@ -185,6 +186,9 @@ priv fn suspend(mut vm: Vm, co: ObjId, phase: Phase) {
     restore_pc(mut vm)
 }
 
+/// What suspending the call of `f`, the one on top, moves off the stack.
+priv fn frame_bytes(vm: Vm, f: Frame) -> u64 { (vm.stack.len() + 2 - f.base.to_u64()) * 16 }
+
 /// Marks `co` finished and gives the promise it settles.
 priv fn finish_coroutine(mut vm: Vm, co: ObjId) -> ObjId {
     let row = co_row(vm, co)
@@ -246,6 +250,7 @@ priv fn await_value(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault
     let result: Value = .Undefined
     if f.co is .Some(c) { co = c } else {
         let promise = new_promise(mut vm)
+        grow(mut vm.heap, frame_bytes(vm, f))
         let row = vm.heap.coroutines.add(Coroutine { promise: .Some(promise), ..std.Default.default() })
         co = add_obj(mut vm.heap, .None, .Coroutine(row))
         result = .Object(promise)
@@ -280,6 +285,7 @@ priv fn start_generator(mut vm: Vm, code: Code) -> bool {
             if slot_value(vm, callee, at) is .Object(p) { proto = p }
         }
     }
+    grow(mut vm.heap, frame_bytes(vm, f))
     let row = vm.heap.coroutines.add(std.Default.default())
     let g = add_obj(mut vm.heap, .Some(proto), if is_async { .AsyncGenerator(row) } else { .Generator(row) })
     suspend(mut vm, g, .Start)
@@ -311,6 +317,7 @@ priv fn gen_resume(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Value) -> (
 priv fn async_gen_request(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Value) -> ObjId needs { Host } fails { Fault } {
     let to = new_promise(mut vm)
     let row = co_row(vm, g)
+    grow(mut vm.heap, REACTION_BYTES)
     vm.heap.coroutines.rows[row].queue.push_back(Request { how, value: v, to })
     let _ = hold_obj(mut vm, to)
     async_gen_drain(mut vm, code, g)?

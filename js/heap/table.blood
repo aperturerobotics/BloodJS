@@ -30,6 +30,7 @@ priv fn ident(mut h: Heap, v: Value) -> Ident {
         .Str(s) => Ident { kind: 4, bits: name_key(atom_of(mut h, s)).bits }
         .Symbol(s) => Ident { kind: 5, bits: s.at.to_u64() }
         .BigInt(b) => {
+            spend_digits(mut h, b)
             let t = Text.of(h.bigs.get(b).to_str())
             Ident { kind: 6, bits: name_key(intern(mut h, t)).bits }
         }

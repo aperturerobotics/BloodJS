@@ -76,7 +76,7 @@ priv fn typed_text(mut vm: Vm, v: Value) -> str {
         .Symbol(s) => "symbol '${key_show(vm.heap, symbol_key(s))}'"
         .Bool(b) => "boolean '$b'"
         .Num(n) => "number '${num_to_str(n)}'"
-        .BigInt(b) => "bigint '${vm.heap.bigs.get(b).to_str()}'"
+        .BigInt(b) => "bigint '${big_text(mut vm, b)}'"
         .Str(s) => "string '${flat_text(mut vm, s).to_utf8()}'"
         _ => describe(vm, v)
     }
@@ -182,7 +182,10 @@ priv fn to_str(mut vm: Vm, code: Code, v: Value) -> StrId needs { Host } fails {
         .Undefined | .Hole | .Cell(_) => key_str(K_UNDEFINED)
         .Null => key_str(K_NULL)
         .Bool(b) => key_str(if b { K_TRUE } else { K_FALSE })
-        .BigInt(b) => add_str(mut vm.heap, Text.of(vm.heap.bigs.get(b).to_str()))
+        .BigInt(b) => {
+            let t = big_text(mut vm, b)
+            add_str(mut vm.heap, .Ascii(move t))
+        }
         .Symbol(_) => fail type_error(mut vm, code, "Cannot convert a symbol to a string")
         .Object(_) => {
             let p = to_primitive(mut vm, code, v, .String)?
@@ -295,8 +298,8 @@ priv fn loose_equal(mut vm: Vm, code: Code, a: Value, b: Value) -> bool needs { 
         (.BigInt(x), .Num(y)) => big_cmp_num(vm.heap.bigs.get(x), y) is .Some(o) && o == .Equal
         (.Num(x), .BigInt(y)) => big_cmp_num(vm.heap.bigs.get(y), x) is .Some(o) && o == .Equal
         (.BigInt(x), .Str(s)) => {
-            flatten(mut vm.heap, s)
-            if text_to_bigint(text_of(vm.heap, s)) is .Some(y) { vm.heap.bigs.get(x) == y } else { false }
+            let t = flat_text(mut vm, s).to_owned()
+            big_cmp_text(mut vm, x, t) is .Some(o) && o == .Equal
         }
         (.Str(_), .BigInt(_)) => loose_equal(mut vm, code, b, a)?
         _ => strict_equal(mut vm, a, b)
@@ -322,30 +325,78 @@ priv fn num_to_bigint(x: f64) -> std.bigint.BigInt {
     if x < 0.0 { m.neg() } else { m }
 }
 
+/// The fewest and the most bits an integer of these digits may take.
+priv fn digit_bits(digits: [u8], radix: u32) -> (u64, u64) {
+    let zeros: u64 = 0
+    while zeros < digits.len() && digits[zeros] == '0' { zeros += 1 }
+    let n = digits.len() - zeros
+    if n == 0 { return (0, 0) }
+    match radix {
+        2 => (n, n)
+        8 => (n * 3 - 2, n * 3)
+        16 => (n * 4 - 3, n * 4)
+        _ => ((n - 1) * 33219 / 10000 + 1, n * 33220 / 10000 + 1)
+    }
+}
+
+/// What a text says as an integer.
+priv enum BigText {
+    NotOne
+    /// It has more digits than any bigint, and only its sign matters.
+    Huge { neg: bool }
+    Int(std.bigint.BigInt)
+}
+
 /// StringToBigInt, or nothing when `t` is not an integer.
-priv fn text_to_bigint(t: Text) -> Option<std.bigint.BigInt> {
+priv fn text_to_bigint(mut vm: Vm, code: Code, t: Text) -> Option<std.bigint.BigInt> fails { Fault } {
+    match read_big(mut vm, t) {
+        .NotOne => .None
+        .Huge { .. } => fail too_big(mut vm, code)
+        .Int(b) => .Some(b)
+    }
+}
+
+/// How bigint `x` compares with the integer `t` says, or nothing when it says none.
+priv fn big_cmp_text(mut vm: Vm, x: BigId, t: Text) -> Option<Ordering> {
+    match read_big(mut vm, t) {
+        .NotOne => .None
+        .Huge { neg } => .Some(if neg { .Greater } else { .Less })
+        .Int(b) => .Some(vm.heap.bigs.get(x).cmp(b))
+    }
+}
+
+/// Reads `t` as an integer. Parsing takes time that grows with the square of the length, so digits for more
+/// bits than a bigint may have are only counted.
+priv fn read_big(mut vm: Vm, t: Text) -> BigText {
     let start = t.skip_space(0)
     let end = t.skip_space_back(start)
-    if start >= end { return .Some(std.bigint.BigInt.zero()) }
-    let .Ascii(s) = t.slice(start, end) else { return .None }
+    if start >= end { return .Int(std.bigint.BigInt.zero()) }
+    let .Ascii(s) = t.slice(start, end) else { return .NotOne }
     let b: [u8] = s
     if b.len() > 2 && b[0] == '0' {
         let radix: u32 = if b[1] == 'x' || b[1] == 'X' { 16 } else if b[1] == 'o' || b[1] == 'O' { 8 } else if b[1] == 'b' || b[1] == 'B' { 2 } else { 0 }
         if radix != 0 {
             for i in 2..b.len() {
-                if digit_value(b[i]) >= radix.to_u64() { return .None }
+                if digit_value(b[i]) >= radix.to_u64() { return .NotOne }
             }
-            return (try std.bigint.BigInt.parse_radix(s[2..], radix)).ok()
+            if digit_bits(b[2..], radix).0 > MAX_BIG_BITS { return .Huge { neg: false } }
+            return if (try std.bigint.BigInt.parse_radix(s[2..], radix)) is .Ok(n) { .Int(n) } else { .NotOne }
         }
     }
     let i: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
-    if i == b.len() { return .None }
+    if i == b.len() { return .NotOne }
     for k in i..b.len() {
-        if b[k] < '0' || b[k] > '9' { return .None }
+        if b[k] < '0' || b[k] > '9' { return .NotOne }
     }
+    if digit_bits(b[i..], 10).0 > MAX_BIG_BITS { return .Huge { neg: b[0] == '-' } }
+    let size = b.len() / 19
+    spend_big(mut vm, size, size)
     let digits: view str = if b[0] == '+' { s[1..] } else { s[0..] }
-    (try std.bigint.BigInt.parse(digits)).ok()
+    if (try std.bigint.BigInt.parse(digits)) is .Ok(n) { .Int(n) } else { .NotOne }
 }
+
+/// How `b` compares with `a`, when `a` compares with `b` as `o`.
+priv fn flip(o: Ordering) -> Ordering { if o == .Less { .Greater } else if o == .Greater { .Less } else { .Equal } }
 
 /// How `a` compares with `b` for `<` and its kin, or nothing when one is NaN.
 priv fn compare(mut vm: Vm, code: Code, a0: Value, b0: Value) -> Option<Ordering> needs { Host } fails { Fault } {
@@ -365,14 +416,14 @@ priv fn compare(mut vm: Vm, code: Code, a0: Value, b0: Value) -> Option<Ordering
             return .Some(text_of(vm.heap, x).cmp(text_of(vm.heap, y)))
         }
         if b is .BigInt(y) {
-            let .Some(n) = text_to_bigint(flat_text(mut vm, x)) else { return .None }
-            return .Some(n.cmp(vm.heap.bigs.get(y)))
+            let t = flat_text(mut vm, x).to_owned()
+            return if big_cmp_text(mut vm, y, t) is .Some(o) { .Some(flip(o)) } else { .None }
         }
     }
     if a is .BigInt(x) {
         if b is .Str(y) {
-            let .Some(n) = text_to_bigint(flat_text(mut vm, y)) else { return .None }
-            return .Some(vm.heap.bigs.get(x).cmp(n))
+            let t = flat_text(mut vm, y).to_owned()
+            return big_cmp_text(mut vm, x, t)
         }
     }
     let p = to_numeric(mut vm, code, a)?
@@ -382,7 +433,7 @@ priv fn compare(mut vm: Vm, code: Code, a0: Value, b0: Value) -> Option<Ordering
         (.BigInt(x), .BigInt(y)) => .Some(vm.heap.bigs.get(x).cmp(vm.heap.bigs.get(y)))
         (.BigInt(x), .Num(y)) => big_cmp_num(vm.heap.bigs.get(x), y)
         (.Num(x), .BigInt(y)) => match big_cmp_num(vm.heap.bigs.get(y), x) {
-            .Some(o) => .Some(if o == .Less { .Greater } else if o == .Greater { .Less } else { .Equal })
+            .Some(o) => .Some(flip(o))
             .None => .None
         }
         _ => .None
@@ -502,11 +553,12 @@ priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Valu
     let x = vm.heap.bigs.get(p).to_owned()
     let y = vm.heap.bigs.get(q).to_owned()
     let zero = y.is_zero()
+    if op is .Mul | .Div | .Mod { spend_big(mut vm, x.bit_len() / 64, y.bit_len() / 64) }
     let r = match op {
         .Add => x.add(y)
         .Sub => x.sub(y)
         .Mul => {
-            if x.bit_len() + y.bit_len() > MAX_BIG_BITS + 1 { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
+            if x.bit_len() + y.bit_len() > MAX_BIG_BITS + 1 { fail too_big(mut vm, code) }
             x.mul(y)
         }
         .Div => {
@@ -520,11 +572,12 @@ priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Valu
         .Pow => {
             if y.is_neg() { fail range_error(mut vm, code, "Exponent must be non-negative") }
             let e = big_small(y)
-            if x.bit_len() > 1 && e > MAX_BIG_BITS / x.bit_len() { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
+            if x.bit_len() > 1 && e > MAX_BIG_BITS / x.bit_len() { fail too_big(mut vm, code) }
             if x.bit_len() <= 1 {
                 // 0, 1 and -1 to any power.
                 if e == 0 || x.is_neg() && big_even(y) { std.bigint.BigInt.one() } else { x.clone() }
             } else {
+                spend_big(mut vm, x.bit_len() * e / 64, x.bit_len() * e / 64)
                 x.pow(e.to_u32())
             }
         }
@@ -535,7 +588,7 @@ priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Valu
             let left = (op == .Shl) != y.is_neg()
             let n = big_small(y.abs())
             if left {
-                if !x.is_zero() && n > MAX_BIG_BITS { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
+                if !x.is_zero() && n > MAX_BIG_BITS { fail too_big(mut vm, code) }
                 if x.is_zero() { move x } else { x.shl(n) }
             } else {
                 if n > MAX_BIG_BITS { if x.is_neg() { std.bigint.BigInt.one().neg() } else { std.bigint.BigInt.zero() } } else { x.shr(n) }
@@ -543,13 +596,39 @@ priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Valu
         }
         _ => fail type_error(mut vm, code, "BigInts have no unsigned right shift, use >> instead.")
     }
-    if r.bit_len() > MAX_BIG_BITS { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
-    big_value(mut vm, move r)
+    big_value(mut vm, code, move r)?
 }
 
-priv fn big_value(mut vm: Vm, move b: std.bigint.BigInt) -> Value {
+@cold
+priv fn too_big(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "Maximum BigInt size exceeded") }
+
+/// The bigint `b`, refused when it has more bits than one may.
+priv fn big_value(mut vm: Vm, code: Code, move b: std.bigint.BigInt) -> Value fails { Fault } {
+    if b.bit_len() > MAX_BIG_BITS { fail too_big(mut vm, code) }
+    add_big(mut vm, move b)
+}
+
+/// The bigint `b`, which is known to be small.
+priv fn add_big(mut vm: Vm, move b: std.bigint.BigInt) -> Value {
     charge(mut vm.heap, 1 + b.bit_len() / 64)
+    grow(mut vm.heap, big_bytes(b))
     .BigInt(vm.heap.bigs.add(move b))
+}
+
+/// Spends steps for work on every pair of words of two bigints, of `n` and `m` words.
+priv fn spend_big(mut vm: Vm, n: u64, m: u64) { spend(mut vm.heap, n * m / 256) }
+
+/// Spends steps for writing out `b`, which takes several times as long as reading it.
+@inline
+priv fn spend_digits(mut h: Heap, b: BigId) {
+    let n = h.bigs.get(b).bit_len() / 64
+    spend(mut h, n * n / 64)
+}
+
+/// The decimal digits of `b`.
+priv fn big_text(mut vm: Vm, b: BigId) -> str {
+    spend_digits(mut vm.heap, b)
+    vm.heap.bigs.get(b).to_str()
 }
 
 /// The value of `b >= 0`, or the largest u32 when it is past that.
@@ -568,7 +647,7 @@ priv fn step_slow(mut vm: Vm, code: Code, by: i64) needs { Host } fails { Fault 
     let r: Value = match x {
         .BigInt(b) => {
             let n = vm.heap.bigs.get(b).add(std.bigint.BigInt.from_i64(by))
-            big_value(mut vm, move n)
+            big_value(mut vm, code, move n)?
         }
         .Num(n) => .Num(n + by.to_f64())
         _ => x

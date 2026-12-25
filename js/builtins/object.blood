@@ -72,7 +72,7 @@ priv fn object_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
             if k is "Array" | "Arguments" | "Function" | "Error" | "Boolean" | "Number" | "String" | "Date" | "RegExp" { k } else if is_callable(vm, .Object(o)) { "Function" } else { "Object" }
         }
     }
-    str_value(mut vm.heap, "[object $name]")
+    made_text(mut vm, code, Text.of("[object $name]"))?
 }
 
 priv fn object_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -406,7 +406,7 @@ priv fn function_bind(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     let n = get(mut vm, code, f, target, K_NAME)?
     let s = add_str(mut vm.heap, .Ascii("bound "))
     if n is .Str(x) {
-        if str_len(vm.heap, x) + 6 > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+        if str_len(vm.heap, x) + 6 > MAX_STRING { fail too_long(mut vm, code) }
 
         // Joined rather than copied, so binding over and over takes no more room each time.
         s = concat(mut vm.heap, s, x)

@@ -675,7 +675,7 @@ priv fn join_inner(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) ->
         out.push_text(flat_text(mut vm, s))
         if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
     }
-    text_value(mut vm, out.finish())
+    made_text(mut vm, code, out.finish())?
 }
 
 priv fn array_join(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {

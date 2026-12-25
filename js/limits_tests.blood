@@ -115,13 +115,101 @@ test "long chains of operators do not nest natively" {
 }
 
 test "chains of bound functions and proxies take no native stack" {
-    check(r#"let f = function (...a) { return [this?.id, new.target === f, a.length, a[0], a.at(-1)] }; const g = f; for (let i = 0; i < 5000; i++) f = f.bind({ id: i }, i); const r = f('last'); const target = new f('z'); return [r, target, f.name.length, f.length]"#, r#"[[0,false,5001,0,"last"],[null,false,5001,0,"z"],30001,0]"#)
+    check(r#"let f = function (...a) { return [this?.id, new.target === f, a.length, a[0], a.at(-1)] }; const g = f; for (let i = 0; i < 1000; i++) f = f.bind({ id: i }, i); const r = f('last'); const target = new f('z'); return [r, target, f.name.length, f.length]"#, r#"[[0,false,1001,0,"last"],[null,false,1001,0,"z"],6001,0]"#)
     check(r#"class A { constructor(...a) { this.a = a; this.t = new.target === A } } let B = A; for (let i = 0; i < 3; i++) B = B.bind(null, i); const C = class extends A {}; const D = Reflect.construct(B, [9], C); return [new B(7), D.a, D.t, D instanceof C, new B() instanceof B, {} instanceof B, Reflect.construct(B, [], B).t]"#, r#"[{"a":[0,1,2,7],"t":true},[0,1,2,9],false,true,true,false,true]"#)
     check(r#"const T = class { static [Symbol.hasInstance](v) { return v === 5 } }; const B = T.bind().bind(); return [5 instanceof B, 6 instanceof B, Function.prototype[Symbol.hasInstance].call(B, 5)]"#, r#"[true,false,true]"#)
-    let deep = "let f = () => 1; for (let i = 0; i < 200000; i++) { f = f.bind(); delete f.name }"
+    let deep = "let f = () => 1; for (let i = 0; i < 100000; i++) { f = f.bind(); delete f.name }"
     assert brief("$deep; return [f(), Reflect.apply(f, null, []), [1].map(f)]") == "[1,1,[1]]"
-    assert brief("let f = class {}; const o = new f(); for (let i = 0; i < 200000; i++) { f = f.bind(); delete f.name }; return [o instanceof f, {} instanceof f, new f() instanceof f]") == "[true,false,true]"
+    assert brief("let f = class {}; const o = new f(); for (let i = 0; i < 100000; i++) { f = f.bind(); delete f.name }; return [o instanceof f, {} instanceof f, new f() instanceof f]") == "[true,false,true]"
     assert brief("$deep; try { new f() } catch (e) { return e.name }") == "\"TypeError\""
-    assert brief("let p = [1, 2]; for (let i = 0; i < 200000; i++) p = new Proxy(p, {}); return [Array.isArray(p), Array.isArray(new Proxy({}, {})), Array.isArray()]") == "[true,false,false]"
+    assert brief("let p = [1, 2]; for (let i = 0; i < 100000; i++) p = new Proxy(p, {}); return [Array.isArray(p), Array.isArray(new Proxy({}, {})), Array.isArray()]") == "[true,false,false]"
     assert brief("let f = Math.max; const a = Array(100000).fill(1); for (let i = 0; i < 60; i++) f = f.bind(null, ...a); try { f() } catch (e) { return e.name }") == "\"RangeError\""
+}
+
+test "no conversion makes a string longer than the longest" {
+    let program = "const n = 1 << 24, a = 'a'.repeat(n), slash = '/'.repeat(n), out = [], e = (x, f) => { try { out.push(x + ' gave ' + typeof f()) } catch (e) { if (String(e) !== 'RangeError: Invalid string length') out.push(x + ' gave ' + e) } }; "
+    let i: u32 = 0
+    for x in [
+        "new Uint8Array(n).toBase64()", "new Uint8Array(n).toHex()", "btoa(a)", "new TextDecoder().decode(new Uint8Array(n + 1))", "encodeURIComponent(slash)", "encodeURI('\u{e9}'.repeat(n / 4))"
+        "'\u{df}'.repeat(n - 1).toUpperCase()", "'\u{fb03}'.repeat(n / 2).normalize('NFKD')", "RegExp.escape(slash)", "new RegExp('[' + '\\n'.repeat(n / 2) + ']').source", "String(new RegExp('[' + 'a'.repeat(n - 2) + ']'))"
+    ] {
+        program.push("e($i, () => $x); ")
+        i += 1
+    }
+    assert eval("$program return out.join('; ')", Limits {}) == "\"\""
+}
+
+test "no built-in makes a string longer than the longest" {
+    let program = "const n = 1 << 24, a = 'a'.repeat(n), slash = '/'.repeat(n), out = [], e = (x, f) => { try { out.push(x + ' gave ' + typeof f()) } catch (e) { if (String(e) !== 'RangeError: Invalid string length') out.push(x + ' gave ' + e) } }; "
+    let i: u32 = 0
+    for x in [
+        "a.replace('a', '$$&$$&')", "a.replace(/a$/, '$$&$$&')", "a.replace(/a$/, () => 'bb')", "'ab'.replace('a', '$$\\'' + a)", "('b' + a.slice(1)).replace('b', '$$\\''.repeat(1 << 20))"
+        "new Error(a).toString()", "({ [Symbol.toStringTag]: a }).toString()", "String(Symbol(a))", "Symbol(a).toString()", "[a, a].join('')", "[a, '', ''].join()", "a + 'b'", "`$${a}b`"
+        "a.concat('b')", "a.padEnd(n + 1)", "a.repeat(2)", "JSON.stringify(a)", "String.raw({ raw: ['', ''] }, a + '').concat('b')", "(() => 1).bind.call(Object.defineProperty(() => 1, 'name', { value: a })).name"
+    ] {
+        program.push("e($i, () => $x); ")
+        i += 1
+    }
+    assert eval("$program return out.join('; ')", Limits {}) == "\"\""
+
+    // An error is made even when there is no room for all it says.
+    assert eval("const a = 'a'.repeat(1 << 24); try { null[a] } catch (e) { return [e.name, e.message.length === 1 << 24, e.stack.length === 1 << 24] }", Limits {}) == "[\"TypeError\",true,true]"
+    assert eval("const n = 1 << 23; return [new Uint8Array(n).toHex().length, new TextDecoder().decode(new Uint8Array(2 * n)).length, btoa('a'.repeat(n)).length]", Limits {}) == "[16777216,16777216,11184812]"
+}
+
+test "no bigint is larger than the largest" {
+    let setup = "const max = (1n << 1048511n) - 1n + (1n << 1048511n), e = f => { try { return typeof f() + ' made it' } catch (e) { return e.name + ': ' + e.message } }"
+    let out = ""
+    for x in [
+        "max + 1n", "max * 2n", "-max - 1n", "~max", "max << 1n", "(() => { let x = max; return ++x })()", "(() => { let x = -max; return --x })()", "2n ** 1048512n", "BigInt('0x1' + '0'.repeat(262128))"
+        "BigInt('0b1' + '0'.repeat(1 << 21))", "BigInt('9'.repeat(1 << 23))", "BigInt('-' + '9'.repeat(400000))"
+        "BigInt.asUintN(2 ** 40, -1n)"
+    ] {
+        let got = eval("$setup; return e(() => $x)", Limits {})
+        if got != "\"RangeError: Maximum BigInt size exceeded\"" { out.push("$x gave $got\n") }
+    }
+    assert out == ""
+    assert eval("$setup; return [BigInt(String(max)) === max, BigInt('0x' + max.toString(16)) === max, -(-max) === max, BigInt('0'.repeat(1 << 22) + '7') === 7n, ~(-max) < max]", Limits {}) == "[true,true,true,true,true]"
+    assert eval("const s = '9'.repeat(1 << 23); return [1n == s, 1n < s, s > 1n, -1n > '-' + s, '-' + s < -1n, 1n > '0x1' + '0'.repeat(1 << 23), 1n < s + 'x', 1n >= s + 'x', max < s, max == String(max)]".replace("const s", "$setup; const s"), Limits {}) == "[false,true,true,true,true,false,false,false,true,true]"
+    assert eval("return ${"9".repeat(400_000)}n", Limits {}).contains("too large")
+    assert eval("return typeof 0x${"f".repeat(300_000)}n", Limits {}).contains("too large")
+    assert eval("return 0x${"0".repeat(300_000)}7n === 7n", Limits {}) == "true"
+}
+
+test "slow bigint work spends steps" {
+    for x in ["String(x)", "x.toString(7)", "BigInt(s)", "x * x", "x / y", "x % y", "3n ** 100000n", "new Set([x])", "x == s"] {
+        assert eval("const x = 3n ** 100000n, y = 3n ** 50000n, s = String(x); while (true) $x", Limits { steps: .Some(1_000_000) }) == "halted HaltKind.Steps"
+    }
+}
+
+test "arguments and slots fit the operand stack" {
+    let out = ""
+    for x in [
+        "f(...big, ...big, ...big)", "new C(...big, ...big, ...big)", "new (class extends C { constructor() { super(...big, ...big, ...big) } })()", "Math.max(...big, ...big, ...big)"
+        "f.apply(null, [...big, ...big, ...big])", "Reflect.construct(C, [...big, ...big, ...big])", "f.bind(null, ...big).bind(null, ...big).bind(null, ...big)()"
+        "(function g(...a) { return g(...a, ...big) })(...big)", "[1].map(function g() { return f.apply(null, big) + [1].map(g, ...big) })"
+    ] {
+        let got = eval("const big = Array(1500000).fill(1); function f(...a) { return a.length } class C {} try { $x; return 'made it' } catch (e) { return e.name }", Limits {})
+        if got != "\"RangeError\"" { out.push("$x gave $got\n") }
+    }
+    assert out == ""
+    assert eval("const a = Array(1000000).fill(2); return [Math.max(...a), ((...x) => x.length)(...a, ...a)]", Limits {}) == "[2,2000000]"
+}
+
+test "everything a program keeps counts towards memory" {
+    let out = ""
+    for x in [
+        "keep.push({})", "keep.push([1, 2, 3])", "keep.push('abc' + i++)", "keep.push(3n ** 20000n + BigInt(i++))", "m.set(i++, 1)", "m.set({}, 1)", "keep.push(new Map([[1, 2]]))", "keep.push(new Set())"
+        "keep.push(() => keep)", "keep.push(gen())", "keep.push(gen2(...[1, 2, 3, 4, 5, 6, 7, 8]).next())", "keep.push(new Promise(() => {}))", "p.then(() => {})", "queueMicrotask(f)", "Promise.resolve().then(f)"
+        "Symbol('abcdefghijklmnop'.repeat(100))", "Symbol.for('abcdefghijklmnop'.repeat(100) + i++)", "keep.push(/[a-z]+(\\d\\p{L})/u)", "keep['k' + i++] = 1", "keep.push({ ['k' + i++]: 1 })", "keep.push(new Uint8Array(1))"
+        "keep.push(new Date())", "keep.push(f.bind(null, 1, 2))", "keep.push(new Proxy({}, {}))", "console.count('k'.repeat(1000) + i++)", "keep = { keep }", "keep.push(new WeakMap([[{}, 1]]))"
+        "keep.push([...'abcdefgh'])", "agen.next()", "keep.push(async () => { await p })", "wait()"
+    ] {
+        let got = eval("let keep = [], i = 0; const m = new Map(), p = new Promise(() => {}), f = () => {}; function* gen() { yield 1 } function* gen2(...a) { yield a } async function* ag() { await p; yield 1 } const agen = ag(); async function wait() { await p } while (true) { $x }", Limits { memory: 1 << 22, steps: .Some(20_000_000) })
+        if got != "halted HaltKind.Memory" { out.push("$x gave $got\n") }
+    }
+    assert out == ""
+
+    // What it lets go of does not.
+    assert eval("let x; for (let i = 0; i < 300000; i++) { x = { i, s: 'abc' + i, f: () => x, m: new Map([[i, 1]]), b: 3n ** 100n } } return x.i", Limits { memory: 1 << 24 }) == "299999"
 }

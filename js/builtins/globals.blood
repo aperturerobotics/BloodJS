@@ -21,7 +21,7 @@ priv fn install_globals(mut vm: Vm) {
 
 priv fn queue_microtask(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let f = arg_fn(mut vm, code, a, 0, "queueMicrotask")?
-    vm.jobs.push_back(.Run(f))
+    add_job(mut vm, .Run(f))
     .Undefined
 }
 
@@ -48,6 +48,7 @@ priv fn encode(mut vm: Vm, code: Code, a: Args, name: str, also: str) -> Value n
     let out = ""
     let i: u64 = 0
     while i < t.len() {
+        if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
         let u = t.unit(i)
         if uri_keeps(u, also) {
             out.push_byte(u.to_u8() & 127)
@@ -65,7 +66,7 @@ priv fn encode(mut vm: Vm, code: Code, a: Args, name: str, also: str) -> Value n
             out.push_byte(UPPER_HEX[b & 15] & 127)
         }
     }
-    str_value(mut vm.heap, out)
+    made_text(mut vm, code, .Ascii(move out))?
 }
 
 /// The byte a `%XX` at `i` stands for.
@@ -253,6 +254,7 @@ priv fn shown_args(mut vm: Vm, code: Code, a: Args, from: u32) -> str {
     for i in from..a.count {
         if i > from { out.push(" ") }
         out.push(show(mut vm, code, arg(vm, a, i)))
+        if out.len() > SHOW_MAX { break }
     }
     out
 }
@@ -413,7 +415,7 @@ priv fn show_inner(mut vm: Vm, code: Code, mut out: str, v: Value, seen: Vec<Obj
         .Str(s) => out.push(quoted(flat_text(mut vm, s)))
         .Symbol(s) => out.push(symbol_show(vm.heap, s))
         .BigInt(b) => {
-            out.push(vm.heap.bigs.get(b).to_str())
+            out.push(big_text(mut vm, b))
             out.push("n")
         }
         .Object(o) => {

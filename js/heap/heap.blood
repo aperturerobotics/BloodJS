@@ -236,6 +236,15 @@ priv fn charge(mut h: Heap, n: u64) {
     h.fuel -= n.to_i64()
 }
 
+/// Counts `bytes` that something in the heap takes beyond its slot, so that the collector runs in time to
+/// see them. Unlike [[charge]] it is no work.
+@inline
+priv fn grow(mut h: Heap, bytes: u64) { h.debt += bytes / 16 }
+
+/// Spends `n` steps on work a built-in does without allocating.
+@inline
+priv fn spend(mut h: Heap, n: u64) { h.fuel -= n.to_i64() }
+
 // Shapes.
 
 priv fn add_shape(mut h: Heap, move s: Shape) -> u32 {
@@ -329,6 +338,8 @@ priv fn shape_add(mut h: Heap, from: u32, key: Key, flags: Flags) -> u32 {
     let s = Shape { proto: h.shapes[from].proto, props: h.shapes[from].props.clone(), index: h.shapes[from].index.clone(), shared: true, live: true, ..std.Default.default() }
     shape_push(mut s, key, flags)
     let to = add_shape(mut h, move s)
+    grow(mut h, shape_bytes(h.shapes[to]))
+    spend(mut h, h.shapes[from].next.len() / 16)
     h.shapes[from].next.push(Transition { key, flags, to })
     to
 }
@@ -369,6 +380,7 @@ priv fn add_obj(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> ObjId {
 @inline
 priv fn add_shaped(mut h: Heap, shape: u32, kind: Kind) -> ObjId {
     charge(mut h, 3)
+    grow(mut h, OBJ_BYTES + own_bytes(kind) - 48)
     h.objs.add(Obj { shape, root: 0, flags: O_EXTENSIBLE, kind, slots: [], items: [] })
 }
 

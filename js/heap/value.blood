@@ -70,6 +70,7 @@ pub const MAX_STRING: u64 = 16_777_216
 
 priv fn add_str(mut h: Heap, move t: Text) -> StrId {
     charge(mut h, 1 + t.len() / 16)
+    grow(mut h, STR_BYTES)
     h.strs.add(Str { body: .Flat(move t), atom: .None })
 }
 
@@ -127,6 +128,7 @@ priv fn concat(mut h: Heap, a: StrId, b: StrId) -> StrId {
     if m == 0 { return a }
     if n + m >= ROPE_MIN {
         charge(mut h, 1)
+        grow(mut h, STR_BYTES)
         return h.strs.add(Str { body: .Rope { left: a, right: b, len: (n + m).to_u32() }, atom: .None })
     }
     let out = TextBuilder.new()
@@ -229,6 +231,7 @@ priv fn symbol_show(h: Heap, s: SymbolId) -> str {
 }
 
 priv fn add_symbol(mut h: Heap, move text: Option<Text>) -> SymbolId {
+    grow(mut h, 48 + (if text is .Some(t) { text_bytes(t) } else { 0 }))
     h.symbols.push(Symbol { text: move text, registered: false })
     SymbolId { at: (h.symbols.len() - 1).to_u32() }
 }

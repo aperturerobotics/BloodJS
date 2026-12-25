@@ -331,6 +331,7 @@ priv fn lex_number(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
         }
     }
     if is_int && peek_at(lx, lx.pos) == 'n' {
+        if digit_bits(digits, radix.to_u32()).1 > MAX_BIG_BITS { fail lex_error(start, "BigInt literal is too large") }
         lx.pos += 1
         let prefix = match radix { 16 => "0x", 8 => "0o", 2 => "0b", _ => "" }
         t.kind = .BigInt

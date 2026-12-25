@@ -68,7 +68,7 @@ priv fn error_capture_stack_trace(mut vm: Vm, code: Code, a: Args) -> Value need
     let v = arg(vm, a, 0)
     let .Object(o) = v else { fail type_error(mut vm, code, "Invalid object passed to captureStackTrace") }
     let s = "Error${trace(vm, code)}"
-    let x = str_value(mut vm.heap, s)
+    let x = clipped(mut vm, Text.of(s))
     let d = Desc { value: .Some(x), writable: .Some(true), enumerable: .Some(false), configurable: .Some(true) }
     let _ = define(mut vm, code, o, K_STACK, d)?
     .Undefined
@@ -87,7 +87,7 @@ priv fn error_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     out.push_text(name)
     out.push_str(": ")
     out.push_text(message)
-    text_value(mut vm, out.finish())
+    made_text(mut vm, code, out.finish())?
 }
 
 // Map and Set.

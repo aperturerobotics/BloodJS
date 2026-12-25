@@ -276,7 +276,7 @@ priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     let done = try write_json(mut vm, code, mut w, x)
     vm.visiting.truncate(floor)
     done?
-    text_value(mut vm, w.out.finish())
+    made_text(mut vm, code, w.out.finish())?
 }
 
 /// What JSON writes for `v0`, the value of `holder[key]`: the result of its `toJSON` and the replacer, or

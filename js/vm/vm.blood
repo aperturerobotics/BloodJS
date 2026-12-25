@@ -181,6 +181,7 @@ priv fn link(mut vm: Vm, move module: Module, source: str) -> Code {
     vm.templates = Vec.filled(module.templates.len(), .None)
     vm.base = heap_bytes(vm.heap)
     vm.heap.debt = 0
+    pace(mut vm, vm.base)
     Code { protos: move module.protos, names: move names, consts: move consts, templates: move module.templates, entry: module.entry, source: source.clone() }
 }
 
@@ -274,6 +275,18 @@ priv fn text_value(mut vm: Vm, move t: Text) -> Value {
     .Str(add_str(mut vm.heap, move t))
 }
 
+/// The string `t`, which a built-in put together, refused when it is longer than a string may be.
+priv fn made_text(mut vm: Vm, code: Code, move t: Text) -> Value fails { Fault } {
+    if t.len() > MAX_STRING { fail too_long(mut vm, code) }
+    text_value(mut vm, move t)
+}
+
+@cold
+priv fn too_long(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "Invalid string length") }
+
+/// As [[made_text]], for text only people read, cut short instead: an error must not fail for its message.
+priv fn clipped(mut vm: Vm, move t: Text) -> Value { text_value(mut vm, if t.len() > MAX_STRING { t.slice(0, MAX_STRING) } else { move t }) }
+
 /// `{ value, done }`
 priv fn iter_result(mut vm: Vm, v: Value, done: bool) -> Value {
     let o = new_object(mut vm)
@@ -289,7 +302,7 @@ priv fn range_error(mut vm: Vm, code: Code, message: str) -> Fault { throw_error
 
 @inline(never)
 priv fn throw_error(mut vm: Vm, code: Code, kind: ErrorKind, message: str) -> Fault {
-    let m = text_value(mut vm, Text.of(message))
+    let m = clipped(mut vm, Text.of(message))
     let usual = vm.realm.errors[error_index(kind)]
     .Throw(.Object(make_error(mut vm, code, usual, .Some(m))))
 }
@@ -312,7 +325,7 @@ priv fn make_error(mut vm: Vm, code: Code, proto: ObjId, message: Option<Value>)
     let e = add_obj(mut vm.heap, .Some(proto), .Error)
     let trace = trace(vm, code)
     let head = error_head(mut vm, proto, message)
-    let s = text_value(mut vm, Text.of("$head$trace"))
+    let s = clipped(mut vm, Text.of("$head$trace"))
     add_prop(mut vm.heap, e, K_STACK, s, F_HIDDEN)
     if message is .Some(m) { add_prop(mut vm.heap, e, K_MESSAGE, m, F_HIDDEN) }
     e
@@ -480,7 +493,6 @@ priv fn refuel(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
 
 /// Ends the run when it holds more than its limits allow, after making sure by collecting.
 priv fn check_heap(mut vm: Vm, code: Code) fails { Fault } {
-    if vm.heap.debt * 16 > vm.limits.memory { collect(mut vm, code) }
     if vm.limits.objects is .Some(max) {
         if vm.heap.objs.live() > max {
             collect(mut vm, code)
@@ -518,9 +530,36 @@ priv fn collect(mut vm: Vm, code: Code) {
     sweep(mut vm.heap)
     for c in mut vm.ics { c = NO_IC }
     vm.iter_guard = NO_GUARD
-    let bytes = heap_bytes(vm.heap)
+    let bytes = heap_bytes(vm.heap) + vm_bytes(vm)
     vm.over = bytes > vm.base + vm.limits.memory
-    vm.threshold = std.num.max(1 << 18, bytes / 32)
+    pace(mut vm, bytes)
+}
+
+/// About how many bytes the machine holds beside the heap.
+priv fn vm_bytes(vm: Vm) -> u64 {
+    let n = (vm.stack.len() + vm.roots.len()) * 16 + vm.frames.len() * 64 + vm.tries.len() * 8 + vm.jobs.len() * JOB_BYTES
+    for x in vm.console.counts { n += 40 + x.0.len() }
+    for x in vm.console.timers { n += 40 + x.0.len() }
+    n + vm.console.indent.len()
+}
+
+priv const JOB_BYTES: u64 = 64
+
+/// The most a machine may allocate past its memory limit before the collector looks.
+priv const MEMORY_SLACK: u64 = 1 << 22
+
+/// Sets how much a machine that holds `bytes` may allocate before the next collection: as much again, but
+/// no more than what the limit leaves and [[MEMORY_SLACK]], or a program near it could go far beyond.
+priv fn pace(mut vm: Vm, bytes: u64) {
+    let most = vm.base + vm.limits.memory
+    let room = if most > bytes { most - bytes } else { 0 }
+    vm.threshold = std.num.max(MEMORY_SLACK, std.num.min(bytes, room)) / 16
+}
+
+/// Queues `j` to run once the current job ends.
+priv fn add_job(mut vm: Vm, j: Job) {
+    grow(mut vm.heap, JOB_BYTES)
+    vm.jobs.push_back(j)
 }
 
 priv fn mark_job(mut h: Heap, mut m: Marker, j: Job) {

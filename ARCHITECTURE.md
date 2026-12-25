@@ -60,7 +60,14 @@ programs that way too.
 or a `Halt` it cannot. Limits cover steps, live bytes, objects, strings, array length, wall time and
 native stack. The machine checks them when it spends its fuel. A built-in calls `tick` for each element
 it goes through, because a program can claim any length, and grows an array only with `append_item`,
-which also checks the array limit.
+which also checks the array limit. It makes a string of the program's with `made_text` and a bigint with
+`big_value`, which refuse what is too large, and calls `spend` for slow work that allocates little.
+
+**Live bytes are measured, and measured in time.** At each collection `heap_bytes` and `vm_bytes` add
+up estimates of what every live thing holds, and a program over `Limits.memory` halts. Between
+collections `charge` and `grow` count what is allocated. `pace` lets a program allocate up to what the
+limit leaves, but never less than `MEMORY_SLACK`, 4 MiB, so it can pass its limit by about that much
+before the collector looks. Whatever can grow with use belongs in both the measure and the count.
 
 ## Modules
 

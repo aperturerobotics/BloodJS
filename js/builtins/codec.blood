@@ -189,9 +189,12 @@ priv fn text_decoder_decode(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     for i in 0..held >> 24 { input.push((held >> ((held >> 24) - 1 - i) * 8 & 255).to_u8()) }
     if bytes_of(vm, src) is .Some(more) { input.append_copy(more) }
     charge(mut vm.heap, input.len() / 16)
+    // Three bytes make at least one unit, so a longer input cannot fit, and is not worth decoding.
+    if input.len() / 3 > MAX_STRING { fail too_long(mut vm, code) }
     let d = decode_utf8(input, stream, bits & (D_STARTED | D_KEEP_BOM) == 0)
     let next = bits & ~D_STARTED
     let keep: u32 = 0
+    if d.text.len() > MAX_STRING { fail too_long(mut vm, code) }
     if stream {
         if bits & D_STARTED != 0 || d.any { next |= D_STARTED }
         for i in d.rest..input.len() { keep = keep << 8 | input[i].to_u32() }
@@ -277,6 +280,12 @@ priv fn encode_base64(b: [u8], url: bool, pad: bool) -> str {
         i += 3
     }
     out
+}
+
+/// `b` in base64, unless it is too long for a string.
+priv fn base64_value(mut vm: Vm, code: Code, b: [u8], url: bool, pad: bool) -> Value fails { Fault } {
+    if b.len() > MAX_STRING / 4 * 3 { fail too_long(mut vm, code) }
+    str_value(mut vm.heap, encode_base64(b, url, pad))
 }
 
 priv fn base64_digit(c: u16, url: bool) -> Option<u32> {
@@ -432,11 +441,12 @@ priv fn bytes_to_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     let name = "Uint8Array.prototype.toBase64"
     let url = option_among(mut vm, code, arg(vm, a, 0), name, "alphabet", ["base64", "base64url"])? == 1
     let bare = truthy(vm, option(mut vm, code, arg(vm, a, 0), name, "omitPadding")?)
-    str_value(mut vm.heap, encode_base64(view_bytes(vm.heap, w), url, !bare))
+    base64_value(mut vm, code, view_bytes(vm.heap, w), url, !bare)?
 }
 
 priv fn bytes_to_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let w = this_bytes(mut vm, code, a, "toHex")?
+    if w.len > MAX_STRING / 2 { fail too_long(mut vm, code) }
     let out = ""
     for b in view_bytes(vm.heap, w) {
         for x in [b >> 4, b & 15] { out.push_byte((if x < 10 { x + '0' } else { x + 87 }) & 127) }
@@ -452,7 +462,7 @@ priv fn btoa(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fa
         if t.unit(i) > 255 { fail throw_error(mut vm, code, .Error, "InvalidCharacterError: btoa found a character outside of the Latin1 range.") }
         bytes.push(t.unit(i).to_u8())
     }
-    str_value(mut vm.heap, encode_base64(bytes, false, true))
+    base64_value(mut vm, code, bytes, false, true)?
 }
 
 priv fn atob(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {

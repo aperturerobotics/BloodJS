@@ -131,8 +131,8 @@ priv fn read_elem(mut vm: Vm, w: View, i: u64) -> Value { elem_value(mut vm, w.e
 
 priv fn elem_value(mut vm: Vm, e: Elem, bits: u64) -> Value {
     match e {
-        .BigInt64 => big_value(mut vm, std.bigint.BigInt.from_i64(bits.to_i64()))
-        .BigUint64 => big_value(mut vm, std.bigint.BigInt.from_u64(bits))
+        .BigInt64 => add_big(mut vm, std.bigint.BigInt.from_i64(bits.to_i64()))
+        .BigUint64 => add_big(mut vm, std.bigint.BigInt.from_u64(bits))
         _ => .Num(bits_to_num(e, bits))
     }
 }

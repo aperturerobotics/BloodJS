@@ -179,8 +179,8 @@ priv fn too_deep(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "M
 @inline
 priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_target: Value) needs { Host } fails { Fault } {
     tick(mut vm, code)?
-    if vm.frames.len() >= MAX_FRAMES { fail too_deep(mut vm, code) }
     let p = code.protos[proto]
+    if vm.frames.len() >= MAX_FRAMES || vm.stack.len() + p.slots.to_u64() > MAX_STACK { fail too_deep(mut vm, code) }
     let base = vm.stack.len() - argc
     let params = p.params.to_u64()
     if p.arguments is .None && p.rest is .None {
@@ -247,6 +247,7 @@ priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Va
 }
 
 priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64) -> Value needs { Host } fails { Fault } {
+    if vm.stack.len() > MAX_STACK { fail too_deep(mut vm, code) }
     descend(mut vm, code)?
 
     // A built-in called for each of many elements spends no step of its own.
@@ -257,6 +258,7 @@ priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64) -> Value need
 }
 
 priv fn finish_new(mut vm: Vm, code: Code, floor: u64, argc: u64, target: Value) -> Value needs { Host } fails { Fault } {
+    if vm.stack.len() > MAX_STACK { fail too_deep(mut vm, code) }
     descend(mut vm, code)?
     tick(mut vm, code)?
     if enter_new(mut vm, code, argc, target)? == .Frame { run_entry(mut vm, code, floor)? }
@@ -421,7 +423,7 @@ priv fn name_function(mut vm: Vm, code: Code, f: Value, k: Value) {
         n.push(num_to_str(x))
     }
     make_lazy(mut vm, code, o)
-    let v = text_value(mut vm, Text.of(n))
+    let v = clipped(mut vm, Text.of(n))
     let at = vm.heap.objs.index(o)
     let shape = vm.heap.objs.slots[at].value.shape
     if shape_find(vm.heap.shapes[shape], K_NAME) is .Some(i) {

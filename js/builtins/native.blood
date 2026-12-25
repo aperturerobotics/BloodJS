@@ -6,7 +6,7 @@ pub enum Native {
     AggregateErrorConstructor, AsyncIteratorDispose, ArrayAt, ArrayBufferByteLength, ArrayBufferConstructor
     ArrayBufferIsView, ArrayBufferSlice, ArrayConcat, ArrayConstructor, ArrayCopyWithin
     ArrayEntries, ArrayEvery, ArrayFill, ArrayFilter, ArrayFind, ArrayFindIndex, ArrayFindLast
-    ArrayFindLastIndex, ArrayFlat, ArrayFlatMap, ArrayForEach, ArrayFrom, ArrayIncludes
+    ArrayFindLastIndex, ArrayFlat, ArrayFlatMap, ArrayForEach, ArrayFrom, ArrayFromAsync, ArrayIncludes
     ArrayIndexOf, ArrayIsArray, ArrayJoin, ArrayKeys, ArrayLastIndexOf, ArrayMap, ArrayOf, ArrayPop
     ArrayPush, ArrayReduce, ArrayReduceRight, ArrayReverse, ArrayShift, ArraySlice, ArraySome
     ArraySort, ArraySplice, ArrayToLocaleString, ArrayToReversed, ArrayToSorted, ArrayToSpliced
@@ -30,7 +30,7 @@ pub enum Native {
     DateToLocaleString, DateToLocaleTimeString, DateToPrimitive, DateToString, DateToTimeString
     DateToUtcString, DateUtc, DateValueOf, DecodeUri, DecodeUriComponent, EncodeUri
     EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString
-    FinallyDone, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, FunctionHasInstance
+    FinallyDone, FromAsyncStep, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, FunctionHasInstance
     FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
     HelperReturn, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
     IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
@@ -107,6 +107,8 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ArrayFlatMap => array_flat_map(mut vm, code, a)?
         .ArrayForEach => array_for_each(mut vm, code, a)?
         .ArrayFrom => array_from(mut vm, code, a)?
+        .ArrayFromAsync => array_from_async(mut vm, code, a)?
+        .FromAsyncStep => from_async_step(mut vm, code, a)?
         .ArrayIncludes => array_includes(mut vm, code, a)?
         .ArrayIndexOf => array_index_of(mut vm, code, a)?
         .ArrayIsArray => array_is_array(vm, code, a)

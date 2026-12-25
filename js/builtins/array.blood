@@ -21,7 +21,7 @@ priv fn install_array(mut vm: Vm) {
     vm.realm.array_to_string = find_data(vm, p, K_TO_STRING) ?? .Undefined
     add_prop(mut vm.heap, p, S_ITERATOR, vm.realm.array_values, F_HIDDEN)
     let f = constructor(mut vm, "Array", 1, .ArrayConstructor, p)
-    methods(mut vm, f, [("isArray", 1, .ArrayIsArray), ("of", 0, .ArrayOf), ("from", 1, .ArrayFrom)])
+    methods(mut vm, f, [("isArray", 1, .ArrayIsArray), ("of", 0, .ArrayOf), ("from", 1, .ArrayFrom), ("fromAsync", 1, .ArrayFromAsync)])
 }
 
 // Reading array-likes.

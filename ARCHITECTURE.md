@@ -136,7 +136,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 - No `export`, private members, static blocks or TypeScript. An `import` finds only what the host already
   provides: a global by its module name, or `url`, `util` and `buffer`.
-- No `Array.fromAsync`, `DisposableStack` or `AsyncDisposableStack`.
+- No `DisposableStack` or `AsyncDisposableStack`.
 - An `ArrayBuffer` cannot be resized or transferred.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - Weak collections hold their keys strongly.

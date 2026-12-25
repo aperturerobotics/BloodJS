@@ -1,0 +1,170 @@
+/// `Array.fromAsync`. What waits between elements is one object, whose items the `AT_` constants name.
+namespace js
+
+priv const AT_PROMISE: u64 = 0
+priv const AT_ARRAY: u64 = 1
+priv const AT_ITERATOR: u64 = 2
+priv const AT_NEXT: u64 = 3
+priv const AT_MAPPER: u64 = 4
+priv const AT_THIS: u64 = 5
+priv const AT_COUNT: u64 = 6
+/// What stopped the iteration, while the iterator closes.
+priv const AT_ERROR: u64 = 7
+
+/// What the outcome a reaction gets is of.
+@derive(Copy, Eq) priv enum FromAsync {
+    /// The iterator's next result.
+    Result
+    /// The mapper's result for an element.
+    Mapped
+    /// An error the iterator gave, which ends it.
+    Failed
+    /// An error of the mapper, which has the iterator closed.
+    Stopped
+    /// The iterator's answer to being closed.
+    Closed
+}
+
+priv const FROM_ASYNC: [FromAsync; 5] = [.Result, .Mapped, .Failed, .Stopped, .Closed]
+
+priv fn array_from_async(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let out = hold_obj(mut vm, new_promise(mut vm))
+    let here = savepoint(vm)
+    try {
+        let src = arg(vm, a, 0)
+        let f = arg(vm, a, 1)
+        if !(f is .Undefined) && !is_callable(vm, f) { fail type_error(mut vm, code, "Array.fromAsync expects a function callback.") }
+        if is_nullish(src) { fail type_error(mut vm, code, "Array.fromAsync expects an iterable or array-like value.") }
+        let it = hold_obj(mut vm, open_async(mut vm, code, src)?)
+        let next = hold(mut vm, get(mut vm, code, .Object(it), it, K_NEXT)?)
+        let list = hold_obj(mut vm, new_array(mut vm, []))
+        let s = hold_obj(mut vm, add_obj(mut vm.heap, .None, .Accessor))
+        set_items(mut vm.heap, s, [.Object(out), .Object(list), .Object(it), next, f, arg(vm, a, 2), .Num(0.0), .Undefined])
+        from_async_next(mut vm, code, s)?
+    } catch {
+        Fault.Throw(e) => reject_promise(mut vm, out, caught(mut vm, here, e))
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    .Object(out)
+}
+
+/// The iterator of an async iterable, or one that waits for the elements of an iterable or array-like.
+priv fn open_async(mut vm: Vm, code: Code, v: Value) -> ObjId needs { Host } fails { Fault } {
+    let f = get_method(mut vm, code, v, S_ASYNC_ITERATOR)?
+    let waits = f is .Undefined
+    if waits { f = get_method(mut vm, code, v, S_ITERATOR)? }
+    let inner = if f is .Undefined {
+        let o = hold_obj(mut vm, to_object(mut vm, code, v)?)
+        let it = add_obj(mut vm.heap, .Some(vm.realm.array_iter), .ArrayIter { at: 0, mode: .Values })
+        set_items(mut vm.heap, it, [.Object(o)])
+        it
+    } else {
+        let .Object(o) = call(mut vm, code, f, v, [])? else { fail type_error(mut vm, code, "Iterator method result must be an object.") }
+        o
+    }
+    if !waits { return inner }
+    let _ = hold_obj(mut vm, inner)
+    let next = get(mut vm, code, .Object(inner), inner, K_NEXT)?
+    let it = add_obj(mut vm.heap, .Some(vm.realm.async_from_sync), .AsyncFromSync)
+    set_items(mut vm.heap, it, [.Object(inner), next])
+    it
+}
+
+/// Waits for `v`, and goes on with `ok` or `err`.
+priv fn from_async_wait(mut vm: Vm, code: Code, s: ObjId, v: Value, ok: FromAsync, err: FromAsync) needs { Host } fails { Fault } {
+    let p = hold_obj(mut vm, promise_of(mut vm, code, hold(mut vm, v))?)
+    let f = native_fn(mut vm, "", 1, .FromAsyncStep, [.Object(s), .Num(from_async_index(ok))])
+    let g = native_fn(mut vm, "", 1, .FromAsyncStep, [.Object(s), .Num(from_async_index(err))])
+    let _ = then(mut vm, p, .Object(f), .Object(g))
+}
+
+priv fn from_async_index(what: FromAsync) -> f64 {
+    let n: f64 = 0.0
+    for x in FROM_ASYNC {
+        if x == what { return n }
+        n += 1.0
+    }
+    n
+}
+
+priv fn from_async_next(mut vm: Vm, code: Code, s: ObjId) needs { Host } fails { Fault } {
+    let r = call(mut vm, code, item(vm.heap, s, AT_NEXT), item(vm.heap, s, AT_ITERATOR), [])?
+    from_async_wait(mut vm, code, s, r, .Result, .Failed)?
+}
+
+/// Goes on once what the last step waited for has settled.
+priv fn from_async_step(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(s) = captured(vm, a, 0) else { return .Undefined }
+    let what: FromAsync = if captured(vm, a, 1) is .Num(n) { FROM_ASYNC[n.to_u64()] } else { .Failed }
+    let .Object(out) = item(vm.heap, s, AT_PROMISE) else { return .Undefined }
+    let v = arg(vm, a, 0)
+    let here = savepoint(vm)
+    try {
+        let closing = what == .Stopped
+        let why = v
+        if what == .Closed || what == .Failed {
+            reject_promise(mut vm, out, if what == .Closed { item(vm.heap, s, AT_ERROR) } else { v })
+            return .Undefined
+        }
+        if !closing {
+            let x = v
+            if what == .Result {
+                let .Object(o) = v else { fail type_error(mut vm, code, "Iterator next() result must be an object.") }
+                if truthy(vm, get(mut vm, code, v, o, K_DONE)?) {
+                    resolve_promise(mut vm, code, out, item(vm.heap, s, AT_ARRAY))?
+                    return .Undefined
+                }
+                x = hold(mut vm, get(mut vm, code, v, o, K_VALUE)?)
+            }
+            let inner = savepoint(vm)
+            let waits = from_async_element(mut vm, code, s, x, what == .Result) catch {
+                Fault.Throw(e) => {
+                    closing = true
+                    why = caught(mut vm, inner, e)
+                    false
+                }
+                Fault.Halt(k) => fail .Halt(k)
+            }
+            if waits { return .Undefined }
+        }
+        if !closing {
+            from_async_next(mut vm, code, s)?
+            return .Undefined
+        }
+
+        // The error that stopped it outlives any that closing throws.
+        set_item(mut vm.heap, s, AT_ERROR, why)
+        let it = item(vm.heap, s, AT_ITERATOR)
+        let inner = savepoint(vm)
+        try {
+            let f = get_method(mut vm, code, it, K_RETURN)?
+            if f is .Undefined { fail .Throw(why) }
+            let r = call(mut vm, code, f, it, [])?
+            from_async_wait(mut vm, code, s, r, .Closed, .Closed)?
+        } catch {
+            Fault.Throw(e) => {
+                let _ = caught(mut vm, inner, e)
+                fail .Throw(why)
+            }
+            Fault.Halt(k) => fail .Halt(k)
+        }
+    } catch {
+        Fault.Throw(e) => reject_promise(mut vm, out, caught(mut vm, here, e))
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    .Undefined
+}
+
+/// Adds `x` to the array, or has it mapped first if it is `raw` and there is a mapper. True when it now waits for that.
+priv fn from_async_element(mut vm: Vm, code: Code, s: ObjId, x: Value, raw: bool) -> bool needs { Host } fails { Fault } {
+    let f = item(vm.heap, s, AT_MAPPER)
+    let n = item(vm.heap, s, AT_COUNT)
+    if raw && !(f is .Undefined) {
+        let r = call(mut vm, code, f, item(vm.heap, s, AT_THIS), [x, n])?
+        from_async_wait(mut vm, code, s, r, .Mapped, .Stopped)?
+        return true
+    }
+    if item(vm.heap, s, AT_ARRAY) is .Object(list) { append_item(mut vm, code, list, x)? }
+    if n is .Num(i) { set_item(mut vm.heap, s, AT_COUNT, .Num(i + 1.0)) }
+    false
+}

@@ -82,7 +82,9 @@ priv fn this_array(mut vm: Vm, code: Code, a: Args, name: str, resize: bool) -> 
                 fail type_error(mut vm, code, "Cannot add property ${num_to_str(own_count(vm, o))}, object is not extensible.")
             }
             if !make_dense(mut vm, o) {
-                check_length(mut vm, code, own_count(vm, o).to_u64())?
+                let n = own_count(vm, o).to_u64()
+                check_length(mut vm, code, n)?
+                if !has_room(vm, n) { fail .Halt(.Memory) }
                 fail type_error(mut vm, code, "Array.prototype.$name needs an array whose elements are all plain.")
             }
             return o
@@ -247,6 +249,9 @@ priv fn array_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let n = length_of(mut vm, code, o)?
     let from = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
     let to = relative(mut vm, code, a, 2, n, n)?.to_u64()
+
+    // Converting the arguments may have frozen the array or spread its elements out.
+    let _ = this_array(mut vm, code, a, "fill", false)?
     let v = arg(vm, a, 0)
     let row = vm.heap.objs.index(o)
     vm.heap.fuel -= (n / 64.0).to_i64()
@@ -310,12 +315,15 @@ priv fn array_splice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     let o = this_array(mut vm, code, a, "splice", true)?
     let n = length_of(mut vm, code, o)?
     let (from, count) = splice_range(mut vm, code, a, n)?
+
+    // Converting the arguments may have changed the array in any way.
+    let _ = this_array(mut vm, code, a, "splice", true)?
     let with = args_from(vm, a, 2)
     let items = take_items(mut vm, o)
-    let start = std.num.min(from, items.len())
-    let drop = std.num.min(count, items.len() - start)
-    let removed = items.view_of()[start..start + drop].to_vec()
-    let next = spliced(items, start, drop, with)
+    items.truncate(n.to_u64())
+    for _ in items.len()..n.to_u64() { items.push(.Hole) }
+    let removed = items.view_of()[from..from + count].to_vec()
+    let next = spliced(items, from, count, with)
     if next.len() > vm.limits.array {
         put_items(mut vm, o, move items)
         fail range_error(mut vm, code, "Invalid array length")
@@ -755,14 +763,8 @@ priv fn array_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs {
 priv fn in_order(mut vm: Vm, code: Code, f: Value, a: Value, b: Value) -> bool needs { Host } fails { Fault } {
     if a is .Undefined { return b is .Undefined }
     if b is .Undefined { return true }
+    if f is .Undefined { return text_in_order(mut vm, code, to_str(mut vm, code, a)?, to_str(mut vm, code, b)?)? }
     tick(mut vm, code)?
-    if f is .Undefined {
-        let x = to_str(mut vm, code, a)?
-        let y = to_str(mut vm, code, b)?
-        flatten(mut vm.heap, x)
-        flatten(mut vm.heap, y)
-        return text_of(vm.heap, x) <= text_of(vm.heap, y)
-    }
     let r = call(mut vm, code, f, .Undefined, [a, b])?
     let n = to_number(mut vm, code, r)?
     !(n > 0.0)
@@ -817,6 +819,42 @@ priv fn sort_values(mut vm: Vm, code: Code, move items: Vec<Value>, f: Value) ->
     items
 }
 
+/// Sorts places by the strings that stand there, all of which something else keeps alive, and leaves equal
+/// ones in order. A comparison spends what it reads and copies nothing, as one long string may stand in many places.
+priv fn sort_by_text(mut vm: Vm, code: Code, move list: Vec<(StrId, u64)>) -> Vec<(StrId, u64)> needs { Host } fails { Fault } {
+    let n = list.len()
+    let width: u64 = 1
+    while width < n {
+        let out: Vec<(StrId, u64)> = []
+        let lo: u64 = 0
+        while lo < n {
+            let mid = std.num.min(lo + width, n)
+            let hi = std.num.min(mid + width, n)
+            let i = lo
+            let j = mid
+            while i < mid || j < hi {
+                let left = j == hi || i < mid && text_in_order(mut vm, code, list[i].0, list[j].0)?
+                out.push(if left { list[i] } else { list[j] })
+                if left { i += 1 } else { j += 1 }
+            }
+            lo = hi
+        }
+        list = move out
+        width *= 2
+    }
+    list
+}
+
+/// Whether string `x` may stand before `y`.
+priv fn text_in_order(mut vm: Vm, code: Code, x: StrId, y: StrId) -> bool needs { Host } fails { Fault } {
+    tick(mut vm, code)?
+    if x == y { return true }
+    flatten(mut vm.heap, x)
+    flatten(mut vm.heap, y)
+    spend(mut vm.heap, std.num.min(str_len(vm.heap, x), str_len(vm.heap, y)) / 32)
+    text_of(vm.heap, x).cmp(text_of(vm.heap, y)) != .Greater
+}
+
 /// Sorts held array `c`, converting its elements to strings once when there is no comparator.
 priv fn sort_copy(mut vm: Vm, code: Code, c: ObjId, f: Value) -> Vec<Value> needs { Host } fails { Fault } {
     let items = vm.heap.objs.get(c).items.clone()
@@ -826,9 +864,9 @@ priv fn sort_copy(mut vm: Vm, code: Code, c: ObjId, f: Value) -> Vec<Value> need
     }
     if !(f is .Undefined) || numbers { return sort_values(mut vm, code, move items, f)? }
 
-    // Sort [text, position] so each element is converted, and its code run, only once.
+    // Sort [string, position] so each element is converted, and its code run, only once.
     let texts = hold_obj(mut vm, new_array(mut vm, []))
-    let pairs: Vec<(Text, u32)> = []
+    let pairs: Vec<(StrId, u64)> = []
     let undefined: u64 = 0
     for i in 0..items.len() {
         tick(mut vm, code)?
@@ -838,11 +876,10 @@ priv fn sort_copy(mut vm: Vm, code: Code, c: ObjId, f: Value) -> Vec<Value> need
         }
         let s = to_str(mut vm, code, items[i])?
         push_item(mut vm.heap, texts, .Str(s))
-        pairs.push((flat_text(mut vm, s).to_owned(), i.to_u32()))
+        pairs.push((s, i))
     }
-    pairs.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
     let out: Vec<Value> = []
-    for p in pairs { out.push(items[p.1]) }
+    for p in sort_by_text(mut vm, code, move pairs)? { out.push(items[p.1]) }
     for _ in 0..undefined { out.push(.Undefined) }
     out
 }
@@ -863,7 +900,12 @@ priv fn array_sort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let out = sort_copy(mut vm, code, c, f)?
     out.reserve(n - out.len())
     for _ in out.len()..n { out.push(.Hole) }
-    if !obj_has(vm.heap, o, O_FROZEN) { put_items(mut vm, o, move out) }
+
+    // The comparator may have changed the array in any way. What it added past the end stays.
+    let _ = this_array(mut vm, code, a, "sort", false)?
+    let now = take_items(mut vm, o)
+    if now.len() > n { append(mut out, now.view_of()[n..]) }
+    put_items(mut vm, o, move out)
     .Object(o)
 }
 

@@ -480,6 +480,20 @@ priv fn check_length(mut vm: Vm, code: Code, n: u64) fails { Fault } {
     if n * 16 > vm.limits.memory { fail .Halt(.Memory) }
 }
 
+/// Whether `n` more elements fit in memory. What was allocated since the last collection counts too, garbage
+/// or not, but only what passes the limit twice over is refused for it: a collection is due long before then
+/// unless no instruction stops for one.
+priv fn has_room(vm: Vm, n: u64) -> bool {
+    n * 16 <= vm.limits.memory && vm.live + (vm.heap.debt + n) * 16 <= vm.base + vm.limits.memory * 2
+}
+
+/// Counts `n` more elements, which an array is about to take at once, or ends the run when there is no room.
+priv fn take_room(mut vm: Vm, n: u64) fails { Fault } {
+    if !has_room(vm, n) { fail .Halt(.Memory) }
+    spend(mut vm.heap, n / 2)
+    grow(mut vm.heap, n * 16)
+}
+
 /// Spends a step, checking the limits when the fuel is gone. A built-in does so for each element it
 /// goes through, before it reads the element.
 @inline(always)

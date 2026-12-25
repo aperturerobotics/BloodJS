@@ -235,3 +235,17 @@ test "a power as large as a bigint may be is not refused" {
     assert eval("return (2n ** 1048511n * 1n).toString(16).length", Limits {}) == "262128"
     assert eval("try { 2n ** 1048512n } catch (e) { return e.message }", Limits {}) == "\"Maximum BigInt size exceeded\""
 }
+
+test "an array takes no more room than there is" {
+    assert eval("const a = []; a[100000] = 1; return [a.length, Object.keys(a)]", Limits { memory: 1_000_000 }) == "[100001,[\"100000\"]]"
+    assert eval("const a = []; a[100000] = 1; a.reverse(); return 1", Limits { memory: 1_000_000 }) == "halted HaltKind.Memory"
+    assert eval("const a = []; a[4e9] = 1; a.length = 100000; return a.length", Limits { memory: 1_000_000 }) == "100000"
+    assert eval("for (let i = 0; i < 200; i++) { const a = []; a[50000] = i } return 1", Limits { memory: 1_000_000 }) == "1"
+
+    // Code without a loop or a call stops for the collector too.
+    for write in ["[50000] = 1", ".length = 50000"] {
+        let source = ""
+        for i in 0..40u64 { source.push("const a$i = []; a$i$write;\n") }
+        assert eval("$source return 1", Limits { memory: 1_000_000 }) == "halted HaltKind.Memory"
+    }
+}

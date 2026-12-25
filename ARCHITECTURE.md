@@ -77,6 +77,8 @@ up estimates of what every live thing holds, and a program over `Limits.memory` 
 collections `charge` and `grow` count what is allocated. `pace` lets a program allocate up to what the
 limit leaves, but never less than `MEMORY_SLACK`, 4 MiB, or half a smaller limit, so it can pass its
 limit by about that much before the collector looks. `final_check` looks once more when the program ends. Whatever can grow with use belongs in both the measure and the count.
+An array that takes many elements at once asks `has_room` or `take_room` first, before it allocates them, and
+a write far past the end of an array that would not fit makes the array sparse.
 
 ## Modules
 

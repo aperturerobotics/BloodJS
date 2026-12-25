@@ -424,11 +424,12 @@ priv fn add_elem(mut vm: Vm, o: ObjId, i: u64, v: Value) -> bool fails { Fault }
         return true
     }
     if vm.heap.objs.slots[row].value.flags & (O_FIXED_LENGTH | O_SEALED) != 0 { return false }
-    if i >= vm.limits.array || i - n > MAX_GAP {
+    if i >= vm.limits.array || i - n > MAX_GAP || (i + 1) * 16 > vm.limits.memory {
         make_sparse(mut vm, o)?
         return add_far(mut vm, o, i.to_u32(), v)
     }
-    charge(mut vm.heap, (i - n) / 2 + 1)
+    if i > n { take_room(mut vm, i - n)? }
+    charge(mut vm.heap, 1)
     for _ in n..i { vm.heap.objs.slots[row].value.items.push(.Hole) }
     vm.heap.objs.slots[row].value.items.push(v)
     true
@@ -454,7 +455,7 @@ priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { H
         vm.heap.objs.slots[row].value.kind = .Sparse { length: to.to_u32() }
         return true
     }
-    charge(mut vm.heap, (to - have) / 2)
+    take_room(mut vm, to - have)?
     for _ in have..to { vm.heap.objs.slots[row].value.items.push(.Hole) }
     true
 }

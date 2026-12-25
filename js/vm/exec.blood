@@ -641,6 +641,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                         }
                     }
                     set_prop_slow(mut vm, code, name, ic)?
+                    stop_if_spent(mut vm, code)?
                     let _ = pop(mut vm)
                     set_top(mut vm, v)
                 }
@@ -653,6 +654,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                         }
                     }
                     set_prop_slow(mut vm, code, name, ic)?
+                    stop_if_spent(mut vm, code)?
                     drop_values(mut vm, 2)
                 }
                 .GetElem => {
@@ -1342,7 +1344,13 @@ priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     }
     let key = to_key(mut vm, code, k)?
     set_value(mut vm, code, target, key, v)?
+    stop_if_spent(mut vm, code)?
 }
+
+/// Lets the collector look after a write that took much room, which code without calls or loops can do many
+/// times over. The operands of the write are still on the stack.
+@inline
+priv fn stop_if_spent(mut vm: Vm, code: Code) needs { Host } fails { Fault } { if vm.heap.fuel < 0 { tick(mut vm, code)? } }
 
 /// Replaces the value on top of the stack by whether its `key` was deleted.
 priv fn delete_slow(mut vm: Vm, code: Code, key: Key) needs { Host } fails { Fault } {

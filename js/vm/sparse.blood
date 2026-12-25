@@ -35,13 +35,14 @@ priv fn make_sparse(mut vm: Vm, o: ObjId) fails { Fault } {
 priv fn make_dense(mut vm: Vm, o: ObjId) -> bool {
     let row = vm.heap.objs.index(o)
     let .Sparse { length } = vm.heap.objs.slots[row].value.kind else { return true }
-    if length.to_u64() > vm.limits.array { return false }
+    if length.to_u64() > vm.limits.array || !has_room(vm, length.to_u64()) { return false }
     let s = vm.heap.objs.slots[row].value.shape
     spend(mut vm.heap, vm.heap.shapes[s].props.len() / 8)
     for p in vm.heap.shapes[s].props {
         if key_index(p.key) is .Some(_) && p.flags != F_ALL { return false }
     }
-    charge(mut vm.heap, length.to_u64() / 2)
+    spend(mut vm.heap, length.to_u64() / 2)
+    grow(mut vm.heap, length.to_u64() * 16)
     let items: Vec<Value> = Vec.filled(length.to_u64(), .Hole)
     for at in 0..vm.heap.shapes[s].props.len() {
         if key_index(vm.heap.shapes[s].props[at].key) is .Some(i) { items[i] = vm.heap.objs.slots[row].value.slots[at] }

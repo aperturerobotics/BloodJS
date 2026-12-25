@@ -1249,6 +1249,7 @@ priv fn gen_named(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, hint: Option
     match ast.expr(e) {
         .Func(f) => gen_closure(mut g, ast, res, f, hint)
         .Class(c) => gen_class(mut g, ast, res, c, hint)
+        .Paren(inner) => gen_named(mut g, ast, res, inner, hint)
         _ => gen_expr(mut g, ast, res, e)
     }
 }
@@ -1258,6 +1259,7 @@ priv fn is_anonymous(ast: Ast, e: ExprId) -> bool {
     match ast.expr(e) {
         .Func(f) => ast.func(f).name is .None
         .Class(c) => ast.class(c).name is .None
+        .Paren(inner) => is_anonymous(ast, inner)
         _ => false
     }
 }

@@ -77,7 +77,7 @@ priv fn this_array(mut vm: Vm, code: Code, a: Args, name: str, resize: bool) -> 
     let v = this_of(vm, a)
     if v is .Object(o) {
         if is_list(kind_of(vm.heap, o)) {
-            if obj_has(vm.heap, o, O_FROZEN) { fail type_error(mut vm, code, "Cannot assign to read only property '0'.") }
+            if obj_has(vm.heap, o, O_FROZEN) && name != "push" { fail type_error(mut vm, code, "Cannot assign to read only property '0'.") }
             if resize && (obj_has(vm.heap, o, O_SEALED | O_FIXED_LENGTH) || !obj_has(vm.heap, o, O_EXTENSIBLE)) {
                 fail type_error(mut vm, code, "Cannot add property ${num_to_str(own_count(vm, o))}, object is not extensible.")
             }

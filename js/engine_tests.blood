@@ -407,3 +407,9 @@ test "tables on the console" {
     assert logs("console.log(new DataView(new ArrayBuffer(4), 1), new TextEncoder())", "DataView { byteLength: 3, byteOffset: 1 } {}")
     assert !logs("console.log(1); console.log(1)", "1")
 }
+
+test "small things ECMAScript asks for" {
+    check(r#"const f = (function () {}), g = ((() => 1)), h = (class {}), i = (0, function () {}); const o = { a: (() => 1) }; class C { b = (() => 1) } return [f.name, g.name, h.name, i.name, o.a.name, new C().b.name]"#, r#"["f","g","h","","a","b"]"#)
+    check(r#"return ['Fri, 31 Dec 2021 23:59:58 EST', 'Sat, 1 Jan 2000 08:00:00 PDT', 'Sat, 1 Jan 2000 08:00:00 UT'].map(s => new Date(s).toISOString())"#, r#"["2022-01-01T04:59:58.000Z","2000-01-01T15:00:00.000Z","2000-01-01T08:00:00.000Z"]"#)
+    check(r#"const t = f => { try { f() } catch (e) { return e.message } }; const a = Object.freeze([1, 2]); const w = async p => { try { await p } catch (e) { return e.message } }; return [t(() => a.push(3)), t(() => a.sort()), await w(Promise.any({})), await w(Promise.all({})), await w(Promise.race(5))]"#, r#"["Cannot add property 2, object is not extensible.","Cannot assign to read only property '0'.","Promise.any expects a synchronous iterable, received a data object.","Promise.all expects a synchronous iterable, received a data object.","Promise.race expects a synchronous iterable, received a number."]"#)
+}

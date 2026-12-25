@@ -43,7 +43,7 @@ priv fn plain_array(mut vm: Vm, v: Value) -> Option<ObjId> {
 
 /// What a value is iterated for, which is what a mistake is described by.
 @derive(Copy, Eq)
-priv enum Wants { Loop, AwaitLoop, Spread, Pattern, Delegate }
+priv enum Wants { Loop, AwaitLoop, Spread, Pattern, Delegate, Promises(Combine) }
 
 /// Opens an iterator over the top of the stack in slots `at` and `at + 1`.
 priv fn iter_init(mut vm: Vm, code: Code, at: u32, wants: Wants) needs { Host } fails { Fault } {
@@ -74,6 +74,7 @@ priv fn open_iterator(mut vm: Vm, code: Code, v: Value, wants: Wants = .Loop) ->
             .Spread => "Spread requires a synchronous iterable."
             .Pattern => "Array destructuring requires a supported iterable value."
             .Delegate => "yield* requires a compatible iterable value."
+            .Promises(how) => "Promise.${combine_name(how)} expects a synchronous iterable, received ${describe(vm, v)}."
         })
     }
     if !is_callable(vm, f) { fail type_error(mut vm, code, "Iterator method must be a function.") }
@@ -268,12 +269,12 @@ priv fn array_spread(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
 }
 
 /// Opens an iterator over `v` for a built-in, in two operands it later drops with [[close_operands]].
-priv fn iter_operands(mut vm: Vm, code: Code, v: Value) -> u32 needs { Host } fails { Fault } {
+priv fn iter_operands(mut vm: Vm, code: Code, v: Value, wants: Wants = .Loop) -> u32 needs { Host } fails { Fault } {
     let at = vm.stack.len().to_u32()
     push(mut vm, .Undefined)
     push(mut vm, .Undefined)
     push(mut vm, v)
-    iter_init(mut vm, code, at, .Loop)?
+    iter_init(mut vm, code, at, wants)?
     at
 }
 

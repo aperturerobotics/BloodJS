@@ -153,11 +153,13 @@ priv fn promise_try(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
 
 @derive(Copy, Eq) priv enum Combine { All, Settled, Any, Race }
 
-priv fn combine(mut vm: Vm, code: Code, a: Args, how: Combine, name: str) -> Value needs { Host } fails { Fault } {
+priv fn combine_name(how: Combine) -> str { match how { .All => "all", .Settled => "allSettled", .Any => "any", .Race => "race" } }
+
+priv fn combine(mut vm: Vm, code: Code, a: Args, how: Combine) -> Value needs { Host } fails { Fault } {
     let out = hold_obj(mut vm, new_promise(mut vm))
     let list = arg(vm, a, 0)
     if is_nullish(list) || !(list is .Object(_) | .Str(_)) {
-        if type_error(mut vm, code, "Promise.$name expects a synchronous iterable, received ${describe(vm, list)}.") is .Throw(e) { reject_promise(mut vm, out, e) }
+        if type_error(mut vm, code, "Promise.${combine_name(how)} expects a synchronous iterable, received ${describe(vm, list)}.") is .Throw(e) { reject_promise(mut vm, out, e) }
         return .Object(out)
     }
     let here = savepoint(vm)
@@ -172,7 +174,7 @@ priv fn combine_all(mut vm: Vm, code: Code, out: ObjId, list: Value, how: Combin
     let values = hold_obj(mut vm, new_array(mut vm, []))
     let shared = hold_obj(mut vm, add_obj(mut vm.heap, .None, .Accessor))
     set_items(mut vm.heap, shared, [.Object(values), .Num(1.0), .Object(out)])
-    let at = iter_operands(mut vm, code, list)?
+    let at = iter_operands(mut vm, code, list, .Promises(how))?
     let i: f64 = 0.0
     let here = savepoint(vm)
     while iter_next(mut vm, code, at)? is .Some(v) {
@@ -253,7 +255,7 @@ priv fn combine_outcome(mut vm: Vm, code: Code, a: Args, ok: bool) -> Value need
 priv fn combine_fulfilled(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine_outcome(mut vm, code, a, true)? }
 priv fn combine_rejected(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine_outcome(mut vm, code, a, false)? }
 
-priv fn promise_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .All, "all")? }
-priv fn promise_all_settled(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .Settled, "allSettled")? }
-priv fn promise_any(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .Any, "any")? }
-priv fn promise_race(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .Race, "race")? }
+priv fn promise_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .All)? }
+priv fn promise_all_settled(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .Settled)? }
+priv fn promise_any(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .Any)? }
+priv fn promise_race(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .Race)? }

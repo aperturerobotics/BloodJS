@@ -318,6 +318,19 @@ priv fn parse_date(s: str) -> f64 {
     std.f64.NAN
 }
 
+/// The hours from UTC of a zone that dates in email are written with.
+priv fn zone_hours(name: str) -> Option<i64> {
+    match name {
+        "ut" => .Some(0)
+        "edt" => .Some(-4)
+        "est" | "cdt" => .Some(-5)
+        "cst" | "mdt" => .Some(-6)
+        "mst" | "pdt" => .Some(-7)
+        "pst" => .Some(-8)
+        _ => .None
+    }
+}
+
 /// Exactly `n` digits at `at`, which moves past them.
 priv fn read_digits(b: [u8], mut at: u64, n: u64) -> Option<i64> {
     if at + n > b.len() { return .None }
@@ -455,7 +468,7 @@ priv fn parse_loose(s: str) -> Option<f64> {
                     if i < b.len() && b[i] == ':' { i += 1 }
                     offset = sign * (h * 60 + (read_digits(b, mut i, 2) ?? 0))
                 }
-            } else {
+            } else if zone_hours(w) is .Some(h) { offset = h * 60 } else {
                 if w.len() < 3 { return .None }
                 let known = false
                 for m in 0..12u64 {

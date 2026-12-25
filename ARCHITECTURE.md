@@ -19,7 +19,7 @@ line and column, or the limit that stopped the run.
 
 **The package has no capabilities.** `js/package.blood` declares `caps: []`, so the Blood compiler
 refuses any file, socket, clock or random source in the engine. A program sees the outside only
-through the `js.Host` service: `log`, `now_ms` and `random`. The embedder provides a layer for it, and
+through the `js.Host` service: `log`, `now_ms`, `random` and `random_bytes`. The embedder provides a layer for it, and
 functions that can reach the host say so with `needs { Host }`.
 
 **Heap values are ids, not references.** An `ObjId` or `StrId` is a slot and a generation. Blood frees
@@ -34,6 +34,8 @@ A property key is one word: an interned string, a symbol or an array index.
 **Objects share shapes.** A shape maps keys to slots and names the prototype. Adding a property
 follows a transition, so objects built the same way share a shape and an inline cache can check one
 number. An object with more than 64 keys, or one that loses or redefines a key, gets a shape of its own.
+A key deleted from such a shape leaves a gap, and the shape closes its gaps once they are many, so
+deleting every key takes linear time.
 Arrays, typed arrays and functions find some names outside their slots, so each of these starts from an
 empty shape of its own even when a program gives them all one prototype. Array elements live in a dense vector beside the slots.
 An array whose elements lie far apart, or have attributes of their own, keeps them in slots under index
@@ -44,6 +46,11 @@ arguments. Program functions calling program functions stay inside one `exec` lo
 that calls back into the program nests another. `Limits.stack` gives the native stack a run may use.
 The parser, the resolver and built-ins count their depth against it and fail with an error, so deep
 input cannot crash the process.
+
+**Instructions take their operands with them.** Most operands are locals and small numbers, so `fuse` in
+`js/compile/codegen.blood` folds the instruction that would push one into the operator, comparison, jump or
+property read that pops it. Every jump target goes through `here`, which sets a fence that nothing is
+folded across.
 
 **Functions that wait keep their frame on the heap.** Generators, async functions and async
 generators are one mechanism, the `Coroutine`: its frame, operands and handlers move off the stack at a
@@ -126,6 +133,7 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.
 - `Math.sumPrecise` rounds negative sums correctly. IsoJS copies its reference host's error of one last place.
 - Functions convert to text in arithmetic. IsoJS throws.
+- `Array.fromAsync` is an ordinary function to `Object.prototype.toString`.
 - URLs follow WHATWG where the `url` crate differs: a drive letter written `C|` becomes `C:`. `Headers` gives
   `set-cookie` in its place among the names, and arguments convert with the program's `toString`.
 
@@ -151,9 +159,11 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 ## Milestones
 
 1. **Core** (done): syntax, bytecode, machine, collector, objects, built-ins, promises, the ratchet.
-2. **ECMAScript parity**: private members and static blocks, which IsoJS refuses.
+2. **ECMAScript parity**: private members and static blocks. IsoJS refuses both, and 128 of its cases record
+   that, so adding them lowers the count of cases that agree.
 3. **Embedding**: host functions, sessions that keep bindings, modules a host supplies.
 4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
    data, so a snapshot is a write of the arenas and not a graph walk.
 5. **Web and Node library**: `Intl`, and names of months and zones beyond English.
-6. **Speed**: IsoJS's fast paths, measured against its `conformance/bench` programs.
+6. **Speed**: measured against IsoJS's `conformance/bench` programs. A release build with `--lto=full` spends
+   9 to 24% fewer cycles on them than one without.

@@ -4,7 +4,7 @@ A confined JavaScript engine in Blood, rewritten from IsoJS. A program can reach
 console, clock and random numbers its embedder hands it, and a run stops at limits on steps, memory,
 stack and time.
 
-    blood build bloodjs.main --release -o bloodjs
+    blood build bloodjs.main --release --lto=full -o bloodjs
     ./bloodjs program.js
 
 From Blood:

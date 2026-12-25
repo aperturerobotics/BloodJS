@@ -129,11 +129,13 @@ priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, ins
         return
     }
     if kind is .Params {
-        push_quoted(mut out, Text.of(params_text(mut vm, o)))
+        let s = params_text(mut vm, o, MAX_STRING)
+        if s.len() > MAX_STRING { fail too_long(mut vm, code) }
+        push_quoted(mut out, Text.of(s))
         return
     }
     if kind is .Headers {
-        cross_headers(mut vm, mut out, o)
+        cross_headers(mut vm, code, mut out, o)?
         return
     }
     let start = vm.roots.len()
@@ -162,19 +164,25 @@ priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, ins
 }
 
 /// Writes headers as an object, with the values of a repeated name joined.
-priv fn cross_headers(mut vm: Vm, mut out: TextBuilder, o: ObjId) {
+priv fn cross_headers(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId) needs { Host } fails { Fault } {
     out.push_str("{")
     let i: u64 = 1
     while part(vm, o, i) is .Some(k) && part(vm, o, i + 1) is .Some(v) {
         if i > 1 { out.push_str(",") }
         i += 2
         while part(vm, o, i) is .Some(next) && next == k {
-            v.push(", ${part(vm, o, i + 1) ?? ""}")
+            tick(mut vm, code)?
+            v.push(", ")
+            v.push(part(vm, o, i + 1) ?? "")
+            if v.len() > MAX_STRING { fail too_long(mut vm, code) }
             i += 2
         }
+        spend(mut vm.heap, (k.len() + v.len()) / 8)
+        tick(mut vm, code)?
         push_quoted(mut out, Text.of(k))
         out.push_str(":")
         push_quoted(mut out, Text.of(v))
+        if out.len() > MAX_STRING { fail too_long(mut vm, code) }
     }
     out.push_str("}")
 }

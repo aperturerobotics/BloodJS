@@ -249,3 +249,25 @@ test "an array takes no more room than there is" {
         assert eval("$source return 1", Limits { memory: 1_000_000 }) == "halted HaltKind.Memory"
     }
 }
+
+test "lists of pairs are bounded and spend steps" {
+    let long = "const s = 'k'.repeat(1 << 20), p = new URLSearchParams(), h = new Headers(); for (let i = 0; i < 20; i++) { p.append(s, ''); h.append('set-cookie', s) }"
+    assert eval("$long const t = f => { try { return f() } catch (e) { return e.message } }; return [t(() => String(p)), t(() => h.get('set-cookie')), t(() => h.getSetCookie().length)]", Limits {}) == "[\"Invalid string length\",\"Invalid string length\",20]"
+    for x in ["p", "h", "[h]"] { assert eval("$long return $x", Limits {}) == "threw RangeError: Invalid string length" }
+    assert eval("const s = 'k'.repeat(1 << 20), p = new URLSearchParams(); for (let i = 0; i < 1000; i++) p.append(i % 2 ? s : s + 'l', ''); p.sort(); return 1", Limits { steps: .Some(1_000_000) }) == "halted HaltKind.Steps"
+    assert eval("const s = 'k'.repeat(1 << 20); return Array.from({ length: 1000 }, (_, i) => i % 2 ? s : s + 'l').sort().length", Limits { steps: .Some(1_000_000) }) == "halted HaltKind.Steps"
+    assert eval("return new URLSearchParams('a&'.repeat(200000)).size", Limits { steps: .Some(100_000) }) == "halted HaltKind.Steps"
+    assert eval("try { new URLSearchParams('a&'.repeat(600)) } catch (e) { return e.message }", Limits { array: 1000 }) == "\"Invalid array length\""
+}
+
+test "a URL is as long as a string at most" {
+    assert eval("const u = new URL('http://a/b'), t = f => { try { return f() } catch (e) { return e.message } }; return [t(() => u.hash = ' '.repeat(6e6)), t(() => u.pathname = ' '.repeat(6e6)), t(() => u.search = ' '.repeat(6e6)), t(() => { new URL('http://a/' + ' '.repeat(6e6) + 'b') }), u.href]", Limits {}) == "[\"Invalid string length\",\"Invalid string length\",\"Invalid string length\",\"Invalid string length\",\"http://a/b\"]"
+    assert eval("const u = new URL('http://a/?b=1'); try { u.search = 'a&'.repeat(600) } catch (e) { return [e.message, u.href, u.searchParams.size] }", Limits { array: 1000 }) == "[\"Invalid array length\",\"http://a/?b=1\",1]"
+}
+
+test "reading a host name takes bounded work" {
+    let wide = "const w = n => Array.from({ length: n }, (_, i) => String.fromCodePoint(0x4e00 + i)).join('')"
+    assert eval("$wide; return [300, 400].map(n => URL.canParse('http://' + w(n) + '/'))", Limits {}) == "[true,false]"
+    assert eval("return [URL.canParse('http://xn--' + 'a'.repeat(2000)), URL.canParse('http://' + 'a'.repeat(2000) + '.com'), URL.canParse('http://' + '1.'.repeat(1e6))]", Limits {}) == "[false,true,false]"
+    assert eval("$wide; const s = 'http://' + w(300) + '/'; while (true) URL.canParse(s)", Limits { steps: .Some(1_000_000) }) == "halted HaltKind.Steps"
+}

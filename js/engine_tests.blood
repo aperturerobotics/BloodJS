@@ -414,10 +414,19 @@ test "small things ECMAScript asks for" {
     check(r#"const t = f => { try { f() } catch (e) { return e.message } }; const a = Object.freeze([1, 2]); const w = async p => { try { await p } catch (e) { return e.message } }; return [t(() => a.push(3)), t(() => a.sort()), await w(Promise.any({})), await w(Promise.all({})), await w(Promise.race(5))]"#, r#"["Cannot add property 2, object is not extensible.","Cannot assign to read only property '0'.","Promise.any expects a synchronous iterable, received a data object.","Promise.all expects a synchronous iterable, received a data object.","Promise.race expects a synchronous iterable, received a number."]"#)
 }
 
+test "random values come 65,536 bytes at a time" {
+    let ask = "const t = a => { try { return crypto.getRandomValues(a) === a } catch (e) { return [e.name, e.message] } }; return [t(new Uint8Array(65537)), t(new Uint32Array(16385)), t(new Uint8Array(65536))]"
+    assert eval(ask, Limits {}) == "[[\"QuotaExceededError\",\"crypto.getRandomValues fills at most 65536 bytes at once, received 65537.\"],[\"QuotaExceededError\",\"crypto.getRandomValues fills at most 65536 bytes at once, received 65540.\"],[\"Error\",\"This host has no source of random bytes.\"]]"
+}
+
 test "what an argument's conversion does to an array" {
     check(r#"const make = f => { const a = [1, 2, 3, 4]; return [a, { valueOf() { f(a); return 0 } }] }; const t = (f, g) => { const [a, x] = make(f); try { return [g(a, x), a] } catch (e) { return [e.name, a] } }; const far = a => { a[2000000] = 9; delete a[2000000]; a.length = 6 }, attr = a => Object.defineProperty(a, 1, { value: 7, writable: false }); return [far, attr, Object.freeze].map(f => [t(f, (a, x) => a.splice(x, 1)), t(f, (a, x) => a.fill(0, x).length), t(f, (a, x) => a.copyWithin(x, 2).length)])"#, r#"[[[[1],[2,3,4]],[6,[0,0,0,0,null,null]],[6,[3,4,3,4,null,null]]],[["TypeError",[1,7,3,4]],["TypeError",[1,7,3,4]],["TypeError",[3,7,3,4]]],[["TypeError",[1,2,3,4]],["TypeError",[1,2,3,4]],["TypeError",[1,2,3,4]]]]"#)
     check(r#"const a = [1, 2, 3, 4]; try { a.splice({ valueOf() { a[4e9] = 9; return 0 } }, 1) } catch (e) { return [e.name, a.length, a[0], a[4e9]] }"#, r#"["RangeError",4000000001,1,9]"#)
     check(r#"const out = []; for (const f of [a => { a[4e9] = 9 }, a => Object.freeze(a), a => { a.push(8) }, a => { a.length = 1 }]) { const a = [3, 1, 2]; let n = 0; try { a.sort((x, y) => { if (!n++) f(a); return x - y }) } catch (e) { out.push(e.name) } out.push([a.length, a[0], a[1], a[2], a[3]]) } return out"#, r#"["RangeError",[4000000001,3,1,2,null],"TypeError",[3,3,1,2,null],[4,1,2,3,8],[3,1,2,3,null]]"#)
+}
+
+test "paths with many segments" {
+    check(r#"const p = (s, b) => { try { return new URL(s, b).href } catch { return 'invalid' } }; return [p('http://a/' + 'x/'.repeat(3) + '../..'), p('../../..//c', 'http://a/b/c/d'), p('..', 'file:///C:/a/b'), p('../../x', 'file:///C:/a'), p('/x', 'file:///C:/a'), p('/D|/x', 'file:///C:/a'), p('.', 'http://a//'), p('http://a/' + 'b/../'.repeat(1000)), p('http://1.2.3/'), p('http://1.2.3.4./'), p('http://a.0x1.b/'), p('http://a./'), p('http://1.2.3.4.5/')]"#, r#"["http://a/x/","http://a//c","file:///C:/","file:///C:/x","file:///C:/x","file:///D:/x","http://a//","http://a/","http://1.2.0.3/","http://1.2.3.4/","http://a.0x1.b/","http://a./","invalid"]"#)
 }
 
 test "using in a loop" {

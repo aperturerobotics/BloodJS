@@ -17,7 +17,13 @@ pub fn CaseTables.new() -> CaseTables {
 }
 
 /// The tables text functions use, each read once by the first text that needs it.
-priv struct TextTables { case: Option<CaseTables>, normal: Option<Normalizer>, domain: Option<DomainTables> }
+priv struct TextTables {
+    case: Option<CaseTables>
+    normal: Option<Normalizer>
+    domain: Option<DomainTables>
+    /// How many characters reading host names has gone over since a built-in last spent it.
+    work: u64
+}
 
 priv const CAPITAL_SIGMA: u32 = 0x3a3
 priv const FINAL_SIGMA: u32 = 0x3c2

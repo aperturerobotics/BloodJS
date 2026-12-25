@@ -496,7 +496,7 @@ priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<Ob
         .Date(t) => out.push(if t.is_nan() { INVALID_DATE } else { iso_text(t) })
         .RegExp(row) => out.push("/${shown_source(vm.heap.regexps.rows[row].source).to_utf8()}/${vm.heap.regexps.rows[row].flags}")
         .Url => out.push(url_href(read_url(vm, o)))
-        .Params => out.push(params_text(mut vm, o))
+        .Params => out.push(params_text(mut vm, o, SHOW_MAX))
         .Headers => out.push(shown_headers(mut vm, o))
         .WeakMap(_) => out.push("WeakMap { <items unknown> }")
         .WeakSet(_) => out.push("WeakSet { <items unknown> }")

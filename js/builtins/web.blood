@@ -103,7 +103,11 @@ priv fn read_url(vm: Vm, o: ObjId) -> Url {
     }
 }
 
-priv fn write_url(mut vm: Vm, o: ObjId, u: Url) {
+/// Makes `u` the parts of `o`, unless it is longer than a string may be.
+priv fn write_url(mut vm: Vm, code: Code, o: ObjId, u: Url) fails { Fault } {
+    let n = u.scheme.len() + u.username.len() + u.password.len() + u.port.len() + u.path.len() + 8
+    for x in [u.host.clone(), u.query.clone(), u.fragment.clone()] { if x is .Some(t) { n += t.len() } }
+    if n > MAX_STRING { fail too_long(mut vm, code) }
     let items: Vec<Value> = [item(vm.heap, o, URL_PARAMS)]
     let parts: Vec<Option<str>> = [.Some(u.scheme.clone()), .Some(u.username.clone()), .Some(u.password.clone()), u.host.clone(), .Some(u.port.clone()), .Some(u.path.clone()), u.query.clone(), u.fragment.clone()]
     for s in parts {
@@ -113,16 +117,33 @@ priv fn write_url(mut vm: Vm, o: ObjId, u: Url) {
     set_items(mut vm.heap, o, move items)
 }
 
-/// Makes the list of params object `p` the pairs of query `q`.
-priv fn read_query(mut vm: Vm, code: Code, p: ObjId, q: Option<str>) fails { Fault } {
-    let items: Vec<Value> = [item(vm.heap, p, 0)]
+/// The items of a params object that belongs to `owner` and holds the pairs of query `q`. Nothing holds them yet.
+priv fn query_items(mut vm: Vm, code: Code, owner: Value, q: Option<str>) -> Vec<Value> needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold(mut vm, owner)
+    let list = hold_obj(mut vm, new_array(mut vm, [owner]))
     if q is .Some(s) {
         spend(mut vm.heap, s.len() / 8)
-        let list = parse_form(s)
-        check_length(mut vm, code, list.len() + 1)?
-        for x in list { items.push(str_value(mut vm.heap, x)) }
+        let from: u64 = 0
+        while from < s.len() {
+            let to = from + find_any(s[from..], "&")
+            if to > from {
+                let (k, v) = form_pair(s[from..to])
+                append_item(mut vm, code, list, str_value(mut vm.heap, k))?
+                append_item(mut vm, code, list, str_value(mut vm.heap, v))?
+            }
+            from = to + 1
+        }
     }
-    set_items(mut vm.heap, p, move items)
+    let out = take_items(mut vm, list)
+    release(mut vm, floor)
+    out
+}
+
+/// Spends what reading host names took.
+priv fn spend_names(mut vm: Vm) {
+    spend(mut vm.heap, vm.tables.work / 8)
+    vm.tables.work = 0
 }
 
 /// Parses the arguments of `URL`, where a second is the base.
@@ -133,19 +154,22 @@ priv fn url_args(mut vm: Vm, code: Code, a: Args) -> Option<Url> needs { Host } 
         let b = scalar_text(mut vm, code, arg(vm, a, 1))?
         spend(mut vm.heap, str_len(vm.heap, b) / 8)
         base = parse_url(text_of(vm.heap, b).to_utf8(), .None, mut vm.tables)
+        spend_names(mut vm)
         if base is .None { return .None }
     }
     spend(mut vm.heap, str_len(vm.heap, s) / 8)
-    parse_url(text_of(vm.heap, s).to_utf8(), base, mut vm.tables)
+    let u = parse_url(text_of(vm.heap, s).to_utf8(), base, mut vm.tables)
+    spend_names(mut vm)
+    u
 }
 
-priv fn new_url(mut vm: Vm, code: Code, proto: ObjId, u: Url) -> Value fails { Fault } {
+priv fn new_url(mut vm: Vm, code: Code, proto: ObjId, u: Url) -> Value needs { Host } fails { Fault } {
     let o = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), .Url))
     let p = add_obj(mut vm.heap, .Some(vm.realm.params), .Params)
     set_items(mut vm.heap, p, [.Object(o)])
     set_items(mut vm.heap, o, [.Object(p)])
-    write_url(mut vm, o, u)
-    read_query(mut vm, code, p, u.query)?
+    write_url(mut vm, code, o, u)?
+    set_items(mut vm.heap, p, query_items(mut vm, code, .Object(o), u.query)?)
     .Object(o)
 }
 
@@ -180,7 +204,15 @@ priv fn this_url(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { 
 
 priv fn url_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let o = this_url(mut vm, code, a, "toString")?
+    spend_url(mut vm, o)
     made_text(mut vm, code, Text.of(url_href(read_url(vm, o))))?
+}
+
+/// Spends what reading all the parts of URL `o` takes.
+priv fn spend_url(mut vm: Vm, o: ObjId) {
+    let n: u64 = 0
+    for v in vm.heap.objs.get(o).items { if v is .Str(s) { n += str_len(vm.heap, s) } }
+    spend(mut vm.heap, n / 16)
 }
 
 /// The name of the part whose position an accessor captured.
@@ -203,6 +235,8 @@ priv fn url_get(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
         "search" => after_mark("?", part(vm, o, URL_QUERY))
         _ => after_mark("#", part(vm, o, URL_FRAGMENT))
     }
+    spend_url(mut vm, o)
+    spend_names(mut vm)
     made_text(mut vm, code, Text.of(s))?
 }
 
@@ -215,6 +249,7 @@ priv fn url_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails {
     let given = scalar_text(mut vm, code, arg(vm, a, 0))?
     spend(mut vm.heap, str_len(vm.heap, given) / 8)
     let s = text_of(vm.heap, given).to_utf8()
+    spend_url(mut vm, o)
     let u = read_url(vm, o)
     match field {
         "href" => { u = parse_url(s, .None, mut vm.tables) ?? fail type_error(mut vm, code, "URL.href received an invalid value.") }
@@ -228,8 +263,10 @@ priv fn url_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails {
         "search" => set_url_query(mut u, s)
         _ => set_url_fragment(mut u, s)
     }
-    write_url(mut vm, o, u)
-    if field is "href" | "search" { if item(vm.heap, o, URL_PARAMS) is .Object(p) { read_query(mut vm, code, p, u.query)? } }
+    spend_names(mut vm)
+    let list: Option<Vec<Value>> = if field is "href" | "search" { .Some(query_items(mut vm, code, .Object(o), u.query)?) } else { .None }
+    write_url(mut vm, code, o, u)?
+    if list is .Some(items) { if item(vm.heap, o, URL_PARAMS) is .Object(p) { set_items(mut vm.heap, p, items) } }
     .Undefined
 }
 
@@ -362,7 +399,7 @@ priv fn params_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
     } else if !(v is .Undefined) {
         let s = scalar_text(mut vm, code, v)?
         let q = text_of(vm.heap, s).to_utf8()
-        read_query(mut vm, code, o, .Some(if q.starts_with("?") { q[1..].clone() } else { q }))?
+        set_items(mut vm.heap, o, query_items(mut vm, code, .Undefined, .Some(if q.starts_with("?") { q[1..].clone() } else { q }))?)
     }
     .Object(o)
 }
@@ -384,12 +421,13 @@ priv fn params_named(mut vm: Vm, code: Code, a: Args, method: str, n: u32) -> (O
 /// The value that is an optional second argument.
 priv fn params_value(mut vm: Vm, code: Code, a: Args) -> Option<StrId> needs { Host } fails { Fault } { if arg(vm, a, 1) is .Undefined { .None } else { .Some(scalar_text(mut vm, code, arg(vm, a, 1))?) } }
 
-/// The list as a query.
-priv fn params_text(mut vm: Vm, o: ObjId) -> str {
+/// The list as a query. It goes no further once it is longer than `most`.
+priv fn params_text(mut vm: Vm, o: ObjId, most: u64) -> str {
     let out = ""
     for i in 1..vm.heap.objs.get(o).items.len() {
         if i > 1 { out.push(if i % 2 == 1 { "&" } else { "=" }) }
-        if item(vm.heap, o, i) is .Str(s) { push_form(mut out, flat_text(mut vm, s).to_utf8()) }
+        if item(vm.heap, o, i) is .Str(s) { push_form(mut out, flat_text(mut vm, s).to_utf8(), most) }
+        if out.len() > most { break }
     }
     spend(mut vm.heap, out.len() / 8)
     out
@@ -398,7 +436,7 @@ priv fn params_text(mut vm: Vm, o: ObjId) -> str {
 /// Writes a list that has changed into the query of the URL it belongs to.
 priv fn params_changed(mut vm: Vm, code: Code, o: ObjId) -> Value fails { Fault } {
     if item(vm.heap, o, 0) is .Object(u) {
-        let s = params_text(mut vm, o)
+        let s = params_text(mut vm, o, MAX_STRING)
         let q: Value = if s == "" { .Undefined } else { made_text(mut vm, code, Text.of(s))? }
         set_item(mut vm.heap, u, URL_QUERY, q)
     }
@@ -467,19 +505,15 @@ priv fn params_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     params_changed(mut vm, code, o)?
 }
 
-priv fn params_sort(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn params_sort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_params(mut vm, code, a, "sort")?
-    let list: Vec<(Text, u64)> = []
+    let list: Vec<(StrId, u64)> = []
     let i: u64 = 1
     while i + 1 < vm.heap.objs.get(o).items.len() {
-        if item(vm.heap, o, i) is .Str(s) {
-            let t = flat_text(mut vm, s).to_owned()
-            list.push((move t, i))
-        }
+        if item(vm.heap, o, i) is .Str(s) { list.push((s, i)) }
         i += 2
     }
-    spend(mut vm.heap, list.len() * 8)
-    list.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    list = sort_by_text(mut vm, code, move list)?
     let items: Vec<Value> = [item(vm.heap, o, 0)]
     for e in list {
         items.push(item(vm.heap, o, e.1))
@@ -495,7 +529,7 @@ priv fn params_entries(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault }
 
 priv fn params_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let o = this_params(mut vm, code, a, "toString")?
-    made_text(mut vm, code, Text.of(params_text(mut vm, o)))?
+    made_text(mut vm, code, Text.of(params_text(mut vm, o, MAX_STRING)))?
 }
 
 priv fn params_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -652,7 +686,9 @@ priv fn headers_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
     for i in at..end {
         if i > at && (i - at) % 2 == 0 { b.push_str(", ") }
         if (i - at) % 2 == 1 { if item(vm.heap, o, i) is .Str(s) { b.push_text(flat_text(mut vm, s)) } }
+        if b.len() > MAX_STRING { fail too_long(mut vm, code) }
     }
+    spend(mut vm.heap, b.len() / 16 + end - at)
     made_text(mut vm, code, b.finish())?
 }
 
@@ -687,11 +723,24 @@ priv fn shown_headers(mut vm: Vm, o: ObjId) -> str {
         if item(vm.heap, o, i) is .Str(s) { out.push(quoted(flat_text(mut vm, s))) }
         if out.len() > SHOW_MAX { break }
     }
+    spend(mut vm.heap, out.len() / 8)
     out.push("}")
     out
 }
 
 // crypto.
+
+/// The most bytes the Web Crypto API gives at once.
+priv const RANDOM_MOST: u64 = 65536
+
+priv fn quota_error(mut vm: Vm, code: Code, message: str) -> Fault {
+    let f = throw_error(mut vm, code, .Error, message)
+    if f is .Throw(.Object(e)) {
+        let n = str_value(mut vm.heap, "QuotaExceededError")
+        add_missing(mut vm.heap, e, K_NAME, n, F_HIDDEN)
+    }
+    f
+}
 
 priv fn random_bytes(mut vm: Vm, code: Code, n: u64) -> Vec<u8> needs { Host } fails { Fault } {
     spend(mut vm.heap, n / 8)
@@ -716,7 +765,9 @@ priv fn crypto_get_random_values(mut vm: Vm, code: Code, a: Args) -> Value needs
     if v is .Object(o) {
         if typed_view(vm.heap, o) is .Some(w) {
             if !(elem_name(w.elem) is "Float16" | "Float32" | "Float64") {
-                let bytes = random_bytes(mut vm, code, w.len * elem_size(w.elem))?
+                let n = w.len * elem_size(w.elem)
+                if n > RANDOM_MOST { fail quota_error(mut vm, code, "crypto.getRandomValues fills at most $RANDOM_MOST bytes at once, received $n.") }
+                let bytes = random_bytes(mut vm, code, n)?
                 write_bytes(mut vm.heap, w, bytes)
                 return v
             }

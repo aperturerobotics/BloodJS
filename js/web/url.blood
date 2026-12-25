@@ -181,13 +181,15 @@ priv fn is_special(u: Url) -> bool { special_port(u.scheme) is .Some(_) }
 /// Whether `s` starts with what separates segments in `u`.
 priv fn at_slash(u: Url, s: str) -> bool { s.starts_with("/") || (is_special(u) && s.starts_with("\\")) }
 
-/// The segments of `u`'s path.
-priv fn path_segments(u: Url) -> Vec<str> { if u.path == "" { [] } else { [x.clone() for x in u.path[1..].clone().split("/")] } }
+/// Drops the last segment of `path`, a path of `u`, but not the drive letter of a file's.
+priv fn shorten(u: Url, mut path: Vec<u8>) {
+    if u.scheme == "file" && path.len() == 3 && is_alpha(path[1]) && path[2] == ':' { return }
+    while path.try_pop() is .Some(b) { if b == '/' { break } }
+}
 
-/// Drops the last segment, but not the drive letter of a file's path.
-priv fn shorten(u: Url, mut segs: Vec<str>) {
-    if u.scheme == "file" && segs.len() == 1 && is_drive(segs[0], true) { return }
-    let _ = segs.try_pop()
+priv fn url_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
 }
 
 priv fn parse_relative(mut u: Url, s: str, base: Url, mut k: TextTables) -> Option<()> {
@@ -216,9 +218,9 @@ priv fn inherit_path(mut u: Url, s: str, base: Url) {
         parse_tail(mut u, s)
         return
     }
-    let segs = path_segments(base)
-    if u.scheme == "file" && starts_with_drive(s) { segs = [] } else { shorten(u, mut segs) }
-    parse_path(mut u, move segs, s)
+    let path = url_bytes(base.path)
+    if u.scheme == "file" && starts_with_drive(s) { path = [] } else { shorten(u, mut path) }
+    parse_path(mut u, move path, s)
 }
 
 priv fn parse_file(mut u: Url, s: str, base: Option<Url>, mut k: TextTables) -> Option<()> {
@@ -246,13 +248,17 @@ priv fn parse_file(mut u: Url, s: str, base: Option<Url>, mut k: TextTables) -> 
         }
         return .Some(())
     }
-    let segs: Vec<str> = []
+    let path: Vec<u8> = []
     if old is .Some(b) {
         u.host = b.host.clone()
-        let had = path_segments(b)
-        if !starts_with_drive(rest) && had.len() > 0 && is_drive(had[0], true) { segs.push(had[0].clone()) }
+        let had = url_bytes(b.path)
+        let drive = had.len() >= 3 && is_alpha(had[1]) && had[2] == ':' && (had.len() == 3 || had[3] == '/')
+        if drive && !starts_with_drive(rest) {
+            had.truncate(3)
+            path = had
+        }
     }
-    parse_path(mut u, move segs, rest)
+    parse_path(mut u, move path, rest)
     .Some(())
 }
 
@@ -325,15 +331,15 @@ priv fn start_path(mut u: Url, s: str) {
     if !is_special(u) && (s == "" || s.starts_with("?") || s.starts_with("#")) { parse_tail(mut u, s) } else { parse_path(mut u, [], if at_slash(u, s) { s[1..] } else { s }) }
 }
 
-/// Parses segments after `segs`, then any query and fragment.
-priv fn parse_path(mut u: Url, move segs: Vec<str>, s: str) {
+/// Parses segments after those in `path`, then any query and fragment.
+priv fn parse_path(mut u: Url, move path: Vec<u8>, s: str) {
     let end = find_any(s, "?#")
-    walk_path(mut u, move segs, s[0..end])
+    walk_path(mut u, move path, s[0..end])
     parse_tail(mut u, s[end..])
 }
 
-/// Sets the path to `segs` followed by the segments in `s`.
-priv fn walk_path(mut u: Url, move segs: Vec<str>, s: str) {
+/// Sets the path to `path` followed by the segments in `s`.
+priv fn walk_path(mut u: Url, move path: Vec<u8>, s: str) {
     let stops = if is_special(u) { "/\\" } else { "/" }
     let from: u64 = 0
     while true {
@@ -341,20 +347,16 @@ priv fn walk_path(mut u: Url, move segs: Vec<str>, s: str) {
         let last = end == s.len()
         let seg = percent_encode(s[from..end], .Path)
         let dots = if seg.len() > 6 { 0u64 } else { match std.text.ascii_lower_str(seg) { "." | "%2e" => 1, ".." | ".%2e" | "%2e." | "%2e%2e" => 2, _ => 0 } }
-        if dots == 2 { shorten(u, mut segs) }
-        if dots > 0 { if last { segs.push("") } } else {
-            if u.scheme == "file" && segs.is_empty() && is_drive(seg, false) { seg = "${seg[0..1]}:" }
-            segs.push(seg)
+        if dots == 2 { shorten(u, mut path) }
+        if dots > 0 { if last { path.push('/') } } else {
+            if u.scheme == "file" && path.is_empty() && is_drive(seg, false) { seg = "${seg[0..1]}:" }
+            path.push('/')
+            path.append_copy(url_bytes(seg))
         }
         if last { break }
         from = end + 1
     }
-    let out = ""
-    for x in segs {
-        out.push("/")
-        out.push(x)
-    }
-    u.path = out
+    u.path = std.text.from_utf8_slice(path) ?? ""
 }
 
 /// Parses `?query#fragment`, either of which may be missing.
@@ -378,10 +380,12 @@ priv fn parse_host(s: str, special: bool, mut k: TextTables) -> Option<str> {
     let domain = std.text.from_utf8_slice(bytes) ?? return .None
     let host = domain_to_ascii(domain, mut k)?
     if host == "" || has_forbidden(host, true) { return .None }
-    let parts = host.split(".")
-    if parts.len() > 1 && parts[parts.len() - 1] == "" { parts.truncate(parts.len() - 1) }
-    let last = parts[parts.len() - 1]
-    if last != "" && leading_digits(last) == last.len() || parse_ipv4_number(last) is .Some(_) { return parse_ipv4(parts) }
+    let name: str = if host.ends_with(".") { host[0..host.len() - 1] } else { host[0..] }
+    let b: [u8] = name
+    let from = b.len()
+    while from > 0 && b[from - 1] != '.' { from -= 1 }
+    let last: str = name[from..]
+    if last != "" && leading_digits(last) == last.len() || parse_ipv4_number(last) is .Some(_) { return parse_ipv4(name) }
     .Some(host)
 }
 
@@ -418,8 +422,12 @@ priv fn parse_ipv4_number(s: str) -> Option<u64> {
 }
 
 /// The address one to four numbers name, the last filling the bytes that are left.
-priv fn parse_ipv4(parts: [str]) -> Option<str> {
-    if parts.len() > 4 { return .None }
+priv fn parse_ipv4(s: str) -> Option<str> {
+    let b: [u8] = s
+    let dots: u64 = 0
+    for c in b { if c == '.' { dots += 1 } }
+    if dots > 3 { return .None }
+    let parts = s.split(".")
     let address: u64 = 0
     for i in 0..parts.len() {
         let n = parse_ipv4_number(parts[i])?
@@ -462,7 +470,7 @@ priv fn parse_ipv6(s: str) -> Option<Vec<u64>> {
         }
         if i < b.len() && b[i] == '.' {
             // The last two pieces may be written as an IPv4 address.
-            if out.len() > 6 { return .None }
+            if out.len() > 6 || b.len() - from > 15 { return .None }
             let parts = s[from..].clone().split(".")
             if parts.len() != 4 { return .None }
             let address: u64 = 0
@@ -621,32 +629,19 @@ priv fn set_url_fragment(mut u: Url, value: str) {
 
 // Form encoding, which a query's names and values use.
 
-priv fn push_form(mut out: str, s: str) {
+/// Appends `s`, or as much of it as makes `out` longer than `most`.
+priv fn push_form(mut out: str, s: str, most: u64) {
     let bytes: [u8] = s
     for b in bytes {
+        if out.len() > most { return }
         if b == ' ' { out.push("+") } else if is_alpha(b) || is_digit(b) || b is '*' | '-' | '.' | '_' { out.push_byte(b & 127) } else { push_percent(mut out, b) }
     }
 }
 
-/// Names and values in turn, as `a=1&b=2`.
-priv fn form_text(list: [str]) -> str {
-    let out = ""
-    for i in 0..list.len() {
-        if i > 0 { out.push(if i % 2 == 0 { "&" } else { "=" }) }
-        push_form(mut out, list[i])
-    }
-    out
-}
-
-/// The names and values in turn that `s` holds, without its `?`.
-priv fn parse_form(s: str) -> Vec<str> {
-    let out: Vec<str> = []
-    if s == "" { return out }
-    for part in s.split("&") {
-        if part == "" { continue }
-        let at = find_any(part, "=")
-        out.push(std.text.from_utf8_lossy(percent_decode(part[0..at], true)))
-        out.push(if at == part.len() { "" } else { std.text.from_utf8_lossy(percent_decode(part[at + 1..], true)) })
-    }
-    out
+/// The name and value in `part`, one of the pieces between the ampersands of a query.
+priv fn form_pair(part: str) -> (str, str) {
+    let at = find_any(part, "=")
+    let k = std.text.from_utf8_lossy(percent_decode(part[0..at], true))
+    let v = if at == part.len() { "" } else { std.text.from_utf8_lossy(percent_decode(part[at + 1..], true)) }
+    (k, v)
 }

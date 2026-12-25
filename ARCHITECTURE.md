@@ -157,6 +157,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
   written for English only and refused elsewhere, and units and compact notation are always refused.
 - Dates have American and British forms. Every other locale and calendar gets the American, Gregorian one.
 - There is no `Intl` object.
+- A host name that has other than ASCII characters or an `xn--` label is refused beyond 1,024 bytes.
 
 ## Milestones
 

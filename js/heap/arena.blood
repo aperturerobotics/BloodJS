@@ -43,6 +43,7 @@ impl HeapId for BigId {
 /// Generations are odd while a slot is in use. They fit 30 bits so that a property key can hold one.
 priv const GEN_MASK: u32 = 0x3fff_ffff
 
+@derive(Copy)
 priv struct Slot<T> {
     gen: u32
     marked: bool

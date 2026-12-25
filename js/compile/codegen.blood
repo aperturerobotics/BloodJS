@@ -44,6 +44,8 @@ priv struct Body {
     controls: Vec<Control>
     /// Labels waiting for the statement they name.
     labels: Vec<NameId>
+    /// The last instruction a jump may lead to, which [[fuse]] keeps apart from those before it.
+    fence: u64
     /// Jumps out of each enclosing optional chain.
     chains: Vec<Vec<u64>>
     pos: u32
@@ -74,13 +76,14 @@ pub fn compile(src: str, stack: u64) -> Module fails { SyntaxError } {
 }
 
 priv fn new_body(func: FuncId, pos: u32) -> Body {
-    Body { func, ops: [], lines: [], callees: [], next: 0, most: 0, slots: Map.new(), controls: [], labels: [], chains: [], pos }
+    Body { func, ops: [], lines: [], callees: [], next: 0, most: 0, slots: Map.new(), controls: [], labels: [], fence: 0, chains: [], pos }
 }
 
 priv fn emit(mut g: Gen, op: Op) { let _ = jump(mut g, op) }
 
 /// Adds an instruction and gives its index, for [[patch]] to point later.
-priv fn jump(mut g: Gen, op: Op) -> u64 {
+priv fn jump(mut g: Gen, plain: Op) -> u64 {
+    let op = fuse(mut g, plain)
     let at = g.body.ops.len()
     let n = g.body.lines.len()
     if n == 0 || g.body.lines[n - 1].pos != g.body.pos { g.body.lines.push(Line { at: at.to_u32(), pos: g.body.pos }) }
@@ -88,7 +91,142 @@ priv fn jump(mut g: Gen, op: Op) -> u64 {
     at
 }
 
-priv fn here(g: Gen) -> u32 { g.body.ops.len().to_u32() }
+/// The index of the next instruction, for a jump to lead to.
+priv fn here(mut g: Gen) -> u32 {
+    g.body.fence = g.body.ops.len()
+    g.body.ops.len().to_u32()
+}
+
+/// The `n`th instruction from the end, unless a jump leads to one after it.
+priv fn latest(g: Gen, n: u64) -> Option<Op> {
+    let len = g.body.ops.len()
+    if len < g.body.fence + n { .None } else { .Some(g.body.ops[len - n]) }
+}
+
+priv fn take_back(mut g: Gen, n: u64) {
+    let len = g.body.ops.len() - n
+    g.body.ops.truncate(len)
+    while g.body.lines.len() > 0 && g.body.lines[g.body.lines.len() - 1].at.to_u64() >= len { let _ = g.body.lines.try_pop() }
+}
+
+/// What an instruction can read an operand from by itself.
+@derive(Copy)
+priv enum Operand { Slot(u32), Num(f64), Stack }
+
+/// The operand the `n`th instruction from the end pushes.
+priv fn operand(g: Gen, n: u64) -> Operand {
+    match latest(g, n) {
+        .Some(.Get(s)) => .Slot(s)
+        .Some(.This) => .Slot(THIS_SLOT)
+        .Some(.Num(x)) => .Num(x)
+        _ => .Stack
+    }
+}
+
+/// The operator `op` applies to two operands, for those that can take them from slots.
+priv fn operator_of(op: Op) -> Option<BinaryOp> {
+    match op {
+        .Add => .Some(.Add)
+        .Sub => .Some(.Sub)
+        .Mul => .Some(.Mul)
+        .Lt => .Some(.Lt)
+        .Le => .Some(.Le)
+        .Gt => .Some(.Gt)
+        .Ge => .Some(.Ge)
+        .StrictEq => .Some(.StrictEq)
+        .StrictNe => .Some(.StrictNe)
+        .Binary(b) if !(b is .In | .InstanceOf) => .Some(b)
+        _ => .None
+    }
+}
+
+/// Gives the instruction to add for `op`, taking back those before it that only push what it reads.
+priv fn fuse(mut g: Gen, op: Op) -> Op {
+    let last = operand(g, 1)
+    if operator_of(op) is .Some(b) {
+        let first = operand(g, 2)
+        let (n, to): (u64, Op) = match (first, last) {
+            (.Slot(a), .Slot(s)) => (2, .SlotWithSlot { op: b, a, b: s })
+            (.Slot(slot), .Num(by)) => (2, .SlotWithNum { op: b, slot, by })
+            (_, .Slot(slot)) => (1, .WithSlot { op: b, slot })
+            (_, .Num(by)) => (1, .WithNum { op: b, by })
+            _ => return op
+        }
+        take_back(mut g, n)
+        return to
+    }
+    match op {
+        .JumpIfLess(_) => fuse_jump(mut g, op, .Lt, true)
+        .JumpUnlessLess(_) => fuse_jump(mut g, op, .Lt, false)
+        .JumpIfSame(_) => fuse_jump(mut g, op, .StrictEq, true)
+        .JumpUnlessSame(_) => fuse_jump(mut g, op, .StrictEq, false)
+        .JumpIfTrue(_) => fuse_test(mut g, op, true)
+        .JumpIfFalse(_) => fuse_test(mut g, op, false)
+        .GetProp { name, ic } => {
+            let .Slot(slot) = last else { return op }
+            take_back(mut g, 1)
+            .GetSlotProp { slot, name, ic }
+        }
+        .GetMethod { name, ic } => {
+            let .Slot(slot) = last else { return op }
+            take_back(mut g, 1)
+            .GetSlotMethod { slot, name, ic }
+        }
+        .GetElem => {
+            let .Slot(key) = last else { return op }
+            if operand(g, 2) is .Slot(slot) {
+                take_back(mut g, 2)
+                return .GetSlotElem { slot, key }
+            }
+            take_back(mut g, 1)
+            .GetElemSlot(key)
+        }
+        _ => op
+    }
+}
+
+/// [[fuse]] for a jump that compares its two operands.
+priv fn fuse_jump(mut g: Gen, op: Op, by: BinaryOp, when: bool) -> Op {
+    let first = operand(g, 2)
+    let last = operand(g, 1)
+    if first is .Slot(slot) && last is .Num(x) {
+        if small_whole(x) is .Some(i) {
+            take_back(mut g, 2)
+            return .JumpSlotNum { op: by, when, slot, by: i, to: 0 }
+        }
+    }
+    let (n, to): (u64, Op) = match (first, last) {
+        (.Slot(a), .Slot(b)) => (2, .JumpSlots { op: by, when, a, b, to: 0 })
+        (_, .Slot(slot)) => (1, .JumpSlot { op: by, when, slot, to: 0 })
+        (_, .Num(x)) => (1, .JumpNum { op: by, when, to: 0, by: x })
+        _ => return op
+    }
+    take_back(mut g, n)
+    to
+}
+
+/// [[fuse]] for a jump on the result of a comparison that is fused already.
+priv fn fuse_test(mut g: Gen, op: Op, when: bool) -> Op {
+    let to: Op = match latest(g, 1) {
+        .Some(.WithNum { op: by, by: x }) if is_order(by) => .JumpNum { op: by, when, to: 0, by: x }
+        .Some(.WithSlot { op: by, slot }) if is_order(by) => .JumpSlot { op: by, when, slot, to: 0 }
+        .Some(.SlotWithSlot { op: by, a, b }) if is_order(by) => .JumpSlots { op: by, when, a, b, to: 0 }
+        .Some(.SlotWithNum { op: by, slot, by: x }) if is_order(by) => {
+            let i = small_whole(x) ?? return op
+            .JumpSlotNum { op: by, when, slot, by: i, to: 0 }
+        }
+        _ => return op
+    }
+    take_back(mut g, 1)
+    to
+}
+
+priv fn is_order(op: BinaryOp) -> bool { op is .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe }
+
+/// `x` when it is a whole number an instruction has room for. Minus zero compares as zero does.
+priv fn small_whole(x: f64) -> Option<i32> {
+    if x.abs() < 2147483648.0 && x.trunc() == x { .Some(x.to_i32()) } else { .None }
+}
 
 /// Points the jump at `at` to `to`.
 priv fn patch_to(mut g: Gen, at: u64, to: u32) {
@@ -106,6 +244,10 @@ priv fn patch_to(mut g: Gen, at: u64, to: u32) {
         .JumpUnlessLess(_) => .JumpUnlessLess(to)
         .JumpIfSame(_) => .JumpIfSame(to)
         .JumpUnlessSame(_) => .JumpUnlessSame(to)
+        .JumpNum { op, when, by, .. } => .JumpNum { op, when, to, by }
+        .JumpSlot { op, when, slot, .. } => .JumpSlot { op, when, slot, to }
+        .JumpSlotNum { op, when, slot, by, .. } => .JumpSlotNum { op, when, slot, by, to }
+        .JumpSlots { op, when, a, b, .. } => .JumpSlots { op, when, a, b, to }
         .JumpIfObject(_) => .JumpIfObject(to)
         .PushTry(_) => .PushTry(to)
         .IterNext { slot, .. } => .IterNext { slot, to }
@@ -121,7 +263,7 @@ priv fn patch_to(mut g: Gen, at: u64, to: u32) {
 }
 
 priv fn patch(mut g: Gen, at: u64) {
-    let to = here(g)
+    let to = here(mut g)
     patch_to(mut g, at, to)
 }
 
@@ -521,7 +663,7 @@ priv fn gen_stmt(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
         .ForOf { target, object, body, is_await, .. } => gen_for_of(mut g, ast, res, id, target, object, body, is_await, move labels)
         .While { cond, body } => {
             let start = jump(mut g, .Jump(0))
-            let top = here(g)
+            let top = here(mut g)
             push_control(mut g, .Loop, move labels)
             gen_stmt(mut g, ast, res, body)
             let c = pop_control(mut g)
@@ -531,7 +673,7 @@ priv fn gen_stmt(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
             patch_all(mut g, c.breaks)
         }
         .DoWhile { body, cond } => {
-            let top = here(g)
+            let top = here(mut g)
             push_control(mut g, .Loop, move labels)
             gen_stmt(mut g, ast, res, body)
             let c = pop_control(mut g)
@@ -785,7 +927,7 @@ priv fn gen_for(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, init: Option<
     if scope is .Some(s) { enter_scope(mut g, ast, res, s) }
     if init is .Some(i) { gen_stmt_keeping(mut g, ast, res, i) }
     let start: Option<u64> = if cond is .Some(_) { .Some(jump(mut g, .Jump(0))) } else { .None }
-    let top = here(g)
+    let top = here(mut g)
     push_control(mut g, .Loop, move labels)
     gen_stmt(mut g, ast, res, body)
     let c = pop_control(mut g)
@@ -831,7 +973,7 @@ priv fn gen_for_in(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, target: Ex
     gen_expr(mut g, ast, res, object)
     emit(mut g, .ForInInit(slot))
     push_control(mut g, .Loop, move labels)
-    let top = here(g)
+    let top = here(mut g)
     let next = jump(mut g, .ForInNext { slot, to: 0 })
     g.body.next = mark
     if scope is .Some(s) { enter_scope(mut g, ast, res, s) }
@@ -865,7 +1007,7 @@ priv fn gen_for_of(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, target: Ex
     let guard = jump(mut g, .PushTry(0))
     push_control(mut g, .Iter { slot, is_async: is_await }, [])
     push_control(mut g, .Loop, move labels)
-    let top = here(g)
+    let top = here(mut g)
     let next: u64 = 0
     if is_await {
         emit(mut g, .AsyncIterNext(slot))
@@ -1473,7 +1615,7 @@ priv fn gen_delete(mut g: Gen, ast: Ast, res: Resolution, arg: ExprId, pos: u32)
 /// Records what the source calls callee `e` of the next instruction, for the error if it is not one.
 priv fn note_callee(mut g: Gen, ast: Ast, e: ExprId) {
     let name = callee_text(ast, e) ?? return
-    let at = here(g)
+    let at = here(mut g)
     g.body.callees.push(Callee { at, name })
 }
 
@@ -1786,7 +1928,7 @@ priv fn gen_yield(mut g: Gen, ast: Ast, res: Resolution, arg: Option<ExprId>, de
     emit(mut g, .Num(0.0))
     emit(mut g, .Set(mode))
     emit(mut g, .Undefined)
-    let top = here(g)
+    let top = here(mut g)
     let missing = jump(mut g, .DelegateCall { slot, to: 0 })
     if is_async { emit(mut g, .Await) }
     let done = jump(mut g, .DelegateResult { slot, to: 0 })

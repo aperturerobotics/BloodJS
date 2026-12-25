@@ -739,12 +739,15 @@ priv fn restrict(mut vm: Vm, code: Code, o: ObjId, seal: bool, freeze: bool) {
     if seal { vm.heap.objs.slots[row].value.flags |= O_SEALED }
     if freeze { vm.heap.objs.slots[row].value.flags |= O_FROZEN | O_SEALED }
     if seal || freeze {
-        let n = vm.heap.objs.slots[row].value.slots.len()
-        for i in 0..n.to_u32() {
-            let f = vm.heap.shapes[vm.heap.objs.slots[row].value.shape].props[i].flags
+        own_shape(mut vm.heap, row)
+        touch_proto(mut vm.heap, row)
+        let s = vm.heap.objs.slots[row].value.shape
+        spend(mut vm.heap, vm.heap.shapes[s].props.len() / 8)
+        for i in 0..vm.heap.shapes[s].props.len() {
+            let f = vm.heap.shapes[s].props[i].flags
             let bits = f.bits & ~CONFIGURABLE
             if freeze && !has(f, ACCESSOR) { bits = bits & ~WRITABLE }
-            set_flags(mut vm.heap, o, i, Flags { bits })
+            vm.heap.shapes[s].props[i].flags = Flags { bits }
         }
     }
 

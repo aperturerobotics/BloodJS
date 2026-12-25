@@ -174,14 +174,18 @@ priv fn co_row(vm: Vm, co: ObjId) -> u32 {
 /// Moves the running frame into `co`.
 priv fn suspend(mut vm: Vm, co: ObjId, phase: Phase) {
     let row = co_row(vm, co)
-    let f = vm.frames.try_pop() ?? return
-    let at = f.base.to_u64() - 2
-    vm.heap.coroutines.rows[row].stack = vm.stack.view_of()[at..].to_vec()
+    let n = vm.frames.len() - 1
+    if vm.heap.coroutines.rows[row].frame is .None { vm.heap.coroutines.rows[row].frame = .Some(Frame { entry: false, co: .Some(co), ..vm.frames[n] }) }
+    let at = vm.frames[n].base.to_u64() - 2
+    let from = vm.frames[n].tries.to_u64()
+    vm.frames.truncate(n)
+
+    // Its buffers are empty while it runs, and keep their room.
+    append(mut vm.heap.coroutines.rows[row].stack, vm.stack.view_of()[at..])
     vm.stack.truncate(at)
-    let from = f.tries.to_u64()
-    vm.heap.coroutines.rows[row].tries = vm.tries.view_of()[from..].to_vec()
+    for i in from..vm.tries.len() { vm.heap.coroutines.rows[row].tries.push(vm.tries[i]) }
     vm.tries.truncate(from)
-    vm.heap.coroutines.rows[row].frame = .Some(Frame { pc: vm.pc, entry: false, co: .Some(co), ..f })
+    vm.heap.coroutines.rows[row].pc = vm.pc
     vm.heap.coroutines.rows[row].phase = phase
     restore_pc(mut vm)
 }
@@ -214,14 +218,17 @@ priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outc
     let floor = vm.frames.len()
     if floor > 0 { vm.frames[floor - 1].pc = vm.pc }
     let base = vm.stack.len() + 2
-    vm.stack.append_move(std.mem.take(mut vm.heap.coroutines.rows[row].stack))
+    vm.stack.append_copy(vm.heap.coroutines.rows[row].stack)
+    vm.heap.coroutines.rows[row].stack.clear()
     let tries = vm.tries.len()
-    vm.tries.append_move(std.mem.take(mut vm.heap.coroutines.rows[row].tries))
+    vm.tries.append_copy(vm.heap.coroutines.rows[row].tries)
+    vm.heap.coroutines.rows[row].tries.clear()
     vm.frames.push(Frame { base: base.to_u32(), tries: tries.to_u32(), entry: true, ..f })
-    vm.pc = f.pc
+    let pc = vm.heap.coroutines.rows[row].pc
+    vm.pc = pc
     if fresh { return ascend(mut vm, vm.roots.len(), run(mut vm, code, floor, .None)?) }
 
-    match code.protos[f.proto].ops[f.pc - 1] {
+    match code.protos[f.proto].ops[pc - 1] {
         .DelegateYield(slot) => {
             vm.stack[base + slot.to_u64() + 2] = .Num(match how { .Next => 0.0, .Throw => 1.0, .Return => 2.0 })
             push(mut vm, v)

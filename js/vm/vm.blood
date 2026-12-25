@@ -205,7 +205,12 @@ priv fn append(mut v: Vec<Value>, more: [Value]) {
 }
 
 @inline(always)
-priv fn pop(mut vm: Vm) -> Value { vm.stack.try_pop() ?? .Undefined }
+priv fn pop(mut vm: Vm) -> Value {
+    let n = vm.stack.len() - 1
+    let v = vm.stack[n]
+    vm.stack.truncate(n)
+    v
+}
 
 /// The value `n` below the top.
 @inline(always)

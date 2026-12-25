@@ -145,8 +145,10 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .Reset => vm.stack.truncate(base.to_u64() + code.protos[f.proto].slots.to_u64())
 
                 .Get(s) => {
-                    let v = vm.stack[base + s]
-                    push(mut vm, v)
+                    if vm.stack[base + s] is .Num(x) { push(mut vm, .Num(x)) } else {
+                        let v = vm.stack[base + s]
+                        push(mut vm, v)
+                    }
                 }
                 .GetChecked { slot, name } => {
                     let v = vm.stack[base + slot]
@@ -154,8 +156,9 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     push(mut vm, v)
                 }
                 .Set(s) => {
-                    let v = pop(mut vm)
-                    vm.stack[base + s] = v
+                    let n = vm.stack.len() - 1
+                    move_value(mut vm, n, (base + s).to_u64())
+                    vm.stack.truncate(n)
                 }
                 .SetChecked { slot, name } => {
                     if vm.stack[base + slot] is .Hole { fail uninitialized(mut vm, code, name) }
@@ -380,6 +383,78 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     }
                 }
 
+                .WithNum { op: by, by: y } => {
+                    let n = vm.stack.len() - 1
+                    if vm.stack[n] is .Num(x) { vm.stack[n] = num_result(by, x, y) } else { operate(mut vm, code, by, .Num(y))? }
+                }
+                .WithSlot { op: by, slot } => {
+                    let n = vm.stack.len() - 1
+                    if vm.stack[n] is .Num(x) {
+                        if vm.stack[base + slot] is .Num(y) {
+                            vm.stack[n] = num_result(by, x, y)
+                            continue
+                        }
+                    }
+                    let b = vm.stack[base + slot]
+                    operate(mut vm, code, by, b)?
+                }
+                .SlotWithNum { op: by, slot, by: y } => {
+                    if vm.stack[base + slot] is .Num(x) { push(mut vm, num_result(by, x, y)) } else {
+                        let a = vm.stack[base + slot]
+                        push(mut vm, a)
+                        operate(mut vm, code, by, .Num(y))?
+                    }
+                }
+                .SlotWithSlot { op: by, a: p, b: q } => {
+                    if vm.stack[base + p] is .Num(x) {
+                        if vm.stack[base + q] is .Num(y) {
+                            push(mut vm, num_result(by, x, y))
+                            continue
+                        }
+                    }
+                    let a = vm.stack[base + p]
+                    let b = vm.stack[base + q]
+                    push(mut vm, a)
+                    operate(mut vm, code, by, b)?
+                }
+                .JumpNum { op: by, when, to, by: y } => {
+                    let n = vm.stack.len() - 1
+                    let yes = if vm.stack[n] is .Num(x) { num_test(by, x, y) } else {
+                        let a = vm.stack[n]
+                        holds(mut vm, code, by, a, .Num(y))?
+                    }
+                    vm.stack.truncate(n)
+                    if yes == when {
+                        if to < pc { go_round(mut vm, code, roots)? }
+                        pc = to
+                    }
+                }
+                .JumpSlot { op: by, when, slot, to } => {
+                    let n = vm.stack.len() - 1
+                    let yes = compared(mut vm, code, by, n, (base + slot).to_u64())?
+                    vm.stack.truncate(n)
+                    if yes == when {
+                        if to < pc { go_round(mut vm, code, roots)? }
+                        pc = to
+                    }
+                }
+                .JumpSlotNum { op: by, when, slot, by: y, to } => {
+                    let yes = if vm.stack[base + slot] is .Num(x) { num_test(by, x, y.to_f64()) } else {
+                        let a = vm.stack[base + slot]
+                        holds(mut vm, code, by, a, .Num(y.to_f64()))?
+                    }
+                    if yes == when {
+                        if to < pc { go_round(mut vm, code, roots)? }
+                        pc = to
+                    }
+                }
+                .JumpSlots { op: by, when, a: p, b: q, to } => {
+                    if compared(mut vm, code, by, (base + p).to_u64(), (base + q).to_u64())? == when {
+                        if to < pc { go_round(mut vm, code, roots)? }
+                        pc = to
+                    }
+                }
+
                 .Jump(to) => {
                     if to < pc { go_round(mut vm, code, roots)? }
                     pc = to
@@ -537,18 +612,24 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     }
                     get_prop_slow(mut vm, code, name, ic)?
                 }
-                .GetMethod { name, ic } => {
-                    let v = peek(vm, 0)
-                    let o = if v is .Object(x) { x } else if v is .Str(_) { vm.realm.string } else { vm.realm.global }
-                    if v is .Object(_) | .Str(_) {
+                .GetSlotProp { slot, name, ic } => {
+                    let v = vm.stack[base + slot]
+                    push(mut vm, v)
+                    if v is .Object(o) {
                         if ic_get(vm, o, ic) is .Some(x) {
                             set_top(mut vm, x)
-                            push(mut vm, v)
                             continue
                         }
                     }
                     get_prop_slow(mut vm, code, name, ic)?
-                    push(mut vm, v)
+                }
+                .GetSlotMethod { slot, name, ic } => {
+                    let v = vm.stack[base + slot]
+                    push_method(mut vm, code, v, name, ic)?
+                }
+                .GetMethod { name, ic } => {
+                    let v = pop(mut vm)
+                    push_method(mut vm, code, v, name, ic)?
                 }
                 .SetProp { name, ic } => {
                     let v = peek(vm, 0)
@@ -581,6 +662,30 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                         vm.stack[n - 2] = v
                         continue
                     }
+                    let v = elem_slow(mut vm, code)?
+                    let _ = pop(mut vm)
+                    set_top(mut vm, v)
+                }
+                .GetElemSlot(slot) => {
+                    let k = vm.stack[base + slot]
+                    if elem_fast(vm, peek(vm, 0), k) is .Some(v) {
+                        set_top(mut vm, v)
+                        continue
+                    }
+                    push(mut vm, k)
+                    let v = elem_slow(mut vm, code)?
+                    let _ = pop(mut vm)
+                    set_top(mut vm, v)
+                }
+                .GetSlotElem { slot, key } => {
+                    let o = vm.stack[base + slot]
+                    let k = vm.stack[base + key]
+                    if elem_fast(vm, o, k) is .Some(v) {
+                        push(mut vm, v)
+                        continue
+                    }
+                    push(mut vm, o)
+                    push(mut vm, k)
                     let v = elem_slow(mut vm, code)?
                     let _ = pop(mut vm)
                     set_top(mut vm, v)
@@ -720,7 +825,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .PatternInit(slot) => iter_init(mut vm, code, base + slot, .Pattern)?
                 .DelegateInit(slot) => iter_init(mut vm, code, base + slot, .Delegate)?
                 .IterNext { slot, to } => {
-                    if iter_next(mut vm, code, base + slot)? is .Some(v) { push(mut vm, v) } else { pc = to }
+                    if !push_next(mut vm, code, base + slot)? { pc = to }
                 }
                 .IterStep(slot) => {
                     let v = iter_next(mut vm, code, base + slot)? ?? .Undefined
@@ -815,6 +920,85 @@ priv fn same_fast(mut vm: Vm, a: Value, b: Value) -> bool {
         if b is .Num(y) { return x == y }
     }
     strict_equal(mut vm, a, b)
+}
+
+/// Copies the value at `from` on the stack to `to`. A number goes by its halves, as it was most likely written
+/// a moment ago: reading both at once would wait for those writes to reach the cache.
+@inline(always)
+priv fn move_value(mut vm: Vm, from: u64, to: u64) {
+    if vm.stack[from] is .Num(x) { vm.stack[to] = .Num(x) } else {
+        let v = vm.stack[from]
+        vm.stack[to] = v
+    }
+}
+
+/// `x op y` for any operator but `in` and `instanceof`.
+@inline(always)
+priv fn num_result(op: BinaryOp, x: f64, y: f64) -> Value {
+    match op {
+        .Add => .Num(x + y)
+        .Sub => .Num(x - y)
+        .Mul => .Num(x * y)
+        .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe | .Eq | .Ne => .Bool(num_test(op, x, y))
+        _ => .Num(num_op(op, x, y))
+    }
+}
+
+@inline(always)
+priv fn num_test(op: BinaryOp, x: f64, y: f64) -> bool {
+    match op {
+        .Lt => x < y
+        .Le => x <= y
+        .Gt => x > y
+        .Ge => x >= y
+        .StrictNe | .Ne => x != y
+        _ => x == y
+    }
+}
+
+/// Replaces the top of the stack `a` by `a op b`.
+@inline(never)
+priv fn operate(mut vm: Vm, code: Code, op: BinaryOp, b: Value) needs { Host } fails { Fault } {
+    push(mut vm, b)
+    binary_slow(mut vm, code, op)?
+}
+
+/// Whether the value at `p` on the stack `op` the one at `q`.
+@inline(always)
+priv fn compared(mut vm: Vm, code: Code, op: BinaryOp, p: u64, q: u64) -> bool needs { Host } fails { Fault } {
+    if vm.stack[p] is .Num(x) {
+        if vm.stack[q] is .Num(y) { return num_test(op, x, y) }
+    }
+    let a = vm.stack[p]
+    let b = vm.stack[q]
+    holds(mut vm, code, op, a, b)?
+}
+
+/// Whether `a op b`, for a comparison.
+@inline(never)
+priv fn holds(mut vm: Vm, code: Code, op: BinaryOp, a: Value, b: Value) -> bool needs { Host } fails { Fault } {
+    if op is .StrictEq { return strict_equal(mut vm, a, b) }
+    if op is .StrictNe { return !strict_equal(mut vm, a, b) }
+    push(mut vm, a)
+    push(mut vm, b)
+    binary_slow(mut vm, code, op)?
+    pop(mut vm) is .Bool(yes) && yes
+}
+
+/// Pushes method `name` of `v`, then `v`.
+@inline(always)
+priv fn push_method(mut vm: Vm, code: Code, v: Value, name: u32, ic: u32) needs { Host } fails { Fault } {
+    let o = if v is .Object(x) { x } else if v is .Str(_) { vm.realm.string } else { vm.realm.global }
+    if v is .Object(_) | .Str(_) {
+        if ic_get(vm, o, ic) is .Some(x) {
+            push(mut vm, x)
+            push(mut vm, v)
+            return
+        }
+    }
+    push(mut vm, v)
+    get_prop_slow(mut vm, code, name, ic)?
+    push(mut vm, v)
 }
 
 /// Pops two operands and compares them.
@@ -1287,14 +1471,26 @@ priv fn template_object(mut vm: Vm, code: Code, at: u32) -> ObjId {
 /// Returns the top of the stack from the running frame; whether that was an entry frame.
 @inline
 priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
-    let v = pop(mut vm)
-    let f = vm.frames.try_pop() ?? return true
+    let n = vm.frames.len() - 1
+    let at = vm.frames[n].proto
+    let to = vm.frames[n].base.to_u64() - 2
+    if code.protos[at].is_async || code.protos[at].is_generator || !(vm.frames[n].new_target is .Undefined) {
+        let p = code.protos[at]
+        let f = vm.frames[n]
+        vm.frames.truncate(n)
+        restore_pc(mut vm)
+        let v = pop(mut vm)
+        let r = leave_special(mut vm, code, f, p.is_async && !p.is_generator, v)?
+        vm.stack.truncate(to)
+        push(mut vm, r)
+        return f.entry
+    }
+    let entry = vm.frames[n].entry
+    vm.frames.truncate(n)
     restore_pc(mut vm)
-    let p = code.protos[f.proto]
-    if p.is_async || p.is_generator || !(f.new_target is .Undefined) { v = leave_special(mut vm, code, f, p.is_async && !p.is_generator, v)? }
-    vm.stack.truncate(f.base.to_u64() - 2)
-    push(mut vm, v)
-    f.entry
+    move_value(mut vm, vm.stack.len() - 1, to)
+    vm.stack.truncate(to + 1)
+    entry
 }
 
 /// What a constructor, async function or generator gives its caller for returning `v`.

@@ -1,5 +1,5 @@
 /// The instruction set. The machine is a stack machine whose frames keep their parameters, captured
-/// cells and locals in numbered slots under the operands. An instruction is a 16-byte `Copy` enum, so
+/// cells and locals in numbered slots under the operands. An instruction is a 24-byte `Copy` enum, so
 /// the operand's type says what it is and a `match` covers every instruction.
 namespace js
 
@@ -100,6 +100,32 @@ pub enum Op {
     Concat(u32)
     /// Adds `by` to the numeric value of a slot that is not captured, as `++` and `--` do.
     Step { slot: u32, by: i32 }
+
+    // An operator, comparison or read with the slots or the number it works on, which [[fuse]] makes of the
+    // instructions that would push them first. `op` is never `In` or `InstanceOf`.
+    /// `a -> a op by`
+    WithNum { op: BinaryOp, by: f64 }
+    /// `a -> a op slot`
+    WithSlot { op: BinaryOp, slot: u32 }
+    /// `-> slot op by`
+    SlotWithNum { op: BinaryOp, slot: u32, by: f64 }
+    /// `-> a op b`
+    SlotWithSlot { op: BinaryOp, a: u32, b: u32 }
+    /// `a ->`, jumping when whether `a op by` is `when`.
+    JumpNum { op: BinaryOp, when: bool, to: u32, by: f64 }
+    /// `a ->`, comparing with a slot.
+    JumpSlot { op: BinaryOp, when: bool, slot: u32, to: u32 }
+    /// Compares a slot with a small whole number.
+    JumpSlotNum { op: BinaryOp, when: bool, slot: u32, by: i32, to: u32 }
+    JumpSlots { op: BinaryOp, when: bool, a: u32, b: u32, to: u32 }
+    /// `-> value` of a property of the slot's value.
+    GetSlotProp { slot: u32, name: u32, ic: u32 }
+    /// `-> value object`, for a call.
+    GetSlotMethod { slot: u32, name: u32, ic: u32 }
+    /// `object -> value` by the key in the slot.
+    GetElemSlot(u32)
+    /// `-> value`
+    GetSlotElem { slot: u32, key: u32 }
 
     Jump(u32)
     /// `v ->`, jumping when it is falsy.
@@ -273,6 +299,9 @@ pub enum Op {
     /// `value -> received`, suspending without wrapping, and noting how it was resumed in the slot.
     DelegateYield(u32)
 }
+
+/// The slot, counted from the first with wrapping, where a frame keeps `this`.
+priv const THIS_SLOT: u32 = 0xffff_ffff
 
 /// A compiled function.
 pub struct Proto {

@@ -111,6 +111,28 @@ priv fn iter_next(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host
     iter_step(mut vm, code, at)?
 }
 
+/// Pushes what [[iter_next]] gives; whether there was anything.
+@inline(always)
+priv fn push_next(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fails { Fault } {
+    if vm.stack[at + 1] is .Num(i) {
+        if vm.stack[at] is .Object(o) {
+            let row = vm.heap.objs.index(o)
+            let n = i.to_u64()
+            if n < vm.heap.objs.slots[row].value.items.len() {
+                vm.stack[at + 1] = .Num(i + 1.0)
+                let v = vm.heap.objs.slots[row].value.items[n]
+                push(mut vm, if v is .Hole { .Undefined } else { v })
+                return true
+            }
+        }
+    }
+    if iter_next(mut vm, code, at)? is .Some(v) {
+        push(mut vm, v)
+        return true
+    }
+    false
+}
+
 /// [[iter_next]] for an array that turned sparse on the way.
 @inline(never)
 priv fn next_far(mut vm: Vm, code: Code, at: u32, o: ObjId, i: f64) -> Option<Value> needs { Host } fails { Fault } {

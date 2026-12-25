@@ -28,6 +28,8 @@ priv struct Shape {
     /// Positions in `props` plus one, by hash of key; empty while there are few.
     index: Vec<u32>
     next: Vec<Transition>
+    /// How many of `props` are [[KEY_GONE]], which only an unshared shape has.
+    gone: u32
     /// Whether any key is or was an index.
     indexed: bool
     /// Whether other objects may have this shape, which makes it immutable.
@@ -40,7 +42,7 @@ priv struct Shape {
 }
 
 impl std.Default for Shape {
-    fn default() -> Self { Shape { proto: .None, props: [], index: [], next: [], indexed: false, shared: false, reads: .Plain, sibling: 0, marked: false, live: false } }
+    fn default() -> Self { Shape { proto: .None, props: [], index: [], next: [], gone: 0, indexed: false, shared: false, reads: .Plain, sibling: 0, marked: false, live: false } }
 }
 
 /// How an object finds a name, beyond its slots. An inline cache knows only the shape, so objects that
@@ -318,6 +320,7 @@ priv fn shape_reindex(mut s: Shape) {
     while size < s.props.len() * 4 { size *= 2 }
     s.index = Vec.filled(size, 0)
     for at in 0..s.props.len() {
+        if s.props[at].key == KEY_GONE { continue }
         let i = key_hash(s.props[at].key) & (size - 1)
         while s.index[i] != 0 { i = (i + 1) & (size - 1) }
         s.index[i] = at.to_u32() + 1
@@ -371,6 +374,7 @@ priv fn renumber_shape(mut h: Heap, at: u32) {
     let s = h.objs.slots[at].value.shape
     let c = std.mem.replace(mut h.shapes[s], std.Default.default())
     let to = add_shape(mut h, move c)
+    grow(mut h, 128)
 
     // A cache may still name the old number, so it stays out of use until a collection clears them.
     h.retired.push(s)
@@ -478,16 +482,19 @@ priv fn set_flags(mut h: Heap, id: ObjId, i: u32, flags: Flags) {
     h.shapes[h.objs.slots[at].value.shape].props[i].flags = flags
 }
 
-/// Removes the property in slot `i`.
+/// Removes the property in slot `i`. A long key list only marks the place, and closes its gaps once they
+/// are half of it, so removing every property one by one is linear.
 priv fn remove_prop(mut h: Heap, id: ObjId, i: u32) {
     let at = h.objs.index(id)
     own_shape(mut h, at)
     renumber_shape(mut h, at)
     touch_proto(mut h, at)
     let s = h.objs.slots[at].value.shape
-    let _ = h.shapes[s].props.try_remove(i.to_u64())
-    shape_reindex(mut h.shapes[s])
-    let _ = h.objs.slots[at].value.slots.try_remove(i.to_u64())
+    h.shapes[s].props[i].key = KEY_GONE
+    h.objs.slots[at].value.slots[i] = .Undefined
+    h.shapes[s].gone += 1
+    let n = h.shapes[s].props.len()
+    if n <= SCAN_MAX || h.shapes[s].gone.to_u64() * 2 > n { squeeze(mut h, at, 0xffff_ffff) }
 }
 
 /// Removes the index keys of `id` from `from` on.
@@ -496,14 +503,23 @@ priv fn cut_props(mut h: Heap, id: ObjId, from: u32) {
     own_shape(mut h, at)
     renumber_shape(mut h, at)
     touch_proto(mut h, at)
+    squeeze(mut h, at, from)
+}
+
+/// Closes the gaps in the unshared shape of the object at `at`, leaving out its index keys from `from` on.
+priv fn squeeze(mut h: Heap, at: u32, from: u32) {
     let s = h.objs.slots[at].value.shape
     let kept: u64 = 0
+    spend(mut h, h.shapes[s].props.len() / 8)
     for i in 0..h.shapes[s].props.len() {
-        if key_index(h.shapes[s].props[i].key) is .Some(k) { if k >= from { continue } }
+        let key = h.shapes[s].props[i].key
+        if key == KEY_GONE { continue }
+        if key_index(key) is .Some(k) { if k >= from { continue } }
         h.shapes[s].props[kept] = h.shapes[s].props[i]
         h.objs.slots[at].value.slots[kept] = h.objs.slots[at].value.slots[i]
         kept += 1
     }
+    h.shapes[s].gone = 0
     h.shapes[s].props.truncate(kept)
     h.objs.slots[at].value.slots.truncate(kept)
     shape_reindex(mut h.shapes[s])

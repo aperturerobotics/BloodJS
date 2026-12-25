@@ -328,3 +328,31 @@ test "using is refused where it could not dispose" {
     assert eval("{ using x }", Limits {}) == "1:10 Missing initializer in using declaration"
     assert eval("a: for (using x = null;;) continue a", Limits {}) == "1:1 A loop with a label cannot declare `using` in its head; declare it in a block around the loop"
 }
+
+test "operators read their operands from slots" {
+    check(r#"const f = (a, b) => [a + b, a - b, a * b, a / b, a % b, a ** b, a < b, a <= b, a > b, a >= b, a === b, a !== b, a == b, a != b, a & b, a << b]; return [f(7, 2), f('7', 2), f(7n, 2n), f(NaN, 1), f('a', 'b')].map(r => r.map(String).join())"#, r#"["9,5,14,3.5,1,49,false,false,true,true,false,true,false,true,2,28","72,5,14,3.5,1,49,false,false,true,true,false,true,false,true,2,28","9,5,14,3,1,49,false,false,true,true,false,true,false,true,2,28","NaN,NaN,NaN,NaN,NaN,NaN,false,false,false,false,false,true,false,true,0,0","ab,NaN,NaN,NaN,NaN,NaN,true,true,false,false,false,true,false,true,0,0"]"#)
+    check(r#"const g = a => [a + 1, 1 + a, a < 5, 5 < a, a % 4, a === 3, a !== 3, a - 0.5, a * -0]; return [g(3), g('3'), g(null), g(undefined), g(true)].map(r => r.map(x => Object.is(x, -0) ? '-0' : String(x)).join())"#, r#"["4,4,true,false,3,true,false,2.5,-0","31,13,true,false,3,false,true,2.5,-0","1,1,true,false,0,false,true,-0.5,-0","NaN,NaN,false,false,NaN,false,true,NaN,NaN","2,2,true,false,1,false,true,0.5,-0"]"#)
+    check(r#"const out = []; const n = NaN; if (n < 1) out.push('a'); if (!(n < 1)) out.push('b'); if (!(n >= 1)) out.push('c'); while (!(n > 0)) { out.push('d'); break } for (let i = 0; !(i >= 3); i++) out.push(i); for (let i = 5; i > 2.5; i--) out.push(i); return out.join()"#, r#""b,c,d,0,1,2,5,4,3""#)
+    check(r#"const pick = (c, a, b) => (c ? a : b) + 1; const both = (a, b) => (a && b) < 3; const or = (a, b) => (a || b).x; return [pick(true, 1, 2), pick(false, 1, 2), both(5, 2), both(0, 9), or({ x: 1 }, { x: 2 }), or(null, { x: 2 })]"#, r#"[2,3,true,true,1,2]"#)
+    check(r#"const log = []; const o = n => ({ valueOf() { log.push(n); return n } }); const a = o(1), b = o(2); const r = [a < b, a + b, a > 1, a - 5, a == 1, a === b]; if (a >= b) log.push('no'); return [r, log.join('')]"#, r#"[[true,3,false,-4,true,false],"121211112"]"#)
+    check(r#"const o = { k: { v: 4 }, m() { return this.k.v }, z: [7, 8] }; const k = 'z', i = 1; const at = o[k]; return [o.k.v, o.m(), o[k][i], at[i], 'abc'[i], 'abc'.length]"#, r#"[4,4,8,8,"b",3]"#)
+    check(r#"const t = f => { try { return f() } catch (e) { return e.name + ': ' + e.message } }; const u = undefined, n = 5, s = Symbol('q'), b = 1n; return [t(() => { let x; return x.y }), t(() => { let x = null; return x.f() }), t(() => { let x = 3; return x.f() }), t(() => { let x = null, k = 'q'; return x[k] }), t(() => { const s = Symbol('q'); return s + 1 }), t(() => { const b = 1n; return b + 1 }), t(() => { const b = 1n; return b < 2 }), t(() => { let x = Symbol(); return x < 1 })]"#, r#"["TypeError: Cannot read properties of undefined (reading 'y').","TypeError: Cannot read properties of null (reading 'f').","TypeError: x.f is not a function.","TypeError: Cannot read properties of null (reading 'q').","TypeError: Cannot convert a symbol to a number.","TypeError: Cannot mix BigInt and other types, use explicit conversions.",true,"TypeError: Cannot convert a symbol to a number."]"#)
+    check(r#"class A { constructor() { this.n = 2 } twice() { return this.n * 2 } less(o) { return this.n < o.n } me() { return this === self } } const self = new A(); return [self.twice(), self.less({ n: 3 }), self.me()]"#, r#"[4,true,true]"#)
+    check(r#"let e; try { let a = 1n
+  let b = 2
+  a *
+    b } catch (x) { e = x } return e.stack"#, r#""TypeError: Cannot mix BigInt and other types, use explicit conversions.\n    at <program>:3:3""#)
+}
+
+test "long key lists close their gaps" {
+    check(r#"const o = {}; for (let i = 0; i < 100; i++) o['k' + i] = i; for (let i = 0; i < 100; i++) if (i % 9) delete o['k' + i]; o.k1 = 'back'; o[5] = 'five'; return [Object.keys(o).join(), Object.values(o).join(), 'k2' in o, o.k9, JSON.stringify(o)]"#, r#"["5,k0,k9,k18,k27,k36,k45,k54,k63,k72,k81,k90,k99,k1","five,0,9,18,27,36,45,54,63,72,81,90,99,back",false,9,"{\"5\":\"five\",\"k0\":0,\"k9\":9,\"k18\":18,\"k27\":27,\"k36\":36,\"k45\":45,\"k54\":54,\"k63\":63,\"k72\":72,\"k81\":81,\"k90\":90,\"k99\":99,\"k1\":\"back\"}"]"#)
+    check(r#"const o = {}; for (let r = 0; r < 300; r++) { o['a' + r] = r; if (r >= 12) delete o['a' + (r - 12)] } const read = x => x.a295; const before = read(o); delete o.a295; return [Object.keys(o).length, before, read(o), Object.keys(Object.freeze(o)).length, Object.isFrozen(o), Object.getOwnPropertyDescriptor(o, 'a299')]"#, r#"[11,295,null,11,true,{"value":299,"writable":false,"enumerable":true,"configurable":false}]"#)
+    check(r#"const s = []; for (let i = 0; i < 40; i++) s[i * 100000000] = i; for (let i = 1; i < 30; i++) delete s[i * 100000000]; s.length = 3500000001; return [Object.keys(s).join(), s.length]"#, r#"["0,3000000000,3100000000,3200000000,3300000000,3400000000,3500000000",3500000001]"#)
+    check(r#"const o = {}; for (let i = 0; i < 1500; i++) o['k' + i] = i; for (let i = 0; i < 1500; i++) delete o['k' + i]; return Object.keys(o).length"#, r#"0"#)
+}
+
+test "a generator keeps its frame between runs" {
+    check(r#"function* g(a, ...rest) { try { let s = a; for (const x of rest) { try { s += yield s + x } catch (e) { s = e } } return s } finally { yield 'end' } } const it = g(1, 2, 3, 4); return [it.next(), it.next(10), it.throw(100), it.next(1), it.next(), it.next()].map(r => r.value + ':' + r.done)"#, r#"["3:false","14:false","104:false","end:false","101:true","undefined:true"]"#)
+    check(r#"function* walk(n) { if (n > 0) { yield* walk(n - 1); yield n; yield* walk(n - 1) } } let t = ''; for (const x of walk(5)) t += x; return t"#, r#""1213121412131215121312141213121""#)
+    check(r#"const f = async (n) => { let s = 0; for (let i = 0; i < n; i++) { try { s += await (i % 3 ? i : Promise.reject(i)) } catch (e) { s += 100 + await e } } return s }; return Promise.all([f(10), f(5), f(0)])"#, r#"[445,210,0]"#)
+}

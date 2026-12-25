@@ -24,6 +24,8 @@ pub struct Key { priv bits: u64 }
 
 priv const KEY_SYMBOL: u64 = 1u64 << 62
 priv const KEY_INDEX: u64 = 2u64 << 62
+/// Stands in a long key list where a property was removed. It equals no key a program has.
+priv const KEY_GONE: Key = Key { bits: 3u64 << 62 }
 
 @inline priv fn index_key(i: u32) -> Key { Key { bits: KEY_INDEX | i.to_u64() } }
 @inline priv fn symbol_key(s: SymbolId) -> Key { Key { bits: KEY_SYMBOL | s.at.to_u64() } }

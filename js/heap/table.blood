@@ -157,7 +157,9 @@ impl std.Default for PromiseData {
 /// A function whose frame has left the stack.
 priv struct Coroutine {
     phase: Phase
+    /// The frame as it was first suspended, and the instruction to go on from.
     frame: Option<Frame>
+    pc: u32
     /// The callee, `this`, the slots and the operands.
     stack: Vec<Value>
     /// Active handlers, with heights relative to the frame's base.
@@ -168,7 +170,7 @@ priv struct Coroutine {
 }
 
 impl std.Default for Coroutine {
-    fn default() -> Self { Coroutine { phase: .Done, frame: .None, stack: [], tries: [], promise: .None, queue: std.VecDeque.new() } }
+    fn default() -> Self { Coroutine { phase: .Done, frame: .None, pc: 0, stack: [], tries: [], promise: .None, queue: std.VecDeque.new() } }
 }
 
 /// The `i`th request waiting on coroutine `row`.

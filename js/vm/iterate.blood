@@ -103,11 +103,23 @@ priv fn iter_next(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host
                 vm.stack[at + 1] = .Num(i + 1.0)
                 return .Some(if v is .Hole { .Undefined } else { v })
             }
+            if vm.heap.objs.slots[row].value.kind is .Sparse { .. } { return next_far(mut vm, code, at, o, i)? }
             vm.stack[at] = .Undefined
         }
         return .None
     }
     iter_step(mut vm, code, at)?
+}
+
+/// [[iter_next]] for an array that turned sparse on the way.
+@inline(never)
+priv fn next_far(mut vm: Vm, code: Code, at: u32, o: ObjId, i: f64) -> Option<Value> needs { Host } fails { Fault } {
+    if i >= length_of(mut vm, code, o)? {
+        vm.stack[at] = .Undefined
+        return .None
+    }
+    vm.stack[at + 1] = .Num(i + 1.0)
+    .Some(get_index(mut vm, code, o, i.to_u64())?)
 }
 
 @inline(never)

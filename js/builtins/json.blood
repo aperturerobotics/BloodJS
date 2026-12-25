@@ -363,7 +363,7 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
     vm.visiting.push(o)
     w.indent += 1
     if is_array(vm, .Object(o)) {
-        let n = length_of(mut vm, code, o)?.to_u64()
+        let n = walked_length(mut vm, code, o)?
         w.out.push_str("[")
         let floor = vm.roots.len()
         for i in 0..n {

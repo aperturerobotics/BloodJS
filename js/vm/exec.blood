@@ -952,7 +952,7 @@ priv fn in_slots(vm: Vm, o: ObjId, key: Key) -> bool {
     if obj_has(vm.heap, o, O_LAZY) { return false }
     match kind_of(vm.heap, o) {
         .Proxy { .. } => false
-        .Array | .Arguments | .String(_) => key != K_LENGTH && key_index(key) is .None
+        .Array | .Sparse { .. } | .Arguments | .String(_) => key != K_LENGTH && key_index(key) is .None
         .TypedArray(_) => key_index(key) is .None && !is_number_name(vm.heap, key)
         _ => true
     }
@@ -982,7 +982,7 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
     let key = code.names[name]
     let r = match v {
         .Object(o) => {
-            if key == K_LENGTH && kind_of(vm.heap, o) is .Array {
+            if key == K_LENGTH && is_list(kind_of(vm.heap, o)) {
                 own_length(vm, o)
             } else {
                 cached_get(mut vm, code, v, o, key, ic)?
@@ -1135,7 +1135,7 @@ priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
                             vm.heap.objs.slots[row].value.items[i] = v
                             return
                         }
-                    } else if i == len && i < vm.limits.array {
+                    } else if i == len && i < vm.limits.array && appends_plainly(mut vm, o) {
                         charge(mut vm.heap, 1)
                         vm.heap.objs.slots[row].value.items.push(v)
                         return

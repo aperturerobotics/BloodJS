@@ -146,6 +146,11 @@ priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value) -> Value ne
     let to = match kind_of(vm.heap, o) {
         .Plain | .Arguments => new_object(mut vm)
         .Array => new_array(mut vm, Vec.filled(vm.heap.objs.get(o).items.len(), .Hole))
+        .Sparse { length } => {
+            let a = new_array(mut vm, [])
+            set_kind(mut vm.heap, a, .Sparse { length })
+            a
+        }
         .Date(t) => add_obj(mut vm.heap, .Some(vm.realm.date), .Date(t))
         .Boolean(b) => add_obj(mut vm.heap, .Some(vm.realm.boolean), .Boolean(b))
         .Number(n) => add_obj(mut vm.heap, .Some(vm.realm.number), .Number(n))
@@ -193,7 +198,7 @@ priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value) -> Value ne
                 }
             }
         }
-        .Plain | .Arguments | .Array => {
+        .Plain | .Arguments | .Array | .Sparse { .. } => {
             for k in enumerable_keys(mut vm, code, o)? {
                 let x = get(mut vm, code, v, o, k)?
                 let y = clone_value(mut vm, code, mut c, x)?
@@ -431,6 +436,9 @@ priv fn show_inner(mut vm: Vm, code: Code, mut out: str, v: Value, seen: Vec<Obj
     }
 }
 
+/// The most holes in a row that are shown.
+priv const SHOWN_GAP: u32 = 100
+
 priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<ObjId>) {
     match kind_of(vm.heap, o) {
         .Array => {
@@ -441,6 +449,22 @@ priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<Ob
                 if !(items[i] is .Hole) { show_inner(mut vm, code, mut out, items[i], seen) }
             }
             out.push("]")
+        }
+        .Sparse { length } => {
+            out.push("[")
+            let next: u32 = 0
+            for k in plain_keys(mut vm, code, o) {
+                let .Some(i) = key_index(k) else { break }
+                if i - next > SHOWN_GAP { break }
+                for _ in next..i { out.push(",") }
+                if own(mut vm, code, o, k) is .Slot { at, flags } {
+                    let v = slot_value(vm, o, at)
+                    if has(flags, ACCESSOR) && v is .Object(pair) { out.push(accessor_label(vm, pair)) } else { show_inner(mut vm, code, mut out, v, seen) }
+                }
+                next = i + 1
+                if next < length { out.push(",") }
+            }
+            out.push(if next < length { "…]" } else { "]" })
         }
         .Plain | .Arguments => {
             let class = class_name_of(mut vm, code, o)

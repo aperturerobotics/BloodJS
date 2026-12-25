@@ -36,6 +36,8 @@ follows a transition, so objects built the same way share a shape and an inline 
 number. An object with more than 64 keys, or one that loses or redefines a key, gets a shape of its own.
 Arrays, typed arrays and functions find some names outside their slots, so each of these starts from an
 empty shape of its own even when a program gives them all one prototype. Array elements live in a dense vector beside the slots.
+An array whose elements lie far apart, or have attributes of their own, keeps them in slots under index
+keys instead, and built-ins pass over its gaps. `js/vm/sparse.blood` moves elements between the two.
 
 **One stack, no native recursion for program calls.** A call lays the callee's frame over its
 arguments. Program functions calling program functions stay inside one `exec` loop. Only a built-in
@@ -136,13 +138,14 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 - An `ArrayBuffer` cannot be resized or transferred.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - Weak collections hold their keys strongly.
-- An array stores every index up to its length, and all its elements share one set of attributes.
+- `shift`, `splice`, `sort` and the other methods that move elements in place refuse an array longer than
+  `Limits.array`, or one with an element that is an accessor or has attributes of its own.
 - Local time is UTC, and locale options cover `en-US` only.
 
 ## Milestones
 
 1. **Core** (done): syntax, bytecode, machine, collector, objects, built-ins, promises, the ratchet.
-2. **ECMAScript parity**: private members, static blocks and sparse arrays. IsoJS refuses the first two.
+2. **ECMAScript parity**: private members and static blocks, which IsoJS refuses.
 3. **Embedding**: host functions, sessions that keep bindings, modules a host supplies.
 4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
    data, so a snapshot is a write of the arenas and not a graph walk.

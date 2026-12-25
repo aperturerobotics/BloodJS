@@ -51,7 +51,7 @@ priv fn describe(vm: Vm, v: Value) -> str {
         .Symbol(_) => "a symbol"
         .BigInt(_) => "a bigint"
         .Object(o) => match kind_of(vm.heap, o) {
-            .Array => "an array"
+            .Array | .Sparse { .. } => "an array"
             .Arguments => "an Arguments"
             .Function(_) | .Native(_) | .Bound => "a function"
             .Promise(_) => "an un-awaited Promise"
@@ -86,7 +86,7 @@ priv fn typed_text(mut vm: Vm, v: Value) -> str {
 /// What `Object.prototype.toString` calls an object of this kind.
 priv fn kind_tag(k: Kind) -> str {
     match k {
-        .Array => "Array"
+        .Array | .Sparse { .. } => "Array"
         .Arguments => "Arguments"
         .Function(_) | .Native(_) | .Bound => "Function"
         .Error => "Error"

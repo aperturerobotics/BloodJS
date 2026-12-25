@@ -28,6 +28,8 @@ priv struct Shape {
     /// Positions in `props` plus one, by hash of key; empty while there are few.
     index: Vec<u32>
     next: Vec<Transition>
+    /// Whether any key is or was an index.
+    indexed: bool
     /// Whether other objects may have this shape, which makes it immutable.
     shared: bool
     /// For an empty shape, which objects may start from it, and the next one with the same prototype.
@@ -38,7 +40,7 @@ priv struct Shape {
 }
 
 impl std.Default for Shape {
-    fn default() -> Self { Shape { proto: .None, props: [], index: [], next: [], shared: false, reads: .Plain, sibling: 0, marked: false, live: false } }
+    fn default() -> Self { Shape { proto: .None, props: [], index: [], next: [], indexed: false, shared: false, reads: .Plain, sibling: 0, marked: false, live: false } }
 }
 
 /// How an object finds a name, beyond its slots. An inline cache knows only the shape, so objects that
@@ -57,7 +59,7 @@ priv enum Reads {
 
 priv fn reads_of(k: Kind) -> Reads {
     match k {
-        .Array | .Arguments | .String(_) => .Elements
+        .Array | .Sparse { .. } | .Arguments | .String(_) => .Elements
         .TypedArray(_) => .Numbers
         .Function(_) | .Native(_) => .Function
         _ => .Plain
@@ -79,6 +81,8 @@ pub enum Kind {
     Plain
     /// Elements are in `items`.
     Array
+    /// An array whose elements are in slots, under index keys: see [[make_sparse]].
+    Sparse { length: u32 }
     Arguments
     /// A row of `closures`. A class's instance fields are in `items`, as key and initializer pairs.
     Function(u32)
@@ -293,6 +297,7 @@ priv fn shape_find(s: Shape, key: Key) -> Option<u32> {
 /// Adds a key to an unshared shape under construction.
 priv fn shape_push(mut s: Shape, key: Key, flags: Flags) {
     s.props.push(ShapeProp { key, flags })
+    if key_index(key) is .Some(_) { s.indexed = true }
     if s.props.len() <= SCAN_MAX { return }
     if s.props.len() * 2 > s.index.len() {
         shape_reindex(mut s)
@@ -343,7 +348,7 @@ priv fn shape_add(mut h: Heap, from: u32, key: Key, flags: Flags) -> u32 {
     for t in h.shapes[from].next {
         if t.key == key && t.flags == flags { return t.to }
     }
-    let s = Shape { proto: h.shapes[from].proto, props: h.shapes[from].props.clone(), index: h.shapes[from].index.clone(), shared: true, live: true, ..std.Default.default() }
+    let s = Shape { proto: h.shapes[from].proto, props: h.shapes[from].props.clone(), index: h.shapes[from].index.clone(), indexed: h.shapes[from].indexed, shared: true, live: true, ..std.Default.default() }
     shape_push(mut s, key, flags)
     let to = add_shape(mut h, move s)
     grow(mut h, shape_bytes(h.shapes[to]))
@@ -356,7 +361,7 @@ priv fn shape_add(mut h: Heap, from: u32, key: Key, flags: Flags) -> u32 {
 priv fn own_shape(mut h: Heap, at: u32) {
     let s = h.objs.slots[at].value.shape
     if !h.shapes[s].shared { return }
-    let c = Shape { proto: h.shapes[s].proto, props: h.shapes[s].props.clone(), index: h.shapes[s].index.clone(), live: true, ..std.Default.default() }
+    let c = Shape { proto: h.shapes[s].proto, props: h.shapes[s].props.clone(), index: h.shapes[s].index.clone(), indexed: h.shapes[s].indexed, live: true, ..std.Default.default() }
     let to = add_shape(mut h, move c)
     h.objs.slots[at].value.shape = to
 }
@@ -483,4 +488,23 @@ priv fn remove_prop(mut h: Heap, id: ObjId, i: u32) {
     let _ = h.shapes[s].props.try_remove(i.to_u64())
     shape_reindex(mut h.shapes[s])
     let _ = h.objs.slots[at].value.slots.try_remove(i.to_u64())
+}
+
+/// Removes the index keys of `id` from `from` on.
+priv fn cut_props(mut h: Heap, id: ObjId, from: u32) {
+    let at = h.objs.index(id)
+    own_shape(mut h, at)
+    renumber_shape(mut h, at)
+    touch_proto(mut h, at)
+    let s = h.objs.slots[at].value.shape
+    let kept: u64 = 0
+    for i in 0..h.shapes[s].props.len() {
+        if key_index(h.shapes[s].props[i].key) is .Some(k) { if k >= from { continue } }
+        h.shapes[s].props[kept] = h.shapes[s].props[i]
+        h.objs.slots[at].value.slots[kept] = h.objs.slots[at].value.slots[i]
+        kept += 1
+    }
+    h.shapes[s].props.truncate(kept)
+    h.objs.slots[at].value.slots.truncate(kept)
+    shape_reindex(mut h.shapes[s])
 }

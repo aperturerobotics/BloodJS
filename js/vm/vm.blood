@@ -40,7 +40,7 @@ pub struct Limits {
     pub objects: Option<u64> = .None
     pub strings: Option<u64> = .None
     /// Array elements.
-    pub array: u64 = 16_777_216
+    pub array: u64 = 10_000_000
     /// Host milliseconds.
     pub timeout: Option<f64> = .None
     /// Bytes of native stack the run may take, which bounds how deep source and built-ins may nest. It
@@ -135,6 +135,9 @@ pub struct Vm {
     /// The functions `JSON.stringify` and `join` are inside, to find cycles.
     priv visiting: Vec<ObjId>
     priv iter_guard: IterGuard
+    priv far: FarKeys
+    /// The heap's epoch when arrays' prototypes were last seen to have nothing to say about writing an index.
+    priv append_epoch: u32
     priv console: ConsoleState
     priv tables: TextTables
     /// What the heap held before the program ran, which its limit leaves out.
@@ -161,7 +164,7 @@ pub fn Vm.new(move limits: Limits) -> Vm {
         max_depth: levels.to_u32()
         heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new()
         realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None }
+        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
     }
     install(mut vm)
@@ -533,6 +536,7 @@ priv fn collect(mut vm: Vm, code: Code) {
     sweep(mut vm.heap)
     for c in mut vm.ics { c = NO_IC }
     vm.iter_guard = NO_GUARD
+    vm.far = FarKeys { of: .None, keys: [] }
     let bytes = heap_bytes(vm.heap) + vm_bytes(vm)
     vm.over = bytes > vm.base + vm.limits.memory
     pace(mut vm, bytes)

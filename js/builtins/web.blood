@@ -240,7 +240,7 @@ priv fn read_pairs(mut vm: Vm, code: Code, o: ObjId, v: Value, class: str, refus
     let .Object(from) = v else { fail type_error(mut vm, code, refusal) }
     if is_nullish(get(mut vm, code, v, from, S_ITERATOR)?) {
         // A built-in object that gives no pairs is a mistake rather than a record.
-        if !(kind_of(vm.heap, from) is .Plain | .Array | .Error | .Arguments | .Proxy { .. }) { fail type_error(mut vm, code, refusal) }
+        if !(kind_of(vm.heap, from) is .Plain | .Array | .Sparse { .. } | .Error | .Arguments | .Proxy { .. }) { fail type_error(mut vm, code, refusal) }
         let keys = enumerable_keys(mut vm, code, from)?
         for k in keys { let _ = hold_key(mut vm, k) }
         for k in keys {

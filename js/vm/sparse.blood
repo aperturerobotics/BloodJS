@@ -1,0 +1,197 @@
+/// Sparse arrays. An array keeps its elements in `items`, one after another, until an index is far past
+/// its end or an element gets attributes of its own. It then turns into a `Kind.Sparse`, whose elements
+/// are ordinary properties under index keys, so that everything a property can be, an element can be.
+/// Methods that move elements about turn it back first, which works when it is short enough and every
+/// element is plain.
+namespace js
+
+/// The most holes an array makes room for at once.
+priv const MAX_GAP: u64 = 1 << 20
+
+/// The present indices of the sparse array a built-in goes through, in order. Whoever adds or removes an
+/// index of it lets go of the list.
+priv struct FarKeys { of: Option<ObjId>, keys: Vec<u32> }
+
+@inline
+priv fn is_list(k: Kind) -> bool { k is .Array | .Sparse { .. } }
+
+/// Turns the elements of array `o` into properties.
+priv fn make_sparse(mut vm: Vm, o: ObjId) fails { Fault } {
+    let row = vm.heap.objs.index(o)
+    let n = vm.heap.objs.slots[row].value.items.len()
+
+    // An element takes about three times the room as a property.
+    if n * 48 > vm.limits.memory { fail .Halt(.Memory) }
+    charge(mut vm.heap, n * 2)
+    let flags = elem_flags(vm, o)
+    let items = take_items(mut vm, o)
+    for i in 0..n {
+        if !(items[i] is .Hole) { add_prop(mut vm.heap, o, index_key(i.to_u32()), items[i], flags) }
+    }
+    set_kind(mut vm.heap, o, .Sparse { length: n.to_u32() })
+}
+
+/// Turns sparse array `o` back into one that keeps its elements together; whether it could.
+priv fn make_dense(mut vm: Vm, o: ObjId) -> bool {
+    let row = vm.heap.objs.index(o)
+    let .Sparse { length } = vm.heap.objs.slots[row].value.kind else { return true }
+    if length.to_u64() > vm.limits.array { return false }
+    let s = vm.heap.objs.slots[row].value.shape
+    spend(mut vm.heap, vm.heap.shapes[s].props.len() / 8)
+    for p in vm.heap.shapes[s].props {
+        if key_index(p.key) is .Some(_) && p.flags != F_ALL { return false }
+    }
+    charge(mut vm.heap, length.to_u64() / 2)
+    let items: Vec<Value> = Vec.filled(length.to_u64(), .Hole)
+    for at in 0..vm.heap.shapes[s].props.len() {
+        if key_index(vm.heap.shapes[s].props[at].key) is .Some(i) { items[i] = vm.heap.objs.slots[row].value.slots[at] }
+    }
+    cut_props(mut vm.heap, o, 0)
+    vm.far = FarKeys { of: .None, keys: [] }
+    vm.heap.objs.slots[row].value.items = move items
+    vm.heap.objs.slots[row].value.kind = .Array
+    true
+}
+
+/// Moves element `i` of an array or arguments object to a slot, where it can have attributes of its own.
+priv fn move_elem(mut vm: Vm, o: ObjId, i: u32) fails { Fault } {
+    if kind_of(vm.heap, o) is .Array { return make_sparse(mut vm, o)? }
+    let v = item(vm.heap, o, i.to_u64())
+    let flags = elem_flags(vm, o)
+    set_item(mut vm.heap, o, i.to_u64(), .Hole)
+    add_prop(mut vm.heap, o, index_key(i), v, flags)
+}
+
+/// Whether sparse array `o` may take an element at `i`, which it lacks.
+priv fn takes_far(vm: Vm, o: ObjId, i: u32) -> bool {
+    let .Sparse { length } = kind_of(vm.heap, o) else { return true }
+    i < length || !obj_has(vm.heap, o, O_FIXED_LENGTH)
+}
+
+/// Notes that sparse array `o` has a new element at `i`.
+priv fn added_far(mut vm: Vm, o: ObjId, i: u32) {
+    let .Sparse { length } = kind_of(vm.heap, o) else { return }
+    if vm.far.of == .Some(o) { vm.far.of = .None }
+    if i >= length { set_kind(mut vm.heap, o, .Sparse { length: i + 1 }) }
+
+    // An array that has filled up is better off dense. Looking each time the count doubles costs little.
+    let n = vm.heap.shapes[vm.heap.objs.get(o).shape].props.len()
+    if n >= 1024 && n & (n - 1) == 0 && n * 4 > length.to_u64() { let _ = make_dense(mut vm, o) }
+}
+
+/// Puts `v` at index `i`, which sparse array `o` lacks; whether it could.
+priv fn add_far(mut vm: Vm, o: ObjId, i: u32, v: Value) -> bool {
+    if !takes_far(vm, o, i) { return false }
+    charge(mut vm.heap, 3)
+    add_prop(mut vm.heap, o, index_key(i), v, F_ALL)
+    added_far(mut vm, o, i)
+    true
+}
+
+/// Shortens sparse array `o` to `to`, or as far as it goes: an element that cannot be deleted stops it.
+/// Whether it got there.
+priv fn cut_far(mut vm: Vm, o: ObjId, to: u32) -> bool {
+    let row = vm.heap.objs.index(o)
+    let s = vm.heap.objs.slots[row].value.shape
+    let end = to
+    spend(mut vm.heap, vm.heap.shapes[s].props.len() / 8)
+    for p in vm.heap.shapes[s].props {
+        if key_index(p.key) is .Some(i) { if i >= end && !has(p.flags, CONFIGURABLE) { end = i + 1 } }
+    }
+    cut_props(mut vm.heap, o, end)
+    vm.far.of = .None
+    vm.heap.objs.slots[row].value.kind = .Sparse { length: end }
+    if end.to_u64() <= MAX_GAP { let _ = make_dense(mut vm, o) }
+    end == to
+}
+
+// Going through the elements.
+
+/// Whether adding an element at the end of array `o` asks no prototype, which is so while the usual ones
+/// have no index keys.
+priv fn appends_plainly(mut vm: Vm, o: ObjId) -> bool {
+    if vm.heap.shapes[vm.heap.objs.get(o).shape].proto != .Some(vm.realm.array) { return false }
+    if vm.append_epoch == vm.heap.epoch { return true }
+    let a = vm.heap.objs.get(vm.realm.array).shape
+    let b = vm.heap.objs.get(vm.realm.object).shape
+    if vm.heap.shapes[a].proto != .Some(vm.realm.object) || vm.heap.shapes[b].proto is .Some(_) { return false }
+    if vm.heap.shapes[a].indexed || vm.heap.shapes[b].indexed || !vm.heap.objs.get(vm.realm.array).items.is_empty() { return false }
+    vm.append_epoch = vm.heap.epoch
+    true
+}
+
+/// Lists the indices sparse array `o` has in `vm.far`; false when a prototype may have others.
+priv fn list_far(mut vm: Vm, o: ObjId) -> bool {
+    let at = proto_of(vm.heap, o)
+    while at is .Some(p) {
+        let row = vm.heap.objs.index(p)
+        if !(vm.heap.objs.slots[row].value.kind is .Plain | .Array) || !vm.heap.objs.slots[row].value.items.is_empty() { return false }
+        if vm.heap.shapes[vm.heap.objs.slots[row].value.shape].indexed { return false }
+        at = proto_of(vm.heap, p)
+    }
+    if vm.far.of == .Some(o) { return true }
+    let keys: Vec<u32> = []
+    let s = vm.heap.objs.get(o).shape
+    for p in vm.heap.shapes[s].props { if key_index(p.key) is .Some(i) { keys.push(i) } }
+    spend(mut vm.heap, vm.heap.shapes[s].props.len())
+    keys.sort()
+    vm.far = FarKeys { of: .Some(o), keys: move keys }
+    true
+}
+
+/// The next index that array-like `o` of length `n` may have an element at, or nothing at the end. `k`
+/// counts the indices passed, from the end when `back` is set. The caller still asks whether the element
+/// is there: only the gaps of a sparse array are passed over.
+@inline
+priv fn visit(mut vm: Vm, o: ObjId, mut k: u64, n: u64, back: bool) -> Option<u64> {
+    if kind_of(vm.heap, o) is .Sparse { .. } { pass_gap(mut vm, o, mut k, n, back) }
+    if k >= n { return .None }
+    k += 1
+    .Some(if back { n - k } else { k - 1 })
+}
+
+priv fn pass_gap(mut vm: Vm, o: ObjId, mut k: u64, n: u64, back: bool) {
+    if k >= n || !list_far(mut vm, o) { return }
+
+    // How many of the present indices are below `bound`.
+    let bound = if back { n - k } else { k }
+    let lo: u64 = 0
+    let hi = vm.far.keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if vm.far.keys[mid].to_u64() < bound { lo = mid + 1 } else { hi = mid }
+    }
+    if back {
+        k = if lo == 0 { n } else { n - 1 - vm.far.keys[lo - 1].to_u64() }
+    } else {
+        k = if lo == vm.far.keys.len() { n } else { vm.far.keys[lo].to_u64() }
+    }
+}
+
+/// The length of `o` for a built-in that visits every index. A sparse array may claim far more than any
+/// array has room for.
+priv fn walked_length(mut vm: Vm, code: Code, o: ObjId) -> u64 needs { Host } fails { Fault } {
+    let n = length_of(mut vm, code, o)?.to_u64()
+    if kind_of(vm.heap, o) is .Sparse { .. } && n > MAX_GAP { check_length(mut vm, code, n)? }
+    n
+}
+
+// The ends.
+
+priv fn push_far(mut vm: Vm, code: Code, a: Args, o: ObjId, length: u32) -> Value needs { Host } fails { Fault } {
+    let n = length.to_u64()
+    if !obj_has(vm.heap, o, O_EXTENSIBLE) { fail type_error(mut vm, code, "Cannot add property $n, object is not extensible.") }
+    let to = n + a.count.to_u64()
+    if to > 4294967295 { fail range_error(mut vm, code, if a.count == 1 { "Length exceeded the maximum array length" } else { "Invalid array length" }) }
+    for i in 0..a.count { set(mut vm, code, o, index_key(length + i), arg(vm, a, i))? }
+    .Num(to.to_f64())
+}
+
+priv fn pop_far(mut vm: Vm, code: Code, o: ObjId, length: u32) -> Value needs { Host } fails { Fault } {
+    if length == 0 { return .Undefined }
+    let key = index_key(length - 1)
+    let v = hold(mut vm, get(mut vm, code, .Object(o), o, key)?)
+    if !delete(mut vm, code, o, key)? { fail type_error(mut vm, code, "Cannot delete property '${length - 1}'.") }
+    if !set_length(mut vm, code, o, .Num((length - 1).to_f64()))? { fail read_only(mut vm, code, K_LENGTH) }
+    v
+}

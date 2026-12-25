@@ -49,6 +49,7 @@ priv fn own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Own {
             }
             if key == K_LENGTH { return .Length }
         }
+        .Sparse { .. } => { if key == K_LENGTH { return .Length } }
         .Arguments => {
             if key_index(key) is .Some(i) {
                 let items: [Value] = vm.heap.objs.slots[row].value.items
@@ -112,10 +113,15 @@ priv fn add_missing(mut h: Heap, o: ObjId, key: Key, v: Value, flags: Flags) {
 priv fn slot_value(vm: Vm, o: ObjId, at: u32) -> Value { vm.heap.objs.get(o).slots[at] }
 
 /// The length of an array or `String` object.
-priv fn own_length(vm: Vm, o: ObjId) -> Value {
+priv fn own_length(vm: Vm, o: ObjId) -> Value { .Num(own_count(vm, o)) }
+
+priv fn own_count(vm: Vm, o: ObjId) -> f64 {
     let row = vm.heap.objs.index(o)
-    let n = if vm.heap.objs.slots[row].value.kind is .String(s) { str_len(vm.heap, s) } else { vm.heap.objs.slots[row].value.items.len() }
-    .Num(n.to_f64())
+    match vm.heap.objs.slots[row].value.kind {
+        .String(s) => str_len(vm.heap, s).to_f64()
+        .Sparse { length } => length.to_f64()
+        _ => vm.heap.objs.slots[row].value.items.len().to_f64()
+    }
 }
 
 /// The value at an own property that is not an accessor.
@@ -255,7 +261,7 @@ priv fn get_own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<PropView> 
         .Typed(_) => .Some(PropView { value: own_data(mut vm, o, p), getter: .Undefined, setter: .Undefined, flags: F_ALL })
         .Elem(_) => .Some(PropView { value: own_data(mut vm, o, p), getter: .Undefined, setter: .Undefined, flags: elem_flags(vm, o) })
         .Length => {
-            let w = kind_of(vm.heap, o) is .Array && !obj_has(vm.heap, o, O_FROZEN | O_FIXED_LENGTH)
+            let w = is_list(kind_of(vm.heap, o)) && !obj_has(vm.heap, o, O_FROZEN | O_FIXED_LENGTH)
             .Some(PropView { value: own_length(vm, o), getter: .Undefined, setter: .Undefined, flags: Flags { bits: if w { WRITABLE } else { 0 } } })
         }
         .Unit(_) => .Some(PropView { value: own_data(mut vm, o, p), getter: .Undefined, setter: .Undefined, flags: Flags { bits: ENUMERABLE } })
@@ -338,7 +344,7 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
                 break
             }
             .Length => {
-                if !(kind_of(vm.heap, at) is .Array) || obj_has(vm.heap, at, O_FROZEN | O_FIXED_LENGTH) { return .ReadOnly }
+                if !is_list(kind_of(vm.heap, at)) || obj_has(vm.heap, at, O_FROZEN | O_FIXED_LENGTH) { return .ReadOnly }
                 if recv is .Object(r) && r == at {
                     return if set_length(mut vm, code, at, v)? { .Done } else { .ReadOnly }
                 }
@@ -393,7 +399,8 @@ priv fn set_typed(mut vm: Vm, code: Code, o: ObjId, i: Option<u32>, v: Value) ne
 priv fn add_own(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value) -> bool fails { Fault } {
     if key_index(key) is .Some(i) {
         match kind_of(vm.heap, o) {
-            .Array => return add_elem(mut vm, code, o, i.to_u64(), v)?
+            .Array => return add_elem(mut vm, o, i.to_u64(), v)?
+            .Sparse { .. } => return add_far(mut vm, o, i, v)
             .Arguments => {
                 if i.to_u64() < vm.heap.objs.get(o).items.len() {
                     set_item(mut vm.heap, o, i.to_u64(), v)
@@ -409,7 +416,7 @@ priv fn add_own(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value) -> bool fa
 }
 
 /// Puts `v` at a hole or past the end of array `o`; whether the array may grow.
-priv fn add_elem(mut vm: Vm, code: Code, o: ObjId, i: u64, v: Value) -> bool fails { Fault } {
+priv fn add_elem(mut vm: Vm, o: ObjId, i: u64, v: Value) -> bool fails { Fault } {
     let row = vm.heap.objs.index(o)
     let n = vm.heap.objs.slots[row].value.items.len()
     if i < n {
@@ -417,7 +424,10 @@ priv fn add_elem(mut vm: Vm, code: Code, o: ObjId, i: u64, v: Value) -> bool fai
         return true
     }
     if vm.heap.objs.slots[row].value.flags & (O_FIXED_LENGTH | O_SEALED) != 0 { return false }
-    if i >= vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
+    if i >= vm.limits.array || i - n > MAX_GAP {
+        make_sparse(mut vm, o)?
+        return add_far(mut vm, o, i.to_u32(), v)
+    }
     charge(mut vm.heap, (i - n) / 2 + 1)
     for _ in n..i { vm.heap.objs.slots[row].value.items.push(.Hole) }
     vm.heap.objs.slots[row].value.items.push(v)
@@ -430,14 +440,20 @@ priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { H
     if n < 0.0 || n > 4294967295.0 || n.trunc() != n || n.is_nan() { fail range_error(mut vm, code, "Invalid array length") }
     let to = n.to_u64()
     let row = vm.heap.objs.index(o)
-    let have = vm.heap.objs.slots[row].value.items.len()
+    let far = vm.heap.objs.slots[row].value.kind
+    let have = if far is .Sparse { length } { length.to_u64() } else { vm.heap.objs.slots[row].value.items.len() }
     if to == have { return true }
     if vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) != 0 { return false }
     if to < have {
+        if far is .Sparse { .. } { return cut_far(mut vm, o, to.to_u32()) }
         vm.heap.objs.slots[row].value.items.truncate(to)
         return true
     }
     if to > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
+    if far is .Sparse { .. } {
+        vm.heap.objs.slots[row].value.kind = .Sparse { length: to.to_u32() }
+        return true
+    }
     charge(mut vm.heap, (to - have) / 2)
     for _ in have..to { vm.heap.objs.slots[row].value.items.push(.Hole) }
     true
@@ -487,16 +503,20 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
             let flags = merged(F_NONE, d)
             if key_index(key) is .Some(i) {
                 if kind_of(vm.heap, o) is .Array {
-                    if accessor || flags != F_ALL { fail element_attributes(mut vm, code, accessor) }
-                    return add_elem(mut vm, code, o, i.to_u64(), d.value ?? .Undefined)?
+                    if !accessor && flags == F_ALL { return add_elem(mut vm, o, i.to_u64(), d.value ?? .Undefined)? }
+                    if i.to_u64() >= vm.heap.objs.get(o).items.len() && obj_has(vm.heap, o, O_FIXED_LENGTH) { return false }
+                    make_sparse(mut vm, o)?
                 }
+                if !takes_far(vm, o, i) { return false }
             }
+            charge(mut vm.heap, 1)
             if accessor {
                 let pair = accessor_pair(mut vm, d.getter ?? .Undefined, d.setter ?? .Undefined)
                 add_prop(mut vm.heap, o, key, pair, Flags { bits: flags.bits & ~WRITABLE | ACCESSOR })
             } else {
                 add_prop(mut vm.heap, o, key, d.value ?? .Undefined, flags)
             }
+            if key_index(key) is .Some(i) { added_far(mut vm, o, i) }
             return true
         }
         .Slot { at, flags } => {
@@ -544,8 +564,8 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
             let flags = elem_flags(vm, o)
             let next = merged(flags, d)
             if accessor || next != flags {
-                if !has(flags, CONFIGURABLE) { return false }
-                fail element_attributes(mut vm, code, accessor)
+                move_elem(mut vm, o, i)?
+                return define(mut vm, code, o, key, d)?
             }
             let .Some(v) = d.value else { return true }
             if !has(flags, WRITABLE) {
@@ -557,7 +577,7 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
         }
         .Length => {
             if accessor || d.configurable == .Some(true) || d.enumerable == .Some(true) { return false }
-            let fixed = !(kind_of(vm.heap, o) is .Array) || obj_has(vm.heap, o, O_FROZEN | O_FIXED_LENGTH)
+            let fixed = !is_list(kind_of(vm.heap, o)) || obj_has(vm.heap, o, O_FROZEN | O_FIXED_LENGTH)
             if fixed && d.writable == .Some(true) { return false }
             if d.value is .Some(v) {
                 if fixed {
@@ -578,11 +598,6 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
             return same_value(mut vm, v, old)
         }
     }
-}
-
-priv fn element_attributes(mut vm: Vm, code: Code, accessor: bool) -> Fault {
-    if accessor { return type_error(mut vm, code, "Accessor properties are not supported on array elements; store the value or use a plain object.") }
-    type_error(mut vm, code, "Array elements share their attributes; only writable, enumerable and configurable equal to the array's are supported.")
 }
 
 priv fn accessor_pair(mut vm: Vm, getter: Value, setter: Value) -> Value {
@@ -615,6 +630,7 @@ priv fn delete(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Host 
         .Slot { at, flags } => {
             if !has(flags, CONFIGURABLE) { return false }
             remove_prop(mut vm.heap, o, at)
+            if vm.far.of == .Some(o) { vm.far.of = .None }
             true
         }
         .Elem(i) => {
@@ -649,6 +665,7 @@ priv fn plain_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> {
             }
             length = vm.heap.objs.slots[row].value.kind is .Array
         }
+        .Sparse { .. } => { length = true }
         .String(s) => {
             for i in 0..str_len(vm.heap, s) { out.push(index_key(i.to_u32())) }
             length = true
@@ -666,6 +683,8 @@ priv fn plain_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> {
         if is_symbol(p.key) { symbols = true }
     }
     if !indices.is_empty() {
+        for k in out { if key_index(k) is .Some(i) { indices.push(i) } }
+        out = []
         indices.sort()
         for i in indices { out.push(index_key(i)) }
     }

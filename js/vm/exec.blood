@@ -387,7 +387,10 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .JumpIfFalse(to) => {
                     let v = pop(mut vm)
                     let yes = if v is .Bool(b) { b } else { truthy(vm, v) }
-                    if !yes { pc = to }
+                    if !yes {
+                        if to < pc { go_round(mut vm, code, roots)? }
+                        pc = to
+                    }
                 }
                 .JumpIfTrue(to) => {
                     let v = pop(mut vm)
@@ -480,10 +483,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .ArrayPush => {
                     let v = pop(mut vm)
-                    if peek(vm, 0) is .Object(a) {
-                        charge(mut vm.heap, 1)
-                        push_item(mut vm.heap, a, v)
-                    }
+                    if peek(vm, 0) is .Object(a) { append_item(mut vm, code, a, v)? }
                 }
                 .ArraySpread => array_spread(mut vm, code)?
                 .DefField { name, ic } => {

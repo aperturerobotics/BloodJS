@@ -207,7 +207,10 @@ priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value) -> Val
     if v is .Object(o) {
         let keys: Vec<Key> = []
         if is_array(vm, v) {
-            for i in 0..length_of(mut vm, code, o)?.to_u64() { keys.push(pos_key(mut vm, i)) }
+            let n = length_of(mut vm, code, o)?.to_u64()
+            check_length(mut vm, code, n)?
+            charge(mut vm.heap, n / 2)
+            for i in 0..n { keys.push(pos_key(mut vm, i)) }
         } else {
             keys = enumerable_keys(mut vm, code, o)?
         }
@@ -243,6 +246,7 @@ priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
         let keys: Vec<Key> = []
         let seen: Set<u64> = Set.new()
         for i in 0..length_of(mut vm, code, list)?.to_u64() {
+            tick(mut vm, code)?
             let x = get_index(mut vm, code, list, i)?
             let ok = x is .Str(_) | .Num(_) || x is .Object(o) && kind_of(vm.heap, o) is .String(_) | .Number(_)
             if !ok { continue }
@@ -333,6 +337,7 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
         w.out.push_str("[")
         let floor = vm.roots.len()
         for i in 0..n {
+            tick(mut vm, code)?
             if i > 0 { w.out.push_str(",") }
             new_line(mut w)
             let v = get_index(mut vm, code, o, i)?
@@ -351,6 +356,7 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
         let floor = vm.roots.len()
         for k in keys {
             vm.roots.truncate(floor)
+            tick(mut vm, code)?
             let v = get(mut vm, code, .Object(o), o, k)?
             let x = json_value(mut vm, code, w, o, k, v)?
             if x is .Undefined { continue }

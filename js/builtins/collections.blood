@@ -57,10 +57,7 @@ priv fn aggregate_error_constructor(mut vm: Vm, code: Code, a: Args) -> Value ne
 priv fn collect_values(mut vm: Vm, code: Code, v: Value) -> ObjId needs { Host } fails { Fault } {
     let out = hold_obj(mut vm, new_array(mut vm, []))
     let at = iter_operands(mut vm, code, v)?
-    while iter_next(mut vm, code, at)? is .Some(x) {
-        charge(mut vm.heap, 1)
-        push_item(mut vm.heap, out, x)
-    }
+    while iter_next(mut vm, code, at)? is .Some(x) { append_item(mut vm, code, out, x)? }
     drop_values(mut vm, 2)
     out
 }
@@ -350,7 +347,7 @@ priv fn map_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
             Fault.Throw(e) => fail close_with(mut vm, code, at, caught(mut vm, here, e))?
             Fault.Halt(h) => fail .Halt(h)
         }
-        if table_get(mut vm, row, k) is .Some(.Object(list)) { push_item(mut vm.heap, list, v) } else {
+        if table_get(mut vm, row, k) is .Some(.Object(list)) { append_item(mut vm, code, list, v)? } else {
             let list = new_array(mut vm, [v])
             table_put(mut vm, row, k, .Object(list))
         }
@@ -438,10 +435,7 @@ priv fn like_iterator(mut vm: Vm, code: Code, s: SetLike, name: str) -> (Value, 
 priv fn like_keys(mut vm: Vm, code: Code, s: SetLike, name: str) -> ObjId needs { Host } fails { Fault } {
     let (it, next) = like_iterator(mut vm, code, s, name)?
     let out = hold_obj(mut vm, new_array(mut vm, []))
-    while step_object(mut vm, code, it, next)? is .Some(v) {
-        charge(mut vm.heap, 1)
-        push_item(mut vm.heap, out, v)
-    }
+    while step_object(mut vm, code, it, next)? is .Some(v) { append_item(mut vm, code, out, v)? }
     out
 }
 

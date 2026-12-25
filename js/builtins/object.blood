@@ -329,7 +329,7 @@ priv fn object_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
             let g = call(mut vm, code, f, .Undefined, [v, .Num(i)])?
             let key = to_key(mut vm, code, g)?
             if own(mut vm, code, out, key) is .Slot { at: s, .. } {
-                if slot_value(vm, out, s) is .Object(list) { push_item(mut vm.heap, list, v) }
+                if slot_value(vm, out, s) is .Object(list) { append_item(mut vm, code, list, v)? }
             } else {
                 let list = new_array(mut vm, [v])
                 define_field(mut vm, code, out, key, .Object(list))?
@@ -382,7 +382,10 @@ priv fn list_from(mut vm: Vm, code: Code, v: Value) -> Vec<Value> needs { Host }
     let n = length_of(mut vm, code, o)?
     if n > MAX_STACK.to_f64() { fail range_error(mut vm, code, "Too many arguments") }
     let out: Vec<Value> = []
-    for i in 0..n.to_u64() { out.push(hold(mut vm, get_index(mut vm, code, o, i)?)) }
+    for i in 0..n.to_u64() {
+        tick(mut vm, code)?
+        out.push(hold(mut vm, get_index(mut vm, code, o, i)?))
+    }
     out
 }
 

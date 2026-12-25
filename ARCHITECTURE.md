@@ -56,7 +56,9 @@ programs that way too.
 
 **Failures are typed.** `fails { Fault }` marks what can throw. A `Fault` is a `Throw` the program can catch
 or a `Halt` it cannot. Limits cover steps, live bytes, objects, strings, array length, wall time and
-native stack.
+native stack. The machine checks them when it spends its fuel. A built-in calls `tick` for each element
+it goes through, because a program can claim any length, and grows an array only with `append_item`,
+which also checks the array limit.
 
 ## Modules
 

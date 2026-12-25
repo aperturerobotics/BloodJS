@@ -156,6 +156,7 @@ priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, ins
 priv fn cross_items(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, inside: Vec<ObjId>) needs { Host } fails { Fault } {
     out.push_str("[")
     for i in 0..length_of(mut vm, code, o)?.to_u64() {
+        tick(mut vm, code)?
         if i > 0 { out.push_str(",") }
         let v = get_index(mut vm, code, o, i)?
         let k = pos_key(mut vm, i)

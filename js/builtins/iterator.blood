@@ -311,10 +311,7 @@ priv fn open_this(mut vm: Vm, code: Code, a: Args, name: str) -> u32 needs { Hos
 priv fn iterator_to_array(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let at = open_this(mut vm, code, a, "toArray")?
     let out = hold_obj(mut vm, new_array(mut vm, []))
-    while iter_next(mut vm, code, at)? is .Some(v) {
-        charge(mut vm.heap, 1)
-        push_item(mut vm.heap, out, v)
-    }
+    while iter_next(mut vm, code, at)? is .Some(v) { append_item(mut vm, code, out, v)? }
     .Object(out)
 }
 

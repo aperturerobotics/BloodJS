@@ -296,8 +296,10 @@ priv fn string_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
         return .Object(new_array(mut vm, move out))
     }
     if k == 0 {
-        charge(mut vm.heap, n)
-        for i in 0..std.num.min(n, limit) {
+        let count = std.num.min(n, limit)
+        check_length(mut vm, code, count)?
+        charge(mut vm.heap, count)
+        for i in 0..count {
             let u = text_of(vm.heap, s).unit(i)
             out.push(.Str(unit_str(mut vm.heap, u)))
         }
@@ -306,6 +308,7 @@ priv fn string_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     let from: u64 = 0
     while out.len() < limit {
         let .Some(i) = text_of(vm.heap, s).find(text_of(vm.heap, m), from) else { break }
+        check_length(mut vm, code, out.len() + 2)?
         out.push(sub_value(mut vm, s, from, i))
         from = i + k
     }

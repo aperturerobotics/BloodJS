@@ -30,7 +30,7 @@ pub layer Host.Null: Host {
 
 /// What a run may use. An absent limit is no limit.
 pub struct Limits {
-    /// Calls and backward jumps.
+    /// Calls and backward jumps, with allocation and the elements built-ins go through.
     pub steps: Option<u64> = .None
     /// Live heap bytes, estimated.
     pub memory: u64 = 1_073_741_824
@@ -437,7 +437,23 @@ priv fn ascend<T>(mut vm: Vm, floor: u64, move result: T) -> T {
     move result
 }
 
-/// Spends a step, checking the limits when the fuel is gone.
+/// Adds `v` to the end of array `a`, which something keeps alive, and spends a step. A program can feed
+/// a built-in without end, so every array that one grows as it goes grows here.
+priv fn append_item(mut vm: Vm, code: Code, a: ObjId, v: Value) needs { Host } fails { Fault } {
+    check_length(mut vm, code, vm.heap.objs.get(a).items.len() + 1)?
+    vm.heap.debt += 1
+    push_item(mut vm.heap, a, v)
+    tick(mut vm, code)?
+}
+
+/// Refuses to make an array of `n` elements when that is more than one may have.
+@inline
+priv fn check_length(mut vm: Vm, code: Code, n: u64) fails { Fault } {
+    if n > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
+}
+
+/// Spends a step, checking the limits when the fuel is gone. A built-in does so for each element it
+/// goes through, before it reads the element.
 @inline(always)
 priv fn tick(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     vm.heap.fuel -= 1

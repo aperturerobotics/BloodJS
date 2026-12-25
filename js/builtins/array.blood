@@ -158,8 +158,7 @@ priv fn array_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
                     Fault.Halt(k) => fail .Halt(k)
                 }
             }
-            charge(mut vm.heap, 1)
-            push_item(mut vm.heap, out, x)
+            append_item(mut vm, code, out, x)?
             i += 1.0
         }
         return .Object(out)
@@ -170,8 +169,7 @@ priv fn array_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     while i < n {
         let x = get_index(mut vm, code, o, i.to_u64())?
         if mapped { x = call(mut vm, code, f, this, [x, .Num(i)])? }
-        charge(mut vm.heap, 1)
-        push_item(mut vm.heap, out, x)
+        append_item(mut vm, code, out, x)?
         i += 1.0
     }
     .Object(out)
@@ -226,6 +224,7 @@ priv fn array_unshift(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } 
 priv fn array_reverse(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let o = this_array(mut vm, code, a, "reverse", false)?
     let items = take_items(mut vm, o)
+    vm.heap.fuel -= (items.len() / 64).to_i64()
     items.reverse()
     put_items(mut vm, o, move items)
     .Object(o)
@@ -238,6 +237,7 @@ priv fn array_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let to = relative(mut vm, code, a, 2, n, n)?.to_u64()
     let v = arg(vm, a, 0)
     let row = vm.heap.objs.index(o)
+    vm.heap.fuel -= (n / 64.0).to_i64()
     for i in from..std.num.min(to, vm.heap.objs.slots[row].value.items.len()) { vm.heap.objs.slots[row].value.items[i] = v }
     .Object(o)
 }
@@ -255,6 +255,7 @@ priv fn array_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     // Converting the arguments may have resized the array, and a hole reads through to the prototype.
     let plain = !obj_has(vm.heap, o, O_SEALED) && std.num.max(from, to) + count <= vm.heap.objs.slots[row].value.items.len()
     if plain {
+        vm.heap.fuel -= (count / 64).to_i64()
         for i in from..from + count { if vm.heap.objs.slots[row].value.items[i] is .Hole { plain = false } }
     }
     if plain {
@@ -319,10 +320,9 @@ priv fn copy_of(mut vm: Vm, code: Code, o: ObjId) -> ObjId needs { Host } fails 
     let n = length_of(mut vm, code, o)?
     if n > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
     let out = hold_obj(mut vm, new_array(mut vm, []))
-    charge(mut vm.heap, n.to_u64() / 2)
     for i in 0..n.to_u64() {
         let v = get_index(mut vm, code, o, i)?
-        push_item(mut vm.heap, out, v)
+        append_item(mut vm, code, out, v)?
     }
     out
 }
@@ -335,6 +335,7 @@ priv fn array_to_spliced(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     let items = take_items(mut vm, c)
     let with = args_from(vm, a, 2)
     let next = spliced(items, from, count, with)
+    check_length(mut vm, code, next.len())?
     .Object(new_array(mut vm, move next))
 }
 
@@ -371,7 +372,7 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
     let out = hold_obj(mut vm, new_array(mut vm, []))
     for i in from..std.num.max(from, to) {
         let v: Value = if has_index(mut vm, code, o, i)? { get_index(mut vm, code, o, i)? } else { .Hole }
-        push_item(mut vm.heap, out, v)
+        append_item(mut vm, code, out, v)?
     }
     .Object(out)
 }
@@ -388,8 +389,8 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
             if spread {
                 let n = length_of(mut vm, code, o)?
                 if n + vm.heap.objs.get(out).items.len().to_f64() > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
-                charge(mut vm.heap, n.to_u64() / 2)
                 if kind_of(vm.heap, o) is .Array {
+                    charge(mut vm.heap, n.to_u64() / 2)
                     let items = vm.heap.objs.get(o).items.clone()
                     let row = vm.heap.objs.index(out)
                     vm.heap.objs.slots[row].value.items.append_move(move items)
@@ -397,12 +398,12 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
                 }
                 for k in 0..n.to_u64() {
                     let x: Value = if has_index(mut vm, code, o, k)? { get_index(mut vm, code, o, k)? } else { .Hole }
-                    push_item(mut vm.heap, out, x)
+                    append_item(mut vm, code, out, x)?
                 }
                 continue
             }
         }
-        push_item(mut vm.heap, out, v)
+        append_item(mut vm, code, out, v)?
     }
     .Object(out)
 }
@@ -410,9 +411,9 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
 priv fn flatten_into(mut vm: Vm, code: Code, out: ObjId, o: ObjId, depth: f64) needs { Host } fails { Fault } {
     let floor = vm.roots.len()
     let _ = hold_obj(mut vm, o)
-    tick(mut vm, code)?
     let n = length_of(mut vm, code, o)?
     for i in 0..n.to_u64() {
+        tick(mut vm, code)?
         if !has_index(mut vm, code, o, i)? { continue }
         let v = get_index(mut vm, code, o, i)?
         if depth >= 1.0 && is_array(vm, v) && v is .Object(x) {
@@ -420,8 +421,7 @@ priv fn flatten_into(mut vm: Vm, code: Code, out: ObjId, o: ObjId, depth: f64) n
             flatten_into(mut vm, code, out, x, depth - 1.0)?
             vm.depth -= 1
         } else {
-            charge(mut vm.heap, 1)
-            push_item(mut vm.heap, out, v)
+            append_item(mut vm, code, out, v)?
         }
     }
     vm.roots.truncate(floor)
@@ -441,10 +441,11 @@ priv fn array_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     let n = length_of(mut vm, code, o)?
     let out = hold_obj(mut vm, new_array(mut vm, []))
     for i in 0..n.to_u64() {
+        tick(mut vm, code)?
         if !has_index(mut vm, code, o, i)? { continue }
         let v = get_index(mut vm, code, o, i)?
         let r = call(mut vm, code, f, arg(vm, a, 1), [v, .Num(i.to_f64()), .Object(o)])?
-        if is_array(vm, r) && r is .Object(x) { flatten_into(mut vm, code, out, x, 0.0)? } else { push_item(mut vm.heap, out, r) }
+        if is_array(vm, r) && r is .Object(x) { flatten_into(mut vm, code, out, x, 0.0)? } else { append_item(mut vm, code, out, r)? }
     }
     .Object(out)
 }
@@ -462,6 +463,7 @@ priv fn search(mut vm: Vm, code: Code, a: Args, how: Search, name: str) -> Value
     let back = how is .FindLast | .FindLastIndex
     let skips = how is .Every | .Some
     for k in 0..n {
+        tick(mut vm, code)?
         let i = if back { n - 1 - k } else { k }
         if skips && !has_index(mut vm, code, o, i)? { continue }
         let v = get_index(mut vm, code, o, i)?
@@ -498,6 +500,7 @@ priv fn array_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     let this = arg(vm, a, 1)
     let n = length_of(mut vm, code, o)?.to_u64()
     for i in 0..n {
+        tick(mut vm, code)?
         if !has_index(mut vm, code, o, i)? { continue }
         let v = get_index(mut vm, code, o, i)?
         let _ = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
@@ -510,16 +513,15 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
     let f = arg_fn(mut vm, code, a, 0, "Array.map")?
     let this = arg(vm, a, 1)
     let n = length_of(mut vm, code, o)?.to_u64()
-    if n > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
+    check_length(mut vm, code, n)?
     let out = hold_obj(mut vm, new_array(mut vm, []))
-    charge(mut vm.heap, n / 2)
     for i in 0..n {
         let r: Value = .Hole
         if has_index(mut vm, code, o, i)? {
             let v = get_index(mut vm, code, o, i)?
             r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
         }
-        push_item(mut vm.heap, out, r)
+        append_item(mut vm, code, out, r)?
     }
     .Object(out)
 }
@@ -531,6 +533,7 @@ priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     let n = length_of(mut vm, code, o)?.to_u64()
     let out = hold_obj(mut vm, new_array(mut vm, []))
     for i in 0..n {
+        tick(mut vm, code)?
         if !has_index(mut vm, code, o, i)? { continue }
         let v = get_index(mut vm, code, o, i)?
         let floor = vm.roots.len()
@@ -538,8 +541,7 @@ priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
         let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
         vm.roots.truncate(floor)
         if truthy(vm, r) {
-            charge(mut vm.heap, 1)
-            push_item(mut vm.heap, out, v)
+            append_item(mut vm, code, out, v)?
         }
     }
     .Object(out)
@@ -553,6 +555,7 @@ priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value ne
     let acc: Value = .Hole
     if a.count > 1 { acc = arg(vm, a, 1) } else {
         while k < n && acc is .Hole {
+            tick(mut vm, code)?
             let i = if back { n - 1 - k } else { k }
             if has_index(mut vm, code, o, i)? { acc = get_index(mut vm, code, o, i)? }
             k += 1
@@ -564,6 +567,7 @@ priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value ne
         let i = if back { n - 1 - k } else { k }
         k += 1
         let _ = hold(mut vm, acc)
+        tick(mut vm, code)?
         if has_index(mut vm, code, o, i)? {
             let v = get_index(mut vm, code, o, i)?
             acc = call(mut vm, code, f, .Undefined, [acc, v, .Num(i.to_f64()), .Object(o)])?
@@ -592,6 +596,7 @@ priv fn array_includes(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     let n = length_of(mut vm, code, o)?
     let v = arg(vm, a, 0)
     for i in relative(mut vm, code, a, 1, n, 0.0)?.to_u64()..n.to_u64() {
+        tick(mut vm, code)?
         let x = get_index(mut vm, code, o, i)?
         if same_zero(mut vm, x, v) { return .Bool(true) }
     }
@@ -603,6 +608,7 @@ priv fn array_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     let n = length_of(mut vm, code, o)?
     let v = arg(vm, a, 0)
     for i in relative(mut vm, code, a, 1, n, 0.0)?.to_u64()..n.to_u64() {
+        tick(mut vm, code)?
         if !has_index(mut vm, code, o, i)? { continue }
         let x = get_index(mut vm, code, o, i)?
         if strict_equal(mut vm, x, v) { return .Num(i.to_f64()) }
@@ -620,6 +626,7 @@ priv fn array_last_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
         from = if x < 0.0 { n + x } else { std.f64.min(x, n - 1.0) }
     }
     while from >= 0.0 {
+        tick(mut vm, code)?
         let i = from.to_u64()
         if has_index(mut vm, code, o, i)? {
             let x = get_index(mut vm, code, o, i)?
@@ -648,6 +655,7 @@ priv fn join_inner(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) ->
     if n * (sep.len().to_f64()) > MAX_STRING.to_f64() { fail range_error(mut vm, code, "Invalid string length") }
     let out = TextBuilder.new()
     for i in 0..n.to_u64() {
+        tick(mut vm, code)?
         if i > 0 { out.push_text(sep) }
         let v = get_index(mut vm, code, o, i)?
         if is_nullish(v) { continue }
@@ -691,6 +699,7 @@ priv fn array_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs {
 priv fn in_order(mut vm: Vm, code: Code, f: Value, a: Value, b: Value) -> bool needs { Host } fails { Fault } {
     if a is .Undefined { return b is .Undefined }
     if b is .Undefined { return true }
+    tick(mut vm, code)?
     if f is .Undefined {
         let x = to_str(mut vm, code, a)?
         let y = to_str(mut vm, code, b)?
@@ -766,6 +775,7 @@ priv fn sort_copy(mut vm: Vm, code: Code, c: ObjId, f: Value) -> Vec<Value> need
     let pairs: Vec<(Text, u32)> = []
     let undefined: u64 = 0
     for i in 0..items.len() {
+        tick(mut vm, code)?
         if items[i] is .Undefined {
             undefined += 1
             continue

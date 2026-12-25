@@ -1,0 +1,80 @@
+/// What a program may use up. A built-in that goes through as many elements as a program claims to have,
+/// or takes what an iterator gives without end, stops at the limits like the program's own loops.
+namespace js
+
+/// Which of `exprs` do not run out of steps, and what they give instead.
+priv fn unstopped(setup: str, exprs: [str]) -> str {
+    let out = ""
+    for x in exprs {
+        let got = eval("$setup; return void ($x)", Limits { steps: .Some(50_000), array: 1 << 40 })
+        if got != "halted HaltKind.Steps" { out.push("$x gave $got\n") }
+    }
+    out
+}
+
+/// Which of `exprs` do not refuse to make an array longer than the limit, and what they give instead.
+priv fn unrefused(setup: str, exprs: [str]) -> str {
+    let out = ""
+    for x in exprs {
+        let got = eval("$setup; try { $x; return 'made it' } catch (e) { return e.name + ': ' + e.message }", Limits { steps: .Some(1_000_000), array: 1000 })
+        if got != "\"RangeError: Invalid array length\"" { out.push("$x gave $got\n") }
+    }
+    out
+}
+
+test "every loop spends steps" {
+    assert unstopped("let n = 0", [
+        "(() => { while (!false); })()", "(() => { for (; !0;); })()", "(() => { do {} while (!n) })()", "(() => { while (!(n > 0 && n < 0)); })()"
+        "(() => { while (!false) n++; })()", "(() => { for (;;); })()", "(() => { while (n < 1); })()", "(() => { while (n !== 1); })()"
+    ]) == ""
+    assert eval("let n = 0; while (!(n >= 5000)) n++; return n", Limits { steps: .Some(100_000) }) == "5000"
+}
+
+test "a pass over a claimed length spends steps" {
+    assert unstopped("const o = { length: 2 ** 40 }, A = Array.prototype, f = Math.abs, p = new Proxy([], { get: (t, k) => k === 'length' ? 2 ** 40 : t[k] })", [
+        "A.every.call(o, f)", "A.some.call(o, f)", "A.find.call(o, f)", "A.findIndex.call(o, f)", "A.findLast.call(o, f)", "A.findLastIndex.call(o, f)"
+        "A.forEach.call(o, f)", "A.map.call(o, f)", "A.filter.call(o, f)", "A.reduce.call(o, f)", "A.reduce.call(o, f, 0)", "A.reduceRight.call(o, f)"
+        "A.includes.call(o, 1)", "A.indexOf.call(o, 1)", "A.lastIndexOf.call(o, 1)", "A.join.call(o, '')", "A.toLocaleString.call({ length: 2 ** 23 })", "A.slice.call(o)"
+        "A.flat.call(o)", "A.flatMap.call(o, f)", "A.concat.call(p)", "[].concat(p)", "A.toSpliced.call(o, 0, 0)", "A.with.call(o, 0, 0)"
+        "A.toReversed.call(o)", "A.toSorted.call(o)", "Array.from(o)", "Array.from(o, f)", "JSON.stringify(p)", "JSON.stringify(1, p)"
+        "new Set(A.values.call(o))", "Math.sumPrecise(A.keys.call(o))"
+        "Math.max(...A.keys.call(o))", "[...A.keys.call(o)]", "A.values.call(o).toArray()", "A.keys.call(o).drop(2 ** 31).next()"
+        "A.keys.call(o).filter(isNaN).next()"
+    ]) == ""
+    assert eval("return new Proxy([], { get: (t, k) => k === 'length' ? 2 ** 40 : t[k] })", Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "an iterator without end spends steps" {
+    assert unstopped("const it = { [Symbol.iterator]() { return this }, next: Object }, like = { size: 1e9, has: Object, keys: () => it }, h = Iterator.from(it)", [
+        "[...it]", "Array.from(it)", "Object.fromEntries({ [Symbol.iterator]: () => ({ next: () => ({ value: [1, 2] }) }) })", "new Set(it)", "new Set([1]).union(like)"
+        "new Set([1]).isSupersetOf({ size: 1, has: Object, keys: () => ({ next: () => ({ value: 1 }) }) })", "(() => { const [...r] = it })()"
+        "h.toArray()", "h.forEach(isNaN)", "h.reduce(Math.max)", "h.every(Object)", "h.filter(isFinite).next()", "h.drop(Infinity).next()"
+        "Uint8Array.from(it)", "new Uint8Array(it)", "Map.groupBy(it, isNaN)", "Object.groupBy(it, isNaN)", "Promise.all({ [Symbol.iterator]: () => ({ next: Object }) })"
+        "Math.max(...it)", "new Map([[1, 2]]).forEach(function g(v, k, m) { m.delete(k); m.set({}, 1) })"
+    ]) == ""
+}
+
+test "what grows an array stops at the longest one" {
+    assert unrefused("const o = { length: 5000 }, A = Array.prototype, big = Array(900).fill(1), it = { [Symbol.iterator]() { return this }, next: Object }, f = Math.abs, all = new Proxy(o, { has: () => true, get: (t, k) => k === 'length' ? 5000 : 1 }), long = new Proxy([], { get: (t, k) => k === 'length' ? 5000 : t[k] })", [
+        "A.slice.call(o)", "A.concat.call(big, big)", "A.concat.call(big, { length: 5000, [Symbol.isConcatSpreadable]: true })", "[big, big].flat()", "[big, big].flatMap(x => x)"
+        "A.flatMap.call(all, f)", "A.filter.call(all, isFinite)", "A.map.call(o, f)", "A.toSpliced.call(o)", "big.toSpliced(0, 0, ...big)", "Array.from(o)", "Array.from(it)", "[...it]"
+        "[...big, ...big]", "[...big, ...new Set(big.map((_, i) => i))]", "(() => { const [...r] = it })()", "Iterator.from(it).toArray()"
+        "new Set().union({ size: 1, has: f, keys: () => it })", "Object.groupBy(it, () => 1)", "Map.groupBy(it, () => 1)", "'a'.repeat(5000).split('')", "'a,'.repeat(5000).split(',')"
+        "'a,'.repeat(5000).split(/,/)", "'a'.repeat(5000).match(/a/g)", "JSON.parse('[1,2]', function (k, v) { if (k === '0') this[1] = long; return v })", "new Uint8Array(it)"
+    ]) == ""
+    assert eval("const a = Array(1000).fill(1); return [a.slice().length, [...a].length, a.flat().length, a.filter(x => x).length, a.concat().length, 'a'.repeat(1000).split('').length, 'a,'.repeat(999).split(',').length]", Limits { array: 1000 }) == "[1000,1000,1000,1000,1000,1000,1000]"
+}
+
+test "a pattern's own exec stops at the limits" {
+    assert unstopped("const r = m => { const x = /a/g; x.exec = () => m; return x }", [
+        "'a'.search(r({ length: 2 ** 40 }))", "'a'.replace(r({ length: 2 ** 40 }), '')", "'a'.replace(r({ length: 0 }), '')", "'a'.match(r({ 0: 'a' }))"
+    ]) == ""
+    let few = Limits { steps: .Some(1_000_000), array: 1000 }
+    assert eval("const x = /a/g; x.exec = () => ({ length: 5000 }); try { 'a'.search(x) } catch (e) { return e.name + ': ' + e.message }", few) == "\"RangeError: Invalid array length\""
+}
+
+test "text a match copies counts towards memory" {
+    assert eval("return 'a'.repeat(50000).replace(/(?=(a*))/g, '').length", Limits { memory: 1 << 26 }) == "halted HaltKind.Memory"
+    assert eval("const x = /a/g, s = 'a'.repeat(1 << 20); x.exec = () => ({ 0: 'a', length: 2, 1: s }); return 'a'.replace(x, '')", Limits { memory: 1 << 26 }) == "halted HaltKind.Memory"
+    assert eval("return 'a'.repeat(500).replace(/(?=(a*))/g, '-').length", Limits { memory: 1 << 26 }) == "1001"
+}

@@ -142,6 +142,15 @@ priv struct Found {
     /// The groups after the whole match.
     groups: Vec<Option<Text>>
     names: Vec<(Text, Option<Text>)>
+    /// The units in `groups` and `names`, which no heap value accounts for.
+    size: u64
+}
+
+/// Counts `n` units that `held` more text takes outside the heap, ending the run when they alone would
+/// pass its memory limit.
+priv fn count_text(vm: Vm, mut held: u64, n: u64) fails { Fault } {
+    held += n
+    if held > vm.limits.memory / 2 { fail .Halt(.Memory) }
 }
 
 @inline priv fn is_global(vm: Vm, row: u32) -> bool { vm.heap.regexps.rows[row].flags.contains("g") }
@@ -176,17 +185,31 @@ priv fn group_text(vm: Vm, s: StrId, bounds: [u32], g: u64) -> Option<Text> {
     .Some(text_of(vm.heap, s).slice(from.to_u64(), to.to_u64()))
 }
 
-priv fn found_of(vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Found {
-    let f = Found { from: bounds[0].to_u64(), to: bounds[1].to_u64(), groups: [], names: [] }
-    for g in 1..bounds.len() / 2 { f.groups.push(group_text(vm, s, bounds, g)) }
-    for n in named_groups(vm.heap.regexps.rows[row].program, bounds) { f.names.push((n.0.clone(), group_text(vm, s, bounds, n.1.to_u64()))) }
+/// How long group `g` of `bounds` is.
+priv fn group_len(bounds: [u32], g: u64) -> u64 {
+    if bounds[g * 2] == UNSET || bounds[g * 2 + 1] == UNSET { 0 } else { (bounds[g * 2 + 1] - bounds[g * 2]).to_u64() }
+}
+
+priv fn found_of(vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Found fails { Fault } {
+    let f = Found { from: bounds[0].to_u64(), to: bounds[1].to_u64(), groups: [], names: [], size: 0 }
+    for g in 1..bounds.len() / 2 {
+        count_text(vm, mut f.size, group_len(bounds, g))?
+        f.groups.push(group_text(vm, s, bounds, g))
+    }
+    for n in named_groups(vm.heap.regexps.rows[row].program, bounds) {
+        let g = n.1.to_u64()
+        count_text(vm, mut f.size, group_len(bounds, g))?
+        f.names.push((n.0.clone(), group_text(vm, s, bounds, g)))
+    }
     f
 }
 
 /// The array `exec` gives for a match.
-priv fn match_array(mut vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Value {
+priv fn match_array(mut vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Value fails { Fault } {
     let items: Vec<Value> = []
+    let size: u64 = 0
     for g in 0..bounds.len() / 2 {
+        count_text(vm, mut size, group_len(bounds, g))?
         let t = group_text(vm, s, bounds, g)
         items.push(match t { .Some(x) => hold(mut vm, text_value(mut vm, x.clone())), .None => .Undefined })
     }
@@ -241,7 +264,7 @@ priv fn plain_exec(mut vm: Vm, code: Code, r: ObjId) -> Option<u32> needs { Host
 priv fn exec_value(mut vm: Vm, code: Code, r: ObjId, s: StrId) -> Value needs { Host } fails { Fault } {
     if plain_exec(mut vm, code, r)? is .Some(row) {
         let b = exec_bounds(mut vm, code, r, row, s)?
-        return match b { .Some(x) => match_array(mut vm, row, s, x), .None => .Null }
+        return match b { .Some(x) => match_array(mut vm, row, s, x)?, .None => .Null }
     }
     let f = get(mut vm, code, .Object(r), r, K_EXEC)?
     let v = call(mut vm, code, f, .Object(r), [.Str(s)])?
@@ -249,11 +272,19 @@ priv fn exec_value(mut vm: Vm, code: Code, r: ObjId, s: StrId) -> Value needs { 
     fail type_error(mut vm, code, "RegExp exec method returned something other than an Object or null")
 }
 
+/// The text of group `v` of match `f`, if it took part.
+priv fn group_of(mut vm: Vm, code: Code, mut f: Found, v: Value) -> Option<Text> needs { Host } fails { Fault } {
+    if v is .Undefined { return .None }
+    let t = to_text(mut vm, code, v)?
+    count_text(vm, mut f.size, t.len())?
+    .Some(move t)
+}
+
 /// RegExpExec, giving what the string methods use of the match.
 priv fn exec_found(mut vm: Vm, code: Code, r: ObjId, s: StrId) -> Option<Found> needs { Host } fails { Fault } {
     if plain_exec(mut vm, code, r)? is .Some(row) {
         let b = exec_bounds(mut vm, code, r, row, s)?
-        return match b { .Some(x) => .Some(found_of(vm, row, s, x)), .None => .None }
+        return match b { .Some(x) => .Some(found_of(vm, row, s, x)?), .None => .None }
     }
     let floor = vm.roots.len()
     let v = exec_value(mut vm, code, r, s)?
@@ -262,16 +293,20 @@ priv fn exec_found(mut vm: Vm, code: Code, r: ObjId, s: StrId) -> Option<Found> 
     let at = to_int(mut vm, code, get(mut vm, code, v, o, K_INDEX)?)?
     let from = std.num.min(std.num.max(at, 0.0).to_u64(), str_len(vm.heap, s))
     let n = to_int(mut vm, code, get(mut vm, code, v, o, K_LENGTH)?)?
-    let f = Found { from, to: from + whole.len(), groups: [], names: [] }
-    for i in 1..std.num.max(n, 1.0).to_u32() {
-        let g = get(mut vm, code, v, o, index_key(i))?
-        f.groups.push(if g is .Undefined { .None } else { .Some(to_text(mut vm, code, g)?) })
+    if n > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
+    let f = Found { from, to: from + whole.len(), groups: [], names: [], size: 0 }
+    for i in 1..std.num.max(n, 1.0).to_u64() {
+        tick(mut vm, code)?
+        let k = pos_key(mut vm, i)
+        let g = group_of(mut vm, code, mut f, get(mut vm, code, v, o, k)?)?
+        f.groups.push(move g)
     }
     let named = hold(mut vm, get(mut vm, code, v, o, K_GROUPS)?)
     if named is .Object(x) {
         for k in own_keys(mut vm, code, x)? {
             let g = get(mut vm, code, named, x, k)?
-            f.names.push((Text.of(key_show(vm.heap, k)), if g is .Undefined { .None } else { .Some(to_text(mut vm, code, g)?) }))
+            let t = group_of(mut vm, code, mut f, g)?
+            f.names.push((Text.of(key_show(vm.heap, k)), move t))
         }
     }
     vm.roots.truncate(floor)
@@ -282,7 +317,7 @@ priv fn reg_exp_exec(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     let (o, row) = this_regexp(mut vm, code, a, "exec")?
     let s = arg_str(mut vm, code, a, 0)?
     let b = exec_bounds(mut vm, code, o, row, s)?
-    match b { .Some(x) => match_array(mut vm, row, s, x), .None => .Null }
+    match b { .Some(x) => match_array(mut vm, row, s, x)?, .None => .Null }
 }
 
 /// The receiver as any object, which the symbol methods accept.
@@ -321,12 +356,10 @@ priv fn reg_exp_match(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     let out = hold_obj(mut vm, new_array(mut vm, []))
     let any = false
     while exec_found(mut vm, code, o, s)? is .Some(f) {
-        tick(mut vm, code)?
         any = true
         flatten(mut vm.heap, s)
         let v = text_value(mut vm, text_of(vm.heap, s).slice(f.from, f.to))
-        charge(mut vm.heap, 1)
-        push_item(mut vm.heap, out, v)
+        append_item(mut vm, code, out, v)?
         if f.from == f.to { step_past(mut vm, code, o, s, unicode)? }
     }
     if any { .Object(out) } else { .Null }
@@ -382,9 +415,12 @@ priv fn reg_exp_replace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     let unicode = flags.contains("u") || flags.contains("v")
     if all { set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))? }
     let found: Vec<Found> = []
+    let size: u64 = 0
     while exec_found(mut vm, code, o, s)? is .Some(f) {
         tick(mut vm, code)?
         let blank = f.from == f.to
+        check_length(mut vm, code, found.len() + 1)?
+        count_text(vm, mut size, f.size)?
         found.push(move f)
         if !all { break }
         if blank { step_past(mut vm, code, o, s, unicode)? }
@@ -473,18 +509,18 @@ priv fn reg_exp_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
             continue
         }
         let piece = text_value(mut vm, text_of(vm.heap, s).slice(from, start))
-        push_item(mut vm.heap, out, piece)
+        append_item(mut vm, code, out, piece)?
         if vm.heap.objs.get(out).items.len() >= max.to_u64() { return .Object(out) }
         for g in 1..b.len() / 2 {
             let v: Value = match group_text(vm, s, b, g) { .Some(t) => text_value(mut vm, t.clone()), .None => .Undefined }
-            push_item(mut vm.heap, out, v)
+            append_item(mut vm, code, out, v)?
             if vm.heap.objs.get(out).items.len() >= max.to_u64() { return .Object(out) }
         }
         from = end
         at = end
     }
     let rest = text_value(mut vm, text_of(vm.heap, s).slice(from, n))
-    push_item(mut vm.heap, out, rest)
+    append_item(mut vm, code, out, rest)?
     .Object(out)
 }
 

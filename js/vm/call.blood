@@ -229,6 +229,9 @@ priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Va
 
 priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64) -> Value needs { Host } fails { Fault } {
     descend(mut vm, code)?
+
+    // A built-in called for each of many elements spends no step of its own.
+    tick(mut vm, code)?
     if enter_call(mut vm, code, argc)? == .Frame { run_entry(mut vm, code, floor)? }
     vm.depth -= 1
     pop(mut vm)
@@ -236,6 +239,7 @@ priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64) -> Value need
 
 priv fn finish_new(mut vm: Vm, code: Code, floor: u64, argc: u64, target: Value) -> Value needs { Host } fails { Fault } {
     descend(mut vm, code)?
+    tick(mut vm, code)?
     if enter_new(mut vm, code, argc, target)? == .Frame { run_entry(mut vm, code, floor)? }
     vm.depth -= 1
     pop(mut vm)

@@ -200,6 +200,7 @@ priv fn array_buffer_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
 
 /// Copies `n` bytes between buffer rows, which may be one row, as if by way of another.
 priv fn copy_bytes(mut h: Heap, row: u32, from: u64, to_row: u32, to: u64, n: u64) {
+    h.fuel -= (n / 64).to_i64()
     if row != to_row || to <= from {
         for i in 0..n { h.buffers.rows[to_row].bytes[to + i] = h.buffers.rows[row].bytes[from + i] }
     } else {
@@ -313,6 +314,7 @@ priv fn typed_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
 /// Writes the first `n` elements of array-like `list` from position `at` of `to` on.
 priv fn fill_from(mut vm: Vm, code: Code, list: ObjId, to: View, at: u64, n: u64) needs { Host } fails { Fault } {
     for i in 0..n {
+        tick(mut vm, code)?
         let v = get_index(mut vm, code, list, i)?
         let bits = to_elem(mut vm, code, to.elem, v)?
         set_view_bits(mut vm.heap, to, at + i, bits)
@@ -366,6 +368,7 @@ priv fn typed_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
         return .Object(o)
     }
     for i in 0..n.to_u64() {
+        tick(mut vm, code)?
         let v = get_index(mut vm, code, list, i)?
         let x = call(mut vm, code, f, arg(vm, a, 2), [v, .Num(i.to_f64())])?
         let bits = to_elem(mut vm, code, to.elem, x)?
@@ -452,6 +455,7 @@ priv fn typed_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let n = w.len.to_f64()
     let from = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
     let to = relative(mut vm, code, a, 2, n, n)?.to_u64()
+    vm.heap.fuel -= (w.len / 64).to_i64()
     for i in from..to { set_view_bits(mut vm.heap, w, i, bits) }
     .Object(o)
 }
@@ -471,6 +475,7 @@ priv fn typed_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
 }
 
 priv fn reverse_view(mut h: Heap, w: View) {
+    h.fuel -= (w.len / 64).to_i64()
     for i in 0..w.len / 2 {
         let x = view_bits(h, w, i)
         let y = view_bits(h, w, w.len - 1 - i)
@@ -569,6 +574,7 @@ priv fn typed_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
     let f = arg_fn(mut vm, code, a, 0, "${typed_name(w)}.map")?
     let (out, to) = new_like(mut vm, code, w, w.len.to_f64())?
     for i in 0..w.len {
+        tick(mut vm, code)?
         let v = read_elem(mut vm, w, i)
         let x = call(mut vm, code, f, arg(vm, a, 1), [v, .Num(i.to_f64()), .Object(o)])?
         let bits = to_elem(mut vm, code, w.elem, x)?
@@ -582,6 +588,7 @@ priv fn typed_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     let f = arg_fn(mut vm, code, a, 0, "${typed_name(w)}.filter")?
     let kept: Vec<u64> = []
     for i in 0..w.len {
+        tick(mut vm, code)?
         let bits = view_bits(vm.heap, w, i)
         let v = elem_value(mut vm, w.elem, bits)
         let r = call(mut vm, code, f, arg(vm, a, 1), [v, .Num(i.to_f64()), .Object(o)])?

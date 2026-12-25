@@ -40,8 +40,8 @@ test "a match that would take forever gives up" {
 }
 
 test "mistakes in a pattern" {
-    assert at_start("(a", "", "") == "Invalid regular expression: /(a/: Unterminated group"
-    assert at_start("a", "gg", "") == "Invalid flags supplied to RegExp constructor 'gg'"
+    assert at_start("(a", "", "") == refused("(a", "missing )")
+    assert at_start("a", "gg", "") == "new RegExp(...) received invalid flags \"gg\" (Invalid flags supplied to RegExp constructor.). Valid flags are d, g, i, m, s, u, v, and y."
 }
 
 test "flags for part of a pattern" {
@@ -49,24 +49,24 @@ test "flags for part of a pattern" {
     assert at_start("a(?i:b)c", "", "aBC") == "no"
     assert at_start("(?-i:a)b", "i", "aB") == "0-2"
     assert at_start("(?s:.)", "", "\n") == "0-1"
-    assert at_start("(?i-i:a)", "", "") == "Invalid regular expression: /(?i-i:a)/: Invalid group"
+    assert at_start("(?i-i:a)", "", "") == refused("(?i-i:a)", "invalid regular expression modifier")
 }
 
 test "a name may repeat in alternatives only" {
     assert at_start("(?:(?<y>\\d)|(?<y>\\w))\\k<y>", "", "aa") == "0-2 - 0-1"
-    assert at_start("(?<y>a)(?<y>b)", "", "") == "Invalid regular expression: /(?<y>a)(?<y>b)/: Duplicate capture group name"
+    assert at_start("(?<y>a)(?<y>b)", "", "") == refused("(?<y>a)(?<y>b)", "duplicate group specifier name")
 }
 
 test "sets of characters and strings" {
     assert at_start("[\\p{L}--[a-z]]+", "v", "\u{c9}Aa") == "0-2"
     assert at_start("[\\w&&[^\\d]]+", "v", "ab1") == "0-2"
     assert at_start("[\\q{abc|a}x]", "v", "abc") == "0-3"
-    assert at_start("[^\\q{ab}]", "v", "") == "Invalid regular expression: /[^\\q{ab}]/: Negated character class may contain strings"
+    assert at_start("[^\\q{ab}]", "v", "") == refused("[^\\q{ab}]", "negated class set may contain strings")
 }
 
 test "properties and case" {
     assert at_start("\\p{Script=Greek}\\p{Lu}\\P{ASCII}", "u", "\u{3b1}\u{c9}\u{1F600}") == "0-4"
-    assert at_start("\\p{Nope}", "u", "") == "Invalid regular expression: /\\p{Nope}/: Invalid property name"
+    assert at_start("\\p{Nope}", "u", "") == refused("\\p{Nope}", "invalid property expression")
     // The Kelvin sign is a k only to a pattern that knows Unicode.
     assert at_start("k", "i", "\u{212a}") == "no"
     assert at_start("k", "iu", "\u{212a}") == "0-1"
@@ -88,4 +88,45 @@ test "a back reference spends fuel for what it compares" {
 
     // It stops at the first unit that differs.
     assert at_start("(a{1000})${"(?!\\1)".repeat(200)}", "", "$long${"b".repeat(1000)}") == "0-1000 0-1000"
+}
+
+/// What a program reads when `pattern` is wrong because of `why`.
+priv fn refused(pattern: str, why: str) -> str {
+    "new RegExp(...) received ${quoted(Text.of(pattern))}, which is not a valid regular expression pattern ($why). To match special characters like ( ) [ ] { } + * ? . literally, escape them with a backslash (e.g. \"\\\\(\") or test for them with String.includes instead."
+}
+
+test "a wrong pattern says why" {
+    let wrong = [
+        ("(?<a>x)\\k<b>", "", "invalid \\k<> named backreference")
+        ("(?<a>.)\\k", "", "invalid \\k<> named backreference")
+        ("\\2(a)", "u", "invalid backreference for Unicode pattern")
+        ("\\01", "u", "invalid octal escape for Unicode pattern")
+        ("\\c1", "u", "invalid \\c escape for Unicode pattern")
+        ("\\u12", "u", "invalid Unicode \\u escape")
+        ("\\u{110000}", "u", "invalid Unicode code point \\u{} escape")
+        ("\\x1", "u", "invalid escaped character for Unicode pattern")
+        ("a{", "u", "incomplete {} quantifier for Unicode pattern")
+        ("{1}", "", "nothing to repeat")
+        ("(?<=a)+", "", "invalid quantifier")
+        ("(?=a)*", "u", "nothing to repeat")
+        ("(?z:a)", "", "unrecognized character after (?")
+        ("(?i", "", "missing )")
+        ("(?ii:a)", "", "invalid regular expression modifier")
+        ("(?<1>x)", "", "invalid group specifier name")
+        ("[\\d-z]", "u", "invalid range in character class for Unicode pattern")
+        ("[a-]", "v", "invalid class set character")
+        ("[[a]-b]", "v", "invalid operation in class set")
+        ("[a&&&b]", "v", "invalid class set character")
+        ("[--a]", "v", "invalid operation in class set")
+        ("[\\d&&\\da]", "v", "Unexpected character in class set intersection")
+        ("[\\1]", "v", "invalid octal escape for Unicode pattern")
+        ("[\\q{\\z}]", "v", "invalid escaped character for Unicode pattern")
+        ("[\\q{a-b}]", "v", "invalid class set character")
+        ("[b-a]", "", "range out of order in character class")
+        ("[", "", "missing terminating ] for character class")
+        ("]", "u", "unmatched ] or } bracket for Unicode pattern")
+        (")", "", "unmatched parentheses")
+        ("\\", "", "\\ at end of pattern")
+    ]
+    for w in wrong { assert at_start(w.0, w.1, "") == refused(w.0, w.2) }
 }

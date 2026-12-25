@@ -35,18 +35,18 @@ priv fn install_regexp(mut vm: Vm) {
 }
 
 /// A new `RegExp` for `pattern` and `flags`, which are strings or undefined.
-priv fn make_regexp(mut vm: Vm, code: Code, proto: ObjId, pattern: Value, flags: Value) -> Value needs { Host } fails { Fault } {
+priv fn make_regexp(mut vm: Vm, code: Code, proto: ObjId, pattern: Value, flags: Value, method: str = "") -> Value needs { Host } fails { Fault } {
     let source: Text = .Ascii("")
     if !(pattern is .Undefined) { source = to_text(mut vm, code, pattern)? }
     let fl = ""
     if flags is .Str(s) {
         fl = flat_text(mut vm, s).to_utf8()
     } else if !(flags is .Undefined) {
-        fail throw_error(mut vm, code, .SyntaxError, "RegExp flags must be a string of flag characters (e.g. \"g\", \"gi\"), not ${describe(vm, flags)}.")
+        fail throw_error(mut vm, code, .SyntaxError, "RegExp flags must be a string of flag characters (e.g. \"g\", \"gi\"), not ${if flags is .Null { "null" } else { key_show(vm.heap, type_name(vm, flags)) }}.")
     }
     let program = match try compile_regex(source, fl) {
         .Ok(p) => p
-        .Err(e) => fail throw_error(mut vm, code, .SyntaxError, e.message)
+        .Err(e) => fail throw_error(mut vm, code, .SyntaxError, if method == "" { e.message } else { "String.$method received the string${e.message["new RegExp(...) received".len()..]}" })
     }
     charge(mut vm.heap, 4 + program.insts.len())
     let sorted = ""
@@ -67,7 +67,10 @@ priv fn reg_exp_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     let flags = arg(vm, a, 1)
     if pattern is .Object(o) {
         if kind_of(vm.heap, o) is .RegExp(row) {
-            if a.target is .Undefined && flags is .Undefined { return pattern }
+            if a.target is .Undefined && flags is .Undefined {
+                let c = get(mut vm, code, pattern, o, K_CONSTRUCTOR)?
+                if find_data(vm, vm.realm.regexp, K_CONSTRUCTOR) is .Some(usual) { if is_same_obj(c, usual) { return pattern } }
+            }
             pattern = hold(mut vm, text_value(mut vm, vm.heap.regexps.rows[row].source.clone()))
             if flags is .Undefined { flags = hold(mut vm, str_value(mut vm.heap, vm.heap.regexps.rows[row].flags)) }
         }
@@ -598,9 +601,17 @@ priv fn reg_exp_source(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault }
     made_text(mut vm, code, shown_source(vm.heap.regexps.rows[row].source))?
 }
 
-priv fn reg_exp_flags(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let (_, row) = this_regexp(mut vm, code, a, "flags")?
-    str_value(mut vm.heap, vm.heap.regexps.rows[row].flags)
+priv fn reg_exp_flags(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let .Object(o) = v else { fail type_error(mut vm, code, "RegExp.prototype.flags called on incompatible receiver ${describe(vm, v)}.") }
+    if kind_of(vm.heap, o) is .RegExp(row) { return str_value(mut vm.heap, vm.heap.regexps.rows[row].flags) }
+    let out = ""
+    for f in [("d", "hasIndices"), ("g", "global"), ("i", "ignoreCase"), ("m", "multiline"), ("s", "dotAll"), ("u", "unicode"), ("v", "unicodeSets"), ("y", "sticky")] {
+        let k = name(mut vm.heap, f.1)
+        let x = get(mut vm, code, v, o, k)?
+        if truthy(vm, x) { out.push(f.0) }
+    }
+    str_value(mut vm.heap, out)
 }
 
 priv fn has_flag(mut vm: Vm, code: Code, a: Args, flag: str, name: str) -> Value fails { Fault } {

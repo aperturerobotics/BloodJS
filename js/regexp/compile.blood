@@ -121,10 +121,20 @@ priv fn compile_regex(source: Text, flags: str) -> Regex fails { RegexError } {
     let seen = ""
     for i in 0..flags.len() {
         let f = flags[i..i + 1]
-        if !"dgimsuvy".contains(f) || seen.contains(f) { fail RegexError { message: "Invalid flags supplied to RegExp constructor '$flags'" } }
+        if !"dgimsuvy".contains(f) || seen.contains(f) { fail bad_flags(flags) }
         seen.push(f)
     }
-    if flags.contains("u") && flags.contains("v") { fail RegexError { message: "Invalid flags supplied to RegExp constructor '$flags'" } }
+    if flags.contains("u") && flags.contains("v") { fail bad_flags(flags) }
+    compile_pattern(source, flags) catch { e =>
+        fail RegexError { message: "new RegExp(...) received ${quoted(source)}, which is not a valid regular expression pattern (${e.message}). To match special characters like ( ) [ ] { } + * ? . literally, escape them with a backslash (e.g. \"\\\\(\") or test for them with String.includes instead." }
+    }
+}
+
+priv fn bad_flags(flags: str) -> RegexError {
+    RegexError { message: "new RegExp(...) received invalid flags ${quoted(Text.of(flags))} (Invalid flags supplied to RegExp constructor.). Valid flags are d, g, i, m, s, u, v, and y." }
+}
+
+priv fn compile_pattern(source: Text, flags: str) -> Regex fails { RegexError } {
     let unicode = flags.contains("u") || flags.contains("v")
     let src: Vec<u32> = []
     let i: u64 = 0
@@ -141,7 +151,7 @@ priv fn compile_regex(source: Text, flags: str) -> Regex fails { RegexError } {
     let p = ReParser { src: move src, at: 0, groups: 1, names: [], named: false, total: 1, unicode, sets: flags.contains("v"), mode: Mode { fold: flags.contains("i"), lines: flags.contains("m"), dot_all: flags.contains("s") }, taken: [], depth: 0 }
     count_groups(mut p)
     let node = re_alt(mut p)?
-    if p.at < p.src.len() { fail re_error(p, if p.src[p.at] == ')' { "Unmatched ')'" } else { "Unexpected character" }) }
+    if p.at < p.src.len() { fail re_error("unmatched parentheses") }
     let out = Regex { groups: p.groups, unicode, ..std.Default.default() }
     out.insts.push(.Save(0))
     gen_node(mut out, p.names, node, false, p.mode)?
@@ -151,11 +161,14 @@ priv fn compile_regex(source: Text, flags: str) -> Regex fails { RegexError } {
     out
 }
 
-priv fn re_error(p: ReParser, why: str) -> RegexError {
-    let t = TextBuilder.new()
-    for c in p.src { t.push_scalar(c) }
-    RegexError { message: "Invalid regular expression: /${t.finish().to_utf8()}/: $why" }
-}
+priv const BAD_ESCAPE: str = "invalid escaped character for Unicode pattern"
+priv const BAD_REFERENCE: str = "invalid \\k<> named backreference"
+priv const BAD_RANGE: str = "invalid range in character class for Unicode pattern"
+priv const BAD_SETS: str = "invalid operation in class set"
+priv const BAD_MEMBER: str = "invalid class set character"
+
+/// Why a pattern is wrong. [[compile_regex]] says which pattern.
+priv fn re_error(why: str) -> RegexError { RegexError { message: why.clone() } }
 
 /// Counts the groups ahead of time, because a reference may come before its group.
 priv fn count_groups(mut p: ReParser) {
@@ -195,7 +208,7 @@ priv fn names_from(mut p: ReParser, n: u64) -> Vec<Text> {
 
 priv fn re_alt(mut p: ReParser) -> Node fails { RegexError } {
     p.depth += 1
-    if p.depth > RE_DEPTH { fail re_error(p, "Regular expression too large") }
+    if p.depth > RE_DEPTH { fail re_error("Regular expression is too deeply nested") }
     let outer = p.taken.len()
     let list: Vec<Node> = [re_seq(mut p)?]
     let names = names_from(mut p, outer)
@@ -234,17 +247,17 @@ priv fn re_quantified(mut p: ReParser, move atom: Node, from: u32) -> Node fails
         let start = p.at
         let .Some((a, b)) = re_braces(mut p) else {
             p.at = start
-            if p.unicode { fail re_error(p, "Incomplete quantifier") }
+            if p.unicode { fail re_error("incomplete {} quantifier for Unicode pattern") }
             return atom
         }
         min = a
         max = b
-        if min > max { fail re_error(p, "numbers out of order in {} quantifier") }
+        if min > max { fail re_error("numbers out of order in {} quantifier") }
     } else {
         return atom
     }
-    if atom is .Start | .End | .Word(_) { fail re_error(p, "Nothing to repeat") }
-    if atom is .Look { ahead, .. } { if !ahead || p.unicode { fail re_error(p, "Nothing to repeat") } }
+    if atom is .Start | .End | .Word(_) { fail re_error("nothing to repeat") }
+    if atom is .Look { ahead, .. } { if !ahead || p.unicode { fail re_error(if ahead { "nothing to repeat" } else { "invalid quantifier" }) } }
     let greedy = !re_eat(mut p, '?')
     .Repeat { inner: Box.new(move atom), min, max, greedy, from, to: p.groups }
 }
@@ -279,16 +292,16 @@ priv fn re_atom(mut p: ReParser) -> Node fails { RegexError } {
         '(' => return re_group(mut p)?
         '[' => return class_node(re_class(mut p)?)
         '\\' => return re_escape(mut p)?
-        '*' | '+' | '?' => fail re_error(p, "Nothing to repeat")
+        '*' | '+' | '?' => fail re_error("nothing to repeat")
         '{' => {
-            if p.unicode { fail re_error(p, "Nothing to repeat") }
             p.at -= 1
             let from = p.at
             let braces = re_braces(mut p)
             p.at = from + 1
-            if braces is .Some(_) { fail re_error(p, "Nothing to repeat") }
+            if braces is .Some(_) { fail re_error("nothing to repeat") }
+            if p.unicode { fail re_error("incomplete {} quantifier for Unicode pattern") }
         }
-        ']' | '}' => { if p.unicode { fail re_error(p, "Lone quantifier brackets") } }
+        ']' | '}' => { if p.unicode { fail re_error("unmatched ] or } bracket for Unicode pattern") } }
         _ => {}
     }
     .Char(c)
@@ -304,13 +317,13 @@ priv fn re_group(mut p: ReParser) -> Node fails { RegexError } {
             let not = (if ahead { c } else { d }) == '!'
             p.at += if ahead { 1 } else { 2 }
             let inner = re_alt(mut p)?
-            if !re_eat(mut p, ')') { fail re_error(p, "Unterminated group") }
+            if !re_eat(mut p, ')') { fail re_error("missing )") }
             return .Look { inner: Box.new(move inner), ahead, not }
         } else if c == '<' {
             p.at += 1
-            let name = re_name(mut p)?
+            let name = re_name(mut p, "invalid group specifier name")?
             for n in p.taken {
-                if n == name { fail re_error(p, "Duplicate capture group name") }
+                if n == name { fail re_error("duplicate group specifier name") }
             }
             p.taken.push(name.clone())
             index = p.groups
@@ -321,7 +334,7 @@ priv fn re_group(mut p: ReParser) -> Node fails { RegexError } {
             p.mode = mode
             let inner = re_alt(mut p)?
             p.mode = outer
-            if !re_eat(mut p, ')') { fail re_error(p, "Unterminated group") }
+            if !re_eat(mut p, ')') { fail re_error("missing )") }
             return .Under { inner: Box.new(move inner), mode }
         }
     } else {
@@ -329,7 +342,7 @@ priv fn re_group(mut p: ReParser) -> Node fails { RegexError } {
     }
     if index != 0 { p.groups += 1 }
     let inner = re_alt(mut p)?
-    if !re_eat(mut p, ')') { fail re_error(p, "Unterminated group") }
+    if !re_eat(mut p, ')') { fail re_error("missing )") }
     if index == 0 { return .Seq([move inner]) }
     .Group { index, inner: Box.new(move inner) }
 }
@@ -351,25 +364,27 @@ priv fn re_modifiers(mut p: ReParser) -> Mode fails { RegexError } {
                 continue
             }
             ':' if on || seen.len() > 0 => return mode
-            _ => fail re_error(p, "Invalid group")
+            ':' | '-' => fail re_error("invalid regular expression modifier")
+            0xffff_ffff if !on || seen.len() > 0 => fail re_error("missing )")
+            _ => fail re_error("unrecognized character after (?")
         }
-        if seen.contains(c) { fail re_error(p, "Invalid group") }
+        if seen.contains(c) { fail re_error("invalid regular expression modifier") }
         seen.push(c)
     }
     mode
 }
 
-/// Reads a group name up to its `>`.
-priv fn re_name(mut p: ReParser) -> Text fails { RegexError } {
+/// Reads a group name up to its `>`. `wrong` says what a bad one is.
+priv fn re_name(mut p: ReParser, wrong: str) -> Text fails { RegexError } {
     let out = TextBuilder.new()
     while true {
         let c = re_peek(p, 0)
-        if c == 0xffff_ffff { fail re_error(p, "Invalid capture group name") }
+        if c == 0xffff_ffff { fail re_error(wrong) }
         p.at += 1
         if c == '>' { break }
         if c == '\\' {
             // A name may escape a character as the `u` flag allows, whatever the pattern's flags.
-            if re_peek(p, 0) != 'u' { fail re_error(p, "Invalid capture group name") }
+            if re_peek(p, 0) != 'u' { fail re_error(wrong) }
             let unicode = p.unicode
             p.unicode = true
             c = re_char_escape(mut p, false)?
@@ -379,10 +394,10 @@ priv fn re_name(mut p: ReParser) -> Text fails { RegexError } {
             p.at += 1
         }
         let ok = c == '$' || c == '_' || out.len() > 0 && (c == 0x200c || c == 0x200d) || has_property(if out.len() == 0 { "ID_Start" } else { "ID_Continue" }, c)
-        if !ok { fail re_error(p, "Invalid capture group name") }
+        if !ok { fail re_error(wrong) }
         out.push_scalar(c)
     }
-    if out.len() == 0 { fail re_error(p, "Invalid capture group name") }
+    if out.len() == 0 { fail re_error(wrong) }
     out.finish()
 }
 
@@ -408,7 +423,7 @@ priv fn class_escape(c: u32) -> Option<CharSet> {
 
 priv fn re_escape(mut p: ReParser) -> Node fails { RegexError } {
     let c = re_peek(p, 0)
-    if c == 0xffff_ffff { fail re_error(p, "\\ at end of pattern") }
+    if c == 0xffff_ffff { fail re_error("\\ at end of pattern") }
     if c == 'b' || c == 'B' {
         p.at += 1
         return .Word(c == 'b')
@@ -417,13 +432,13 @@ priv fn re_escape(mut p: ReParser) -> Node fails { RegexError } {
         let from = p.at
         let n = re_number(mut p) ?? 0
         if n < p.total { return .Ref(n) }
-        if p.unicode { fail re_error(p, "Invalid escape") }
+        if p.unicode { fail re_error("invalid backreference for Unicode pattern") }
         p.at = from
     }
     if c == 'k' && (p.named || p.unicode) {
         p.at += 1
-        if !re_eat(mut p, '<') { fail re_error(p, "Invalid named reference") }
-        return .NamedRef(re_name(mut p)?)
+        if !re_eat(mut p, '<') { fail re_error(if p.unicode { BAD_ESCAPE } else { BAD_REFERENCE }) }
+        return .NamedRef(re_name(mut p, BAD_REFERENCE)?)
     }
     if re_class_escape(mut p)? is .Some(s) { return .Set(move s) }
     .Char(re_char_escape(mut p, false)?)
@@ -438,16 +453,16 @@ priv fn re_class_escape(mut p: ReParser) -> Option<CharSet> fails { RegexError }
     }
     if (c == 'p' || c == 'P') && p.unicode {
         p.at += 1
-        if !re_eat(mut p, '{') { fail re_error(p, "Invalid property name") }
+        if !re_eat(mut p, '{') { fail re_error("invalid property expression") }
         let name = ""
         while re_peek(p, 0) != '}' {
             let x = re_peek(p, 0)
-            if x >= 128 { fail re_error(p, "Invalid property name") }
+            if x >= 128 { fail re_error("invalid property expression") }
             name.push(std.text.from_scalar(x))
             p.at += 1
         }
         p.at += 1
-        let .Some(s) = property_set(name) else { fail re_error(p, "Invalid property name") }
+        let .Some(s) = property_set(name) else { fail re_error("invalid property expression") }
         return .Some(CharSet { ranges: if c == 'P' { negate_set(s) } else { move s }, strings: [], not: false })
     }
     .None
@@ -465,15 +480,15 @@ priv fn re_char_escape(mut p: ReParser, in_class: bool) -> u32 fails { RegexErro
         'r' => return 13
         '0' => {
             if !(re_peek(p, 0) >= '0' && re_peek(p, 0) <= '9') { return 0 }
-            if p.unicode { fail re_error(p, "Invalid decimal escape") }
+            if p.unicode { fail re_error("invalid octal escape for Unicode pattern") }
         }
         'c' => {
             let x = re_peek(p, 0)
-            if x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' {
+            if x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || in_class && !p.unicode && (x == '_' || x >= '0' && x <= '9') {
                 p.at += 1
                 return x & 31
             }
-            if p.unicode { fail re_error(p, "Invalid unicode escape") }
+            if p.unicode { fail re_error(if x == 0xffff_ffff { BAD_ESCAPE } else { "invalid \\c escape for Unicode pattern" }) }
             p.at -= 1
             return '\\'
         }
@@ -482,7 +497,7 @@ priv fn re_char_escape(mut p: ReParser, in_class: bool) -> u32 fails { RegexErro
                 p.at += 2
                 return x
             }
-            if p.unicode { fail re_error(p, "Invalid escape") }
+            if p.unicode { fail re_error(BAD_ESCAPE) }
             return c
         }
         'u' => {
@@ -491,12 +506,12 @@ priv fn re_char_escape(mut p: ReParser, in_class: bool) -> u32 fails { RegexErro
                 p.at += 1
                 let from = p.at
                 while re_peek(p, 0) != '}' {
-                    let .Some(d) = re_hex(p, 0, 1) else { fail re_error(p, "Invalid Unicode escape") }
+                    let .Some(d) = re_hex(p, 0, 1) else { fail re_error("invalid Unicode code point \\u{} escape") }
                     x = x * 16 + d
-                    if x > 0x10ffff { fail re_error(p, "Invalid Unicode escape") }
+                    if x > 0x10ffff { fail re_error("invalid Unicode code point \\u{} escape") }
                     p.at += 1
                 }
-                if p.at == from { fail re_error(p, "Invalid Unicode escape") }
+                if p.at == from { fail re_error("invalid Unicode code point \\u{} escape") }
                 p.at += 1
                 return x
             }
@@ -512,7 +527,7 @@ priv fn re_char_escape(mut p: ReParser, in_class: bool) -> u32 fails { RegexErro
                 }
                 return x
             }
-            if p.unicode { fail re_error(p, "Invalid Unicode escape") }
+            if p.unicode { fail re_error("invalid Unicode \\u escape") }
             return c
         }
         _ => {}
@@ -527,8 +542,10 @@ priv fn re_char_escape(mut p: ReParser, in_class: bool) -> u32 fails { RegexErro
         return x
     }
     if p.unicode {
-        let syntax = c < 128 && "^$$\\.*+?()[]{}|/".contains(std.text.from_scalar(c))
-        if !syntax && !(in_class && (c == '-' || p.sets && c < 128)) { fail re_error(p, "Invalid escape") }
+        let own = "^$$\\.*+?()[]{}|/"
+        if in_class { own = if p.sets { "^$$\\.*+?()[]{}|/&-!#%,:;<=>@`~" } else { "^$$\\.*+?()[]{}|/-" } }
+        if c >= '0' && c <= '9' { fail re_error("invalid octal escape for Unicode pattern") }
+        if c >= 128 || !own.contains(std.text.from_scalar(c)) { fail re_error(BAD_ESCAPE) }
     }
     c
 }
@@ -552,29 +569,29 @@ priv fn re_class(mut p: ReParser) -> CharSet fails { RegexError } {
     let out = CharSet { ranges: [], strings: [], not: false }
     if p.sets {
         p.depth += 1
-        if p.depth > RE_DEPTH { fail re_error(p, "Regular expression too large") }
+        if p.depth > RE_DEPTH { fail re_error("Regular expression is too deeply nested") }
         re_class_members(mut p, mut out)?
         p.depth -= 1
         if not {
-            if !out.strings.is_empty() { fail re_error(p, "Negated character class may contain strings") }
+            if !out.strings.is_empty() { fail re_error("negated class set may contain strings") }
             out.ranges = complement(p, out.ranges)
         }
         return out
     }
     out.not = not
     while true {
-        if p.at >= p.src.len() { fail re_error(p, "Unterminated character class") }
+        if p.at >= p.src.len() { fail re_error("missing terminating ] for character class") }
         if re_eat(mut p, ']') { break }
         let lo = re_class_atom(mut p, mut out)?
         if re_peek(p, 0) == '-' && re_peek(p, 1) != ']' && re_peek(p, 1) != 0xffff_ffff {
             p.at += 1
             let hi = re_class_atom(mut p, mut out)?
             if lo is .Some(a) && hi is .Some(b) {
-                if a > b { fail re_error(p, "Range out of order in character class") }
+                if a > b { fail re_error("range out of order in character class") }
                 out.ranges.push(CharRange { lo: a, hi: b })
                 continue
             }
-            if p.unicode { fail re_error(p, "Invalid character class") }
+            if p.unicode { fail re_error(BAD_RANGE) }
             out.ranges.push(CharRange { lo: '-', hi: '-' })
             if hi is .Some(b) { out.ranges.push(CharRange { lo: b, hi: b }) }
         }
@@ -591,25 +608,29 @@ priv fn re_class_members(mut p: ReParser, mut out: CharSet) fails { RegexError }
     let op: Option<SetOp> = .None
     let first = true
     while true {
-        if p.at >= p.src.len() { fail re_error(p, "Unterminated character class") }
+        if p.at >= p.src.len() { fail re_error("missing terminating ] for character class") }
         if re_eat(mut p, ']') { break }
         let c = re_peek(p, 0)
         let next: SetOp = if c == '&' && re_peek(p, 1) == '&' { .And } else if c == '-' && re_peek(p, 1) == '-' { .Minus } else { .Union }
         if next != .Union {
             p.at += 2
-            if first || re_peek(p, 0) == '&' { fail re_error(p, "Invalid set operation in character class") }
+            if first { fail re_error(BAD_SETS) }
+            if re_peek(p, 0) == '&' { fail re_error(BAD_MEMBER) }
         }
-        if !first && (op ?? next) != next { fail re_error(p, "Invalid set operation in character class") }
+        if !first && (op ?? next) != next {
+            fail re_error(if next != .Union { BAD_SETS } else if op == .Some(.And) { "Unexpected character in class set intersection" } else { "Unexpected character in class set subtraction" })
+        }
         if !first { op = .Some(next) }
         let member = CharSet { ranges: [], strings: [], not: false }
         let lo = re_class_member(mut p, mut member)?
+        if lo is .None && re_peek(p, 0) == '-' && re_peek(p, 1) != '-' { fail re_error(if c == '[' { BAD_SETS } else { BAD_RANGE }) }
         if lo is .Some(a) {
             let hi = a
             if re_peek(p, 0) == '-' && re_peek(p, 1) != '-' {
                 p.at += 1
-                if next != .Union { fail re_error(p, "Invalid set operation in character class") }
-                let .Some(b) = re_class_member(mut p, mut member)? else { fail re_error(p, "Invalid character class") }
-                if a > b { fail re_error(p, "Range out of order in character class") }
+                if next != .Union { fail re_error(BAD_SETS) }
+                let .Some(b) = re_class_member(mut p, mut member)? else { fail re_error(BAD_RANGE) }
+                if a > b { fail re_error("range out of order in character class") }
                 hi = b
                 op = .Some(.Union)
             }
@@ -651,7 +672,7 @@ priv fn re_class_member(mut p: ReParser, mut out: CharSet) -> Option<u32> fails 
         p.at += 3
         let s: Vec<u32> = []
         while true {
-            if p.at >= p.src.len() { fail re_error(p, "Invalid escape") }
+            if p.at >= p.src.len() { fail re_error("missing terminating ] for character class") }
             let x = re_peek(p, 0)
             if x == '|' || x == '}' {
                 p.at += 1
@@ -660,12 +681,13 @@ priv fn re_class_member(mut p: ReParser, mut out: CharSet) -> Option<u32> fails 
                 if x == '}' { return .None }
                 continue
             }
-            let .Some(y) = re_class_atom(mut p, mut out)? else { fail re_error(p, "Invalid escape") }
+            if x < 128 && "()[]{/-".contains(std.text.from_scalar(x)) { fail re_error(BAD_MEMBER) }
+            let .Some(y) = re_class_atom(mut p, mut out)? else { fail re_error(BAD_ESCAPE) }
             s.push(y)
         }
     }
-    if c < 128 && "()[]{}/-|".contains(std.text.from_scalar(c)) { fail re_error(p, "Invalid character in character class") }
-    if c == re_peek(p, 1) && c < 128 && "&!#$$%*+,.:;<=>?@^`~".contains(std.text.from_scalar(c)) { fail re_error(p, "Invalid set operation in character class") }
+    if c < 128 && "()[]{}/-|".contains(std.text.from_scalar(c)) { fail re_error(BAD_MEMBER) }
+    if c == re_peek(p, 1) && c < 128 && "&!#$$%*+,.:;<=>?@^`~".contains(std.text.from_scalar(c)) { fail re_error(BAD_SETS) }
     re_class_atom(mut p, mut out)?
 }
 
@@ -674,7 +696,7 @@ priv fn re_class_atom(mut p: ReParser, mut out: CharSet) -> Option<u32> fails { 
     let c = re_peek(p, 0)
     p.at += 1
     if c != '\\' { return .Some(c) }
-    if p.at >= p.src.len() { fail re_error(p, "\\ at end of pattern") }
+    if p.at >= p.src.len() { fail re_error("\\ at end of pattern") }
     if re_eat(mut p, 'b') { return .Some(8) }
     if re_class_escape(mut p)? is .Some(s) {
         add_set(mut out, move s)
@@ -709,7 +731,7 @@ priv fn class_node(move s: CharSet) -> Node {
 priv const RE_MAX_INSTS: u64 = 1 << 20
 
 priv fn gen_node(mut r: Regex, names: [(Text, u32)], n: Node, back: bool, mode: Mode) fails { RegexError } {
-    if r.insts.len() > RE_MAX_INSTS { fail RegexError { message: "Invalid regular expression: Regular expression too large" } }
+    if r.insts.len() > RE_MAX_INSTS { fail re_error("Regular expression is too large") }
     match n {
         .Empty => {}
         .Char(c) => r.insts.push(.Char { c: if mode.fold { fold_case(c, r.unicode) } else { c }, back, fold: mode.fold })
@@ -758,7 +780,7 @@ priv fn gen_node(mut r: Regex, names: [(Text, u32)], n: Node, back: bool, mode: 
                 found = true
                 r.insts.push(.Ref { group: x.1, back, fold: mode.fold })
             }
-            if !found { fail RegexError { message: "Invalid regular expression: Invalid named capture referenced" } }
+            if !found { fail re_error(BAD_REFERENCE) }
         }
         .Look { inner, ahead, not } => {
             let at = r.insts.len()

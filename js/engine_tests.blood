@@ -289,3 +289,9 @@ test "writing past the end of an array asks its prototypes" {
     check(r#"const log = []; class L extends Array {} Object.defineProperty(L.prototype, 0, { set(v) { log.push(v) } }); const a = new L(); a[0] = 1; a[1] = 2; return [a.length, log]"#, r#"[2,[1]]"#)
     check(r#"const a = []; const f = i => { a[i] = i }; f(0); f(1); Object.defineProperty(Object.prototype, 2, { set() {}, configurable: true }); f(2); const n = a.length; delete Object.prototype[2]; f(2); return [n, a.length]"#, r#"[2,3]"#)
 }
+
+test "regular expressions say what was wrong, and read flags as asked" {
+    check(r#"const r = []; for (const f of [() => 'a'.match('a)'), () => 'a'.matchAll('['), () => 'a'.search('+'), () => new RegExp('a', 'uv'), () => new RegExp('a', 5), () => new RegExp('a', null)]) { try { f() } catch (e) { r.push(e.name + ': ' + e.message.slice(0, 78)) } } return r"#, r#"["SyntaxError: String.match received the string \"a)\", which is not a valid regular expression","SyntaxError: String.matchAll received the string \"[\", which is not a valid regular expressi","SyntaxError: String.search received the string \"+\", which is not a valid regular expression","SyntaxError: new RegExp(...) received invalid flags \"uv\" (Invalid flags supplied to RegExp ","SyntaxError: RegExp flags must be a string of flag characters (e.g. \"g\", \"gi\"), not number.","SyntaxError: RegExp flags must be a string of flag characters (e.g. \"g\", \"gi\"), not null."]"#)
+    check(r#"const get = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get; return [RegExp.prototype.flags, get.call({ global: 1, sticky: true, dotAll: 0 }), /a/yig.flags]"#, r#"["","gy","giy"]"#)
+    check(r#"const r = /a/; const same = RegExp(r) === r; r.constructor = Object; return [same, RegExp(r) === r, String(RegExp(r)), /[\c_]/.test('\x1f'), /\c_/.test('\\c_')]"#, r#"[true,false,"/a/",true,true]"#)
+}

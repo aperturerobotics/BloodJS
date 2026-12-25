@@ -559,7 +559,7 @@ priv fn by_pattern(mut vm: Vm, code: Code, a: Args, key: Key, flags: str, name: 
     let p: Value = if v is .Undefined { word(K_EMPTY) } else { .Str(arg_str(mut vm, code, a, 0)?) }
     let fl = str_value(mut vm.heap, flags)
     let usual = vm.realm.regexp
-    let r = hold(mut vm, make_regexp(mut vm, code, usual, p, fl)?)
+    let r = hold(mut vm, make_regexp(mut vm, code, usual, p, fl, name)?)
     let f = get_method(mut vm, code, r, key)?
     call(mut vm, code, f, r, [.Str(s)])?
 }

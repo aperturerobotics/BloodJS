@@ -9,6 +9,8 @@ pub const MAX_NESTING: u32 = 2000
 @derive(Copy)
 priv struct Context {
     is_async: bool = false
+    /// At the top level, where `await` waits but a declaration may still take it for a name.
+    top: bool = false
     is_generator: bool = false
     super_member: bool = false
     super_call: bool = false
@@ -34,6 +36,8 @@ priv struct Parser {
     cover: Option<u32>
     /// The last `await` or `yield` read in the current function, which arrow parameters may not have.
     waits: Option<u32>
+    /// Where the top level first uses `await` for a name.
+    named_await: Option<u32>
     /// Where a comma follows a spread, by the expression spread. A pattern may not have one.
     rest_commas: Map<u32, u32>
     depth: u32
@@ -51,12 +55,13 @@ pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
     let p = Parser {
         lx: Lexer { src, pos: 0, names: new_names(), texts: [] }
         tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
-        last_end: 0, ctx: Context { is_async: true }, labels: [], cover: .None, waits: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
+        last_end: 0, ctx: Context { is_async: true, top: true }, labels: [], cover: .None, waits: .None, named_await: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
         exprs: [], expr_pos: [], stmts: [], stmt_pos: [], funcs: [], classes: []
     }
-    p.tok = next_token(mut p.lx)?
-    let body: Vec<StmtId> = []
-    while p.tok.kind != .Eof { body.push(parse_statement(mut p, true)?) }
+    let body = parse_program(mut p) catch { e =>
+        // `await(x)` waits even so, which is the likelier mistake.
+        fail if p.named_await is .Some(at) && at < e.pos { error_at(at, "The keyword 'await' is reserved") } else { e }
+    }
     let result: Option<ExprId> = .None
     if body.len() > 0 && p.stmts[body[body.len() - 1].at] is .Expr(e) {
         result = .Some(e)
@@ -70,6 +75,13 @@ pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
         exprs: move p.exprs, expr_pos: move p.expr_pos, stmts: move p.stmts, stmt_pos: move p.stmt_pos
         funcs: move p.funcs, classes: move p.classes, names: move p.lx.names.list, texts: move p.lx.texts, program
     }
+}
+
+priv fn parse_program(mut p: Parser) -> Vec<StmtId> fails { SyntaxError } {
+    p.tok = next_token(mut p.lx)?
+    let body: Vec<StmtId> = []
+    while p.tok.kind != .Eof { body.push(parse_statement(mut p, true)?) }
+    body
 }
 
 priv fn add_expr(mut p: Parser, pos: u32, move e: Expr) -> ExprId {
@@ -154,6 +166,7 @@ priv fn binding_name(mut p: Parser) -> NameId fails { SyntaxError } {
     if p.tok.kind != .Ident { fail unexpected(p) }
     let name = p.tok.name
     check_name(p, name, p.tok.start)?
+    note_await(mut p, name, p.tok.start)
     if name == N_EVAL || name == N_ARGUMENTS {
         fail error_at(p.tok.start, "Cannot assign to '${p.lx.names.list[name.at]}' in strict mode")
     }
@@ -164,8 +177,13 @@ priv fn binding_name(mut p: Parser) -> NameId fails { SyntaxError } {
 /// Refuses `name` where a strict-mode identifier must stand.
 priv fn check_name(p: Parser, name: NameId, pos: u32) fails { SyntaxError } {
     if name.at > LAST_RESERVED { return }
-    if name == N_AWAIT && !p.ctx.is_async { return }
+    if name == N_AWAIT && (p.ctx.top || !p.ctx.is_async) { return }
     fail error_at(pos, "The keyword '${p.lx.names.list[name.at]}' is reserved")
+}
+
+/// Remembers the first place the top level uses `await` for a name.
+priv fn note_await(mut p: Parser, name: NameId, pos: u32) {
+    if name == N_AWAIT && p.ctx.top && p.named_await is .None { p.named_await = .Some(pos) }
 }
 
 // Statements.
@@ -358,6 +376,7 @@ priv fn parse_import_name(mut p: Parser) -> ImportBinding fails { SyntaxError } 
         fail unexpected(p)
     }
     check_name(p, first.name, first.start)?
+    note_await(mut p, first.name, first.start)
     if first.name == N_EVAL || first.name == N_ARGUMENTS { fail error_at(first.start, "Cannot assign to '${p.lx.names.list[first.name.at]}' in strict mode") }
     ImportBinding { name: add_expr(mut p, first.start, .Ident(first.name)), what: .Named(name) }
 }
@@ -475,6 +494,7 @@ priv fn parse_jump(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
 priv fn parse_labeled(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
     let label = p.tok.name
     check_name(p, label, pos)?
+    note_await(mut p, label, pos)
     for l in p.labels {
         if l.name == label { fail error_at(pos, "Label '${p.lx.names.list[label.at]}' has already been declared") }
     }
@@ -678,6 +698,7 @@ priv fn parse_assign_inner(mut p: Parser) -> ExprId fails { SyntaxError } {
             let at = p.tok.start
             let outer = p.ctx
             p.ctx.is_async = true
+            p.ctx.top = false
             let name = binding_name(mut p)?
             p.ctx = outer
             let x = add_expr(mut p, at, .Ident(name))
@@ -806,6 +827,8 @@ priv fn no_waits(p: Parser, from: u32) fails { SyntaxError } {
 }
 
 priv fn parse_arrow(mut p: Parser, move params: Vec<ExprId>, is_async: bool, pos: u32) -> ExprId fails { SyntaxError } {
+    let top = p.ctx.top
+    if is_async { p.ctx.top = false }
     for i in 0..params.len() {
         if p.exprs[params[i].at] is .Spread(inner) {
             if i + 1 != params.len() { fail error_at(p.expr_pos[params[i].at], "A rest parameter must be last in a parameter list") }
@@ -814,12 +837,14 @@ priv fn parse_arrow(mut p: Parser, move params: Vec<ExprId>, is_async: bool, pos
             check_element(p, params[i], true)?
         }
     }
+    p.ctx.top = top
     if p.tok.kind != .Arrow || p.tok.nl { fail unexpected(p) }
     let waits = p.waits
     no_waits(p, pos)?
     advance(mut p)?
     let outer = p.ctx
     p.ctx.is_async = is_async
+    p.ctx.top = false
     p.ctx.is_generator = false
     p.ctx.loops = 0
     p.ctx.switches = 0
@@ -1163,6 +1188,7 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
                 }
             }
             check_name(p, t.name, pos)?
+            note_await(mut p, t.name, pos)
             if p.ctx.field && t.name == N_ARGUMENTS { fail error_at(pos, "A class field initializer cannot use 'arguments'") }
             advance(mut p)?
             add_expr(mut p, pos, .Ident(t.name))
@@ -1458,6 +1484,7 @@ priv fn parse_function(mut p: Parser, is_async: bool, declares: bool) -> FuncId 
             // An expression's name is bound inside it, where its own `await` and `yield` rules hold.
             let outer = p.ctx
             p.ctx.is_async = is_async
+            p.ctx.top = false
             name = .Some(binding_name(mut p)?)
             p.ctx = outer
         }

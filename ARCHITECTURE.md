@@ -118,7 +118,8 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - Typed arrays inherit their methods from `%TypedArray%`, and `Uint8Array` converts arguments as the others do.
 - `super.x` works in every method, arrow and destructuring target.
 - Every program is strict code, so octal literals, `with` and names such as `yield` are refused.
-- `await` is always a keyword at the top level.
+- `await x` always waits at the top level, but a declaration may take the name, as in IsoJS. Reading it back
+  there takes `\u0061wait`. IsoJS refuses some programs that do so, by rules of its own.
 - An `import` inside a block or function is refused when the program is parsed. IsoJS throws when it runs.
 - What an `import` binds cannot be assigned.
 - `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.

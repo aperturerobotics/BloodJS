@@ -154,3 +154,16 @@ test "nesting past the native stack throws" {
 test "a source that is not a program is rejected where it goes wrong" {
     assert eval("let a = 1;\nlet a = 2", Limits { steps: .None }) == "2:5 Identifier 'a' has already been declared"
 }
+
+test "bounds hold when converting an argument changes the length" {
+    check(r#"const cut = (a, v) => ({ valueOf() { a.length = 1; return v } }); const a = [1, 2, 3, 4], b = [1, 2, 3, 4], c = [1, 2, 3, 4], d = [1, 2, 3, 4], e = [1, 2, 3, 4]; return [a.toSpliced(cut(a, 1), 2, 'x'), b.toSpliced(1, cut(b, 1)), c.with(cut(c, 3), 'x'), d.with(cut(d, -1), 'y'), e.toSpliced(cut(e, 4), 0, 'z')]"#, r#"[[1,"x",null],[1,null,null],[1,null,null,"x"],[1,null,null,"y"],[1,null,null,null,"z"]]"#)
+    check(r#"const grow = (a, v) => ({ valueOf() { a.push(8, 9); return v } }); const a = [1, 2], b = [1, 2]; let n = 0; const o = { get length() { return n++ ? 0 : 3 }, 0: 'a', 2: 'c' }; return [a.toSpliced(grow(a, 0), 1), b.with(grow(b, 1), 'x'), Array.prototype.with.call(o, 1, 'b'), n]"#, r#"[[2],[1,"x"],["a","b","c"],1]"#)
+}
+
+test "a match may claim to reach past the end" {
+    check(r#"const fake = (...list) => { const r = /q/g; r.exec = () => list.shift() ?? null; return r }; const m = (at, s) => ({ index: at, 0: s, length: 1 }); return ['abc'.match(fake(m(1, 'longer than that'))).length, 'abc'.replace(fake(m(2, 'zzzz')), '[x]'), 'abc'.replace(fake(m(9, 'zz')), (_, i) => i), 'abc'.replace(fake(m(1, 'bcd')), "<$`|$'>"), 'abc'.search(fake(m(7, 'x'))), 'abc'.match(fake({})).length, 'abc'.match(fake(m(-5, 'ab'), m(2, 'cd'))).length]"#, r#"[1,"ab[x]","abc3","a<a|>",3,1,2]"#)
+}
+
+test "a decoder that its own options use" {
+    check(r#"const d = new TextDecoder(), bytes = (...b) => new Uint8Array(b); const src = bytes(0x82, 0xac); const got = d.decode(src, { get stream() { d.decode(bytes(0xe2), { stream: true }); return false } }); const late = bytes(65, 66); const seen = new TextDecoder().decode(late, { get stream() { late[1] = 67; return false } }); d.decode(bytes(0xe2, 0x82), { stream: true }); const twice = d.decode(bytes(0x41), { get stream() { d.decode(); return true } }); return [got, seen, twice]"#, r#"["€","AC","A"]"#)
+}

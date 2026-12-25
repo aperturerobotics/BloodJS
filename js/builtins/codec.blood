@@ -173,19 +173,21 @@ priv fn bytes_of(vm: Vm, v: Value) -> Option<Vec<u8>> {
 }
 
 priv fn text_decoder_decode(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let _ = this_decoder(mut vm, code, a, "decode")?
+    let src = arg(vm, a, 0)
+    let ok = src is .Undefined || src is .Object(b) && kind_of(vm.heap, b) is .ArrayBuffer(_) | .TypedArray(_) | .DataView(_)
+    if !ok { fail type_error(mut vm, code, "TextDecoder.decode expects an ArrayBuffer or a Uint8Array, received ${describe(vm, src)}.") }
+    let opts = arg(vm, a, 1)
+    if !(opts is .Undefined | .Object(_)) { fail type_error(mut vm, code, "TextDecoder.decode expects an options object.") }
+    let stream = truthy(vm, option(mut vm, code, opts, "TextDecoder.decode", "stream")?)
+
+    // Reading the option may have run this decoder or written to the source, so both are read after it.
     let (o, bits, held) = this_decoder(mut vm, code, a, "decode")?
     let input: Vec<u8> = []
 
     // The held bytes are the low ones, first on top, under their count.
     for i in 0..held >> 24 { input.push((held >> ((held >> 24) - 1 - i) * 8 & 255).to_u8()) }
-    let src = arg(vm, a, 0)
-    if !(src is .Undefined) {
-        let .Some(more) = bytes_of(vm, src) else { fail type_error(mut vm, code, "TextDecoder.decode expects an ArrayBuffer or a Uint8Array, received ${describe(vm, src)}.") }
-        input.append_copy(more)
-    }
-    let opts = arg(vm, a, 1)
-    if !(opts is .Undefined | .Object(_)) { fail type_error(mut vm, code, "TextDecoder.decode expects an options object.") }
-    let stream = truthy(vm, option(mut vm, code, opts, "TextDecoder.decode", "stream")?)
+    if bytes_of(vm, src) is .Some(more) { input.append_copy(more) }
     charge(mut vm.heap, input.len() / 16)
     let d = decode_utf8(input, stream, bits & (D_STARTED | D_KEEP_BOM) == 0)
     let next = bits & ~D_STARTED

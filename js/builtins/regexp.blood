@@ -292,9 +292,12 @@ priv fn exec_found(mut vm: Vm, code: Code, r: ObjId, s: StrId) -> Option<Found> 
     let whole = to_text(mut vm, code, get(mut vm, code, v, o, index_key(0))?)?
     let at = to_int(mut vm, code, get(mut vm, code, v, o, K_INDEX)?)?
     let from = std.num.min(std.num.max(at, 0.0).to_u64(), str_len(vm.heap, s))
+
+    // The match may claim to be longer than what is left of the string.
+    let to = std.num.min(from + whole.len(), str_len(vm.heap, s))
     let n = to_int(mut vm, code, get(mut vm, code, v, o, K_LENGTH)?)?
     if n > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
-    let f = Found { from, to: from + whole.len(), groups: [], names: [], size: 0 }
+    let f = Found { from, to, groups: [], names: [], size: 0 }
     for i in 1..std.num.max(n, 1.0).to_u64() {
         tick(mut vm, code)?
         let k = pos_key(mut vm, i)

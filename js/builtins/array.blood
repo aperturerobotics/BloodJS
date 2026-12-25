@@ -315,9 +315,9 @@ priv fn array_splice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
 
 // Copies.
 
-/// Every element of array-like `o`, holes read as undefined, in a new held array.
-priv fn copy_of(mut vm: Vm, code: Code, o: ObjId) -> ObjId needs { Host } fails { Fault } {
-    let n = length_of(mut vm, code, o)?
+/// The first `n` elements of array-like `o`, holes read as undefined, in a new held array. It has `n`
+/// elements even if `o` has fewer by now, so what a caller worked out from `n` stays in bounds.
+priv fn copy_of(mut vm: Vm, code: Code, o: ObjId, n: f64) -> ObjId needs { Host } fails { Fault } {
     if n > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
     let out = hold_obj(mut vm, new_array(mut vm, []))
     for i in 0..n.to_u64() {
@@ -331,7 +331,7 @@ priv fn array_to_spliced(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     let o = this_object(mut vm, code, a, "toSpliced")?
     let n = length_of(mut vm, code, o)?
     let (from, count) = splice_range(mut vm, code, a, n)?
-    let c = copy_of(mut vm, code, o)?
+    let c = copy_of(mut vm, code, o, n)?
     let items = take_items(mut vm, c)
     let with = args_from(vm, a, 2)
     let next = spliced(items, from, count, with)
@@ -341,7 +341,8 @@ priv fn array_to_spliced(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
 
 priv fn array_to_reversed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_object(mut vm, code, a, "toReversed")?
-    let c = copy_of(mut vm, code, o)?
+    let n = length_of(mut vm, code, o)?
+    let c = copy_of(mut vm, code, o, n)?
     let items = take_items(mut vm, c)
     items.reverse()
     put_items(mut vm, c, move items)
@@ -354,7 +355,7 @@ priv fn array_with(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let i = arg_int(mut vm, code, a, 0)?
     if i < 0.0 { i += n }
     if i < 0.0 || i >= n { fail range_error(mut vm, code, "Array.with index is out of range.") }
-    let c = copy_of(mut vm, code, o)?
+    let c = copy_of(mut vm, code, o, n)?
     set_item(mut vm.heap, c, i.to_u64(), arg(vm, a, 1))
     .Object(c)
 }
@@ -814,7 +815,8 @@ priv fn array_sort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
 priv fn array_to_sorted(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let f = comparator(mut vm, code, a, "Array.prototype.toSorted")?
     let o = this_object(mut vm, code, a, "toSorted")?
-    let c = copy_of(mut vm, code, o)?
+    let n = length_of(mut vm, code, o)?
+    let c = copy_of(mut vm, code, o, n)?
     let out = sort_copy(mut vm, code, c, f)?
     .Object(new_array(mut vm, move out))
 }

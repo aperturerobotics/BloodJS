@@ -331,7 +331,7 @@ priv fn date_to_primitive(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
             if !(r is .Object(_)) { return r }
         }
     }
-    fail type_error(mut vm, code, "Cannot convert object to primitive value")
+    fail type_error(mut vm, code, "Cannot convert object to primitive value.")
 }
 
 // Parsing.

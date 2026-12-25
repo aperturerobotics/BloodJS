@@ -4,5 +4,7 @@ Package {
     version: "0.1.0"
     entry: "bloodjs.main"
     deps: [Dep { name: "js" }]
+    // `std.os.Libc` asks the kernel for a deeper stack.
+    ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Random, .Stdio]
 }

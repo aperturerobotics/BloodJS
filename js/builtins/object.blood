@@ -176,7 +176,7 @@ priv fn object_define_properties(mut vm: Vm, code: Code, a: Args) -> Value needs
 priv fn restrict_any(mut vm: Vm, code: Code, v: Value, seal: bool, freeze: bool) -> Value needs { Host } fails { Fault } {
     let .Object(o) = v else { return v }
     if kind_of(vm.heap, o) is .Proxy { .. } {
-        if !proxy_prevent(mut vm, code, o)? { fail type_error(mut vm, code, "'preventExtensions' on proxy: trap returned falsish") }
+        if !ascend(mut vm, proxy_prevent(mut vm, code, o)?) { fail type_error(mut vm, code, "'preventExtensions' on proxy: trap returned falsish") }
         if seal || freeze {
             for k in own_keys(mut vm, code, o)? {
                 let d = Desc { configurable: .Some(false) }
@@ -197,7 +197,7 @@ priv fn object_seal(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
 priv fn object_prevent_extensions(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { restrict_any(mut vm, code, arg(vm, a, 0), false, false)? }
 
 priv fn extensible(mut vm: Vm, code: Code, o: ObjId) -> bool needs { Host } fails { Fault } {
-    if kind_of(vm.heap, o) is .Proxy { .. } { return proxy_extensible(mut vm, code, o)? }
+    if kind_of(vm.heap, o) is .Proxy { .. } { return ascend(mut vm, proxy_extensible(mut vm, code, o)?) }
     obj_has(vm.heap, o, O_EXTENSIBLE)
 }
 
@@ -227,7 +227,7 @@ priv fn object_get_prototype_of(mut vm: Vm, code: Code, a: Args) -> Value needs 
 
 /// [[SetPrototypeOf]]: whether `o` took the prototype.
 priv fn change_proto(mut vm: Vm, code: Code, o: ObjId, p: Option<ObjId>) -> bool needs { Host } fails { Fault } {
-    if kind_of(vm.heap, o) is .Proxy { .. } { return proxy_set_proto(mut vm, code, o, p)? }
+    if kind_of(vm.heap, o) is .Proxy { .. } { return ascend(mut vm, proxy_set_proto(mut vm, code, o, p)?) }
     if proto_of(vm.heap, o) == p { return true }
     if !obj_has(vm.heap, o, O_EXTENSIBLE) || o == vm.realm.object { return false }
     let at = p

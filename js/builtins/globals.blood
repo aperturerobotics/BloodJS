@@ -128,17 +128,17 @@ priv struct Cloner { seen: Map<u64, ObjId> }
 priv fn structured_clone(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     if a.count == 0 { fail type_error(mut vm, code, "structuredClone requires 1 argument") }
     let c = Cloner { seen: Map.new() }
-    clone_value(mut vm, code, mut c, arg(vm, a, 0), 0)?
+    clone_value(mut vm, code, mut c, arg(vm, a, 0))?
 }
 
-priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value, depth: u32) -> Value needs { Host } fails { Fault } {
+priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value) -> Value needs { Host } fails { Fault } {
     let .Object(o) = v else {
         if v is .Symbol(_) { fail type_error(mut vm, code, "DataCloneError: a symbol could not be cloned.") }
         return v
     }
     let id = o.gen.to_u64() << 32 | o.slot.to_u64()
     if c.seen.get_cloned(id) is .Some(x) { return .Object(x) }
-    if depth > MAX_DEPTH { fail too_deep(mut vm, code) }
+    descend(mut vm, code)?
     tick(mut vm, code)?
     let to = match kind_of(vm.heap, o) {
         .Plain | .Arguments => new_object(mut vm)
@@ -173,8 +173,8 @@ priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value, depth: u32)
             let list: Vec<(Value, Value)> = []
             for e in vm.heap.maps.rows[row].entries { if e.live { list.push((e.key, e.value)) } }
             for e in list {
-                let k = clone_value(mut vm, code, mut c, e.0, depth + 1)?
-                let x: Value = if is_map { clone_value(mut vm, code, mut c, e.1, depth + 1)? } else { k }
+                let k = clone_value(mut vm, code, mut c, e.0)?
+                let x: Value = if is_map { clone_value(mut vm, code, mut c, e.1)? } else { k }
                 match kind_of(vm.heap, to) {
                     .Map(r) | .Set(r) => table_put(mut vm, r, k, x)
                     _ => {}
@@ -184,18 +184,19 @@ priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value, depth: u32)
         .Plain | .Arguments | .Array => {
             for k in enumerable_keys(mut vm, code, o)? {
                 let x = get(mut vm, code, v, o, k)?
-                let y = clone_value(mut vm, code, mut c, x, depth + 1)?
+                let y = clone_value(mut vm, code, mut c, x)?
                 define_field(mut vm, code, to, k, y)?
             }
         }
         .Error => {
             if get_own(mut vm, code, o, K_CAUSE)? is .Some(p) {
-                let y = clone_value(mut vm, code, mut c, p.value, depth + 1)?
+                let y = clone_value(mut vm, code, mut c, p.value)?
                 add_prop(mut vm.heap, to, K_CAUSE, y, F_HIDDEN)
             }
         }
         _ => {}
     }
+    vm.depth -= 1
     .Object(to)
 }
 

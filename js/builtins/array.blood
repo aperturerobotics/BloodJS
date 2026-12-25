@@ -389,14 +389,9 @@ priv fn flatten_into(mut vm: Vm, code: Code, out: ObjId, o: ObjId, depth: f64) n
         if !has_index(mut vm, code, o, i)? { continue }
         let v = get_index(mut vm, code, o, i)?
         if depth >= 1.0 && is_array(vm, v) && v is .Object(x) {
-            vm.depth += 1
-            if vm.depth > MAX_DEPTH {
-                vm.depth -= 1
-                fail too_deep(mut vm, code)
-            }
-            let r = try flatten_into(mut vm, code, out, x, depth - 1.0)
+            descend(mut vm, code)?
+            flatten_into(mut vm, code, out, x, depth - 1.0)?
             vm.depth -= 1
-            r?
         } else {
             charge(mut vm.heap, 1)
             push_item(mut vm.heap, out, v)
@@ -534,7 +529,7 @@ priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value ne
             if has_index(mut vm, code, o, i)? { acc = get_index(mut vm, code, o, i)? }
             k += 1
         }
-        if acc is .Hole { fail type_error(mut vm, code, "Reduce of empty array with no initial value") }
+        if acc is .Hole { fail type_error(mut vm, code, "Array.reduce of an empty array with no initial value.") }
     }
     let floor = vm.roots.len()
     while k < n {
@@ -612,11 +607,11 @@ priv fn array_last_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
 /// Joins the elements of `o` with `sep`. An array inside itself gives nothing.
 priv fn join_items(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) -> Value needs { Host } fails { Fault } {
     if vm.visiting.contains(o) { return word(K_EMPTY) }
-    if vm.visiting.len() > MAX_DEPTH.to_u64() { fail too_deep(mut vm, code) }
+    descend(mut vm, code)?
     vm.visiting.push(o)
     let r = try join_inner(mut vm, code, o, sep, locale)
     let _ = vm.visiting.try_pop()
-    r?
+    ascend(mut vm, r?)
 }
 
 priv fn join_inner(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) -> Value needs { Host } fails { Fault } {

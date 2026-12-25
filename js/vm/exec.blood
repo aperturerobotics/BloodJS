@@ -8,37 +8,23 @@ priv enum Outcome { Return, Yield, Await }
 
 /// Runs until frame `floor` leaves the stack, first throwing `thrown` into it if given.
 priv fn run(mut vm: Vm, code: Code, floor: u64, thrown: Option<Value>) -> Outcome needs { Host } fails { Fault } {
-    if vm.depth >= MAX_DEPTH {
-        unwind_to(mut vm, floor)
-        fail too_deep(mut vm, code)
-    }
-    vm.depth += 1
+    let depth = vm.depth
     let pending = thrown
     while true {
         if pending is .Some(v) {
             pending = .None
             match catch_throw(mut vm, code, floor, v) {
                 .Resumed => {}
-                .Finished => {
-                    vm.depth -= 1
-                    return .Return
-                }
-                .Uncaught => {
-                    vm.depth -= 1
-                    fail .Throw(v)
-                }
+                .Finished => return .Return
+                .Uncaught => fail .Throw(v)
             }
         }
-        try {
-            let out = exec(mut vm, code)?
-            vm.depth -= 1
-            return out
-        } catch {
-            Fault.Throw(v) => { pending = .Some(v) }
-            Fault.Halt(k) => {
-                vm.depth -= 1
-                fail .Halt(k)
+        try { return exec(mut vm, code)? } catch {
+            Fault.Throw(v) => {
+                vm.depth = depth
+                pending = .Some(v)
             }
+            Fault.Halt(k) => fail .Halt(k)
         }
     }
     .Return
@@ -456,7 +442,7 @@ priv fn exec(mut vm: Vm, code: Code) -> Outcome needs { Host } fails { Fault } {
                     let v = pop(mut vm)
                     fail .Throw(v)
                 }
-                .ThrowConst(name) => fail type_error(mut vm, code, "Assignment to constant variable '${key_show(vm.heap, code.names[name])}'.")
+                .ThrowConst(name) => fail type_error(mut vm, code, "Cannot assign to constant '${key_show(vm.heap, code.names[name])}'.")
                 .RequireHole => {
                     if !(pop(mut vm) is .Hole) { fail throw_error(mut vm, code, .ReferenceError, "Super constructor may only be called once") }
                 }
@@ -1103,7 +1089,7 @@ priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     }
     if is_nullish(target) {
         let what = key_text(mut vm, k)
-        fail type_error(mut vm, code, "Cannot set properties of ${describe(vm, target)} (setting '$what').")
+        fail type_error(mut vm, code, "Cannot read properties of ${describe(vm, target)} (reading '$what').")
     }
     let key = to_key(mut vm, code, k)?
     set_value(mut vm, code, target, key, v)?

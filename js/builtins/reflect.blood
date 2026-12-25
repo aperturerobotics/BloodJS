@@ -99,7 +99,7 @@ priv fn reflect_is_extensible(mut vm: Vm, code: Code, a: Args) -> Value needs { 
 
 priv fn reflect_prevent_extensions(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = target_arg(mut vm, code, a, "preventExtensions")?
-    if kind_of(vm.heap, o) is .Proxy { .. } { return .Bool(proxy_prevent(mut vm, code, o)?) }
+    if kind_of(vm.heap, o) is .Proxy { .. } { return .Bool(ascend(mut vm, proxy_prevent(mut vm, code, o)?)) }
     restrict(mut vm, code, o, false, false)
     .Bool(true)
 }
@@ -145,9 +145,10 @@ priv fn proxy_revoke(mut vm: Vm, _code: Code, a: Args) -> Value {
     .Undefined
 }
 
-/// The target, the handler, and the handler's trap `key` or undefined.
+/// The target, the handler, and the handler's trap `key` or undefined. Proxies can wrap proxies, so
+/// this goes down a level, and whoever began the proxy operation passes its result to [[ascend]].
 priv fn trap(mut vm: Vm, code: Code, p: ObjId, key: Key) -> (ObjId, Value, Value) needs { Host } fails { Fault } {
-    if vm.depth >= MAX_DEPTH { fail too_deep(mut vm, code) }
+    descend(mut vm, code)?
     tick(mut vm, code)?
     let .Object(t) = item(vm.heap, p, 0) else { fail type_error(mut vm, code, "Cannot perform '${key_show(vm.heap, key)}' on a proxy that has been revoked") }
     let h = item(vm.heap, p, 1)
@@ -310,7 +311,7 @@ priv fn proxy_extensible(mut vm: Vm, code: Code, p: ObjId) -> bool needs { Host 
 priv fn proxy_prevent(mut vm: Vm, code: Code, p: ObjId) -> bool needs { Host } fails { Fault } {
     let (t, h, f) = trap(mut vm, code, p, K_PREVENT_EXTENSIONS)?
     if f is .Undefined {
-        if kind_of(vm.heap, t) is .Proxy { .. } { return proxy_prevent(mut vm, code, t)? }
+        if kind_of(vm.heap, t) is .Proxy { .. } { return ascend(mut vm, proxy_prevent(mut vm, code, t)?) }
         restrict(mut vm, code, t, false, false)
         return true
     }

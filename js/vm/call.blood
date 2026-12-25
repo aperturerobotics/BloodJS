@@ -106,7 +106,7 @@ priv fn enter_other(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host }
         .Proxy { callable, .. } if callable => {
             let args = vm.stack.view_of()[at + 2..].to_vec()
             let this = vm.stack[at + 1]
-            let r = proxy_apply(mut vm, code, f, this, move args)?
+            let r = ascend(mut vm, proxy_apply(mut vm, code, f, this, move args)?)
             vm.stack.truncate(at)
             push(mut vm, r)
             .Value
@@ -218,18 +218,24 @@ priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Va
     vm.stack.push(this)
     append(mut vm.stack, args)
     let floor = vm.frames.len()
+    let depth = vm.depth
     let r = try finish_call(mut vm, code, floor, args.len())
+    vm.depth = depth
     vm.stack.truncate(at)
     r?
 }
 
 priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64) -> Value needs { Host } fails { Fault } {
+    descend(mut vm, code)?
     if enter_call(mut vm, code, argc)? == .Frame { run_entry(mut vm, code, floor)? }
+    vm.depth -= 1
     pop(mut vm)
 }
 
 priv fn finish_new(mut vm: Vm, code: Code, floor: u64, argc: u64, target: Value) -> Value needs { Host } fails { Fault } {
+    descend(mut vm, code)?
     if enter_new(mut vm, code, argc, target)? == .Frame { run_entry(mut vm, code, floor)? }
+    vm.depth -= 1
     pop(mut vm)
 }
 
@@ -243,13 +249,16 @@ priv fn run_entry(mut vm: Vm, code: Code, floor: u64) needs { Host } fails { Fau
 
 priv fn is_constructor(vm: Vm, code: Code, v: Value) -> bool {
     let .Object(o) = v else { return false }
+    while kind_of(vm.heap, o) is .Bound {
+        let .Object(to) = item(vm.heap, o, 0) else { return false }
+        o = to
+    }
     match kind_of(vm.heap, o) {
         .Function(row) => {
             let p = code.protos[vm.heap.closures.rows[row].proto]
             p.kind is .Constructor | .DerivedConstructor || (vm.limits.function_constructors && p.kind == .Normal && !p.is_async && !p.is_generator)
         }
         .Native(n) => native_constructs(n)
-        .Bound => is_constructor(vm, code, item(vm.heap, o, 0))
         .Proxy { constructs, .. } => constructs
         _ => false
     }
@@ -296,7 +305,7 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
         }
         _ => {
             let args = vm.stack.view_of()[at + 2..].to_vec()
-            let r = proxy_construct(mut vm, code, f, move args, target)?
+            let r = ascend(mut vm, proxy_construct(mut vm, code, f, move args, target)?)
             vm.stack.truncate(at)
             push(mut vm, r)
             .Value
@@ -317,7 +326,9 @@ priv fn construct(mut vm: Vm, code: Code, f: Value, args: [Value], target: Value
     vm.stack.push(.Hole)
     append(mut vm.stack, args)
     let floor = vm.frames.len()
+    let depth = vm.depth
     let r = try finish_new(mut vm, code, floor, args.len(), target)
+    vm.depth = depth
     vm.stack.truncate(at)
     r?
 }

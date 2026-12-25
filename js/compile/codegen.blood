@@ -56,10 +56,14 @@ priv struct Gen {
     text_index: Map<str, u32>
 }
 
-/// Compiles `src` as a program body, an async function of its own.
-pub fn compile(src: str) -> Module fails { SyntaxError } {
-    let ast = parse(src)?
-    let res = resolve(ast)?
+/// More native stack than one level of nested source takes in the parser or the compiler.
+priv const SOURCE_STACK: u64 = 8192
+
+/// Compiles `src` as a program body, an async function of its own, within `stack` bytes of native stack.
+pub fn compile(src: str, stack: u64) -> Module fails { SyntaxError } {
+    let nesting = std.num.min(stack / SOURCE_STACK, MAX_NESTING.to_u64()).to_u32()
+    let ast = parse(src, nesting)?
+    let res = resolve(ast, nesting)?
     let g = Gen {
         out: Module { protos: [], names: [], consts: [], templates: [], ics: 0, entry: 0 }
         body: new_body(ast.program, 0), name_index: Map.new(), text_index: Map.new()

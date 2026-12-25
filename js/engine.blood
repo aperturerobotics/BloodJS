@@ -16,7 +16,7 @@ pub enum Ending {
 
 /// Runs `source` as the body of an async function in a fresh machine.
 pub fn run_source(source: str, move limits: Limits) -> Ending needs { Host } {
-    let module = match try compile(source) {
+    let module = match try compile(source, limits.stack) {
         .Ok(m) => m
         .Err(e) => {
             let (line, column) = line_col(source, e.pos)
@@ -95,7 +95,7 @@ priv fn cross(mut vm: Vm, code: Code, mut out: TextBuilder, v: Value, inside: Ve
         .Symbol(_) => out.push_str("{}")
         .BigInt(_) => fail invalid_data(mut vm, code, "A BigInt cannot cross to the host; pass text instead, e.g. `String(n)`.")
         .Object(o) => {
-            if inside.contains(o) { fail type_error(mut vm, code, "Converting circular structure to JSON.") }
+            if inside.contains(o) { fail invalid_data(mut vm, code, "The result contains a circular reference.") }
             tick(mut vm, code)?
             let within = inside.clone()
             within.push(o)

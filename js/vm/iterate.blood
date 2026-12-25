@@ -258,8 +258,12 @@ priv fn iter_close(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault
 /// Closes the iterator on the way out with an error, which any new one gives way to.
 priv fn iter_close_quiet(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
     let height = vm.stack.len()
+    let depth = vm.depth
     try { iter_close(mut vm, code, at)? } catch {
-        Fault.Throw(_) => vm.stack.truncate(height)
+        Fault.Throw(_) => {
+            vm.stack.truncate(height)
+            vm.depth = depth
+        }
         Fault.Halt(k) => fail .Halt(k)
     }
 }
@@ -342,7 +346,7 @@ priv fn delegate_call(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fa
         if f is .Undefined {
             let r = get_method(mut vm, code, it, K_RETURN)?
             if !(r is .Undefined) { let _ = call(mut vm, code, r, it, [])? }
-            fail type_error(mut vm, code, "The iterator does not provide a 'throw' method")
+            fail type_error(mut vm, code, "The delegated iterator does not provide a throw() method.")
         }
     } else if mode == 2.0 {
         f = get_method(mut vm, code, it, K_RETURN)?

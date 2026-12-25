@@ -195,12 +195,13 @@ priv fn finish_coroutine(mut vm: Vm, co: ObjId) -> ObjId {
 /// Puts `co` back on the stack and runs it until it suspends or ends, leaving a value on top.
 priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outcome needs { Host } fails { Fault } {
     tick(mut vm, code)?
-    if vm.frames.len() >= MAX_FRAMES || vm.depth >= MAX_DEPTH { fail too_deep(mut vm, code) }
+    if vm.frames.len() >= MAX_FRAMES { fail too_deep(mut vm, code) }
     let row = co_row(vm, co)
     let .Some(f) = vm.heap.coroutines.rows[row].frame else {
         push(mut vm, .Undefined)
         return .Return
     }
+    descend(mut vm, code)?
     let fresh = vm.heap.coroutines.rows[row].phase == .Start
     vm.heap.coroutines.rows[row].phase = .Running
     let floor = vm.frames.len()
@@ -211,7 +212,7 @@ priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outc
     vm.tries.append_move(std.mem.take(mut vm.heap.coroutines.rows[row].tries))
     vm.frames.push(Frame { base: base.to_u32(), tries: tries.to_u32(), entry: true, ..f })
     vm.pc = f.pc
-    if fresh { return run(mut vm, code, floor, .None)? }
+    if fresh { return ascend(mut vm, run(mut vm, code, floor, .None)?) }
 
     match code.protos[f.proto].ops[f.pc - 1] {
         .DelegateYield(slot) => {
@@ -223,11 +224,11 @@ priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outc
             push(mut vm, v)
         }
         _ => {
-            if how == .Throw { return run(mut vm, code, floor, .Some(v))? }
+            if how == .Throw { return ascend(mut vm, run(mut vm, code, floor, .Some(v))?) }
             push(mut vm, v)
         }
     }
-    run(mut vm, code, floor, .None)?
+    ascend(mut vm, run(mut vm, code, floor, .None)?)
 }
 
 /// Suspends the running function until the value on top of the stack settles; whether that left an

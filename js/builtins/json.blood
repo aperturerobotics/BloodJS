@@ -27,7 +27,7 @@ priv fn json_parse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     if !is_callable(vm, f) { return v }
     let root = hold_obj(mut vm, new_object(mut vm))
     add_prop(mut vm.heap, root, K_EMPTY, v, F_ALL)
-    revive(mut vm, code, root, K_EMPTY, f, 0)?
+    revive(mut vm, code, root, K_EMPTY, f)?
 }
 
 priv fn json_space(mut r: Reader) {
@@ -199,8 +199,8 @@ priv fn json_string(mut vm: Vm, code: Code, mut r: Reader) -> Text fails { Fault
 }
 
 /// Passes each value through `f`, innermost first.
-priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value, depth: u32) -> Value needs { Host } fails { Fault } {
-    if depth > MAX_DEPTH { fail too_deep(mut vm, code) }
+priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value) -> Value needs { Host } fails { Fault } {
+    descend(mut vm, code)?
     let floor = vm.roots.len()
     let v = hold(mut vm, get(mut vm, code, .Object(holder), holder, key)?)
     if v is .Object(o) {
@@ -211,7 +211,7 @@ priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value, depth:
             keys = enumerable_keys(mut vm, code, o)?
         }
         for k in keys {
-            let x = revive(mut vm, code, o, k, f, depth + 1)?
+            let x = revive(mut vm, code, o, k, f)?
             if x is .Undefined { let _ = delete(mut vm, code, o, k)? } else {
                 let d = Desc { value: .Some(x), writable: .Some(true), enumerable: .Some(true), configurable: .Some(true) }
                 let _ = hold(mut vm, x)
@@ -222,7 +222,7 @@ priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value, depth:
     let k = key_value(mut vm.heap, key)
     let r = call(mut vm, code, f, .Object(holder), [k, v])?
     vm.roots.truncate(floor)
-    r
+    ascend(mut vm, r)
 }
 
 // Writing.
@@ -235,11 +235,10 @@ priv struct Writer {
     replacer: Value
     /// The only keys to write, when the replacer is a list.
     allow: Option<Vec<Key>>
-    depth: u32
 }
 
 priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let w = Writer { out: TextBuilder.new(), gap: Text.empty(), indent: 0, replacer: .Undefined, allow: .None, depth: 0 }
+    let w = Writer { out: TextBuilder.new(), gap: Text.empty(), indent: 0, replacer: .Undefined, allow: .None }
     let r = arg(vm, a, 1)
     if is_callable(vm, r) { w.replacer = r } else if is_array(vm, r) && r is .Object(list) {
         let keys: Vec<Key> = []
@@ -311,7 +310,7 @@ priv fn write_json(mut vm: Vm, code: Code, mut w: Writer, v: Value) needs { Host
         .Bool(b) => w.out.push_str(if b { "true" } else { "false" })
         .Num(n) => w.out.push_str(if n.is_nan() || n.is_infinite() { "null" } else { num_to_str(n) })
         .Str(s) => push_quoted(mut w.out, flat_text(mut vm, s))
-        .BigInt(_) => fail type_error(mut vm, code, "Do not know how to serialize a BigInt")
+        .BigInt(_) => fail type_error(mut vm, code, "Do not know how to serialize a BigInt; convert it first, e.g. `String(n)`.")
         .Object(o) => {
             let floor = vm.roots.len()
             let _ = hold(mut vm, v)
@@ -330,10 +329,9 @@ priv fn new_line(mut w: Writer) {
 
 priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Host } fails { Fault } {
     if vm.visiting.contains(o) { fail type_error(mut vm, code, "Converting circular structure to JSON.") }
-    if w.depth > MAX_DEPTH * 2 { fail too_deep(mut vm, code) }
+    descend(mut vm, code)?
     tick(mut vm, code)?
     vm.visiting.push(o)
-    w.depth += 1
     w.indent += 1
     if is_array(vm, .Object(o)) {
         let n = length_of(mut vm, code, o)?.to_u64()
@@ -368,7 +366,7 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
         if any { new_line(mut w) }
         w.out.push_str("}")
     }
-    w.depth -= 1
+    vm.depth -= 1
     let _ = vm.visiting.try_pop()
 }
 

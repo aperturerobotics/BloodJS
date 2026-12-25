@@ -97,6 +97,12 @@ test "a run stops at its limits" {
     assert eval("const f = () => f(); try { f() } catch (e) { return e.name }", Limits { steps: .None }) == "\"RangeError\""
 }
 
+test "nesting past the native stack throws" {
+    // Too many live objects to collect at every step, as `check` does.
+    assert eval(r#"const f = g => { try { return g() } catch (e) { return e.name } }; const wrap = (x, w) => { for (let i = 0; i < 20000; i++) x = w(x); return x }; const it = wrap([1].values(), h => h.map(x => x)); return [f(() => it.next()), f(() => wrap({}, p => new Proxy(p, {})).x), f(() => String(wrap([], a => [a]))), f(() => JSON.stringify(wrap([], a => [a]))), f(() => wrap([], a => [a]).flat(Infinity))]"#, Limits { steps: .None }) == r#"["RangeError","RangeError","RangeError","RangeError","RangeError"]"#
+    assert eval("let a = {}; a".concat(".b".repeat(5000)), Limits { steps: .None }) == "1:13 Code is nested too deeply"
+}
+
 test "a source that is not a program is rejected where it goes wrong" {
     assert eval("let a = 1;\nlet a = 2", Limits { steps: .None }) == "2:5 Identifier 'a' has already been declared"
 }

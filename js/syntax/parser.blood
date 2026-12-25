@@ -2,9 +2,8 @@
 /// function body: it may `await` and `return` at its top level.
 namespace js
 
-/// How deep statements and expressions may nest, which keeps the parser and compiler off the end of
-/// the native stack.
-priv const MAX_NESTING: u32 = 400
+/// The deepest nesting of statements and expressions a program may have.
+pub const MAX_NESTING: u32 = 2000
 
 /// What the code being parsed may use.
 @derive(Copy)
@@ -32,6 +31,7 @@ priv struct Parser {
     /// Where a `{ a = 1 }` was read that is only valid once it turns out to be a pattern.
     cover: Option<u32>
     depth: u32
+    max_depth: u32
     exprs: Vec<Expr>
     expr_pos: Vec<u32>
     stmts: Vec<Stmt>
@@ -40,12 +40,12 @@ priv struct Parser {
     classes: Vec<Class>
 }
 
-/// Parses `src` as a program body. A program that ends in an expression statement returns its value.
-pub fn parse(src: str) -> Ast fails { SyntaxError } {
+/// Parses `src`, nested at most `nesting` deep, as a program body. A program that ends in an expression statement returns its value.
+pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
     let p = Parser {
         lx: Lexer { src, pos: 0, names: new_names(), texts: [] }
         tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
-        last_end: 0, ctx: Context { is_async: true }, labels: [], cover: .None, depth: 0
+        last_end: 0, ctx: Context { is_async: true }, labels: [], cover: .None, depth: 0, max_depth: nesting
         exprs: [], expr_pos: [], stmts: [], stmt_pos: [], funcs: [], classes: []
     }
     p.tok = next_token(mut p.lx)?
@@ -136,9 +136,11 @@ priv fn semicolon(mut p: Parser) fails { SyntaxError } {
     fail error_at(p.last_end, "Expected a semicolon or an implicit semicolon after a statement, but found none")
 }
 
+priv fn too_nested(pos: u32) -> SyntaxError { error_at(pos, "Code is nested too deeply") }
+
 priv fn enter(mut p: Parser) fails { SyntaxError } {
     p.depth += 1
-    if p.depth > MAX_NESTING { fail error_at(p.tok.start, "Code is nested too deeply") }
+    if p.depth > p.max_depth { fail too_nested(p.tok.start) }
 }
 
 /// Reads the name of a binding, which must not be reserved.

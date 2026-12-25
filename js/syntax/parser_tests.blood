@@ -1,6 +1,6 @@
 namespace js
 
-fn parses(src: str) -> bool { (try parse(src)) is .Ok(_) }
+fn parses(src: str) -> bool { (try parse(src, MAX_NESTING)) is .Ok(_) }
 
 test "parses the statement forms" {
     assert parses("let a = 1, b; const {c, d: [e = 2, ...f], ...g} = h; var i")
@@ -40,7 +40,7 @@ test "refuses what is not JavaScript" {
 }
 
 test "an error says where it is" {
-    let e = (try parse("var if = 1")).err()
+    let e = (try parse("var if = 1", MAX_NESTING)).err()
     if e is .Some(x) {
         assert x.pos == 4 && x.message == "Unexpected keyword 'if'"
     } else {

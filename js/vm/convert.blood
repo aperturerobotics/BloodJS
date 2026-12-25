@@ -65,6 +65,18 @@ priv fn describe(vm: Vm, v: Value) -> str {
     }
 }
 
+/// Primitive `v` with its type, as in `string 'abc'`.
+priv fn typed_text(mut vm: Vm, v: Value) -> str {
+    match v {
+        .Symbol(s) => "symbol '${key_show(vm.heap, symbol_key(s))}'"
+        .Bool(b) => "boolean '$b'"
+        .Num(n) => "number '${num_to_str(n)}'"
+        .BigInt(b) => "bigint '${vm.heap.bigs.get(b).to_str()}'"
+        .Str(s) => "string '${flat_text(mut vm, s).to_utf8()}'"
+        _ => describe(vm, v)
+    }
+}
+
 /// What `Object.prototype.toString` calls an object of this kind.
 priv fn kind_tag(k: Kind) -> str {
     match k {
@@ -98,7 +110,7 @@ priv fn to_primitive(mut vm: Vm, code: Code, v: Value, hint: Hint) -> Value need
         if !is_callable(vm, ex) { fail type_error(mut vm, code, "Symbol.toPrimitive is not a function.") }
         let h = word(match hint { .Default => K_DEFAULT, .Number => K_NUMBER, .String => K_STRING })
         let r = call(mut vm, code, ex, v, [h])?
-        if r is .Object(_) { fail type_error(mut vm, code, "Cannot convert object to primitive value") }
+        if r is .Object(_) { fail type_error(mut vm, code, "Cannot convert object to primitive value.") }
         return r
     }
     let as_string = hint == .String || (hint == .Default && kind_of(vm.heap, o) is .Date(_))
@@ -110,7 +122,7 @@ priv fn to_primitive(mut vm: Vm, code: Code, v: Value, hint: Hint) -> Value need
             if !(r is .Object(_)) { return r }
         }
     }
-    fail type_error(mut vm, code, "Cannot convert object to primitive value")
+    fail type_error(mut vm, code, "Cannot convert object to primitive value.")
 }
 
 priv fn to_number(mut vm: Vm, code: Code, v: Value) -> f64 needs { Host } fails { Fault } {
@@ -430,7 +442,7 @@ priv fn arith(mut vm: Vm, code: Code, op: BinaryOp, a: Value, b: Value) -> Value
     match (x, y) {
         (.Num(p), .Num(q)) => .Num(num_op(op, p, q))
         (.BigInt(p), .BigInt(q)) => big_op(mut vm, code, op, p, q)?
-        _ => fail type_error(mut vm, code, "Cannot mix BigInt and other types, use explicit conversions")
+        _ => fail type_error(mut vm, code, "Cannot mix BigInt and other types, use explicit conversions.")
     }
 }
 
@@ -468,7 +480,7 @@ priv fn num_pow(x: f64, y: f64) -> f64 {
 }
 
 /// The most bits a bigint may have.
-priv const MAX_BIG_BITS: u64 = 1 << 24
+priv const MAX_BIG_BITS: u64 = (1 << 20) - 64
 
 priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Value fails { Fault } {
     let x = vm.heap.bigs.get(p).to_owned()
@@ -478,7 +490,7 @@ priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Valu
         .Add => x.add(y)
         .Sub => x.sub(y)
         .Mul => {
-            if x.bit_len() + y.bit_len() > MAX_BIG_BITS { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
+            if x.bit_len() + y.bit_len() > MAX_BIG_BITS + 1 { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
             x.mul(y)
         }
         .Div => {
@@ -513,8 +525,9 @@ priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Valu
                 if n > MAX_BIG_BITS { if x.is_neg() { std.bigint.BigInt.one().neg() } else { std.bigint.BigInt.zero() } } else { x.shr(n) }
             }
         }
-        _ => fail type_error(mut vm, code, "BigInts have no unsigned right shift, use >> instead")
+        _ => fail type_error(mut vm, code, "BigInts have no unsigned right shift, use >> instead.")
     }
+    if r.bit_len() > MAX_BIG_BITS { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
     big_value(mut vm, move r)
 }
 

@@ -76,12 +76,16 @@ priv struct Resolver {
     table: Map<u64, SymId>
     scope: ScopeId
     func: FuncId
+    /// How deep the walk is. The compiler goes no deeper, so this bounds it too.
+    depth: u32
+    max_depth: u32
 }
 
 priv fn table_key(s: ScopeId, n: NameId) -> u64 { s.at.to_u64() << 32 | n.at.to_u64() }
 
-/// Resolves every name in `ast`.
-priv fn resolve(ast: Ast) -> Resolution fails { SyntaxError } {
+/// Resolves every name in `ast`, and refuses an expression nested more than `nesting` deep. The parser
+/// builds a chain such as `a.b.c` without nesting its own calls, so only this walk sees its depth.
+priv fn resolve(ast: Ast, nesting: u32) -> Resolution fails { SyntaxError } {
     let none = ScopeId { at: 0 }
     let r = Resolver {
         out: Resolution {
@@ -90,7 +94,7 @@ priv fn resolve(ast: Ast) -> Resolution fails { SyntaxError } {
             funcs: Vec.from_fn(ast.funcs.len(), { _ => FuncInfo { scope: none, parent: .None, captures: [], simple_params: true } })
             class_scopes: Vec.filled(ast.classes.len(), none)
         }
-        table: Map.new(), scope: none, func: ast.program
+        table: Map.new(), scope: none, func: ast.program, depth: 0, max_depth: nesting
     }
     walk_func(mut r, ast, ast.program, .None)?
     move r.out
@@ -511,6 +515,13 @@ priv fn walk_list(mut r: Resolver, ast: Ast, list: [ExprId]) fails { SyntaxError
 }
 
 priv fn walk_expr(mut r: Resolver, ast: Ast, e: ExprId) fails { SyntaxError } {
+    r.depth += 1
+    if r.depth > r.max_depth { fail too_nested(ast.expr_pos[e.at]) }
+    walk_inner(mut r, ast, e)?
+    r.depth -= 1
+}
+
+priv fn walk_inner(mut r: Resolver, ast: Ast, e: ExprId) fails { SyntaxError } {
     match ast.expr(e) {
         .Num(_) | .Str(_) | .BigInt(_) | .Null | .True | .False | .Hole => {}
         .Regex { .. } => {}

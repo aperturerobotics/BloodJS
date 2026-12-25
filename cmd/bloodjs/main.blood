@@ -17,7 +17,11 @@ priv layer HostStd: js.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random
 /// Writes a line to stdout. A reader that has gone away is not the program's failure.
 priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+/// The native stack to ask for, which lets built-ins nest 3000 deep. Linux keeps 128 MiB of addresses
+/// free below the main thread's stack, so a larger one could run into a mapping.
+priv const STACK: u64 = 125_829_120
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let file = std.sys.Env.arg(0) ?? ""
     let is_case = file == "--case"
     if is_case { file = std.sys.Env.arg(1) ?? "" }
@@ -29,13 +33,17 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         std.sys.Stdio.eprintln("bloodjs: cannot read $file")
         return 2
     }
+    let limits = js.Limits {}
+    let stack = std.os.raise_stack_limit(STACK)
+    if stack > 0 { limits.stack = std.num.min(stack, STACK) }
     provide { HostStd } {
-        if is_case { run_case(source) } else { run(source) }
+        if is_case { run_case(source, limits) } else { run(source, limits) }
     }
 }
 
-priv fn run(source: str) -> u8 needs { js.Host, std.sys.Stdio } {
-    match js.run_source(source, js.Limits { function_constructors: true }) {
+priv fn run(source: str, move limits: js.Limits) -> u8 needs { js.Host, std.sys.Stdio } {
+    limits.function_constructors = true
+    match js.run_source(source, move limits) {
         .Returned(json) => {
             if json != "null" { print(json) }
             0
@@ -55,8 +63,8 @@ priv fn run(source: str) -> u8 needs { js.Host, std.sys.Stdio } {
     }
 }
 
-priv fn run_case(source: str) -> u8 needs { js.Host, std.sys.Stdio } {
-    match js.run_source(source, case_limits(source)) {
+priv fn run_case(source: str, move limits: js.Limits) -> u8 needs { js.Host, std.sys.Stdio } {
+    match js.run_source(source, case_limits(source, move limits)) {
         .Returned(json) => { if json != "null" { print("=> $json") } }
         .Threw { name, .. } => print(if name.ends_with("Error") || name == "InvalidDataValue" { "!! $name" } else { "!! value" })
         .Rejected { line, column, message } => print("!! syntax $line:$column ${message.replace("\n", "\\n")}")
@@ -72,8 +80,8 @@ priv fn run_case(source: str) -> u8 needs { js.Host, std.sys.Stdio } {
 }
 
 /// The limits on a case's leading `// limits: steps=N heap=N ...` line, over the runner's own.
-priv fn case_limits(source: str) -> js.Limits {
-    let limits = js.Limits { timeout: .Some(20_000.0) }
+priv fn case_limits(source: str, move limits: js.Limits) -> js.Limits {
+    limits.timeout = .Some(20_000.0)
     let at: u64 = 0
     while at < source.len() {
         let end = source.find_from("\n", at) ?? source.len()

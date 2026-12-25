@@ -40,6 +40,9 @@ pub struct Limits {
     pub array: u64 = 16_777_216
     /// Host milliseconds.
     pub timeout: Option<f64> = .None
+    /// Bytes of native stack the run may take, which bounds how deep source and built-ins may nest. It
+    /// must be no more than the thread has.
+    pub stack: u64 = 8_388_608
     /// Whether to collect at every chance, to find a value the machine forgot to hold.
     pub stress: bool = false
     /// Whether `new` applies to a plain function, as well as to classes.
@@ -115,8 +118,9 @@ pub struct Vm {
     priv jobs: std.VecDeque<Job>
     priv realm: Realm
     priv templates: Vec<Option<ObjId>>
-    /// How many built-ins are waiting on calls they made into the program.
+    /// How deep the calls built-ins make, and their own recursion, are nested on the native stack. See [[descend]].
     priv depth: u32
+    priv max_depth: u32
     priv limits: Limits
     priv steps: u64
     /// Fuel handed out at the last check.
@@ -135,15 +139,21 @@ pub struct Vm {
 }
 
 /// The most frames at once.
-priv const MAX_FRAMES: u64 = 9000
-/// The most built-ins waiting on the program at once, which keeps the native stack in bounds.
-priv const MAX_DEPTH: u32 = 180
+priv const MAX_FRAMES: u64 = 10_001
+/// The most built-ins waiting on the program at once, however large the native stack is.
+priv const MAX_DEPTH: u64 = 9000
+/// More native stack than one of them takes. A callback of `replace` takes the most, 32 KiB.
+priv const CALL_STACK: u64 = 40_960
+/// The native stack kept back for what runs at the deepest level.
+priv const STACK_RESERVE: u64 = 1_048_576
 priv const RATION: i64 = 4096
 
 pub fn Vm.new(move limits: Limits) -> Vm {
     let heap = Heap.new()
     let blank = add_obj(mut heap, .None, .Plain)
+    let levels = std.num.min(std.num.max(limits.stack, STACK_RESERVE + CALL_STACK) - STACK_RESERVE, MAX_DEPTH * CALL_STACK) / CALL_STACK
     let vm = Vm {
+        max_depth: levels.to_u32()
         heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new()
         realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
         threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, base: 0, over: false
@@ -378,6 +388,21 @@ priv fn LineIndex.find(l: LineIndex, src: str, pos: u32) -> (u64, u64) {
 }
 
 // Limits and collection.
+
+/// Goes one level deeper on the native stack. The caller takes the level off `vm.depth` when it is
+/// done; when it fails instead, [[call]] or the interpreter loop that catches the throw does.
+@inline
+priv fn descend(mut vm: Vm, code: Code) fails { Fault } {
+    if vm.depth >= vm.max_depth { fail too_deep(mut vm, code) }
+    vm.depth += 1
+}
+
+/// Takes off the level a proxy operation went down, and passes on its result.
+@inline
+priv fn ascend<T>(mut vm: Vm, move result: T) -> T {
+    vm.depth -= 1
+    move result
+}
 
 /// Spends a step, checking the limits when the fuel is gone.
 @inline(always)

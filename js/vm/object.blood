@@ -145,7 +145,7 @@ priv fn get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key) -> Value ne
                 if g is .Undefined { return g }
                 return call(mut vm, code, g, recv, [])?
             }
-            .Proxy => return proxy_get(mut vm, code, at, key, recv)?
+            .Proxy => return ascend(mut vm, proxy_get(mut vm, code, at, key, recv)?)
             _ => return own_data(mut vm, at, p)
         }
         at = proto_of(vm.heap, at) ?? return .Undefined
@@ -200,7 +200,7 @@ priv fn get_method(mut vm: Vm, code: Code, v: Value, key: Key) -> Value needs { 
 }
 
 priv fn get_proto(mut vm: Vm, code: Code, o: ObjId) -> Option<ObjId> needs { Host } fails { Fault } {
-    if kind_of(vm.heap, o) is .Proxy { .. } { return proxy_get_proto(mut vm, code, o)? }
+    if kind_of(vm.heap, o) is .Proxy { .. } { return ascend(mut vm, proxy_get_proto(mut vm, code, o)?) }
     proto_of(vm.heap, o)
 }
 
@@ -209,7 +209,7 @@ priv fn has_prop(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Hos
     while true {
         match own(mut vm, code, at, key) {
             .Missing => {}
-            .Proxy => return proxy_has(mut vm, code, at, key)?
+            .Proxy => return ascend(mut vm, proxy_has(mut vm, code, at, key)?)
             _ => return true
         }
         at = proto_of(vm.heap, at) ?? return false
@@ -222,7 +222,7 @@ priv fn get_own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<PropView> 
     let p = own(mut vm, code, o, key)
     match p {
         .Missing => .None
-        .Proxy => proxy_get_own(mut vm, code, o, key)?
+        .Proxy => ascend(mut vm, proxy_get_own(mut vm, code, o, key)?)
         .Slot { at, flags } => {
             let v = slot_value(vm, o, at)
             if has(flags, ACCESSOR) {
@@ -263,9 +263,9 @@ priv fn set_value(mut vm: Vm, code: Code, target: Value, key: Key, v: Value) nee
     let .Object(o) = target else {
         if is_nullish(target) {
             let what = if target is .Null { "null" } else { "undefined" }
-            fail type_error(mut vm, code, "Cannot set properties of $what (setting '${key_show(vm.heap, key)}').")
+            fail type_error(mut vm, code, "Cannot read properties of $what (reading '${key_show(vm.heap, key)}').")
         }
-        fail type_error(mut vm, code, "Cannot create property '${key_show(vm.heap, key)}' on ${describe(vm, target)}.")
+        fail type_error(mut vm, code, "Cannot create property '${key_show(vm.heap, key)}' on ${typed_text(mut vm, target)}.")
     }
     set(mut vm, code, o, key, v)?
 }
@@ -290,7 +290,7 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
         let p = own(mut vm, code, at, key)
         match p {
             .Missing => {}
-            .Proxy => return proxy_set(mut vm, code, at, key, v, recv)?
+            .Proxy => return ascend(mut vm, proxy_set(mut vm, code, at, key, v, recv)?)
             .Slot { at: slot, flags } => {
                 if has(flags, ACCESSOR) {
                     let .Object(pair) = slot_value(vm, at, slot) else { return .NoSetter }
@@ -336,7 +336,7 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
         let d = Desc { value: .Some(v), writable: .Some(true), enumerable: .Some(true), configurable: .Some(true) }
         return if define(mut vm, code, r, key, d)? { .Done } else { .NotExtensible }
     }
-    if !obj_has(vm.heap, r, O_EXTENSIBLE) { return .NotExtensible }
+    if !obj_has(vm.heap, r, O_EXTENSIBLE) { return if obj_has(vm.heap, r, O_FROZEN) && key_index(key) is .Some(_) { .ReadOnly } else { .NotExtensible } }
     if !add_own(mut vm, code, r, key, v)? { return .NotExtensible }
     .Done
 }
@@ -427,7 +427,7 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
     let p = own(mut vm, code, o, key)
     let accessor = d.getter is .Some(_) || d.setter is .Some(_)
     match p {
-        .Proxy => return proxy_define(mut vm, code, o, key, d)?
+        .Proxy => return ascend(mut vm, proxy_define(mut vm, code, o, key, d)?)
         .Missing => {
             if !obj_has(vm.heap, o, O_EXTENSIBLE) { return false }
             let flags = merged(F_NONE, d)
@@ -557,7 +557,7 @@ priv fn define_method(mut vm: Vm, code: Code, o: ObjId, key: Key, f: Value, kind
 priv fn delete(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Host } fails { Fault } {
     match own(mut vm, code, o, key) {
         .Missing => true
-        .Proxy => proxy_delete(mut vm, code, o, key)?
+        .Proxy => ascend(mut vm, proxy_delete(mut vm, code, o, key)?)
         .Slot { at, flags } => {
             if !has(flags, CONFIGURABLE) { return false }
             remove_prop(mut vm.heap, o, at)
@@ -574,7 +574,7 @@ priv fn delete(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Host 
 
 /// [[OwnPropertyKeys]]: indices in order, then names, then symbols.
 priv fn own_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Host } fails { Fault } {
-    if kind_of(vm.heap, o) is .Proxy { .. } { return proxy_keys(mut vm, code, o)? }
+    if kind_of(vm.heap, o) is .Proxy { .. } { return ascend(mut vm, proxy_keys(mut vm, code, o)?) }
     plain_keys(mut vm, code, o)
 }
 

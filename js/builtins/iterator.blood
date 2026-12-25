@@ -133,7 +133,7 @@ priv fn async_from_sync(mut vm: Vm, code: Code, a: Args, method: Key) -> Value n
         let it = item(vm.heap, w, 0)
         let f = if method == K_NEXT { item(vm.heap, w, 1) } else { get_method(mut vm, code, it, method)? }
         if f is .Undefined {
-            if method == K_THROW { fail type_error(mut vm, code, "The iterator does not provide a 'throw' method") }
+            if method == K_THROW { fail type_error(mut vm, code, "The delegated iterator does not provide a throw() method.") }
             let r = iter_result(mut vm, arg(vm, a, 0), true)
             settle(mut vm, out, .Fulfilled, r)
             return .Object(out)
@@ -179,7 +179,7 @@ priv fn make_helper(mut vm: Vm, code: Code, a: Args, op: HelperOp, name: str) ->
         if n.is_nan() || to_integer(n) < 0.0 { fail range_error(mut vm, code, "${num_to_str(n)} must be positive") }
         count = std.f64.min(to_integer(n), 4294967295.0).to_u32()
     } else {
-        let _ = arg_fn(mut vm, code, a, 0, "Iterator.$name")?
+        let _ = arg_fn(mut vm, code, a, 0, "Iterator.prototype.$name")?
     }
     let (it, next) = this_iterator(mut vm, code, a, name)?
     let h = add_obj(mut vm.heap, .Some(vm.realm.helper), .IterHelper { op, count })
@@ -201,7 +201,9 @@ priv fn step_helper(mut vm: Vm, code: Code, h: ObjId) -> Option<Value> needs { H
     if s.is_empty() { return .None }
     let floor = vm.roots.len()
     for v in s { let _ = hold(mut vm, v) }
+    descend(mut vm, code)?
     let r = helper_next(mut vm, code, op, count, mut s)?
+    vm.depth -= 1
     vm.roots.truncate(floor)
     if r is .Some(_) { set_items(mut vm.heap, h, move s) }
     r
@@ -240,7 +242,7 @@ priv fn helper_next(mut vm: Vm, code: Code, op: HelperOp, count: u32, mut s: Vec
             if op == .Filter {
                 if truthy(vm, r) { return .Some(v) }
             } else {
-                if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator.prototype.flatMap callback must return an iterable object") }
+                if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator.prototype.flatMap expects an iterable or iterator, received ${describe(vm, r)}.") }
                 let _ = hold(mut vm, r)
                 let inner = hold_obj(mut vm, open_iterator(mut vm, code, r)?)
                 s[4] = .Object(inner)
@@ -263,13 +265,17 @@ priv fn close_source(mut vm: Vm, code: Code, it: Value) needs { Host } fails { F
     let f = get_method(mut vm, code, it, K_RETURN)?
     if f is .Undefined { return }
     let r = call(mut vm, code, f, it, [])?
-    if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator return() result must be an object.") }
+    if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator return() must return an object.") }
 }
 
 priv fn quiet_close(mut vm: Vm, code: Code, it: Value) needs { Host } fails { Fault } {
     let height = vm.stack.len()
+    let depth = vm.depth
     try { close_source(mut vm, code, it)? } catch {
-        Fault.Throw(_) => vm.stack.truncate(height)
+        Fault.Throw(_) => {
+            vm.stack.truncate(height)
+            vm.depth = depth
+        }
         Fault.Halt(k) => fail .Halt(k)
     }
 }
@@ -314,7 +320,7 @@ priv fn iterator_to_array(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
 
 /// Calls the callback on each value; `how` says what result ends the pass early.
 priv fn iterate(mut vm: Vm, code: Code, a: Args, how: Option<Search>, name: str) -> Value needs { Host } fails { Fault } {
-    let f = arg_fn(mut vm, code, a, 0, "Iterator.$name")?
+    let f = arg_fn(mut vm, code, a, 0, "Iterator.prototype.$name")?
     let at = open_this(mut vm, code, a, name)?
     let i: f64 = 0.0
     let floor = vm.roots.len()
@@ -341,7 +347,7 @@ priv fn iterator_every(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
 priv fn iterator_find(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { iterate(mut vm, code, a, .Some(.Find), "find")? }
 
 priv fn iterator_reduce(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let f = arg_fn(mut vm, code, a, 0, "Iterator.reduce")?
+    let f = arg_fn(mut vm, code, a, 0, "Iterator.prototype.reduce")?
     let at = open_this(mut vm, code, a, "reduce")?
     let acc = arg(vm, a, 1)
     let i: f64 = 0.0

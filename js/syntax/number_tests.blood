@@ -1,0 +1,54 @@
+namespace js
+
+test "number to string" {
+    assert num_to_str(0.0) == "0"
+    assert num_to_str(-0.0) == "0"
+    assert num_to_str(1.5) == "1.5"
+    assert num_to_str(-123.0) == "-123"
+    assert num_to_str(0.1) == "0.1"
+    assert num_to_str(1e21) == "1e+21"
+    assert num_to_str(1e20) == "100000000000000000000"
+    assert num_to_str(123456789012345680000.0) == "123456789012345680000"
+    assert num_to_str(1.5e-7) == "1.5e-7"
+    assert num_to_str(0.000001) == "0.000001"
+    assert num_to_str(5e-324) == "5e-324"
+    assert num_to_str(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert num_to_str(std.f64.NAN) == "NaN"
+}
+
+test "number formats" {
+    assert num_to_fixed(1.005, 2) == "1.00"
+    assert num_to_fixed(2.5, 0) == "3"
+    assert num_to_fixed(-0.0000001, 2) == "-0.00"
+    assert num_to_fixed(123.456, 1) == "123.5"
+    assert num_to_exponential(12345.0, .Some(2)) == "1.23e+4"
+    assert num_to_exponential(12345.0, .None) == "1.2345e+4"
+    assert num_to_precision(123.456, 4) == "123.5"
+    assert num_to_precision(0.00001, 2) == "0.000010"
+    assert num_to_precision(1234.0, 2) == "1.2e+3"
+    assert num_to_radix(255.0, 16) == "ff"
+    assert num_to_radix(0.5, 2) == "0.1"
+    assert num_to_radix(-10.0, 2) == "-1010"
+}
+
+test "string to number" {
+    assert text_to_num(Text.of("  42 ")) == 42.0
+    assert text_to_num(Text.of("")) == 0.0
+    assert text_to_num(Text.of("0x1F")) == 31.0
+    assert text_to_num(Text.of("-1.5e3")) == -1500.0
+    assert text_to_num(Text.of("-Infinity")) == -std.f64.INFINITY
+    assert text_to_num(Text.of("nan")).is_nan()
+    assert text_to_num(Text.of("1px")).is_nan()
+    assert text_to_num(Text.of(".")).is_nan()
+}
+
+test "integer conversions" {
+    assert to_int32(4294967295.0) == -1
+    assert to_int32(-1.9) == -1
+    assert to_int32(1e21) == -559939584
+    assert to_uint32(-1.0) == 4294967295
+    assert to_int32(std.f64.INFINITY) == 0
+    assert text_index(Text.of("12")) == .Some(12)
+    assert text_index(Text.of("012")) == .None
+    assert text_index(Text.of("4294967295")) == .None
+}

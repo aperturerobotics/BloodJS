@@ -1,0 +1,8 @@
+/// BloodJS, a confined JavaScript engine. `caps: []` is the security claim: no code in this package
+/// can reach a file, socket, clock or random source, so a program only ever sees what the embedder's
+/// `js.Host` layer hands it.
+Package {
+    name: "js"
+    version: "0.1.0"
+    caps: []
+}

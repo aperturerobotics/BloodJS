@@ -1,0 +1,294 @@
+/// JavaScript text. A string is a sequence of UTF-16 code units, and may hold a lone surrogate, so
+/// neither `str` nor a `Vec<u16>` alone is a good fit: this keeps ASCII text in a `str` (inline up
+/// to 23 bytes) and only widens when a unit needs it.
+namespace js
+
+/// Text in the narrowest form that holds it. `Wide` always has a unit past 0x7f, so equal texts
+/// have equal forms and `len` and `unit` are O(1) for both.
+pub enum Text {
+    Ascii(str)
+    Wide(Vec<u16>)
+}
+
+pub fn Text.empty() -> Text { .Ascii("") }
+
+/// The text of UTF-8 `s`.
+pub fn Text.of(s: str) -> Text {
+    if is_ascii(s) { .Ascii(s.clone()) } else { .Wide(std.utf16.utf8_to_utf16(s)) }
+}
+
+/// Whether every byte of `b` is ASCII.
+pub fn is_ascii(b: [u8]) -> bool {
+    for x in b {
+        if x >= 128 { return false }
+    }
+    true
+}
+
+/// The text of `units`, narrowed when every unit is ASCII.
+pub fn Text.from_units(units: [u16]) -> Text {
+    for u in units {
+        if u >= 128 { return .Wide(units.to_vec()) }
+    }
+    let s = ""
+    for u in units { s.push_byte(u.to_u8() & 127) }
+    .Ascii(move s)
+}
+
+/// The text of one code point; a surrogate stays a single unit.
+pub fn Text.from_scalar(c: u32) -> Text {
+    let b = TextBuilder.new()
+    b.push_scalar(c)
+    b.finish()
+}
+
+/// Length in UTF-16 code units.
+@inline
+pub fn Text.len(t: Text) -> u64 {
+    match t {
+        .Ascii(s) => s.len()
+        .Wide(w) => w.len()
+    }
+}
+
+@inline
+pub fn Text.is_empty(t: Text) -> bool { t.len() == 0 }
+
+/// The code unit at `i`, which must be below `len`.
+@inline
+pub fn Text.unit(t: Text, i: u64) -> u16 {
+    match t {
+        .Ascii(s) => s.byte(i).to_u16()
+        .Wide(w) => w[i]
+    }
+}
+
+/// The code point at `i`: a surrogate pair counts as one, a lone surrogate as itself.
+pub fn Text.scalar(t: Text, i: u64) -> u32 {
+    let hi = t.unit(i)
+    if std.utf16.is_high_surrogate(hi) && i + 1 < t.len() {
+        let lo = t.unit(i + 1)
+        if std.utf16.is_low_surrogate(lo) { return std.utf16.surrogate_scalar(hi, lo) }
+    }
+    hi.to_u32()
+}
+
+/// How many units the code point `c` takes.
+@inline
+pub fn scalar_units(c: u32) -> u64 { if c >= 0x10000 { 2 } else { 1 } }
+
+/// The units from `from` up to `to`.
+pub fn Text.slice(t: Text, from: u64, to: u64) -> Text {
+    match t {
+        .Ascii(s) => .Ascii(s[from..to].clone())
+        .Wide(w) => Text.from_units(w.view_of()[from..to])
+    }
+}
+
+/// Where `needle` first starts at or after `from`.
+pub fn Text.find(t: Text, needle: Text, from: u64) -> Option<u64> {
+    let n = needle.len()
+    let len = t.len()
+    if from > len || n > len - from { return .None }
+    if n == 0 { return .Some(from) }
+    if t is .Ascii(s) {
+        if needle is .Ascii(m) {
+            let at = s.find_from(m, from) catch { NotFound {} => return .None }
+            return .Some(at)
+        }
+        return .None
+    }
+    let first = needle.unit(0)
+    let last = len - n
+    let i = from
+    while i <= last {
+        if t.unit(i) == first && t.matches_at(needle, i) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Where `needle` last starts at or before `from`.
+pub fn Text.rfind(t: Text, needle: Text, from: u64) -> Option<u64> {
+    let n = needle.len()
+    if n > t.len() { return .None }
+    let i = std.num.min(from, t.len() - n) + 1
+    while i > 0 {
+        i -= 1
+        if t.matches_at(needle, i) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `needle` sits at `at`.
+pub fn Text.matches_at(t: Text, needle: Text, at: u64) -> bool {
+    let n = needle.len()
+    if at > t.len() || n > t.len() - at { return false }
+    for i in 0..n {
+        if t.unit(at + i) != needle.unit(i) { return false }
+    }
+    true
+}
+
+impl Eq for Text {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Ascii(x) => match b { .Ascii(y) => x == y, .Wide(_) => false }
+            .Wide(x) => match b { .Ascii(_) => false, .Wide(y) => x == y }
+        }
+    }
+}
+
+impl Ord for Text {
+    /// Order by code unit, as JavaScript's `<` compares strings.
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a is .Ascii(x) {
+            if b is .Ascii(y) { return std.bytes.cmp(x, y) }
+        }
+        let n = std.num.min(a.len(), b.len())
+        for i in 0..n {
+            let x = a.unit(i)
+            let y = b.unit(i)
+            if x != y { return x.cmp(y) }
+        }
+        a.len().cmp(b.len())
+    }
+    @inline fn unordered(_t: Self) -> bool { false }
+}
+
+/// A 32-bit hash of the units, the same for equal texts.
+@overflow(wrap)
+pub fn Text.hash32(t: Text) -> u32 {
+    let h: u32 = 0x811c9dc5
+    match t {
+        .Ascii(s) => {
+            let b: [u8] = s
+            for x in b { h = (h ^ x.to_u32()) * 0x01000193 }
+        }
+        .Wide(w) => {
+            for x in w { h = (h ^ x.to_u32()) * 0x01000193 }
+        }
+    }
+    h ^ (h >> 15)
+}
+
+/// UTF-8 of the text; a lone surrogate becomes U+FFFD.
+pub fn Text.to_utf8(t: Text) -> str {
+    match t {
+        .Ascii(s) => s.clone()
+        .Wide(w) => std.utf16.utf16_to_utf8_lossy(w)
+    }
+}
+
+/// Appends the UTF-8 of `t` to `out`.
+pub fn Text.push_to(t: Text, mut out: str) {
+    match t {
+        .Ascii(s) => out.push(s)
+        .Wide(w) => out.push(std.utf16.utf16_to_utf8_lossy(w))
+    }
+}
+
+/// Whether `c` is ECMAScript WhiteSpace or a LineTerminator.
+pub fn is_js_space(c: u32) -> bool {
+    match c {
+        9 | 10 | 11 | 12 | 13 | 32 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff => true
+        _ => c >= 0x2000 && c <= 0x200a
+    }
+}
+
+/// The first unit at or after `from` that is not whitespace.
+pub fn Text.skip_space(t: Text, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && is_js_space(t.unit(i).to_u32()) { i += 1 }
+    i
+}
+
+/// The end of the text without its trailing whitespace, no lower than `from`.
+pub fn Text.skip_space_back(t: Text, from: u64) -> u64 {
+    let i = t.len()
+    while i > from && is_js_space(t.unit(i - 1).to_u32()) { i -= 1 }
+    i
+}
+
+/// Builds a text piece by piece, widening once at the first unit past ASCII.
+pub struct TextBuilder {
+    priv ascii: str
+    priv wide: Vec<u16>
+    priv is_wide: bool
+}
+
+pub fn TextBuilder.new() -> TextBuilder { TextBuilder { ascii: "", wide: [], is_wide: false } }
+
+@inline
+pub fn TextBuilder.len(b: TextBuilder) -> u64 { if b.is_wide { b.wide.len() } else { b.ascii.len() } }
+
+@cold
+priv fn widen(mut b: TextBuilder) {
+    b.wide.reserve(b.ascii.len() + 16)
+    let s: [u8] = b.ascii
+    for x in s { b.wide.push(x.to_u16()) }
+    b.ascii = ""
+    b.is_wide = true
+}
+
+@inline
+pub fn TextBuilder.push_unit(mut b: TextBuilder, u: u16) {
+    if !b.is_wide {
+        if u < 128 {
+            b.ascii.push_byte(u.to_u8())
+            return
+        }
+        widen(mut b)
+    }
+    b.wide.push(u)
+}
+
+/// Appends a code point as one unit or a surrogate pair.
+pub fn TextBuilder.push_scalar(mut b: TextBuilder, c: u32) {
+    if c < 0x10000 {
+        b.push_unit(c.to_u16())
+        return
+    }
+    let v = c - 0x10000
+    b.push_unit((0xd800 + (v >> 10)).to_u16())
+    b.push_unit((0xdc00 + (v & 0x3ff)).to_u16())
+}
+
+/// Appends UTF-8 `s`.
+pub fn TextBuilder.push_str(mut b: TextBuilder, s: str) {
+    if is_ascii(s) {
+        if !b.is_wide {
+            b.ascii.push(s)
+            return
+        }
+        let bytes: [u8] = s
+        for x in bytes { b.wide.push(x.to_u16()) }
+        return
+    }
+    if !b.is_wide { widen(mut b) }
+    std.utf16.utf8_to_utf16_into(s, mut b.wide)
+}
+
+pub fn TextBuilder.push_text(mut b: TextBuilder, t: Text) {
+    match t {
+        .Ascii(s) => b.push_str(s)
+        .Wide(w) => {
+            if !b.is_wide { widen(mut b) }
+            b.wide.append_copy(w)
+        }
+    }
+}
+
+/// Appends units `from..to` of `t`.
+pub fn TextBuilder.push_range(mut b: TextBuilder, t: Text, from: u64, to: u64) {
+    match t {
+        .Ascii(s) => b.push_str(s[from..to])
+        .Wide(w) => {
+            for u in w.view_of()[from..to] { b.push_unit(u) }
+        }
+    }
+}
+
+pub fn TextBuilder.finish(move b: TextBuilder) -> Text {
+    if b.is_wide { .Wide(move b.wide) } else { .Ascii(move b.ascii) }
+}

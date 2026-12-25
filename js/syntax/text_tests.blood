@@ -1,0 +1,35 @@
+namespace js
+
+test "text narrows and compares by unit" {
+    assert Text.of("abc") == Text.from_units([97, 98, 99])
+    assert Text.of("abc") is .Ascii(_)
+    let e = Text.of("a\u{e9}\u{1f600}")
+    assert e.len() == 4
+    assert e.unit(1) == 0xe9
+    assert e.scalar(2) == 0x1f600
+    assert e.slice(0, 1) == Text.of("a")
+    assert e.slice(0, 1) is .Ascii(_)
+    assert Text.of("a").cmp(Text.of("b")) == .Less
+    assert Text.of("Z").cmp(Text.of("\u{e9}")) == .Less
+    assert e.to_utf8() == "a\u{e9}\u{1f600}"
+}
+
+test "text find" {
+    let t = Text.of("banana")
+    assert t.find(Text.of("an"), 0) == .Some(1)
+    assert t.find(Text.of("an"), 2) == .Some(3)
+    assert t.find(Text.of("x"), 0) == .None
+    assert t.rfind(Text.of("an"), 10) == .Some(3)
+    assert t.rfind(Text.of("an"), 2) == .Some(1)
+}
+
+test "builder widens once and keeps a lone surrogate" {
+    let b = TextBuilder.new()
+    b.push_str("ab")
+    b.push_unit(0xd800)
+    b.push_text(Text.of("c"))
+    let t = b.finish()
+    assert t.len() == 4
+    assert t.unit(2) == 0xd800
+    assert t.to_utf8() == "ab\u{fffd}c"
+}

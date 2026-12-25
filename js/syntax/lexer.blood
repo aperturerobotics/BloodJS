@@ -1,0 +1,560 @@
+/// Tokens. The parser drives the lexer, because only it knows whether a `/` divides or opens a regular
+/// expression and whether a `}` ends a block or resumes a template.
+namespace js
+
+@derive(Copy, Eq, Show)
+pub enum Tok {
+    Eof, Ident, Num, BigInt, Str, Regex
+    /// A template chunk; `tail` when it ends the template instead of opening a `${`.
+    TemplateChunk { tail: bool }
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket
+    Semi, Comma, Dot, Ellipsis, Colon, Question, OptChain, Arrow
+    Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign, PowAssign
+    ShlAssign, ShrAssign, UShrAssign, AndAssign, OrAssign, XorAssign, AndAndAssign, OrOrAssign, NullishAssign
+    Plus, Minus, Star, Slash, Percent, Pow, Inc, Dec
+    Shl, Shr, UShr, And, Or, Xor, Not, BitNot, AndAnd, OrOr, Nullish
+    EqEq, NotEq, EqEqEq, NotEqEq, Lt, Le, Gt, Ge, Hash
+    Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum, Export, Extends
+    False, Finally, For, Function, If, Import, In, InstanceOf, New, Null, Return, Super, Switch, This
+    Throw, True, Try, Typeof, Var, Void, While, With
+}
+
+/// The reserved words, interned first so that a word's name id says whether it is one, then the words
+/// the parser and resolver look for by id.
+priv const KEYWORDS: [str; 60] = [
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends",
+    "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this",
+    "throw", "true", "try", "typeof", "var", "void", "while", "with",
+    "let", "static", "yield", "await", "implements", "interface", "package", "private", "protected", "public",
+    "async", "of", "get", "set", "constructor", "prototype", "eval", "arguments", "target", "__proto__",
+    "new.target", "%home", "%function", "default ",
+]
+priv const N_LET: NameId = NameId { at: 36 }
+priv const N_STATIC: NameId = NameId { at: 37 }
+priv const N_YIELD: NameId = NameId { at: 38 }
+priv const N_AWAIT: NameId = NameId { at: 39 }
+priv const LAST_RESERVED: u32 = 45
+priv const N_ASYNC: NameId = NameId { at: 46 }
+priv const N_OF: NameId = NameId { at: 47 }
+priv const N_GET: NameId = NameId { at: 48 }
+priv const N_SET: NameId = NameId { at: 49 }
+priv const N_CONSTRUCTOR: NameId = NameId { at: 50 }
+priv const N_PROTOTYPE: NameId = NameId { at: 51 }
+priv const N_EVAL: NameId = NameId { at: 52 }
+priv const N_ARGUMENTS: NameId = NameId { at: 53 }
+priv const N_TARGET: NameId = NameId { at: 54 }
+priv const N_PROTO: NameId = NameId { at: 55 }
+/// Names no program can spell, for the bindings an arrow captures from the function around it.
+priv const N_THIS: NameId = NameId { at: 27 }
+priv const N_NEW_TARGET: NameId = NameId { at: 56 }
+priv const N_HOME: NameId = NameId { at: 57 }
+priv const N_FUNCTION: NameId = NameId { at: 58 }
+priv const KEYWORD_TOKS: [Tok; 36] = [
+    .Break, .Case, .Catch, .Class, .Const, .Continue, .Debugger, .Default, .Delete, .Do, .Else, .Enum, .Export, .Extends,
+    .False, .Finally, .For, .Function, .If, .Import, .In, .InstanceOf, .New, .Null, .Return, .Super, .Switch, .This,
+    .Throw, .True, .Try, .Typeof, .Var, .Void, .While, .With,
+]
+
+/// Interned names. The first are the reserved words, in `KEYWORDS` order.
+priv struct Names { list: Vec<str>, index: Map<str, u32> }
+
+priv fn new_names() -> Names {
+    let n = Names { list: [], index: Map.new() }
+    for k in KEYWORDS { let _ = intern_name(mut n, k) }
+    n
+}
+
+priv fn intern_name(mut n: Names, s: str) -> NameId {
+    if n.index.get_view_str(s) is .Some(at) { return NameId { at: at.to_owned() } }
+    let at = n.list.len().to_u32()
+    n.list.push(s.clone())
+    n.index.insert(s.clone(), at)
+    NameId { at }
+}
+
+@derive(Copy)
+pub struct Token {
+    pub kind: Tok
+    pub start: u32
+    pub end: u32
+    /// Whether a line terminator comes before the token.
+    pub nl: bool
+    /// Whether an identifier was spelled with an escape, which keeps it from acting as a keyword.
+    pub escaped: bool
+    /// The value of a `Num`.
+    pub num: f64
+    /// The name of an `Ident` or reserved word.
+    pub name: NameId
+    /// The text of a `Str` or `BigInt`, a regular expression's pattern, or a chunk's raw text.
+    pub text: TextId
+    /// A regular expression's flags, or a chunk's cooked text.
+    pub extra: Option<TextId>
+}
+
+priv const NO_NAME: NameId = NameId { at: 0 }
+priv const NO_TEXT: TextId = TextId { at: 0 }
+
+priv struct Lexer {
+    src: [u8]
+    pos: u64
+    names: Names
+    texts: Vec<Text>
+}
+
+priv fn lex_error(pos: u64, message: str) -> SyntaxError { SyntaxError { pos: pos.to_u32(), message: message.clone() } }
+
+@inline
+priv fn peek_at(lx: Lexer, i: u64) -> u8 { if i < lx.src.len() { lx.src[i] } else { 0 } }
+
+/// The code point at `i` and its length in bytes.
+priv fn scalar_at(src: [u8], i: u64) -> (u32, u64) {
+    let a = src[i].to_u32()
+    if a < 0x80 || i + 1 >= src.len() { return (a, 1) }
+    let b = src[i + 1].to_u32() & 0x3f
+    if a < 0xe0 { return ((a & 0x1f) << 6 | b, 2) }
+    if i + 2 >= src.len() { return (a, 1) }
+    let c = src[i + 2].to_u32() & 0x3f
+    if a < 0xf0 { return ((a & 0xf) << 12 | b << 6 | c, 3) }
+    if i + 3 >= src.len() { return (a, 1) }
+    let d = src[i + 3].to_u32() & 0x3f
+    ((a & 7) << 18 | b << 12 | c << 6 | d, 4)
+}
+
+@inline
+priv fn is_id_start(c: u32) -> bool {
+    if c < 0x80 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' }
+    let .Some(ch) = std.text.Char.check(c) else { return false }
+    std.text.is_alphabetic(ch)
+}
+
+@inline
+priv fn is_id_part(c: u32) -> bool {
+    if c < 0x80 { return is_id_start(c) || (c >= '0' && c <= '9') }
+    if c == 0x200c || c == 0x200d { return true }
+    let .Some(ch) = std.text.Char.check(c) else { return false }
+    std.text.is_alphanumeric(ch) || (c >= 0x300 && c <= 0x36f)
+}
+
+/// Skips whitespace and comments; whether a line terminator was among them.
+priv fn skip_trivia(mut lx: Lexer) -> bool fails { SyntaxError } {
+    let nl = false
+    while lx.pos < lx.src.len() {
+        let c = lx.src[lx.pos]
+        if c == ' ' || c == '\t' {
+            lx.pos += 1
+        } else if c == '\n' || c == '\r' {
+            nl = true
+            lx.pos += 1
+        } else if c == '/' && peek_at(lx, lx.pos + 1) == '/' {
+            while lx.pos < lx.src.len() && !is_line_end(lx.src, lx.pos) { lx.pos += 1 }
+        } else if c == '/' && peek_at(lx, lx.pos + 1) == '*' {
+            let from = lx.pos
+            lx.pos += 2
+            while true {
+                if lx.pos + 1 >= lx.src.len() { fail lex_error(from, "Unterminated multiline comment") }
+                if lx.src[lx.pos] == '*' && lx.src[lx.pos + 1] == '/' { break }
+                if is_line_end(lx.src, lx.pos) { nl = true }
+                lx.pos += 1
+            }
+            lx.pos += 2
+        } else if c == '#' && lx.pos == 0 && peek_at(lx, 1) == '!' {
+            while lx.pos < lx.src.len() && !is_line_end(lx.src, lx.pos) { lx.pos += 1 }
+        } else {
+            let (s, n) = scalar_at(lx.src, lx.pos)
+            if !is_js_space(s) { break }
+            if s == 0x2028 || s == 0x2029 { nl = true }
+            lx.pos += n
+        }
+    }
+    nl
+}
+
+/// Whether a line terminator starts at `i`.
+priv fn is_line_end(src: [u8], i: u64) -> bool {
+    let c = src[i]
+    if c == '\n' || c == '\r' { return true }
+    c == 0xe2 && i + 2 < src.len() && src[i + 1] == 0x80 && (src[i + 2] == 0xa8 || src[i + 2] == 0xa9)
+}
+
+priv fn add_text(mut lx: Lexer, move t: Text) -> TextId {
+    lx.texts.push(move t)
+    TextId { at: (lx.texts.len() - 1).to_u32() }
+}
+
+/// The next token. A `/` is read as division; the parser calls [[lex_regex]] where an operand may start.
+priv fn next_token(mut lx: Lexer) -> Token fails { SyntaxError } {
+    let nl = skip_trivia(mut lx)?
+    let start = lx.pos
+    let t = Token { kind: .Eof, start: start.to_u32(), end: 0, nl, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
+    if start < lx.src.len() {
+        let c = lx.src[start]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' || c == '\\' || c >= 0x80 {
+            lex_word(mut lx, mut t)?
+        } else if (c >= '0' && c <= '9') || (c == '.' && is_digit(peek_at(lx, start + 1))) {
+            lex_number(mut lx, mut t)?
+        } else if c == '"' || c == '\'' {
+            lx.pos += 1
+            let s = lex_string(mut lx, c)?
+            t.kind = .Str
+            t.text = add_text(mut lx, move s)
+        } else if c == '`' {
+            lx.pos += 1
+            lex_template(mut lx, mut t)?
+        } else {
+            t.kind = lex_punct(mut lx, c)?
+        }
+    }
+    t.end = lx.pos.to_u32()
+    t
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn lex_word(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
+    let from = lx.pos
+    while lx.pos < lx.src.len() {
+        let c = lx.src[lx.pos]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' || is_digit(c) { lx.pos += 1 } else { break }
+    }
+    let next = peek_at(lx, lx.pos)
+    if next != '\\' && next < 0x80 {
+        let s = std.text.from_utf8_slice(lx.src[from..lx.pos]) ?? ""
+        t.name = intern_name(mut lx.names, s)
+    } else {
+        // An escape or a letter past ASCII: decode the whole word.
+        lx.pos = from
+        let s = ""
+        while lx.pos < lx.src.len() {
+            let at = lx.pos
+            let c: u32 = 0
+            if lx.src[at] == '\\' {
+                t.escaped = true
+                if peek_at(lx, at + 1) != 'u' { fail lex_error(at, "Invalid Unicode escape sequence") }
+                lx.pos += 2
+                let .Some(u) = lex_unicode_escape(mut lx) else { fail lex_error(at, "Invalid Unicode escape sequence") }
+                c = u
+                if !(if s.is_empty() { is_id_start(c) } else { is_id_part(c) }) { fail lex_error(at, "Invalid Unicode escape sequence") }
+            } else {
+                let (u, n) = scalar_at(lx.src, at)
+                if !(if s.is_empty() { is_id_start(u) } else { is_id_part(u) }) { break }
+                c = u
+                lx.pos += n
+            }
+            s.push_scalar(c)
+        }
+        if s.is_empty() { fail lex_error(from, "Invalid Character `${std.text.from_scalar(scalar_at(lx.src, from).0)}`") }
+        t.name = intern_name(mut lx.names, s)
+    }
+    let at = t.name.at.to_u64()
+    t.kind = if at < KEYWORD_TOKS.len() && !t.escaped { KEYWORD_TOKS[at] } else { .Ident }
+}
+
+/// Reads `XXXX` or `{X...}` after a `\u`.
+priv fn lex_unicode_escape(mut lx: Lexer) -> Option<u32> {
+    let v: u32 = 0
+    if peek_at(lx, lx.pos) == '{' {
+        lx.pos += 1
+        let n: u64 = 0
+        while peek_at(lx, lx.pos) != '}' {
+            let d = digit_value(peek_at(lx, lx.pos))
+            if d >= 16 { return .None }
+            v = v << 4 | d.to_u32()
+            if v > 0x10ffff { return .None }
+            n += 1
+            lx.pos += 1
+        }
+        lx.pos += 1
+        return if n > 0 { .Some(v) } else { .None }
+    }
+    for _ in 0..4u64 {
+        let d = digit_value(peek_at(lx, lx.pos))
+        if d >= 16 { return .None }
+        v = v << 4 | d.to_u32()
+        lx.pos += 1
+    }
+    .Some(v)
+}
+
+/// Reads digits and separators from the current position into `out`.
+priv fn lex_digits(mut lx: Lexer, radix: u64, mut out: Vec<u8>) fails { SyntaxError } {
+    let from = lx.pos
+    while true {
+        let c = peek_at(lx, lx.pos)
+        if c == '_' {
+            let prev = if lx.pos == from { 0u8 } else { lx.src[lx.pos - 1] }
+            if digit_value(prev) >= radix || prev == 0 || digit_value(peek_at(lx, lx.pos + 1)) >= radix { fail lex_error(lx.pos, "Invalid Number: separator must be between digits") }
+        } else if digit_value(c) < radix {
+            out.push(c)
+        } else {
+            break
+        }
+        lx.pos += 1
+    }
+}
+
+priv fn lex_number(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
+    let start = lx.pos
+    let digits: Vec<u8> = []
+    let radix: u64 = 10
+    if lx.src[start] == '0' {
+        radix = match peek_at(lx, start + 1) { 'x' | 'X' => 16, 'o' | 'O' => 8, 'b' | 'B' => 2, _ => 10 }
+    }
+    let is_int = true
+    if radix != 10 {
+        lx.pos += 2
+        lex_digits(mut lx, radix, mut digits)?
+        if digits.is_empty() { fail lex_error(lx.pos, "Unexpected end of number") }
+    } else {
+        if lx.src[start] == '0' && (is_digit(peek_at(lx, start + 1)) || peek_at(lx, start + 1) == '_') {
+            fail lex_error(start, "'0'-prefixed octal literals and octal escape sequences are deprecated")
+        }
+        lex_digits(mut lx, 10, mut digits)?
+        if peek_at(lx, lx.pos) == '.' {
+            is_int = false
+            digits.push('.')
+            lx.pos += 1
+            lex_digits(mut lx, 10, mut digits)?
+        }
+        let e = peek_at(lx, lx.pos)
+        if e == 'e' || e == 'E' {
+            is_int = false
+            digits.push('e')
+            lx.pos += 1
+            let sign = peek_at(lx, lx.pos)
+            if sign == '+' || sign == '-' {
+                digits.push(sign)
+                lx.pos += 1
+            }
+            if !is_digit(peek_at(lx, lx.pos)) { fail lex_error(lx.pos, "Unexpected end of number") }
+            lex_digits(mut lx, 10, mut digits)?
+        }
+    }
+    if is_int && peek_at(lx, lx.pos) == 'n' {
+        lx.pos += 1
+        let prefix = match radix { 16 => "0x", 8 => "0o", 2 => "0b", _ => "" }
+        t.kind = .BigInt
+        t.text = add_text(mut lx, .Ascii("$prefix${std.text.from_utf8_slice(digits) ?? ""}"))
+    } else {
+        t.kind = .Num
+        t.num = if radix == 10 { std.num.parse_f64_bytes(digits) ?? 0.0 } else { digits_to_num(digits, radix) ?? 0.0 }
+    }
+    if lx.pos < lx.src.len() {
+        let (c, _) = scalar_at(lx.src, lx.pos)
+        if is_id_start(c) || is_digit(lx.src[lx.pos]) { fail lex_error(lx.pos, "Invalid characters after number") }
+    }
+}
+
+/// What an escape in a string or template came to.
+@derive(Copy)
+priv enum Escape { Scalar(u32), Skip, Bad, Octal }
+
+/// Reads the escape after a backslash.
+priv fn lex_escape(mut lx: Lexer) -> Escape {
+    if lx.pos >= lx.src.len() { return .Bad }
+    let (c, n) = scalar_at(lx.src, lx.pos)
+    lx.pos += n
+    match c {
+        'n' => .Scalar(10)
+        't' => .Scalar(9)
+        'r' => .Scalar(13)
+        'b' => .Scalar(8)
+        'f' => .Scalar(12)
+        'v' => .Scalar(11)
+        '\r' => {
+            if peek_at(lx, lx.pos) == '\n' { lx.pos += 1 }
+            .Skip
+        }
+        '\n' | 0x2028 | 0x2029 => .Skip
+        '0' if !is_digit(peek_at(lx, lx.pos)) => .Scalar(0)
+        'x' => {
+            let hi = digit_value(peek_at(lx, lx.pos))
+            let lo = digit_value(peek_at(lx, lx.pos + 1))
+            if hi >= 16 || lo >= 16 { return .Bad }
+            lx.pos += 2
+            .Scalar((hi * 16 + lo).to_u32())
+        }
+        'u' => match lex_unicode_escape(mut lx) { .Some(u) => .Scalar(u), .None => .Bad }
+        _ if c >= '0' && c <= '9' => .Octal
+        _ => .Scalar(c)
+    }
+}
+
+/// Reads a string's body up to its closing `quote`.
+priv fn lex_string(mut lx: Lexer, quote: u8) -> Text fails { SyntaxError } {
+    let start = lx.pos - 1
+    let out = TextBuilder.new()
+    while true {
+        // Copy the run up to the next quote, escape or line end at once.
+        let from = lx.pos
+        while lx.pos < lx.src.len() {
+            let c = lx.src[lx.pos]
+            if c == quote || c == '\\' || c == '\n' || c == '\r' { break }
+            lx.pos += 1
+        }
+        if lx.pos > from { out.push_str(std.text.from_utf8_slice(lx.src[from..lx.pos]) ?? "") }
+        if lx.pos >= lx.src.len() { fail lex_error(start, "Unterminated string") }
+        let c = lx.src[lx.pos]
+        if c == quote {
+            lx.pos += 1
+            break
+        }
+        if c != '\\' { fail lex_error(start, "Unterminated string") }
+        let at = lx.pos
+        lx.pos += 1
+        match lex_escape(mut lx) {
+            .Scalar(s) => out.push_scalar(s)
+            .Skip => {}
+            .Bad => fail lex_error(at, "Invalid escape sequence")
+            .Octal => fail lex_error(at, "'0'-prefixed octal literals and octal escape sequences are deprecated")
+        }
+    }
+    out.finish()
+}
+
+/// Reads a template chunk, from after its `` ` `` or `}` to its `` ` `` or `${`.
+priv fn lex_template(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
+    let start = lx.pos - 1
+    let cooked = TextBuilder.new()
+    let raw = TextBuilder.new()
+    let valid = true
+    while true {
+        if lx.pos >= lx.src.len() { fail lex_error(start, "Unterminated string") }
+        let c = lx.src[lx.pos]
+        if c == '`' {
+            lx.pos += 1
+            t.kind = .TemplateChunk { tail: true }
+            break
+        }
+        if c == '$' && peek_at(lx, lx.pos + 1) == '{' {
+            lx.pos += 2
+            t.kind = .TemplateChunk { tail: false }
+            break
+        }
+        let from = lx.pos
+        if c == '\\' {
+            lx.pos += 1
+            match lex_escape(mut lx) {
+                .Scalar(s) => cooked.push_scalar(s)
+                .Skip => {}
+                .Bad | .Octal => valid = false
+            }
+        } else if c == '\r' {
+            // Both the cooked and raw text spell every line end as a line feed.
+            lx.pos += if peek_at(lx, lx.pos + 1) == '\n' { 2 } else { 1 }
+            cooked.push_unit(10)
+            raw.push_unit(10)
+            continue
+        } else {
+            let (s, n) = scalar_at(lx.src, lx.pos)
+            lx.pos += n
+            cooked.push_scalar(s)
+        }
+        let chunk = std.text.from_utf8_slice(lx.src[from..lx.pos]) ?? ""
+        raw.push_str(chunk.replace("\r\n", "\n").replace("\r", "\n"))
+    }
+    t.text = add_text(mut lx, raw.finish())
+    let c = cooked.finish()
+    if valid { t.extra = .Some(add_text(mut lx, move c)) }
+}
+
+/// Rereads the `/` or `/=` at `t` as a regular expression literal.
+priv fn lex_regex(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
+    let start = t.start.to_u64()
+    lx.pos = start + 1
+    let in_class = false
+    while true {
+        if lx.pos >= lx.src.len() || is_line_end(lx.src, lx.pos) { fail lex_error(start, "Unterminated regular expression") }
+        let c = lx.src[lx.pos]
+        if c == '\\' {
+            lx.pos += 1
+            if lx.pos >= lx.src.len() || is_line_end(lx.src, lx.pos) { fail lex_error(start, "Unterminated regular expression") }
+        } else if c == '[' {
+            in_class = true
+        } else if c == ']' {
+            in_class = false
+        } else if c == '/' && !in_class {
+            break
+        }
+        lx.pos += 1
+    }
+    let pattern = std.text.from_utf8_slice(lx.src[start + 1..lx.pos]) ?? ""
+    lx.pos += 1
+    let from = lx.pos
+    while lx.pos < lx.src.len() && is_id_part(scalar_at(lx.src, lx.pos).0) { lx.pos += 1 }
+    let flags = std.text.from_utf8_slice(lx.src[from..lx.pos]) ?? ""
+    t.kind = .Regex
+    t.text = add_text(mut lx, Text.of(pattern))
+    t.extra = .Some(add_text(mut lx, Text.of(flags)))
+    t.end = lx.pos.to_u32()
+}
+
+/// Reads `n` bytes of punctuation.
+@inline
+priv fn take(mut lx: Lexer, n: u64, k: Tok) -> Tok {
+    lx.pos += n
+    k
+}
+
+priv fn lex_punct(mut lx: Lexer, c: u8) -> Tok fails { SyntaxError } {
+    let a = peek_at(lx, lx.pos + 1)
+    let b = peek_at(lx, lx.pos + 2)
+    match c {
+        '(' => take(mut lx, 1, .LParen)
+        ')' => take(mut lx, 1, .RParen)
+        '{' => take(mut lx, 1, .LBrace)
+        '}' => take(mut lx, 1, .RBrace)
+        '[' => take(mut lx, 1, .LBracket)
+        ']' => take(mut lx, 1, .RBracket)
+        ';' => take(mut lx, 1, .Semi)
+        ',' => take(mut lx, 1, .Comma)
+        ':' => take(mut lx, 1, .Colon)
+        '~' => take(mut lx, 1, .BitNot)
+        '#' => take(mut lx, 1, .Hash)
+        '.' => if a == '.' && b == '.' { take(mut lx, 3, .Ellipsis) } else { take(mut lx, 1, .Dot) }
+        '?' => {
+            if a == '?' { return if b == '=' { take(mut lx, 3, .NullishAssign) } else { take(mut lx, 2, .Nullish) } }
+            if a == '.' && !is_digit(b) { take(mut lx, 2, .OptChain) } else { take(mut lx, 1, .Question) }
+        }
+        '=' => {
+            if a == '=' { return if b == '=' { take(mut lx, 3, .EqEqEq) } else { take(mut lx, 2, .EqEq) } }
+            if a == '>' { take(mut lx, 2, .Arrow) } else { take(mut lx, 1, .Assign) }
+        }
+        '!' => {
+            if a == '=' { return if b == '=' { take(mut lx, 3, .NotEqEq) } else { take(mut lx, 2, .NotEq) } }
+            take(mut lx, 1, .Not)
+        }
+        '+' => if a == '+' { take(mut lx, 2, .Inc) } else if a == '=' { take(mut lx, 2, .PlusAssign) } else { take(mut lx, 1, .Plus) }
+        '-' => if a == '-' { take(mut lx, 2, .Dec) } else if a == '=' { take(mut lx, 2, .MinusAssign) } else { take(mut lx, 1, .Minus) }
+        '*' => {
+            if a == '*' { return if b == '=' { take(mut lx, 3, .PowAssign) } else { take(mut lx, 2, .Pow) } }
+            if a == '=' { take(mut lx, 2, .StarAssign) } else { take(mut lx, 1, .Star) }
+        }
+        '/' => if a == '=' { take(mut lx, 2, .SlashAssign) } else { take(mut lx, 1, .Slash) }
+        '%' => if a == '=' { take(mut lx, 2, .PercentAssign) } else { take(mut lx, 1, .Percent) }
+        '&' => {
+            if a == '&' { return if b == '=' { take(mut lx, 3, .AndAndAssign) } else { take(mut lx, 2, .AndAnd) } }
+            if a == '=' { take(mut lx, 2, .AndAssign) } else { take(mut lx, 1, .And) }
+        }
+        '|' => {
+            if a == '|' { return if b == '=' { take(mut lx, 3, .OrOrAssign) } else { take(mut lx, 2, .OrOr) } }
+            if a == '=' { take(mut lx, 2, .OrAssign) } else { take(mut lx, 1, .Or) }
+        }
+        '^' => if a == '=' { take(mut lx, 2, .XorAssign) } else { take(mut lx, 1, .Xor) }
+        '<' => {
+            if a == '<' { return if b == '=' { take(mut lx, 3, .ShlAssign) } else { take(mut lx, 2, .Shl) } }
+            if a == '=' { take(mut lx, 2, .Le) } else { take(mut lx, 1, .Lt) }
+        }
+        '>' => {
+            if a == '>' {
+                if b == '>' { return if peek_at(lx, lx.pos + 3) == '=' { take(mut lx, 4, .UShrAssign) } else { take(mut lx, 3, .UShr) } }
+                return if b == '=' { take(mut lx, 3, .ShrAssign) } else { take(mut lx, 2, .Shr) }
+            }
+            if a == '=' { take(mut lx, 2, .Ge) } else { take(mut lx, 1, .Gt) }
+        }
+        _ => {
+            let s = std.text.from_scalar(c.to_u32())
+            fail lex_error(lx.pos, "Invalid Character `$s`")
+        }
+    }
+}

@@ -1,0 +1,50 @@
+namespace js
+
+fn parses(src: str) -> bool { (try parse(src)) is .Ok(_) }
+
+test "parses the statement forms" {
+    assert parses("let a = 1, b; const {c, d: [e = 2, ...f], ...g} = h; var i")
+    assert parses("for (let i = 0; i < 3; i++) { if (i) continue; else break }")
+    assert parses("for (const x of xs) y(x); for (k in o) z(k); for await (const q of r) {}")
+    assert parses("a: for (;;) { b: { break a } }")
+    assert parses("try { f() } catch { g() } finally { h() }")
+    assert parses("switch (x) { case 1: case 2: y(); break; default: z() }")
+    assert parses("do x++; while (x < 3) y()")
+    assert parses("return await f\nreturn")
+}
+
+test "parses the expression forms" {
+    assert parses("(a, b) => a + b; async (x) => x; async x => await x; () => ({a: 1})")
+    assert parses("({a, b: 1, 'c': 2, [d]: 3, e() {}, get f() { return 1 }, set f(v) {}, async *g() {}, ...h})")
+    assert parses("class A extends B { x = 1; static y; constructor() { super() } get z() { return super.z } static async w() {} }")
+    assert parses("a?.b?.[c]?.(d); a ?? b; (-a) ** b; a ** -b; new a.b(c).d")
+    assert parses(r#"`a${b}c${`d${e}`}`; tag`x`; /a[/]b/g.test(c) / 2"#)
+    assert parses("[a, b] = [b, a]; ({a, b = 2} = c); [a.b, c[0]] = d")
+    assert parses("function* g() { yield; yield 1; yield* h() }")
+}
+
+test "refuses what is not JavaScript" {
+    assert !parses("({a = 1})")
+    assert !parses("let = 1")
+    assert !parses("a + ")
+    assert !parses("-a ** b")
+    assert !parses("1 = 2")
+    assert !parses("break")
+    assert !parses("a ?? b || c")
+    assert !parses("new.target")
+    assert !parses("with (a) {}")
+    assert !parses("'abc")
+    assert !parses("let {a}")
+    assert !parses("const a")
+    assert !parses("if (a) let b = 1")
+}
+
+test "an error says where it is" {
+    let e = (try parse("var if = 1")).err()
+    if e is .Some(x) {
+        assert x.pos == 4 && x.message == "Unexpected keyword 'if'"
+    } else {
+        assert false
+    }
+    assert line_col("a\nbc", 3) == (2, 2)
+}

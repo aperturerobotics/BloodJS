@@ -1,0 +1,213 @@
+/// The syntax tree: flat arenas of nodes named by typed ids. A pattern is stored as the expression it
+/// was read as, because `[a, b] = c` and `(a, b) => c` only turn out to be patterns once the parser
+/// is past them; [[Parser]] checks the ones that must be.
+namespace js
+
+/// An expression node.
+@derive(Copy, Eq) pub struct ExprId { priv at: u32 }
+/// A statement node.
+@derive(Copy, Eq) pub struct StmtId { priv at: u32 }
+/// A function, method, arrow, or the program body.
+@derive(Copy, Eq) pub struct FuncId { priv at: u32 }
+/// A class.
+@derive(Copy, Eq) pub struct ClassId { priv at: u32 }
+/// An interned identifier or property name.
+@derive(Copy, Eq) pub struct NameId { priv at: u32 }
+/// A string constant.
+@derive(Copy, Eq) pub struct TextId { priv at: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp { Neg, Plus, Not, BitNot, Typeof, Void, Delete }
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp { Add, Sub, Mul, Div, Mod, Pow, BitAnd, BitOr, BitXor, Shl, Shr, UShr, Eq, Ne, StrictEq, StrictNe, Lt, Le, Gt, Ge, In, InstanceOf }
+
+@derive(Copy, Eq, Show)
+pub enum LogicalOp { And, Or, Nullish }
+
+@derive(Copy, Eq)
+pub enum AssignOp { Plain, Binary(BinaryOp), Logical(LogicalOp) }
+
+@derive(Copy, Eq)
+pub enum PropKind { Init, Shorthand, Method, Get, Set, Spread }
+
+@derive(Copy)
+pub enum PropKey { Name(NameId), Computed(ExprId) }
+
+@derive(Copy)
+pub struct Prop {
+    pub kind: PropKind
+    pub key: PropKey
+    pub value: ExprId
+    pub pos: u32
+}
+
+/// One literal chunk of a template: its cooked text, absent when an escape is malformed, and raw text.
+@derive(Copy)
+pub struct Quasi { pub cooked: Option<TextId>, pub raw: TextId }
+
+pub enum Expr {
+    Num(f64)
+    Str(TextId)
+    BigInt(TextId)
+    Null
+    True
+    False
+    Regex { pattern: TextId, flags: TextId }
+    Template { quasis: Vec<Quasi>, parts: Vec<ExprId> }
+    Tagged { tag: ExprId, quasis: Vec<Quasi>, parts: Vec<ExprId> }
+    Ident(NameId)
+    This
+    NewTarget
+    Array(Vec<ExprId>)
+    /// A missing array element.
+    Hole
+    Spread(ExprId)
+    Object(Vec<Prop>)
+    Func(FuncId)
+    Class(ClassId)
+    Unary { op: UnaryOp, arg: ExprId }
+    Update { inc: bool, prefix: bool, arg: ExprId }
+    Binary { op: BinaryOp, left: ExprId, right: ExprId }
+    Logical { op: LogicalOp, left: ExprId, right: ExprId }
+    Assign { op: AssignOp, target: ExprId, value: ExprId }
+    Cond { cond: ExprId, yes: ExprId, no: ExprId }
+    Call { callee: ExprId, args: Vec<ExprId>, optional: bool }
+    New { callee: ExprId, args: Vec<ExprId> }
+    Member { object: ExprId, name: NameId, optional: bool }
+    Index { object: ExprId, key: ExprId, optional: bool }
+    SuperMember(NameId)
+    SuperIndex(ExprId)
+    SuperCall(Vec<ExprId>)
+    /// An optional chain: a nullish `?.` inside gives undefined for all of it.
+    Chain(ExprId)
+    Seq(Vec<ExprId>)
+    Paren(ExprId)
+    Yield { arg: Option<ExprId>, delegate: bool }
+    Await(ExprId)
+    /// The parameter list of an arrow, seen before its `=>`.
+    ArrowParams(Vec<ExprId>)
+}
+
+@derive(Copy, Eq)
+pub enum DeclKind { Var, Let, Const }
+
+@derive(Copy)
+pub struct Declarator { pub target: ExprId, pub init: Option<ExprId> }
+
+pub struct Case { pub cond: Option<ExprId>, pub body: Vec<StmtId> }
+
+pub enum Stmt {
+    Empty
+    Expr(ExprId)
+    Decl { kind: DeclKind, list: Vec<Declarator> }
+    Func(FuncId)
+    Class(ClassId)
+    Return(Option<ExprId>)
+    If { cond: ExprId, yes: StmtId, no: Option<StmtId> }
+    For { init: Option<StmtId>, cond: Option<ExprId>, update: Option<ExprId>, body: StmtId }
+    /// `decl` is absent when the target is assigned rather than declared.
+    ForIn { decl: Option<DeclKind>, target: ExprId, object: ExprId, body: StmtId }
+    ForOf { decl: Option<DeclKind>, target: ExprId, object: ExprId, body: StmtId, is_await: bool }
+    While { cond: ExprId, body: StmtId }
+    DoWhile { body: StmtId, cond: ExprId }
+    Break(Option<NameId>)
+    Continue(Option<NameId>)
+    Throw(ExprId)
+    Try { block: StmtId, param: Option<ExprId>, handler: Option<StmtId>, finalizer: Option<StmtId> }
+    Switch { value: ExprId, cases: Vec<Case> }
+    Labeled { label: NameId, body: StmtId }
+    Block(Vec<StmtId>)
+}
+
+/// What a function is, which decides its `this`, `super`, `new` and `prototype`.
+@derive(Copy, Eq)
+pub enum FuncKind { Program, Normal, Arrow, Method, Getter, Setter, Constructor, DerivedConstructor, FieldInit }
+
+pub struct Func {
+    pub name: Option<NameId>
+    pub kind: FuncKind
+    pub is_async: bool
+    pub is_generator: bool
+    /// Whether the function is a named function expression, whose own name is bound inside it.
+    pub binds_name: bool
+    /// Patterns: a default is an `Assign`, a rest parameter a `Spread`.
+    pub params: Vec<ExprId>
+    pub body: Vec<StmtId>
+    /// An arrow's expression body, in place of `body`.
+    pub result: Option<ExprId>
+    pub pos: u32
+    pub end: u32
+}
+
+@derive(Copy)
+pub struct ClassMember {
+    pub is_static: bool
+    /// `.Init` for a field.
+    pub kind: PropKind
+    pub key: PropKey
+    /// The method, or a `FieldInit` function that returns the field's value.
+    pub func: Option<FuncId>
+    pub pos: u32
+}
+
+pub struct Class {
+    pub name: Option<NameId>
+    pub parent: Option<ExprId>
+    pub ctor: Option<FuncId>
+    pub members: Vec<ClassMember>
+    pub pos: u32
+    pub end: u32
+}
+
+/// A parsed program. Positions are byte offsets into the source.
+pub struct Ast {
+    pub exprs: Vec<Expr>
+    pub expr_pos: Vec<u32>
+    pub stmts: Vec<Stmt>
+    pub stmt_pos: Vec<u32>
+    pub funcs: Vec<Func>
+    pub classes: Vec<Class>
+    pub names: Vec<str>
+    pub texts: Vec<Text>
+    pub program: FuncId
+}
+
+/// A name's numeric form, for building tables keyed by it.
+@inline priv fn NameId.raw(id: NameId) -> u32 { id.at }
+
+pub fn Ast.expr(a: Ast, id: ExprId) -> view Expr from { a } { a.exprs[id.at] }
+pub fn Ast.stmt(a: Ast, id: StmtId) -> view Stmt from { a } { a.stmts[id.at] }
+pub fn Ast.func(a: Ast, id: FuncId) -> view Func from { a } { a.funcs[id.at] }
+pub fn Ast.class(a: Ast, id: ClassId) -> view Class from { a } { a.classes[id.at] }
+pub fn Ast.name(a: Ast, id: NameId) -> view str from { a } { a.names[id.at] }
+pub fn Ast.text(a: Ast, id: TextId) -> view Text from { a } { a.texts[id.at] }
+pub fn Ast.pos(a: Ast, id: ExprId) -> u32 { a.expr_pos[id.at] }
+
+/// `e` without the parentheses around it.
+pub fn Ast.bare(a: Ast, e: ExprId) -> ExprId {
+    let at = e
+    while a.exprs[at.at] is .Paren(inner) { at = inner }
+    at
+}
+
+/// Source that is not a program: the byte offset of the problem and what it is.
+@derive(Show)
+pub struct SyntaxError { pub pos: u32, pub message: str }
+
+/// The one-based line and column, in code points, of byte `pos`.
+pub fn line_col(src: str, pos: u32) -> (u64, u64) {
+    let b: [u8] = src
+    let end = std.num.min(pos.to_u64(), b.len())
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..end {
+        if b[i] == '\n' {
+            line += 1
+            col = 1
+        } else if b[i] & 0xc0 != 0x80 {
+            col += 1
+        }
+    }
+    (line, col)
+}

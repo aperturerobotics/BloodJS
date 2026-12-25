@@ -122,6 +122,7 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
   there takes `\u0061wait`. IsoJS refuses some programs that do so, by rules of its own.
 - An `import` inside a block or function is refused when the program is parsed. IsoJS throws when it runs.
 - What an `import` binds cannot be assigned.
+- `using` disposes of what it declares when its block ends. IsoJS reads the declaration and never disposes.
 - `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.
 - `Math.sumPrecise` rounds negative sums correctly. IsoJS copies its reference host's error of one last place.
 - Functions convert to text in arithmetic. IsoJS throws.
@@ -133,9 +134,9 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 ## Known gaps
 
-- No `export`, private members, static blocks, `using` or TypeScript. An `import` finds only what the host already
+- No `export`, private members, static blocks or TypeScript. An `import` finds only what the host already
   provides: a global by its module name, or `url`, `util` and `buffer`.
-- No `Array.fromAsync`.
+- No `Array.fromAsync`, `DisposableStack` or `AsyncDisposableStack`.
 - An `ArrayBuffer` cannot be resized or transferred.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - Weak collections hold their keys strongly.

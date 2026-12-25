@@ -13,7 +13,7 @@ priv struct Realm {
     symbol: ObjId
     bigint: ObjId
     /// Prototypes, by [[error_index]].
-    errors: [ObjId; 8]
+    errors: [ObjId; 9]
     iterator: ObjId
     async_iterator: ObjId
     array_iter: ObjId
@@ -65,7 +65,7 @@ priv struct Realm {
 priv fn blank_realm(o: ObjId) -> Realm {
     Realm {
         global: o, object: o, function: o, array: o, string: o, number: o, boolean: o, symbol: o, bigint: o
-        errors: [o, o, o, o, o, o, o, o], iterator: o, async_iterator: o, array_iter: o, map_iter: o, set_iter: o
+        errors: [o, o, o, o, o, o, o, o, o], iterator: o, async_iterator: o, array_iter: o, map_iter: o, set_iter: o
         string_iter: o, regexp_iter: o, helper: o, wrapper: o, async_from_sync: o, modules: o, import_meta: .Undefined, generator: o, async_generator: o
         generator_function: o, async_generator_function: o, async_function: o, promise: o, map: o, set: o
         weak_map: o, weak_set: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o

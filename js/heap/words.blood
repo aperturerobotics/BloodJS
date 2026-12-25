@@ -80,7 +80,10 @@ priv const K_ADD: Key = Key { bits: WORD_BASE + 71 }
 priv const K_EXEC: Key = Key { bits: WORD_BASE + 72 }
 priv const K_CATCH: Key = Key { bits: WORD_BASE + 73 }
 
-priv const WORDS: [str; 74] = [
+priv const K_ERROR: Key = Key { bits: WORD_BASE + 74 }
+priv const K_SUPPRESSED: Key = Key { bits: WORD_BASE + 75 }
+
+priv const WORDS: [str; 76] = [
     "", "length", "name", "prototype", "constructor", "message", "stack", "cause", "errors", "value",
     "done", "next", "return", "throw", "get", "set", "enumerable", "configurable", "writable", "toString",
     "valueOf", "toJSON", "then", "index", "input", "groups", "lastIndex", "source", "flags", "raw",
@@ -89,7 +92,7 @@ priv const WORDS: [str; 74] = [
     "[object Object]", "fulfilled", "rejected", "status", "reason", "join", "proxy", "revoke",
     "deleteProperty", "ownKeys", "getOwnPropertyDescriptor", "defineProperty", "getPrototypeOf",
     "setPrototypeOf", "isExtensible", "preventExtensions", "apply", "construct", "promise", "resolve",
-    "reject", "indices", "add", "exec", "catch"
+    "reject", "indices", "add", "exec", "catch", "error", "suppressed"
 ]
 
 /// `k`, which must be a name, as a value.
@@ -110,7 +113,10 @@ priv const S_SEARCH: Key = Key { bits: KEY_SYMBOL + 10 }
 priv const S_SPLIT: Key = Key { bits: KEY_SYMBOL + 11 }
 priv const S_UNSCOPABLES: Key = Key { bits: KEY_SYMBOL + 12 }
 
-priv const SYMBOLS: [str; 13] = [
+priv const S_DISPOSE: Key = Key { bits: KEY_SYMBOL + 13 }
+priv const S_ASYNC_DISPOSE: Key = Key { bits: KEY_SYMBOL + 14 }
+
+priv const SYMBOLS: [str; 15] = [
     "iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species", "isConcatSpreadable"
-    "match", "matchAll", "replace", "search", "split", "unscopables"
+    "match", "matchAll", "replace", "search", "split", "unscopables", "dispose", "asyncDispose"
 ]

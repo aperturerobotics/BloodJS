@@ -307,3 +307,24 @@ test "a mistake after await was taken for a name points at the name" {
     assert eval("async function f() { let await = 1 }", Limits {}) == "1:26 The keyword 'await' is reserved"
     assert eval("(async (\\u0061wait) => 1)", Limits {}) == "1:9 The keyword 'await' is reserved"
 }
+
+test "using disposes of resources however a block is left" {
+    check(r#"const log = []; const r = n => ({ n, [Symbol.dispose]() { log.push('-' + this.n) } }); { using a = r('a'), b = r('b'); using c = null; log.push(a.n + b.n + c) } return log"#, r#"["abnull","-b","-a"]"#)
+    check(r#"const log = []; const r = n => ({ [Symbol.dispose]() { log.push(n) } }); function f(k) { using a = r('f' + k); if (k === 0) return 'early'; if (k === 1) throw 'thrown'; for (let i = 0; i < 3; i++) { using b = r('i' + i); if (i === 1) break } return 'late' } const out = [f(0)]; try { f(1) } catch (e) { out.push(e) } out.push(f(2)); return [out, log]"#, r#"[["early","thrown","late"],["f0","f1","i0","i1","f2"]]"#)
+    check(r#"const r = m => ({ [Symbol.dispose]() { throw new Error(m) } }); try { using a = r('a'); using b = r('b'); throw new Error('body') } catch (e) { return [e.name, e.error.message, e.suppressed.name, e.suppressed.error.message, e.suppressed.suppressed.message, e instanceof SuppressedError, Object.keys(e)] }"#, r#"["SuppressedError","a","SuppressedError","b","body",true,[]]"#)
+    check(r#"const log = []; const r = n => ({ n, [Symbol.dispose]() { log.push('d' + n) } }); for (using x of [r(1), r(2)]) log.push(x.n); for (using y = r(9), z = r(8); log.length < 6;) log.push('b'); return log"#, r#"[1,"d1",2,"d2","b","b","d8","d9"]"#)
+    check(r#"const log = []; { await using a = { async [Symbol.asyncDispose]() { log.push('a1'); await 0; log.push('a2') } }; await using b = { [Symbol.dispose]() { log.push('b'); return Promise.reject('ignored') } }; log.push('body') } log.push('after'); for await (await using x of [{ async [Symbol.asyncDispose]() { log.push('x') } }]) log.push('in'); return log"#, r#"["body","b","a1","a2","after","in","x"]"#)
+    check(r#"const log = []; function* g() { using a = { [Symbol.dispose]() { log.push('g') } }; yield 1; yield 2 } for (const x of g()) { log.push(x); break } { using it = g(); it.next() } return log"#, r#"[1,"g","g"]"#)
+    check(r#"const out = []; for (const f of [() => { using a = 1 }, () => { using a = {} }, async () => { await using a = {} }]) { try { await f() } catch (e) { out.push(e.name + ': ' + e.message) } } return out"#, r#"["TypeError: A `using` declaration requires an object, null or undefined, received a number.","TypeError: A `using` declaration requires an object with a [Symbol.dispose] method, received a data object.","TypeError: A `using` declaration requires an object with a [Symbol.asyncDispose] method, received a data object."]"#)
+    check(r#"var using = 5; using
+var x = using + 1; const of = [1]; for (using of of); return [using, x]"#, r#"[1,6]"#)
+    check(r#"const s = new SuppressedError('a', 'b', 'm'); return [s.error, s.suppressed, s.message, SuppressedError.length, String(Symbol.dispose), typeof Iterator.prototype[Symbol.dispose]]"#, r#"["a","b","m",3,"Symbol(Symbol.dispose)","function"]"#)
+    check(r#"using a = { v: 3, [Symbol.dispose]() { this.v = 0 } }; a.v"#, r#"3"#)
+    check(r#"const fs = []; for (using x of [1, 2].map(v => ({ v, [Symbol.dispose]() {} }))) fs.push(() => x.v); return fs.map(f => f())"#, r#"[1,2]"#)
+}
+
+test "using is refused where it could not dispose" {
+    assert eval("switch (1) { case 1: using x = null }", Limits {}) == "1:22 A `using` declaration in a case needs a block around it"
+    assert eval("{ using x }", Limits {}) == "1:10 Missing initializer in using declaration"
+    assert eval("a: for (using x = null;;) continue a", Limits {}) == "1:1 A loop with a label cannot declare `using` in its head; declare it in a block around the loop"
+}

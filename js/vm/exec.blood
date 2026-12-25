@@ -750,6 +750,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     let v = import_module(mut vm, code, kind)?
                     push(mut vm, v)
                 }
+                .Use(op) => use_step(mut vm, code, op)?
                 .ImportMeta => {
                     let v = import_meta(mut vm)
                     push(mut vm, v)

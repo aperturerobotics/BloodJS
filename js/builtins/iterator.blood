@@ -4,6 +4,7 @@ namespace js
 priv fn install_iterators(mut vm: Vm) {
     let base = vm.realm.iterator
     let _ = symbol_method(mut vm, base, S_ITERATOR, "[Symbol.iterator]", 0, .ReturnThis)
+    let _ = symbol_method(mut vm, base, S_DISPOSE, "[Symbol.dispose]", 0, .IteratorDispose)
     methods(mut vm, base, [
         ("map", 1, .IteratorMap), ("filter", 1, .IteratorFilter), ("take", 1, .IteratorTake), ("drop", 1, .IteratorDrop)
         ("flatMap", 1, .IteratorFlatMap), ("reduce", 1, .IteratorReduce), ("toArray", 0, .IteratorToArray), ("forEach", 1, .IteratorForEach)
@@ -27,6 +28,7 @@ priv fn install_iterators(mut vm: Vm) {
 
     let a = vm.realm.async_iterator
     let _ = symbol_method(mut vm, a, S_ASYNC_ITERATOR, "[Symbol.asyncIterator]", 0, .ReturnThis)
+    let _ = symbol_method(mut vm, a, S_ASYNC_DISPOSE, "[Symbol.asyncDispose]", 0, .AsyncIteratorDispose)
     vm.realm.async_from_sync = proto_object(mut vm, a)
     methods(mut vm, vm.realm.async_from_sync, [("next", 1, .AsyncFromSyncNext), ("return", 1, .AsyncFromSyncReturn), ("throw", 1, .AsyncFromSyncThrow)])
 

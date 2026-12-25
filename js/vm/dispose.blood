@@ -1,0 +1,109 @@
+/// What `using` does at run time. The resources of a block are in an array no program can reach: the error
+/// noted so far, or a hole, then three values for each resource: itself, its method, and whether what the
+/// method returns is to be awaited.
+namespace js
+
+@inline(never)
+priv fn use_step(mut vm: Vm, code: Code, op: UseOp) needs { Host } fails { Fault } {
+    match op {
+        .New => {
+            let list = new_array(mut vm, [.Hole])
+            push(mut vm, .Object(list))
+        }
+        .Add | .AddAsync => {
+            add_resource(mut vm, code, op == .AddAsync)?
+            let v = pop(mut vm)
+            set_top(mut vm, v)
+        }
+        .More => {
+            let n = if peek(vm, 0) is .Object(list) { vm.heap.objs.get(list).items.len() } else { 0 }
+            set_top(mut vm, .Bool(n > 1))
+        }
+        .Call => {
+            let .Object(list) = peek(vm, 0) else { return }
+            let row = vm.heap.objs.index(list)
+            let waits = vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
+            let f = vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
+            let v = vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
+            if f is .Undefined {
+                set_top(mut vm, .Undefined)
+                return
+            }
+            let r = call(mut vm, code, f, v, [])?
+            set_top(mut vm, if waits is .Bool(true) { r } else { .Undefined })
+        }
+        .Fail => {
+            let .Object(list) = peek(vm, 1) else { return }
+            let have = item(vm.heap, list, 0)
+            let e = peek(vm, 0)
+            if !(have is .Hole) { e = .Object(suppressed_error(mut vm, code, e, have)) }
+            set_item(mut vm.heap, list, 0, e)
+            let _ = pop(mut vm)
+            set_top(mut vm, .Undefined)
+        }
+        .End => {
+            let .Object(list) = peek(vm, 0) else { return }
+            let e = item(vm.heap, list, 0)
+            if !(e is .Hole) { fail .Throw(e) }
+            set_top(mut vm, .Undefined)
+        }
+    }
+}
+
+/// `list v -> list v`, adding resource `v`. An absent one is skipped, though an `await using` still waits.
+priv fn add_resource(mut vm: Vm, code: Code, waits: bool) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let .Object(list) = peek(vm, 1) else { return }
+    let f: Value = .Undefined
+    let awaited = waits
+    if is_nullish(v) {
+        if !waits { return }
+    } else {
+        if !(v is .Object(_)) { fail type_error(mut vm, code, "A `using` declaration requires an object, null or undefined, received ${describe(vm, v)}.") }
+        if waits { f = get_method(mut vm, code, v, S_ASYNC_DISPOSE)? }
+        if f is .Undefined {
+            awaited = false
+            f = get_method(mut vm, code, v, S_DISPOSE)?
+        }
+        if f is .Undefined {
+            fail type_error(mut vm, code, "A `using` declaration requires an object with a [Symbol.${if waits { "asyncDispose" } else { "dispose" }}] method, received ${describe(vm, v)}.")
+        }
+    }
+    let _ = hold(mut vm, f)
+    push_item(mut vm.heap, list, v)
+    push_item(mut vm.heap, list, f)
+    push_item(mut vm.heap, list, .Bool(awaited))
+    charge(mut vm.heap, 3)
+}
+
+priv fn suppressed_error(mut vm: Vm, code: Code, e: Value, before: Value) -> ObjId {
+    let proto = vm.realm.errors[8]
+    let o = make_error(mut vm, code, proto, .Some(str_value(mut vm.heap, "An error was suppressed during disposal.")))
+    add_prop(mut vm.heap, o, K_ERROR, e, F_HIDDEN)
+    add_prop(mut vm.heap, o, K_SUPPRESSED, before, F_HIDDEN)
+    o
+}
+
+/// `SuppressedError(error, suppressed, message)`
+priv fn suppressed_error_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = build_error(mut vm, code, a, 2)?
+    add_prop(mut vm.heap, o, K_ERROR, arg(vm, a, 0), F_HIDDEN)
+    add_prop(mut vm.heap, o, K_SUPPRESSED, arg(vm, a, 1), F_HIDDEN)
+    .Object(o)
+}
+
+/// `[Symbol.dispose]` of an iterator, which ends it.
+priv fn iterator_dispose(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let f = get_method(mut vm, code, v, K_RETURN)?
+    if !(f is .Undefined) { let _ = call(mut vm, code, f, v, [])? }
+    .Undefined
+}
+
+/// The same for an async iterator: a promise for having ended it.
+priv fn async_iterator_dispose(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let f = get_method(mut vm, code, v, K_RETURN)?
+    let r: Value = if f is .Undefined { .Undefined } else { hold(mut vm, call(mut vm, code, f, v, [])?) }
+    .Object(promise_of(mut vm, code, r)?)
+}

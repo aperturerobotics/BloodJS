@@ -1,7 +1,7 @@
 /// `Error` and its kinds, `Map`, `Set`, `WeakMap` and `WeakSet`.
 namespace js
 
-priv const ERROR_NAMES: [str; 8] = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError"]
+priv const ERROR_NAMES: [str; 9] = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError", "SuppressedError"]
 
 priv fn install_errors(mut vm: Vm) {
     let base = vm.realm.object
@@ -9,8 +9,8 @@ priv fn install_errors(mut vm: Vm) {
     for i in 0..ERROR_NAMES.len() {
         let p = proto_object(mut vm, base)
         vm.realm.errors[i] = p
-        let n: Native = if i == 7 { .AggregateErrorConstructor } else { .ErrorConstructor }
-        let f = native_fn(mut vm, ERROR_NAMES[i], if i == 7 { 2 } else { 1 }, n, [.Num(i.to_f64())])
+        let n: Native = if i == 7 { .AggregateErrorConstructor } else if i == 8 { .SuppressedErrorConstructor } else { .ErrorConstructor }
+        let f = native_fn(mut vm, ERROR_NAMES[i], if i == 7 { 2 } else if i == 8 { 3 } else { 1 }, n, [.Num(i.to_f64())])
         set_proto(mut vm.heap, f, .Some(base_ctor))
         add_prop(mut vm.heap, f, K_PROTOTYPE, .Object(p), F_NONE)
         add_prop(mut vm.heap, p, K_CONSTRUCTOR, .Object(f), F_HIDDEN)

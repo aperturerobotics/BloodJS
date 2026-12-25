@@ -574,6 +574,10 @@ priv fn walk_inner(mut r: Resolver, ast: Ast, e: ExprId) fails { SyntaxError } {
     match ast.expr(e) {
         .Num(_) | .Str(_) | .BigInt(_) | .Null | .True | .False | .Hole => {}
         .Regex { .. } | .ImportMeta => {}
+        .Use { list, arg, .. } => {
+            if list is .Some(x) { walk_expr(mut r, ast, x)? }
+            if arg is .Some(x) { walk_expr(mut r, ast, x)? }
+        }
         .Import { name, options } => {
             walk_expr(mut r, ast, name)?
             if options is .Some(x) { walk_expr(mut r, ast, x)? }

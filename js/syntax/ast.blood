@@ -46,6 +46,31 @@ pub struct Prop {
 @derive(Copy)
 pub struct Quasi { pub cooked: Option<TextId>, pub raw: TextId }
 
+/// The steps a block that declares `using` takes. The parser writes such a block as
+///
+///     { const list = new; try { ... const x = add(list, value) ... }
+///       catch (e) { fail(list, e) }
+///       finally { while (more(list)) { try { call(list) } catch (e) { fail(list, e) } } end(list) } }
+///
+/// so leaving it in any way, waiting and suspending work as they do everywhere else.
+@derive(Copy, Eq, Show)
+pub enum UseOp {
+    /// `-> list`
+    New
+    /// `list v -> v`, noting how to dispose of `v`.
+    Add
+    /// The same for `await using`.
+    AddAsync
+    /// `list -> bool`, whether anything is left to dispose of.
+    More
+    /// `list -> v`, disposing of the resource added last. `v` is to be awaited in an `await using` block.
+    Call
+    /// `list e -> undefined`, noting an error, which suppresses one noted before.
+    Fail
+    /// `list -> undefined`, throwing the error noted, if any.
+    End
+}
+
 pub enum Expr {
     Num(f64)
     Str(TextId)
@@ -88,6 +113,8 @@ pub enum Expr {
     /// `import(name, options)`
     Import { name: ExprId, options: Option<ExprId> }
     ImportMeta
+    /// One step of what `using` does with the list of resources to dispose: see [[UseOp]].
+    Use { op: UseOp, list: Option<ExprId>, arg: Option<ExprId> }
     /// The parameter list of an arrow, seen before its `=>`.
     ArrowParams(Vec<ExprId>)
 }

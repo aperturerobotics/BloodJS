@@ -127,6 +127,8 @@ pub enum Op {
     Import(ImportKind)
     /// `-> import.meta`
     ImportMeta
+    /// See [[UseOp]].
+    Use(UseOp)
 
     /// Sends a throw to the instruction, with the operands cut back to now and the thrown value pushed.
     PushTry(u32)

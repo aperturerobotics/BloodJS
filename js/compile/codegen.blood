@@ -1152,6 +1152,11 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
             emit(mut g, .Import(.Dynamic))
         }
         .ImportMeta => { emit(mut g, .ImportMeta) }
+        .Use { op, list, arg } => {
+            if list is .Some(x) { gen_expr(mut g, ast, res, x) }
+            if arg is .Some(x) { gen_expr(mut g, ast, res, x) }
+            emit(mut g, .Use(op))
+        }
         .Template { quasis, parts } => gen_template(mut g, ast, res, quasis, parts)
         .Tagged { tag, quasis, parts } => {
             gen_callee(mut g, ast, res, tag, false)

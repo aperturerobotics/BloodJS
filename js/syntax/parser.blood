@@ -38,6 +38,8 @@ priv struct Parser {
     waits: Option<u32>
     /// Where the top level first uses `await` for a name.
     named_await: Option<u32>
+    /// Whether the statements being read declare `using`, and `await using` if it is true.
+    uses: Option<bool>
     /// Where a comma follows a spread, by the expression spread. A pattern may not have one.
     rest_commas: Map<u32, u32>
     depth: u32
@@ -55,7 +57,7 @@ pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
     let p = Parser {
         lx: Lexer { src, pos: 0, names: new_names(), texts: [] }
         tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
-        last_end: 0, ctx: Context { is_async: true, top: true }, labels: [], cover: .None, waits: .None, named_await: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
+        last_end: 0, ctx: Context { is_async: true, top: true }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
         exprs: [], expr_pos: [], stmts: [], stmt_pos: [], funcs: [], classes: []
     }
     let body = parse_program(mut p) catch { e =>
@@ -64,9 +66,10 @@ pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
     }
     let result: Option<ExprId> = .None
     if body.len() > 0 && p.stmts[body[body.len() - 1].at] is .Expr(e) {
-        result = .Some(e)
         body.truncate(body.len() - 1)
+        if p.uses is .None { result = .Some(e) } else { body.push(add_stmt(mut p, p.expr_pos[e.at], .Return(.Some(e)))) }
     }
+    body = wrap_uses(mut p, .None, move body)
     let program = add_func(mut p, Func {
         name: .None, kind: .Program, is_async: true, is_generator: false, binds_name: false
         params: [], body: move body, result, pos: 0, end: src.len().to_u32()
@@ -286,6 +289,12 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
                 semicolon(mut p)?
                 return d
             }
+            if using_ahead(mut p)? is .Some(waits) {
+                if !declares { fail error_at(pos, "Lexical declaration cannot appear in a single-statement context") }
+                let d = parse_using(mut p, pos, waits)?
+                semicolon(mut p)?
+                return d
+            }
             let next = peek_token(mut p)?
             if at_word(p, N_ASYNC) && next.kind == .Function && !next.nl {
                 if !declares { fail error_at(pos, "Function declaration cannot appear in a single-statement context") }
@@ -415,13 +424,115 @@ priv fn parse_expr_statement(mut p: Parser, pos: u32) -> StmtId fails { SyntaxEr
 
 priv fn parse_block(mut p: Parser) -> Vec<StmtId> fails { SyntaxError } {
     expect(mut p, .LBrace, "{")?
+    let uses = p.uses.take()
     let list: Vec<StmtId> = []
     while p.tok.kind != .RBrace {
         if p.tok.kind is .Eof { fail error_at(p.tok.start, "Expected `}` but found `EOF`") }
         list.push(parse_statement(mut p, true)?)
     }
     advance(mut p)?
-    list
+    wrap_uses(mut p, uses, move list)
+}
+
+/// Whether a `using` declaration starts here, and then whether it is an `await using`. `using` is an ordinary
+/// name everywhere else.
+priv fn using_ahead(mut p: Parser) -> Option<bool> fails { SyntaxError } {
+    if at_text(p, "using") {
+        let next = peek_token(mut p)?
+        return if next.kind == .Ident && !next.nl && !(next.name == N_OF && !next.escaped) { .Some(false) } else { .None }
+    }
+    if !p.ctx.is_async || !at_word(p, N_AWAIT) { return .None }
+    let next = peek_token(mut p)?
+    if next.kind != .Ident || next.nl || next.escaped || p.lx.names.list[next.name.at] != "using" { return .None }
+    let at = p.lx.pos
+    let _ = next_token(mut p.lx)?
+    let name = next_token(mut p.lx)?
+    p.lx.pos = at
+    if name.kind == .Ident && !name.nl { .Some(true) } else { .None }
+}
+
+/// Reads `using a = x, b = y` from its first word.
+priv fn parse_using(mut p: Parser, pos: u32, waits: bool) -> StmtId fails { SyntaxError } {
+    advance(mut p)?
+    if waits { advance(mut p)? }
+    let at = p.tok.start
+    let name = binding_name(mut p)?
+    parse_using_rest(mut p, pos, at, name, waits)?
+}
+
+/// Reads the rest of a `using` declaration whose name `first`, at `first_at`, has been read.
+priv fn parse_using_rest(mut p: Parser, pos: u32, first_at: u32, first: NameId, waits: bool) -> StmtId fails { SyntaxError } {
+    let at = first_at
+    let name = first
+    let list: Vec<Declarator> = []
+    while true {
+        if !eat(mut p, .Assign)? { fail error_at(p.last_end, "Missing initializer in using declaration") }
+        let value = parse_assign(mut p)?
+        list.push(use_declarator(mut p, at, name, value, waits))
+        if !eat(mut p, .Comma)? { break }
+        at = p.tok.start
+        name = binding_name(mut p)?
+    }
+    add_stmt(mut p, pos, .Decl { kind: .Const, list: move list })
+}
+
+priv fn add_using(mut p: Parser, pos: u32, at: u32, name: NameId, value: ExprId, waits: bool) -> StmtId {
+    let d = use_declarator(mut p, at, name, value, waits)
+    add_stmt(mut p, pos, .Decl { kind: .Const, list: [d] })
+}
+
+priv fn use_declarator(mut p: Parser, at: u32, name: NameId, value: ExprId, waits: bool) -> Declarator {
+    p.uses = .Some(waits || p.uses == .Some(true))
+    let target = add_expr(mut p, at, .Ident(name))
+    Declarator { target, init: .Some(add_use(mut p, at, if waits { .AddAsync } else { .Add }, .Some(value))) }
+}
+
+/// A step on the list of resources of the innermost block that declares `using`.
+priv fn add_use(mut p: Parser, pos: u32, op: UseOp, arg: Option<ExprId>) -> ExprId {
+    let name = intern_name(mut p.lx.names, "%using")
+    let list: Option<ExprId> = if op == .New { .None } else { .Some(add_expr(mut p, pos, .Ident(name))) }
+    add_expr(mut p, pos, .Use { op, list, arg })
+}
+
+/// Ends reading the statements `list`, restoring what is known of the ones around them. If they declare
+/// `using`, gives the block [[UseOp]] shows in their place.
+priv fn wrap_uses(mut p: Parser, outer: Option<bool>, move list: Vec<StmtId>) -> Vec<StmtId> {
+    let uses = p.uses
+    p.uses = outer
+    let .Some(waits) = uses else { return list }
+    if list.is_empty() { return list }
+    let pos = p.stmt_pos[list[0].at]
+    let using = intern_name(mut p.lx.names, "%using")
+    let error = intern_name(mut p.lx.names, "%error")
+    let out: Vec<StmtId> = []
+    let inner: Vec<StmtId> = []
+    for s in list { if p.stmts[s.at] is .Import { .. } { out.push(s) } else { inner.push(s) } }
+    let made = add_use(mut p, pos, .New, .None)
+    let target = add_expr(mut p, pos, .Ident(using))
+    out.push(add_stmt(mut p, pos, .Decl { kind: .Const, list: [Declarator { target, init: .Some(made) }] }))
+
+    let value = add_use(mut p, pos, .Call, .None)
+    if waits { value = add_expr(mut p, pos, .Await(value)) }
+    let call = add_stmt(mut p, pos, .Expr(value))
+    let step = catch_use(mut p, pos, error, [call], .None)
+    let cond = add_use(mut p, pos, .More, .None)
+    let whole = add_stmt(mut p, pos, .While { cond, body: step })
+    let last = add_use(mut p, pos, .End, .None)
+    let end = add_stmt(mut p, pos, .Expr(last))
+    let fin = add_stmt(mut p, pos, .Block([whole, end]))
+    out.push(catch_use(mut p, pos, error, move inner, .Some(fin)))
+    out
+}
+
+/// `try { list } catch (error) { fail(using, error) } finally { fin }`
+priv fn catch_use(mut p: Parser, pos: u32, error: NameId, move list: Vec<StmtId>, fin: Option<StmtId>) -> StmtId {
+    let block = add_stmt(mut p, pos, .Block(move list))
+    let param = add_expr(mut p, pos, .Ident(error))
+    let arg = add_expr(mut p, pos, .Ident(error))
+    let note = add_use(mut p, pos, .Fail, .Some(arg))
+    let s = add_stmt(mut p, pos, .Expr(note))
+    let handler = add_stmt(mut p, pos, .Block([s]))
+    add_stmt(mut p, pos, .Try { block, param: .Some(param), handler: .Some(handler), finalizer: fin })
 }
 
 priv fn parse_paren_expr(mut p: Parser) -> ExprId fails { SyntaxError } {
@@ -515,6 +626,7 @@ priv fn parse_labeled(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
     p.labels.push(Label { name: label, is_loop })
     let body = parse_statement(mut p, false)?
     let _ = p.labels.try_pop()
+    if is_loop && p.stmts[body.at] is .Block(_) { fail error_at(pos, "A loop with a label cannot declare `using` in its head; declare it in a block around the loop") }
     add_stmt(mut p, pos, .Labeled { label, body })
 }
 
@@ -562,7 +674,11 @@ priv fn parse_switch(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
         let body: Vec<StmtId> = []
         while p.tok.kind != .RBrace && p.tok.kind != .Case && p.tok.kind != .Default {
             if p.tok.kind is .Eof { fail error_at(p.tok.start, "Expected `}` but found `EOF`") }
+            let at = p.tok.start
+            let uses = p.uses.take()
             body.push(parse_statement(mut p, true)?)
+            if p.uses is .Some(_) { fail error_at(at, "A `using` declaration in a case needs a block around it") }
+            p.uses = uses
         }
         cases.push(Case { cond, body: move body })
     }
@@ -582,6 +698,7 @@ priv fn parse_for(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
     expect(mut p, .LParen, "(")?
     let init: Option<StmtId> = .None
     let start = p.tok.start
+    if using_ahead(mut p)? is .Some(waits) { return parse_for_using(mut p, pos, start, waits, is_await)? }
     let kind: Option<DeclKind> = if p.tok.kind == .Var { .Some(.Var) } else if p.tok.kind == .Const { .Some(.Const) } else if at_word(p, N_LET) { .Some(.Let) } else { .None }
     if kind is .Some(k) {
         advance(mut p)?
@@ -606,6 +723,11 @@ priv fn parse_for(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
         init = .Some(add_stmt(mut p, start, .Expr(e)))
     }
     if is_await { fail unexpected(p) }
+    parse_for_rest(mut p, pos, init)?
+}
+
+/// Reads the rest of a `for` from its first `;`.
+priv fn parse_for_rest(mut p: Parser, pos: u32, init: Option<StmtId>) -> StmtId fails { SyntaxError } {
     expect(mut p, .Semi, ";")?
     let cond: Option<ExprId> = if p.tok.kind == .Semi { .None } else { .Some(parse_expr(mut p)?) }
     expect(mut p, .Semi, ";")?
@@ -613,6 +735,38 @@ priv fn parse_for(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
     expect(mut p, .RParen, ")")?
     let body = parse_loop_body(mut p)?
     add_stmt(mut p, pos, .For { init, cond, update, body })
+}
+
+/// Reads the rest of a `for` whose head declares `using`, or `await using` when `waits` is set.
+priv fn parse_for_using(mut p: Parser, pos: u32, start: u32, waits: bool, is_await: bool) -> StmtId fails { SyntaxError } {
+    let outer = p.uses.take()
+    p.ctx.no_in = true
+    advance(mut p)?
+    if waits { advance(mut p)? }
+    let at = p.tok.start
+    let name = binding_name(mut p)?
+    if at_word(p, N_OF) {
+        // Each pass takes what is iterated under a hidden name, and disposes of it as its own block ends.
+        p.ctx.no_in = false
+        let hidden = intern_name(mut p.lx.names, "%each")
+        let target = add_expr(mut p, at, .Ident(hidden))
+        let whole = parse_for_each(mut p, pos, .Some(.Const), target, is_await)?
+        let value = add_expr(mut p, at, .Ident(hidden))
+        let d = add_using(mut p, start, at, name, value, waits)
+        let .ForOf { decl, target: t, object, body, is_await: a } = p.stmts[whole.at] else { return whole }
+        let list = wrap_uses(mut p, outer, [d, body])
+        let block = add_stmt(mut p, start, .Block(move list))
+        p.stmts[whole.at] = .ForOf { decl, target: t, object, body: block, is_await: a }
+        return whole
+    }
+    if is_await || p.tok.kind != .Assign { fail unexpected(p) }
+    let d = parse_using_rest(mut p, start, at, name, waits)?
+    p.ctx.no_in = false
+    let uses = p.uses.take()
+    let whole = parse_for_rest(mut p, pos, .None)?
+    p.uses = uses
+    let list = wrap_uses(mut p, outer, [d, whole])
+    add_stmt(mut p, start, .Block(move list))
 }
 
 /// Reads the rest of a `for` from its `in` or `of`.
@@ -870,6 +1024,7 @@ priv fn parse_arrow(mut p: Parser, move params: Vec<ExprId>, is_async: bool, pos
 /// Reads a function body in the current context and restores `outer` before the token after it.
 priv fn parse_body(mut p: Parser, outer: Context) -> Vec<StmtId> fails { SyntaxError } {
     expect(mut p, .LBrace, "{")?
+    let uses = p.uses.take()
     let list: Vec<StmtId> = []
     while p.tok.kind != .RBrace {
         if p.tok.kind is .Eof { fail error_at(p.tok.start, "Expected `}` but found `EOF`") }
@@ -877,7 +1032,7 @@ priv fn parse_body(mut p: Parser, outer: Context) -> Vec<StmtId> fails { SyntaxE
     }
     p.ctx = outer
     advance(mut p)?
-    list
+    wrap_uses(mut p, uses, move list)
 }
 
 priv fn parse_yield(mut p: Parser) -> ExprId fails { SyntaxError } {

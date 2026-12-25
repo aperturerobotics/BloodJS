@@ -3,7 +3,7 @@ namespace js
 
 @derive(Copy, Eq)
 pub enum Native {
-    AggregateErrorConstructor, ArrayAt, ArrayBufferByteLength, ArrayBufferConstructor
+    AggregateErrorConstructor, AsyncIteratorDispose, ArrayAt, ArrayBufferByteLength, ArrayBufferConstructor
     ArrayBufferIsView, ArrayBufferSlice, ArrayConcat, ArrayConstructor, ArrayCopyWithin
     ArrayEntries, ArrayEvery, ArrayFill, ArrayFilter, ArrayFind, ArrayFindIndex, ArrayFindLast
     ArrayFindLastIndex, ArrayFlat, ArrayFlatMap, ArrayForEach, ArrayFrom, ArrayIncludes
@@ -32,7 +32,7 @@ pub enum Native {
     EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString
     FinallyDone, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, FunctionHasInstance
     FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
-    HelperReturn, IteratorConstructor, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
+    HelperReturn, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
     IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
     IteratorSome, IteratorTake, IteratorToArray, JsonParse, JsonStringify, MapClearAll
     MapConstructor, MapDelete, MapEntries, MapForEach, MapGet, MapGetOrInsert, MapGetOrInsertComputed, MapGroupBy, MapHas, MapKeys, MapSet
@@ -67,7 +67,7 @@ pub enum Native {
     StringNormalize, StringPadEnd, StringPadStart, StringRaw, StringRepeat, StringReplace
     StringReplaceAll, StringSearch, StringSlice, StringSplit, StringStartsWith, StringSubstr
     StringSubstring, StringToLowerCase, StringToString, StringToUpperCase, StringToWellFormed
-    StringTrim, StringTrimEnd, StringTrimStart, StringValueOf, StructuredClone, SymbolConstructor
+    StringTrim, StringTrimEnd, StringTrimStart, StringValueOf, StructuredClone, SuppressedErrorConstructor, SymbolConstructor
     SymbolDescription, SymbolFor, SymbolKeyFor, SymbolToString, SymbolValueOf
     TextDecoderConstructor, TextDecoderDecode, TextDecoderEncoding, TextDecoderFatal
     TextDecoderIgnoreBom, TextEncoderConstructor, TextEncoderEncode, TextEncoderEncodeInto
@@ -86,6 +86,7 @@ pub enum Native {
 priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs { Host } fails { Fault } {
     match n {
         .AggregateErrorConstructor => aggregate_error_constructor(mut vm, code, a)?
+        .AsyncIteratorDispose => async_iterator_dispose(mut vm, code, a)?
         .ArrayAt => array_at(mut vm, code, a)?
         .ArrayBufferByteLength => array_buffer_byte_length(mut vm, code, a)?
         .ArrayBufferConstructor => array_buffer_constructor(mut vm, code, a)?
@@ -251,6 +252,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .GlobalIsNaN => global_is_nan(mut vm, code, a)?
         .HelperReturn => helper_return(mut vm, code, a)?
         .IteratorConstructor => iterator_constructor(mut vm, code, a)?
+        .IteratorDispose => iterator_dispose(mut vm, code, a)?
         .IteratorDrop => iterator_drop(mut vm, code, a)?
         .IteratorEvery => iterator_every(mut vm, code, a)?
         .IteratorFilter => iterator_filter(mut vm, code, a)?
@@ -475,6 +477,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .SymbolFor => symbol_for(mut vm, code, a)?
         .SymbolKeyFor => symbol_key_for(mut vm, code, a)?
         .SymbolToString => symbol_to_string(mut vm, code, a)?
+        .SuppressedErrorConstructor => suppressed_error_constructor(mut vm, code, a)?
         .SymbolValueOf => symbol_value_of(mut vm, code, a)?
         .BufferFrom => buffer_from(mut vm, code, a)?
         .BufferOf => buffer_of(mut vm, code, a)?
@@ -585,5 +588,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
 }

@@ -17,17 +17,19 @@ priv const JSON_DEPTH: u64 = 2000
 priv struct Reader { text: Text, at: u64 }
 
 /// A container being filled, with the key its next value goes under.
-@derive(Copy) priv struct Open { value: ObjId, is_array: bool, key: Key }
+@derive(Copy) priv struct Open { value: ObjId, is_array: bool, key: Key, record: Option<ObjId> }
 
 priv fn json_parse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = arg_str(mut vm, code, a, 0)?
     let r = Reader { text: flat_text(mut vm, s).to_owned(), at: 0 }
-    let v = parse_json(mut vm, code, mut r)?
     let f = arg(vm, a, 1)
-    if !is_callable(vm, f) { return v }
+    let revives = is_callable(vm, f)
+    let (v, record) = parse_json(mut vm, code, mut r, revives)?
+    if !revives { return v }
+    let _ = hold(mut vm, record)
     let root = hold_obj(mut vm, new_object(mut vm))
     add_prop(mut vm.heap, root, K_EMPTY, v, F_ALL)
-    revive(mut vm, code, root, K_EMPTY, f)?
+    revive(mut vm, code, root, K_EMPTY, record, f)?
 }
 
 priv fn json_space(mut r: Reader) {
@@ -39,12 +41,13 @@ priv fn json_space(mut r: Reader) {
 }
 
 priv fn json_error(mut vm: Vm, code: Code, r: Reader) -> Fault {
-    if r.at >= r.text.len() { return throw_error(mut vm, code, .SyntaxError, "Unexpected end of JSON input") }
-    let c = Text.from_scalar(r.text.scalar(r.at)).to_utf8()
-    throw_error(mut vm, code, .SyntaxError, "Unexpected token '$c' at position ${r.at} in JSON")
+    spend(mut vm.heap, r.text.len() / 8)
+    throw_error(mut vm, code, .SyntaxError, "JSON.parse received invalid JSON: JSON Parse error: ${json_mistake(r.text)}")
 }
 
-priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader) -> Value needs { Host } fails { Fault } {
+/// Reads one value. When `records`, a record of what was read comes with it, for [[revive]]: an array of a
+/// scalar's source and the scalar, or of an object and the records of what is in it, by key.
+priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader, records: bool) -> (Value, Value) needs { Host } fails { Fault } {
     let open: Vec<Open> = []
     while true {
         // Read a value, or open a container and read its first.
@@ -52,8 +55,9 @@ priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader) -> Value needs { Host 
         if r.at >= r.text.len() { fail json_error(mut vm, code, r) }
         let u = r.text.unit(r.at)
         let v: Value = .Undefined
+        let record: Value = .Undefined
         if u == '{' || u == '[' {
-            if open.len() >= JSON_DEPTH { fail range_error(mut vm, code, "JSON nesting is too deep") }
+            if open.len() >= JSON_DEPTH { fail range_error(mut vm, code, "Maximum call stack size exceeded") }
             r.at += 1
             json_space(mut r)
             let o = if u == '[' { new_array(mut vm, []) } else { new_object(mut vm) }
@@ -63,11 +67,17 @@ priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader) -> Value needs { Host 
                 r.at += 1
             } else {
                 let key = if u == '{' { json_key(mut vm, code, mut r)? } else { K_EMPTY }
-                open.push(Open { value: o, is_array: u == '[', key })
+                let within: Option<ObjId> = if !records { .None } else if u == '[' { .Some(new_array(mut vm, [])) } else { .Some(add_obj(mut vm.heap, .None, .Plain)) }
+                open.push(Open { value: o, is_array: u == '[', key, record: within })
                 continue
             }
         } else {
+            let from = r.at
             v = json_scalar(mut vm, code, mut r)?
+            if records {
+                let source = text_value(mut vm, r.text.slice(from, r.at))
+                record = .Object(new_array(mut vm, [source, v]))
+            }
         }
 
         // Put it in its container, closing every container that ends here.
@@ -76,11 +86,19 @@ priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader) -> Value needs { Host 
             json_space(mut r)
             if n == 0 {
                 if r.at < r.text.len() { fail json_error(mut vm, code, r) }
-                return v
+                return (v, record)
             }
             let o = open[n - 1].value
             charge(mut vm.heap, 1)
-            if open[n - 1].is_array { push_item(mut vm.heap, o, v) } else { define_field(mut vm, code, o, open[n - 1].key, v)? }
+            for (to, x) in [(Option<ObjId>.Some(o), v), (open[n - 1].record, record)] {
+                let .Some(into) = to else { continue }
+                if open[n - 1].is_array {
+                    check_length(mut vm, code, vm.heap.objs.get(into).items.len() + 1)?
+                    push_item(mut vm.heap, into, x)
+                } else {
+                    define_field(mut vm, code, into, open[n - 1].key, x)?
+                }
+            }
             if r.at >= r.text.len() { fail json_error(mut vm, code, r) }
             let c = r.text.unit(r.at)
             let is_array = open[n - 1].is_array
@@ -95,10 +113,11 @@ priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader) -> Value needs { Host 
             if c != (if is_array { ']' } else { '}' }) { fail json_error(mut vm, code, r) }
             r.at += 1
             v = .Object(o)
+            if open[n - 1].record is .Some(within) { record = .Object(new_array(mut vm, [v, .Object(within)])) }
             let _ = open.try_pop()
         }
     }
-    .Undefined
+    (.Undefined, .Undefined)
 }
 
 /// Reads `"key" :`.
@@ -158,9 +177,9 @@ priv fn json_string(mut vm: Vm, code: Code, mut r: Reader) -> Text fails { Fault
     let out = TextBuilder.new()
     out.push_range(r.text, from, r.at)
     while true {
-        if r.at >= n { fail throw_error(mut vm, code, .SyntaxError, "Unterminated string in JSON at position ${r.at}") }
+        if r.at >= n { fail json_error(mut vm, code, r) }
         let u = r.text.unit(r.at)
-        if u < 32 { fail throw_error(mut vm, code, .SyntaxError, "Bad control character in string literal in JSON at position ${r.at}") }
+        if u < 32 { fail json_error(mut vm, code, r) }
         r.at += 1
         if u == '"' { break }
         if u != '\\' {
@@ -174,7 +193,7 @@ priv fn json_string(mut vm: Vm, code: Code, mut r: Reader) -> Text fails { Fault
             let c: u32 = 0
             for _ in 0..4 {
                 let d: u64 = if r.at < n && r.text.unit(r.at) < 128 { digit_value(r.text.unit(r.at).to_u8()) } else { 99 }
-                if d >= 16 { fail throw_error(mut vm, code, .SyntaxError, "Bad Unicode escape in JSON at position ${r.at}") }
+                if d >= 16 { fail json_error(mut vm, code, r) }
                 c = c * 16 + d.to_u32()
                 r.at += 1
             }
@@ -192,19 +211,25 @@ priv fn json_string(mut vm: Vm, code: Code, mut r: Reader) -> Text fails { Fault
             't' => 9
             _ => 0
         }
-        if c == 0 { fail throw_error(mut vm, code, .SyntaxError, "Bad escaped character in JSON at position ${r.at - 1}") }
+        if c == 0 { fail json_error(mut vm, code, r) }
         out.push_unit(c)
     }
     out.finish()
 }
 
-/// Passes each value through `f`, innermost first.
-priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value) -> Value needs { Host } fails { Fault } {
+/// Passes each value through `f`, innermost first. `record` tells what was read there, which the
+/// program may have replaced since.
+priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, record: Value, f: Value) -> Value needs { Host } fails { Fault } {
     let floor = vm.roots.len()
     descend(mut vm, code)?
     let _ = hold_key(mut vm, key)
     let v = hold(mut vm, get(mut vm, code, .Object(holder), holder, key)?)
+    let (what, detail): (Value, Value) = if record is .Object(x) { (item(vm.heap, x, 0), item(vm.heap, x, 1)) } else { (.Undefined, .Undefined) }
+    let context = new_object(mut vm)
+    let _ = hold_obj(mut vm, context)
+    if what is .Str(_) && !(v is .Object(_)) && same_value(mut vm, v, detail) { add_prop(mut vm.heap, context, K_SOURCE, what, F_ALL) }
     if v is .Object(o) {
+        let within: Value = if is_same_obj(what, v) { detail } else { .Undefined }
         let keys: Vec<Key> = []
         if is_array(vm, v) {
             let n = length_of(mut vm, code, o)?.to_u64()
@@ -215,7 +240,12 @@ priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value) -> Val
             keys = enumerable_keys(mut vm, code, o)?
         }
         for k in keys {
-            let x = revive(mut vm, code, o, k, f)?
+            let inner: Value = .Undefined
+            if within is .Object(w) {
+                let p = own(mut vm, code, w, k)
+                inner = own_data(mut vm, w, p)
+            }
+            let x = revive(mut vm, code, o, k, inner, f)?
             if x is .Undefined { let _ = delete(mut vm, code, o, k)? } else {
                 let d = Desc { value: .Some(x), writable: .Some(true), enumerable: .Some(true), configurable: .Some(true) }
                 let _ = hold(mut vm, x)
@@ -224,7 +254,7 @@ priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value) -> Val
         }
     }
     let k = key_value(mut vm.heap, key)
-    ascend(mut vm, floor, call(mut vm, code, f, .Object(holder), [k, v])?)
+    ascend(mut vm, floor, call(mut vm, code, f, .Object(holder), [k, v, .Object(context)])?)
 }
 
 // Writing.

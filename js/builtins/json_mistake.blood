@@ -1,0 +1,146 @@
+/// What is wrong with a text that is not JSON, in the words IsoJS uses. The parser only finds out that
+/// something is, so the text that failed is read again here, token by token.
+namespace js
+
+/// What a JSON text is made of. A word is any name but `true`, `false` and `null`.
+priv enum JsonToken { End, Punct(u16), Text, Scalar, Word(Text), Bad(str) }
+
+/// What may come next.
+@derive(Copy, Eq) priv enum JsonWant { Value, FirstItem, NextItem, FirstKey, NextKey, Colon, Separator }
+
+priv fn json_mistake(t: Text) -> str {
+    let r = Reader { text: t.clone(), at: 0 }
+    let open: Vec<bool> = []
+    let want: JsonWant = .Value
+    while true {
+        let token = json_token(mut r)
+        if want == .Separator && open.is_empty() { break }
+        if token is .Bad(why) { return why.clone() }
+        let p: u16 = if token is .Punct(u) { u } else { 0 }
+        let in_array = !open.is_empty() && open[open.len() - 1]
+        match want {
+            .FirstItem | .FirstKey if p == (if in_array { ']' } else { '}' }) => {
+                let _ = open.try_pop()
+                want = .Separator
+                continue
+            }
+            .NextItem if p == ']' => return "Unexpected comma at the end of array expression"
+            .FirstKey | .NextKey => {
+                if !(token is .Text) { return if want == .FirstKey { "Expected '}'" } else { "Property name must be a string literal" } }
+                want = .Colon
+                continue
+            }
+            .Colon => {
+                if p != ':' { return "Expected ':' before value in object property definition" }
+                want = .Value
+                continue
+            }
+            .Separator => {
+                if p == (if in_array { ']' } else { '}' }) {
+                    let _ = open.try_pop()
+                    continue
+                }
+                if p != ',' { return if in_array { "Expected ']'" } else { "Expected '}'" } }
+                want = if in_array { .NextItem } else { .NextKey }
+                continue
+            }
+            _ => {}
+        }
+
+        // A value.
+        want = .Separator
+        match token {
+            .End => return "Unexpected EOF"
+            .Word(w) => return "Unexpected identifier \"${w.to_utf8()}\""
+            .Punct('[') => {
+                open.push(true)
+                want = .FirstItem
+            }
+            .Punct('{') => {
+                open.push(false)
+                want = .FirstKey
+            }
+            .Punct(u) => return "Unexpected token '${Text.from_scalar(u.to_u32()).to_utf8()}'"
+            _ => {}
+        }
+    }
+    "Unable to parse JSON string"
+}
+
+priv fn json_token(mut r: Reader) -> JsonToken {
+    json_space(mut r)
+    let n = r.text.len()
+    if r.at >= n { return .End }
+    let u = r.text.unit(r.at)
+    if u == '"' { return json_text_token(mut r) }
+    if u == '-' || is_digit_unit(u) { return json_number_token(mut r) }
+    if is_word_unit(u) {
+        for w in ["true", "false", "null"] {
+            if r.text.matches_at(.Ascii(w.clone()), r.at) {
+                r.at += w.len()
+                return .Scalar
+            }
+        }
+        let from = r.at
+        while r.at < n && (is_word_unit(r.text.unit(r.at)) || is_digit_unit(r.text.unit(r.at))) { r.at += 1 }
+        return .Word(r.text.slice(from, r.at))
+    }
+    if u is '{' | '}' | '[' | ']' | ',' | ':' | '.' | '(' | ')' | '=' | ';' {
+        r.at += 1
+        return .Punct(u)
+    }
+    if u == '\'' { return .Bad("Single quotes (') are not allowed in JSON") }
+    .Bad("Unrecognized token '${Text.from_scalar(r.text.scalar(r.at)).to_utf8()}'")
+}
+
+priv fn is_word_unit(u: u16) -> bool { u >= 'a' && u <= 'z' || u >= 'A' && u <= 'Z' || u == '_' || u == '$' }
+
+priv fn json_text_token(mut r: Reader) -> JsonToken {
+    let n = r.text.len()
+    r.at += 1
+    while r.at < n && r.text.unit(r.at) >= 32 {
+        let u = r.text.unit(r.at)
+        r.at += 1
+        if u == '"' { return .Text }
+        if u != '\\' { continue }
+        if r.at >= n { break }
+        let e = r.text.unit(r.at)
+        if e == 'u' {
+            r.at += 1
+            for i in 0..4u64 {
+                if r.at + 4 > n || !is_hex_unit(r.text.unit(r.at + i)) { return .Bad("\\u must be followed by 4 hex digits") }
+            }
+            r.at += 4
+        } else if e is '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' {
+            r.at += 1
+        } else {
+            return .Bad("Invalid escape character ${Text.from_scalar(r.text.scalar(r.at)).to_utf8()}")
+        }
+    }
+    .Bad("Unterminated string")
+}
+
+priv fn is_hex_unit(u: u16) -> bool { is_digit_unit(u) || u >= 'a' && u <= 'f' || u >= 'A' && u <= 'F' }
+
+priv fn json_number_token(mut r: Reader) -> JsonToken {
+    let n = r.text.len()
+    if r.text.unit(r.at) == '-' { r.at += 1 }
+    if r.at >= n || !is_digit_unit(r.text.unit(r.at)) { return .Bad("Invalid number") }
+    if r.text.unit(r.at) == '0' { r.at += 1 } else { skip_digits(mut r) }
+    if r.at < n && r.text.unit(r.at) == '.' {
+        r.at += 1
+        if r.at >= n || !is_digit_unit(r.text.unit(r.at)) { return .Bad("Invalid digits after decimal point") }
+        skip_digits(mut r)
+    }
+
+    // An exponent without digits is not part of the number.
+    if r.at < n && r.text.unit(r.at) is 'e' | 'E' {
+        let at = r.at + 1
+        if at < n && r.text.unit(at) is '+' | '-' { at += 1 }
+        if at < n && is_digit_unit(r.text.unit(at)) {
+            r.at = at
+            skip_digits(mut r)
+        }
+    }
+    .Scalar
+}

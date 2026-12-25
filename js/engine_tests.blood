@@ -184,3 +184,13 @@ test "a setter that defines what it was asked to set runs each time" {
     check(r#"const P = {}; const s = x => { x.k = 1 }; Object.defineProperty(P, 'k', { configurable: true, set(v) { delete P.k; Object.defineProperty(this, 'k', { value: v, writable: true, configurable: true }) } }); const got = []; for (let i = 0; i < 4; i++) { const o = Object.create(P); s(o); got.push(Object.keys(o).length) } return got"#, r#"[0,1,1,1]"#)
     check(r#"let n = 0; const P = { set k(v) { n++; Object.defineProperty(this, 'k', { value: v * 2, writable: true, enumerable: true, configurable: true }) } }; const s = x => { x.k = 1; return x.k }; const got = []; for (let i = 0; i < 4; i++) got.push(s(Object.create(P))); return [n, got]"#, r#"[4,[2,2,2,2]]"#)
 }
+
+test "text that is not JSON is told where it goes wrong" {
+    check(r#"const why = s => { try { JSON.parse(s) } catch (e) { return e.name + ': ' + e.message.slice(28) } }; return ['', '{', '[1,', '{"a" 1}', '{a: 1}', 'nope', '1 2', '"abc'].map(why)"#, r#"["SyntaxError: JSON: JSON Parse error: Unexpected EOF","SyntaxError: JSON: JSON Parse error: Expected '}'","SyntaxError: JSON: JSON Parse error: Unexpected EOF","SyntaxError: JSON: JSON Parse error: Expected ':' before value in object property definition","SyntaxError: JSON: JSON Parse error: Expected '}'","SyntaxError: JSON: JSON Parse error: Unexpected identifier \"nope\"","SyntaxError: JSON: JSON Parse error: Unable to parse JSON string","SyntaxError: JSON: JSON Parse error: Unterminated string"]"#)
+}
+
+test "a reviver is told the text of each plain value" {
+    check(r#"const seen = []; const v = JSON.parse(' { "a": 1.50, "b": ["x\\u0041", null, { "c": -0 }], "d": true }', function (k, v, c) { seen.push([k, c.source ?? 'none']); return v }); return [v, seen]"#, r#"[{"a":1.5,"b":["xA",null,{"c":0}],"d":true},[["a","1.50"],["0","\"x\\u0041\""],["1","null"],["c","-0"],["2","none"],["b","none"],["d","true"],["","none"]]]"#)
+    check(r#"const seen = []; JSON.parse('[1, [2, 3], 4]', function (k, v, c) { if (k === '0' && v === 1) { this[1] = [9, 3]; this[2] = 5 } seen.push(k + '=' + v + ':' + c.source); return v }); return seen"#, r#"["0=1:1","0=9:undefined","1=3:undefined","1=9,3:undefined","2=5:undefined","=1,9,3,5:undefined"]"#)
+    check(r#"const big = JSON.parse('{"n": 9007199254740993, "n": 9007199254740995}', (k, v, c) => k ? BigInt(c.source) : v); return String(big.n)"#, r#""9007199254740995""#)
+}

@@ -221,7 +221,9 @@ priv fn make_arguments(mut vm: Vm, move args: Vec<Value>) -> ObjId {
 
 /// Runs a built-in on the arguments on the stack and leaves its result in their place.
 priv fn enter_native(mut vm: Vm, code: Code, n: Native, argc: u64, target: Value) needs { Host } fails { Fault } {
-    vm.heap.fuel -= 1
+    // Calls in a row, without a loop, stop here for the limits and the collector. On the way out would count
+    // a result the program is about to drop.
+    tick(mut vm, code)?
     let base = vm.stack.len() - argc
     let floor = vm.roots.len()
     let r = call_native(mut vm, code, n, Args { base: base.to_u32(), count: argc.to_u32(), target })?

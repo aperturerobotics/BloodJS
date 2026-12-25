@@ -120,7 +120,7 @@ priv fn array_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     if a.count == 1 && arg(vm, a, 0) is .Num(n) {
         if n < 0.0 || n.trunc() != n || n > vm.limits.array.to_f64() || n.is_nan() { fail range_error(mut vm, code, "Invalid array length") }
         check_length(mut vm, code, n.to_u64())?
-        charge(mut vm.heap, n.to_u64() / 2)
+        take_room(mut vm, n.to_u64())?
         items = Vec.filled(n.to_u64(), .Hole)
     } else {
         items = args_from(vm, a, 0)
@@ -387,6 +387,7 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
     let to = relative(mut vm, code, a, 1, n, n)?.to_u64()
     if kind_of(vm.heap, o) is .Array {
         let end = std.num.min(to, vm.heap.objs.get(o).items.len())
+        if from < end { take_room(mut vm, end - from)? }
         let part: Vec<Value> = if from < end { vm.heap.objs.get(o).items.view_of()[from..end].to_vec() } else { [] }
         return .Object(new_array(mut vm, move part))
     }
@@ -407,7 +408,7 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
 /// A held array of `n` holes.
 priv fn blank_list(mut vm: Vm, code: Code, n: u64) -> ObjId fails { Fault } {
     check_length(mut vm, code, n)?
-    charge(mut vm.heap, n / 4)
+    take_room(mut vm, n)?
     hold_obj(mut vm, new_array(mut vm, Vec.filled(n, .Hole)))
 }
 
@@ -434,7 +435,7 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
                 if n > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
                 check_length(mut vm, code, n.to_u64() + vm.heap.objs.get(out).items.len())?
                 if kind_of(vm.heap, o) is .Array {
-                    charge(mut vm.heap, n.to_u64() / 2)
+                    take_room(mut vm, n.to_u64())?
                     let items = vm.heap.objs.get(o).items.clone()
                     let row = vm.heap.objs.index(out)
                     vm.heap.objs.slots[row].value.items.append_move(move items)
@@ -443,7 +444,7 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
                 if kind_of(vm.heap, o) is .Sparse { .. } {
                     let start = vm.heap.objs.get(out).items.len()
                     let row = vm.heap.objs.index(out)
-                    charge(mut vm.heap, n.to_u64() / 2)
+                    take_room(mut vm, n.to_u64())?
                     vm.heap.objs.slots[row].value.items.append_move(Vec.filled(n.to_u64(), .Hole))
                     let k: u64 = 0
                     while visit(mut vm, o, mut k, n.to_u64(), false) is .Some(j) { copy_elem(mut vm, code, out, start + j, o, j)? }

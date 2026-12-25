@@ -422,6 +422,10 @@ test "random values come 65,536 bytes at a time" {
 test "a console table is bounded and spends steps" {
     assert eval("const o = {}; for (let i = 0; i < 1000; i++) o['k' + i] = i; console.table(Array(100000).fill(o)); return 1", Limits { steps: .Some(1_000_000) }) == "halted HaltKind.Steps"
     assert eval("const o = {}; for (let i = 0; i < 1000; i++) o['k' + i] = i; console.table(Array(100000).fill(o), ['none']); return 1", Limits { steps: .Some(100_000) }) == "halted HaltKind.Steps"
+
+    // Once names fill the line, no other row is looked at.
+    let wide = "const x = 'x'.repeat(1 << 24), first = {}, o = { k: 1 }; for (let i = 0; i < 4; i++) first[x.slice(i + 1)] = 1; const rows = Array(1000000).fill(o); rows[0] = first;"
+    assert eval("$wide console.table(rows); return 1", Limits { steps: .Some(12_000_000) }) == "1"
     for source in ["console.table([{}], Array(500).fill('x'.repeat(1 << 20)))", "console.table(Array(500).fill('x'.repeat(1 << 20)))", "console.table([Object.fromEntries(Array.from({ length: 80 }, (_, i) => ['x'.repeat(1 << 20) + i, i]))])"] {
         let lines: std.sync.Channel<str> = std.sync.Channel.unbounded()
         provide { Host.Recorder(lines) } { assert run_source(source, Limits {}) is .Returned(_) }

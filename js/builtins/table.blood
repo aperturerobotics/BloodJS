@@ -70,7 +70,9 @@ priv fn add_columns(mut vm: Vm, code: Code, mut c: Columns, p: Shown) needs { Ho
         if c.seen.insert(c.value.bits) { add_column(mut vm, mut c, c.value) }
         return
     }
+    if c.size > SHOW_MAX { return }
     let keys = plain_keys(mut vm, code, o)
+    spend(mut vm.heap, keys.len())
     for k in keys {
         tick(mut vm, code)?
         if c.size > SHOW_MAX { return }
@@ -139,6 +141,7 @@ priv fn console_table(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
         if !(data is .Object(_)) { add_columns(mut vm, code, mut c, one)? }
         for k in rows {
             tick(mut vm, code)?
+            if c.size > SHOW_MAX { break }
             if is_symbol(k) { continue }
             if data is .Object(o) { if shown_own(mut vm, code, o, k, false) is .Some(p) { add_columns(mut vm, code, mut c, p)? } }
         }

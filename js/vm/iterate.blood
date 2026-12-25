@@ -253,10 +253,11 @@ priv fn array_spread(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
     if plain_array(mut vm, v) is .Some(o) {
         check_length(mut vm, code, vm.heap.objs.get(a).items.len() + vm.heap.objs.get(o).items.len())?
+        take_room(mut vm, vm.heap.objs.get(o).items.len())?
         let items = vm.heap.objs.get(o).items.clone()
-        charge(mut vm.heap, items.len() / 2)
         for x in items { push_item(mut vm.heap, a, if x is .Hole { .Undefined } else { x }) }
         let _ = pop(mut vm)
+        stop_if_spent(mut vm, code)?
         return
     }
     let at = vm.stack.len().to_u32()

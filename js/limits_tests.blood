@@ -271,3 +271,20 @@ test "reading a host name takes bounded work" {
     assert eval("return [URL.canParse('http://xn--' + 'a'.repeat(2000)), URL.canParse('http://' + 'a'.repeat(2000) + '.com'), URL.canParse('http://' + '1.'.repeat(1e6))]", Limits {}) == "[false,true,false]"
     assert eval("$wide; const s = 'http://' + w(300) + '/'; while (true) URL.canParse(s)", Limits { steps: .Some(1_000_000) }) == "halted HaltKind.Steps"
 }
+
+test "calls in a row stop for the limits" {
+    for x in ["Array(50000)", "[...b]", "b.slice()", "b.concat()", "far.slice(0, 50000)", "[].concat(far)"] {
+        let kept = "const b = Array(50000), far = []; far[60000] = 1; far.length = 50000;\n"
+        let dropped = kept.clone()
+        for i in 0..100u64 {
+            kept.push("const a$i = $x;\n")
+            dropped.push("$x;\n")
+        }
+        assert eval("$kept return 1", Limits { memory: 2_000_000 }) == "halted HaltKind.Memory"
+        assert eval("$dropped return 1", Limits { memory: 4_000_000 }) == "1"
+        assert eval("$dropped return 1", Limits { steps: .Some(200_000) }) == "halted HaltKind.Steps"
+    }
+
+    // A result the program lets go of at once is not held against it.
+    assert eval("return ['abcdefghij'.repeat(400000).length, 'abcdefghij'.repeat(400000).length]", Limits { memory: 3_000_000 }) == "[4000000,4000000]"
+}

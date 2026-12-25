@@ -78,3 +78,50 @@ test "text a match copies counts towards memory" {
     assert eval("const x = /a/g, s = 'a'.repeat(1 << 20); x.exec = () => ({ 0: 'a', length: 2, 1: s }); return 'a'.replace(x, '')", Limits { memory: 1 << 26 }) == "halted HaltKind.Memory"
     assert eval("return 'a'.repeat(500).replace(/(?=(a*))/g, '-').length", Limits { memory: 1 << 26 }) == "1001"
 }
+
+/// What `source` ends in, cut short.
+priv fn brief(source: str) -> str {
+    let got = eval(source, Limits { steps: .Some(20_000_000) })
+    if got.len() > 80 { got[0..80].clone() } else { got }
+}
+
+test "source nested past the native stack is refused" {
+    let n: u64 = 100_000
+    let out = ""
+    for x in [
+        ("++", "x", ""), ("--", "x", ""), ("- ", "x", ""), ("!", "x", ""), ("typeof ", "x", ""), ("await ", "x", ""), ("(", "x", ")"), ("[", "", "]"), ("({ a: ", "x", " })"), ("x = ", "x", "")
+        ("x ? x : ", "x", ""), ("x ? ", "x", " : x"), ("x ** ", "x", ""), ("() => ", "x", ""), ("new ", "x", ""), ("x[", "x", "]"), ("x(", "x", ")"), ("`$${", "x", "}`"), ("[...", "x", "]")
+        ("{", "", "}"), ("if (x) ", "x", ""), ("if (x) x; else ", "x", ""), ("while (x) ", "x", ""), ("for (;;) ", "x", ""), ("do ", "x", " while (x)"), ("try {", "", "} catch {}")
+        ("switch (x) { default: ", "", "}"), ("function f() {", "", "}"), ("(class { a() { ", "", " } })"), ("[", "x", "] = x")
+    ] {
+        // An unoptimized build takes more stack for a level, so this allows fewer than there is room for.
+        let got = eval("let x = 1; ${x.0.repeat(n)}${x.1}${x.2.repeat(n)}", Limits { stack: 1 << 20 })
+        if !got.contains("nest") { out.push("${x.0} gave $got\n") }
+    }
+    assert out == ""
+    assert eval("let ${"[".repeat(n)}", Limits { stack: 1 << 20 }).contains("nest")
+    assert eval("let x = 1; return ${"- ".repeat(50)}x", Limits {}) == "1"
+    assert eval("let x = 1; ${"++".repeat(100_000)}x", Limits { stack: 1 << 20 }).contains("nest")
+}
+
+test "long chains of operators do not nest natively" {
+    let n: u64 = 20_000
+    let out = ""
+    for x in [("x", " + x"), ("x", "; x"), ("x", ", x"), ("x", " && x"), ("x", " ?? x"), ("'a'", ".at(0)"), ("[]", "?.a")] {
+        let got = brief("let x = 1; return void (() => { return ${x.0}${x.1.repeat(n)} })")
+        if got != "null" && !got.contains("nest") { out.push("${x.1} gave $got\n") }
+    }
+    assert out == ""
+}
+
+test "chains of bound functions and proxies take no native stack" {
+    check(r#"let f = function (...a) { return [this?.id, new.target === f, a.length, a[0], a.at(-1)] }; const g = f; for (let i = 0; i < 5000; i++) f = f.bind({ id: i }, i); const r = f('last'); const target = new f('z'); return [r, target, f.name.length, f.length]"#, r#"[[0,false,5001,0,"last"],[null,false,5001,0,"z"],30001,0]"#)
+    check(r#"class A { constructor(...a) { this.a = a; this.t = new.target === A } } let B = A; for (let i = 0; i < 3; i++) B = B.bind(null, i); const C = class extends A {}; const D = Reflect.construct(B, [9], C); return [new B(7), D.a, D.t, D instanceof C, new B() instanceof B, {} instanceof B, Reflect.construct(B, [], B).t]"#, r#"[{"a":[0,1,2,7],"t":true},[0,1,2,9],false,true,true,false,true]"#)
+    check(r#"const T = class { static [Symbol.hasInstance](v) { return v === 5 } }; const B = T.bind().bind(); return [5 instanceof B, 6 instanceof B, Function.prototype[Symbol.hasInstance].call(B, 5)]"#, r#"[true,false,true]"#)
+    let deep = "let f = () => 1; for (let i = 0; i < 200000; i++) { f = f.bind(); delete f.name }"
+    assert brief("$deep; return [f(), Reflect.apply(f, null, []), [1].map(f)]") == "[1,1,[1]]"
+    assert brief("let f = class {}; const o = new f(); for (let i = 0; i < 200000; i++) { f = f.bind(); delete f.name }; return [o instanceof f, {} instanceof f, new f() instanceof f]") == "[true,false,true]"
+    assert brief("$deep; try { new f() } catch (e) { return e.name }") == "\"TypeError\""
+    assert brief("let p = [1, 2]; for (let i = 0; i < 200000; i++) p = new Proxy(p, {}); return [Array.isArray(p), Array.isArray(new Proxy({}, {})), Array.isArray()]") == "[true,false,false]"
+    assert brief("let f = Math.max; const a = Array(100000).fill(1); for (let i = 0; i < 60; i++) f = f.bind(null, ...a); try { f() } catch (e) { return e.name }") == "\"RangeError\""
+}

@@ -122,13 +122,16 @@ priv fn array_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
 }
 
 /// IsArray, looking through proxies.
-priv fn is_array(vm: Vm, v: Value) -> bool {
-    let .Object(o) = v else { return false }
-    match kind_of(vm.heap, o) {
-        .Array => true
-        .Proxy { .. } => is_array(vm, item(vm.heap, o, 0))
-        _ => false
+priv fn is_array(vm: Vm, of: Value) -> bool {
+    let v = of
+    while v is .Object(o) {
+        match kind_of(vm.heap, o) {
+            .Array => return true
+            .Proxy { .. } => { v = item(vm.heap, o, 0) }
+            _ => return false
+        }
     }
+    false
 }
 
 priv fn array_is_array(vm: Vm, _code: Code, a: Args) -> Value { .Bool(is_array(vm, arg(vm, a, 0))) }

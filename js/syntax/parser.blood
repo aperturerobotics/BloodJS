@@ -860,8 +860,10 @@ priv fn parse_unary(mut p: Parser) -> ExprId fails { SyntaxError } {
     }
     if p.tok.kind == .Inc || p.tok.kind == .Dec {
         let inc = p.tok.kind == .Inc
+        enter(mut p)?
         advance(mut p)?
         let arg = parse_unary(mut p)?
+        p.depth -= 1
         check_simple_target(p, arg)?
         return add_expr(mut p, pos, .Update { inc, prefix: true, arg })
     }

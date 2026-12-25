@@ -100,7 +100,7 @@ priv fn enter_other(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host }
             .Value
         }
         .Bound => {
-            unwrap_bound(mut vm, code, f, argc, false)?
+            let _ = unwrap_bound(mut vm, code, argc, .None)?
             enter_call(mut vm, code, vm.stack.len() - at - 2)?
         }
         .Proxy { callable, .. } if callable => {
@@ -115,18 +115,37 @@ priv fn enter_other(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host }
     }
 }
 
-/// Replaces a bound function on the stack by its target, `this` and leading arguments.
-priv fn unwrap_bound(mut vm: Vm, code: Code, f: ObjId, argc: u64, keep_this: bool) fails { Fault } {
+/// Replaces a bound function under `argc` arguments by what it calls in the end, however many times that
+/// was bound, with the `this` and the leading arguments it is bound to. For `new` with `target`, leaves
+/// the place of `this` alone and gives the target the function at the end sees.
+priv fn unwrap_bound(mut vm: Vm, code: Code, argc: u64, target: Option<Value>) -> Value needs { Host } fails { Fault } {
     let at = vm.stack.len() - argc - 2
+    let callee = vm.stack[at]
+    let this = vm.stack[at + 1]
+    let to = target ?? .Undefined
+    let chain: Vec<ObjId> = []
+    let room = vm.stack.len()
+    while callee is .Object(f) && kind_of(vm.heap, f) is .Bound {
+        // The outermost function is still on the stack, and keeps the rest alive.
+        tick(mut vm, code)?
+        chain.push(f)
+        callee = item(vm.heap, f, 0)
+        if target is .None { this = item(vm.heap, f, 1) }
+        if is_same_obj(to, .Object(f)) { to = callee }
+        room += vm.heap.objs.get(f).items.len() - 2
+        if room > MAX_STACK { fail too_deep(mut vm, code) }
+    }
     let rest = vm.stack.view_of()[at + 2..].to_vec()
-    let hole = vm.stack[at + 1]
     vm.stack.truncate(at)
-    if vm.stack.len() > MAX_STACK { fail too_deep(mut vm, code) }
-    let items = vm.heap.objs.get(f).items.clone()
-    vm.stack.push(items[0])
-    vm.stack.push(if keep_this { hole } else { items[1] })
-    for i in 2..items.len() { vm.stack.push(items[i]) }
+    vm.stack.push(callee)
+    vm.stack.push(this)
+    for i in 0..chain.len() {
+        let row = vm.heap.objs.index(chain[chain.len() - 1 - i])
+        for k in 2..vm.heap.objs.slots[row].value.items.len() { vm.stack.push(vm.heap.objs.slots[row].value.items[k]) }
+    }
     vm.stack.append_copy(rest)
+    vm.heap.fuel -= ((room - at) / 16).to_i64()
+    to
 }
 
 /// The most operands and slots on the stack at once.
@@ -304,9 +323,7 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
             .Value
         }
         .Bound => {
-            let inner = item(vm.heap, f, 0)
-            let to = if target is .Object(t) && t == f { inner } else { target }
-            unwrap_bound(mut vm, code, f, argc, true)?
+            let to = unwrap_bound(mut vm, code, argc, .Some(target))?
             enter_new(mut vm, code, vm.stack.len() - at - 2, to)?
         }
         _ => {

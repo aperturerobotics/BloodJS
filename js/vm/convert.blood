@@ -583,23 +583,32 @@ priv fn has_in(mut vm: Vm, code: Code, k: Value, v: Value) -> bool needs { Host 
     has_prop(mut vm, code, o, key)?
 }
 
-priv fn instance_of(mut vm: Vm, code: Code, v: Value, f: Value) -> bool needs { Host } fails { Fault } {
-    let .Object(o) = f else { fail type_error(mut vm, code, "The right-hand side of 'instanceof' is not callable.") }
-    let h = get(mut vm, code, f, o, S_HAS_INSTANCE)?
-    if !is_nullish(h) && !(h is .Object(x) && x == vm.realm.has_instance) {
-        let r = call(mut vm, code, h, f, [v])?
-        return truthy(vm, r)
+priv fn instance_of(mut vm: Vm, code: Code, v: Value, of: Value) -> bool needs { Host } fails { Fault } {
+    let f = of
+    while true {
+        tick(mut vm, code)?
+        let .Object(o) = f else { fail type_error(mut vm, code, "The right-hand side of 'instanceof' is not callable.") }
+        let h = get(mut vm, code, f, o, S_HAS_INSTANCE)?
+        if !is_nullish(h) && !(h is .Object(x) && x == vm.realm.has_instance) {
+            let r = call(mut vm, code, h, f, [v])?
+            return truthy(vm, r)
+        }
+        if !is_callable(vm, f) { fail type_error(mut vm, code, "The right-hand side of 'instanceof' is not callable.") }
+        if !(kind_of(vm.heap, o) is .Bound) { return made_by(mut vm, code, v, o)? }
+
+        // A bound function asks its target, which may be bound as well, and `of` keeps them all alive.
+        f = item(vm.heap, o, 0)
     }
-    if !is_callable(vm, f) { fail type_error(mut vm, code, "The right-hand side of 'instanceof' is not callable.") }
-    ordinary_instance(mut vm, code, v, o)?
+    false
+}
+
+/// OrdinaryHasInstance.
+priv fn ordinary_instance(mut vm: Vm, code: Code, v: Value, f: ObjId) -> bool needs { Host } fails { Fault } {
+    if kind_of(vm.heap, f) is .Bound { instance_of(mut vm, code, v, item(vm.heap, f, 0))? } else { made_by(mut vm, code, v, f)? }
 }
 
 /// Whether `f.prototype` is on `v`'s prototype chain.
-priv fn ordinary_instance(mut vm: Vm, code: Code, v: Value, f: ObjId) -> bool needs { Host } fails { Fault } {
-    if kind_of(vm.heap, f) is .Bound {
-        let target = item(vm.heap, f, 0)
-        return instance_of(mut vm, code, v, target)?
-    }
+priv fn made_by(mut vm: Vm, code: Code, v: Value, f: ObjId) -> bool needs { Host } fails { Fault } {
     let .Object(o) = v else { return false }
     let .Object(p) = get(mut vm, code, .Object(f), f, K_PROTOTYPE)? else {
         fail type_error(mut vm, code, "The right-hand side of 'instanceof' has no 'prototype' object.")

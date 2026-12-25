@@ -404,9 +404,14 @@ priv fn function_bind(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     }
     add_prop(mut vm.heap, b, K_LENGTH, .Num(len), F_CONFIGURABLE)
     let n = get(mut vm, code, f, target, K_NAME)?
-    let s = if n is .Str(x) { flat_text(mut vm, x).to_utf8() } else { "" }
-    let v = str_value(mut vm.heap, "bound $s")
-    add_prop(mut vm.heap, b, K_NAME, v, F_CONFIGURABLE)
+    let s = add_str(mut vm.heap, .Ascii("bound "))
+    if n is .Str(x) {
+        if str_len(vm.heap, x) + 6 > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+
+        // Joined rather than copied, so binding over and over takes no more room each time.
+        s = concat(mut vm.heap, s, x)
+    }
+    add_prop(mut vm.heap, b, K_NAME, .Str(s), F_CONFIGURABLE)
     .Object(b)
 }
 

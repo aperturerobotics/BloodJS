@@ -237,6 +237,22 @@ priv fn release(mut vm: Vm, floor: u64) {
     if vm.roots.len() > floor { vm.roots.truncate(floor) }
 }
 
+/// Where a built-in was before it tried something: what fails part way leaves its operands, its held
+/// values and its levels behind.
+@derive(Copy)
+priv struct Savepoint { stack: u64, roots: u64, depth: u32 }
+
+@inline
+priv fn savepoint(vm: Vm) -> Savepoint { Savepoint { stack: vm.stack.len(), roots: vm.roots.len(), depth: vm.depth } }
+
+/// Goes back to `p` after a throw the running built-in caught, and gives the value thrown, held.
+priv fn caught(mut vm: Vm, p: Savepoint, thrown: Value) -> Value {
+    vm.stack.truncate(p.stack)
+    vm.roots.truncate(p.roots)
+    vm.depth = p.depth
+    hold(mut vm, thrown)
+}
+
 // Making values.
 
 @inline
@@ -405,7 +421,7 @@ priv fn LineIndex.find(l: LineIndex, src: str, pos: u32) -> (u64, u64) {
 // Limits and collection.
 
 /// Goes one level deeper on the native stack. The caller takes the level off `vm.depth` when it is
-/// done; when it fails instead, [[call]] or the interpreter loop that catches the throw does.
+/// done; when it fails instead, [[call]], [[caught]] or the interpreter loop does.
 @inline
 priv fn descend(mut vm: Vm, code: Code) fails { Fault } {
     if vm.depth >= vm.max_depth { fail too_deep(mut vm, code) }

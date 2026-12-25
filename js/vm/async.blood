@@ -36,9 +36,10 @@ priv fn resolve_promise(mut vm: Vm, code: Code, p: ObjId, v: Value) needs { Host
         if type_error(mut vm, code, "Chaining cycle detected for promise #<Promise>") is .Throw(e) { reject_promise(mut vm, p, e) }
         return
     }
+    let here = savepoint(vm)
     let then = get(mut vm, code, v, o, K_THEN) catch {
         Fault.Throw(e) => {
-            reject_promise(mut vm, p, e)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
             return
         }
         Fault.Halt(k) => fail .Halt(k)
@@ -127,9 +128,10 @@ priv fn run_job(mut vm: Vm, code: Code, j: Job) needs { Host } fails { Fault } {
                         if state == .Fulfilled { resolve_promise(mut vm, code, to, value)? } else { reject_promise(mut vm, to, value) }
                         return
                     }
+                    let here = savepoint(vm)
                     let r = call(mut vm, code, f, .Undefined, [value]) catch {
                         Fault.Throw(e) => {
-                            reject_promise(mut vm, to, e)
+                            reject_promise(mut vm, to, caught(mut vm, here, e))
                             return
                         }
                         Fault.Halt(k) => fail .Halt(k)
@@ -147,9 +149,10 @@ priv fn run_job(mut vm: Vm, code: Code, j: Job) needs { Host } fails { Fault } {
             let (a, b) = resolving_functions(mut vm, to)
             let _ = hold(mut vm, a)
             let _ = hold(mut vm, b)
+            let here = savepoint(vm)
             let _ = call(mut vm, code, then, .Object(from), [a, b]) catch {
                 Fault.Throw(e) => {
-                    let _ = call(mut vm, code, b, .Undefined, [e])?
+                    let _ = call(mut vm, code, b, .Undefined, [caught(mut vm, here, e)])?
                     .Undefined
                 }
                 Fault.Halt(k) => fail .Halt(k)
@@ -327,10 +330,11 @@ priv fn async_gen_drain(mut vm: Vm, code: Code, g: ObjId) needs { Host } fails {
                 .Return => {
                     // The value is awaited before the request is answered.
                     vm.heap.coroutines.rows[row].phase = .Running
+                    let here = savepoint(vm)
                     let p = promise_of(mut vm, code, r.value) catch {
                         Fault.Throw(e) => {
                             vm.heap.coroutines.rows[row].phase = .Done
-                            async_gen_fail(mut vm, g, e)
+                            async_gen_fail(mut vm, g, caught(mut vm, here, e))
                             continue
                         }
                         Fault.Halt(k) => fail .Halt(k)
@@ -351,9 +355,10 @@ priv fn async_gen_drain(mut vm: Vm, code: Code, g: ObjId) needs { Host } fails {
 
 /// Runs async generator `g` on, answering its first request if it yields or ends.
 priv fn async_gen_run(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Value) needs { Host } fails { Fault } {
+    let here = savepoint(vm)
     let out = resume(mut vm, code, g, how, v) catch {
         Fault.Throw(e) => {
-            async_gen_fail(mut vm, g, e)
+            async_gen_fail(mut vm, g, caught(mut vm, here, e))
             return
         }
         Fault.Halt(k) => fail .Halt(k)

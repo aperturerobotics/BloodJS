@@ -265,20 +265,15 @@ priv fn iter_close(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault
 
 /// Closes the iterator on the way out with an error, which any new one gives way to.
 priv fn iter_close_quiet(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
-    let height = vm.stack.len()
-    let depth = vm.depth
+    let here = savepoint(vm)
     try { iter_close(mut vm, code, at)? } catch {
-        Fault.Throw(_) => {
-            vm.stack.truncate(height)
-            vm.depth = depth
-        }
+        Fault.Throw(e) => { let _ = caught(mut vm, here, e) }
         Fault.Halt(k) => fail .Halt(k)
     }
 }
 
-/// Closes the iterator a built-in opened, because `e` stopped it, and gives `e` back.
+/// Closes the iterator a built-in opened, because `e`, which is held, stopped it, and gives `e` back.
 priv fn close_with(mut vm: Vm, code: Code, at: u32, e: Value) -> Fault needs { Host } fails { Fault } {
-    let _ = hold(mut vm, e)
     iter_close_quiet(mut vm, code, at)?
     .Throw(e)
 }

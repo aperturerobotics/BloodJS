@@ -180,7 +180,7 @@ priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { H
     }
     let _ = hold(mut vm, adder)
     let at = iter_operands(mut vm, code, from)?
-    let floor = vm.roots.len()
+    let here = savepoint(vm)
     while iter_next(mut vm, code, at)? is .Some(v) {
         let _ = hold(mut vm, v)
         try {
@@ -193,10 +193,10 @@ priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { H
                 let _ = call(mut vm, code, adder, .Object(o), [v])?
             }
         } catch {
-            Fault.Throw(e) => fail close_with(mut vm, code, at, e)?
+            Fault.Throw(e) => fail close_with(mut vm, code, at, caught(mut vm, here, e))?
             Fault.Halt(k) => fail .Halt(k)
         }
-        vm.roots.truncate(floor)
+        vm.roots.truncate(here.roots)
     }
     .Object(o)
 }
@@ -343,18 +343,18 @@ priv fn map_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     let out = hold_obj(mut vm, add_obj(mut vm.heap, .Some(vm.realm.map), .Map(row)))
     let at = iter_operands(mut vm, code, arg(vm, a, 0))?
     let i: f64 = 0.0
-    let floor = vm.roots.len()
+    let here = savepoint(vm)
     while iter_next(mut vm, code, at)? is .Some(v) {
         let _ = hold(mut vm, v)
         let k = call(mut vm, code, f, .Undefined, [v, .Num(i)]) catch {
-            Fault.Throw(e) => fail close_with(mut vm, code, at, e)?
+            Fault.Throw(e) => fail close_with(mut vm, code, at, caught(mut vm, here, e))?
             Fault.Halt(h) => fail .Halt(h)
         }
         if table_get(mut vm, row, k) is .Some(.Object(list)) { push_item(mut vm.heap, list, v) } else {
             let list = new_array(mut vm, [v])
             table_put(mut vm, row, k, .Object(list))
         }
-        vm.roots.truncate(floor)
+        vm.roots.truncate(here.roots)
         i += 1.0
     }
     .Object(out)

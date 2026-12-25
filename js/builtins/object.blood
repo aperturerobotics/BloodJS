@@ -296,7 +296,7 @@ priv fn entry_pair(mut vm: Vm, code: Code, v: Value) -> (Value, Value) needs { H
 priv fn object_from_entries(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let out = hold_obj(mut vm, new_object(mut vm))
     let at = iter_operands(mut vm, code, arg(vm, a, 0))?
-    let floor = vm.roots.len()
+    let here = savepoint(vm)
     while iter_next(mut vm, code, at)? is .Some(e) {
         let _ = hold(mut vm, e)
         try {
@@ -304,10 +304,10 @@ priv fn object_from_entries(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
             let key = to_key(mut vm, code, k)?
             define_field(mut vm, code, out, key, v)?
         } catch {
-            Fault.Throw(x) => fail close_with(mut vm, code, at, x)?
+            Fault.Throw(x) => fail close_with(mut vm, code, at, caught(mut vm, here, x))?
             Fault.Halt(k) => fail .Halt(k)
         }
-        vm.roots.truncate(floor)
+        vm.roots.truncate(here.roots)
     }
     .Object(out)
 }
@@ -322,7 +322,7 @@ priv fn object_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     let out = hold_obj(mut vm, add_obj(mut vm.heap, .None, .Plain))
     let at = iter_operands(mut vm, code, arg(vm, a, 0))?
     let i: f64 = 0.0
-    let floor = vm.roots.len()
+    let here = savepoint(vm)
     while iter_next(mut vm, code, at)? is .Some(v) {
         let _ = hold(mut vm, v)
         try {
@@ -335,10 +335,10 @@ priv fn object_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
                 define_field(mut vm, code, out, key, .Object(list))?
             }
         } catch {
-            Fault.Throw(x) => fail close_with(mut vm, code, at, x)?
+            Fault.Throw(x) => fail close_with(mut vm, code, at, caught(mut vm, here, x))?
             Fault.Halt(k) => fail .Halt(k)
         }
-        vm.roots.truncate(floor)
+        vm.roots.truncate(here.roots)
         i += 1.0
     }
     .Object(out)

@@ -25,9 +25,10 @@ pub fn run_source(source: str, move limits: Limits) -> Ending needs { Host } {
     }
     let vm = Vm.new(move limits)
     let code = link(mut vm, move module, source)
+    let here = savepoint(vm)
     let json = run_to_json(mut vm, code) catch {
         Fault.Halt(k) => return .Halted(k)
-        Fault.Throw(v) => return threw(mut vm, code, v)
+        Fault.Throw(v) => return threw(mut vm, code, caught(mut vm, here, v))
     }
     .Returned(json)
 }
@@ -40,12 +41,15 @@ priv fn run_to_json(mut vm: Vm, code: Code) -> str needs { Host } fails { Fault 
     out.finish().to_utf8()
 }
 
+/// How a run that threw `v`, which is held, ended.
 priv fn threw(mut vm: Vm, code: Code, v: Value) -> Ending needs { Host } {
     let name = ""
-    let _ = hold(mut vm, v)
     if v is .Object(o) {
+        let here = savepoint(vm)
         if (try get(mut vm, code, v, o, K_NAME)) is .Ok(n) {
             if n is .Str(s) { name = flat_text(mut vm, s).to_utf8() }
+        } else {
+            let _ = caught(mut vm, here, v)
         }
     }
     .Threw { name: move name, text: show(mut vm, code, v) }

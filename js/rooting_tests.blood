@@ -115,3 +115,28 @@ test "a result leaves nothing held as it crosses to the host" {
     provide { Host.Null } { assert (try cross(mut vm, code, mut out, .Object(o), [])) is .Ok(_) }
     assert vm.roots.len() == floor
 }
+
+/// How a built-in that turned a throw into a rejection left the machine for what runs next. `make` gives a
+/// promise that a throwing proxy rejects. 300 levels left behind would be more than the stack allows.
+priv fn check_levels(make: str) {
+    let setup = r#"const bad = new Proxy({}, { get() { throw 1 } }); let caught = 0; const no = () => { caught++ }; const deep = n => n ? [1].map(() => deep(n - 1))[0] : 'bottom'; async function* g() { return bad } const wrap = i => (async function* () { yield* i })().next(); const many = async f => { for (let i = 0; i < 300; i++) await f().then(no, no) }; "#
+    check("$setup await many(() => $make); return [caught, deep(100)]", r#"[300,"bottom"]"#)
+}
+
+test "a built-in that catches a throw goes back to where it was" {
+    check_levels(r#"(async () => bad)()"#)
+    check_levels(r#"new Promise(r => r(bad))"#)
+    check_levels(r#"new Promise(() => bad.x)"#)
+    check_levels(r#"Promise.all([bad])"#)
+    check_levels(r#"Promise.race(bad)"#)
+    check_levels(r#"Promise.resolve(1).then(() => bad)"#)
+    check_levels(r#"Promise.resolve(1).then(new Proxy(() => 1, { apply() { throw 1 } }))"#)
+    check_levels(r#"Promise.try(() => bad)"#)
+    check_levels(r#"Promise.try(new Proxy(() => 1, { apply: bad }))"#)
+    check_levels(r#"g().next()"#)
+    check_levels(r#"g().return(bad)"#)
+    check_levels(r#"g().return(Object.defineProperty(Promise.resolve(), 'constructor', { get: () => bad.x }))"#)
+    check_levels(r#"wrap({ [Symbol.iterator]: () => ({ next: () => bad }) })"#)
+    check_levels(r#"wrap({ [Symbol.iterator]: () => ({ next: () => ({ value: Object.setPrototypeOf(Promise.resolve(), bad) }) }) })"#)
+    check_levels(r#"new Promise(r => r({ then: new Proxy(() => 1, { apply() { throw 1 } }) }))"#)
+}

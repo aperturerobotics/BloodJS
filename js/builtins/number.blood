@@ -640,7 +640,7 @@ priv fn math_sum_precise(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     while iter_next(mut vm, code, at)? is .Some(v) {
         let .Num(n) = v else {
             match type_error(mut vm, code, "Math.sumPrecise expects an iterable of numbers.") {
-                .Throw(e) => fail close_with(mut vm, code, at, e)?
+                .Throw(e) => fail close_with(mut vm, code, at, hold(mut vm, e))?
                 .Halt(h) => fail .Halt(h)
             }
         }

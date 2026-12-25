@@ -25,8 +25,9 @@ priv fn promise_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     let (ok, err) = resolving_functions(mut vm, p)
     let _ = hold(mut vm, ok)
     let _ = hold(mut vm, err)
+    let here = savepoint(vm)
     let _ = call(mut vm, code, f, .Undefined, [ok, err]) catch {
-        Fault.Throw(e) => call(mut vm, code, err, .Undefined, [e])?
+        Fault.Throw(e) => call(mut vm, code, err, .Undefined, [caught(mut vm, here, e)])?
         Fault.Halt(k) => fail .Halt(k)
     }
     .Object(p)
@@ -134,9 +135,10 @@ priv fn promise_try(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
         }
         return .Object(p)
     }
+    let here = savepoint(vm)
     let r = call(mut vm, code, f, .Undefined, args_from(vm, a, 1)) catch {
         Fault.Throw(e) => {
-            reject_promise(mut vm, p, e)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
             return .Object(p)
         }
         Fault.Halt(k) => fail .Halt(k)
@@ -158,8 +160,9 @@ priv fn combine(mut vm: Vm, code: Code, a: Args, how: Combine, name: str) -> Val
         if type_error(mut vm, code, "Promise.$name expects a synchronous iterable, received ${describe(vm, list)}.") is .Throw(e) { reject_promise(mut vm, out, e) }
         return .Object(out)
     }
+    let here = savepoint(vm)
     try { combine_all(mut vm, code, out, list, how)? } catch {
-        Fault.Throw(e) => reject_promise(mut vm, out, e)
+        Fault.Throw(e) => reject_promise(mut vm, out, caught(mut vm, here, e))
         Fault.Halt(k) => fail .Halt(k)
     }
     .Object(out)
@@ -171,7 +174,7 @@ priv fn combine_all(mut vm: Vm, code: Code, out: ObjId, list: Value, how: Combin
     set_items(mut vm.heap, shared, [.Object(values), .Num(1.0), .Object(out)])
     let at = iter_operands(mut vm, code, list)?
     let i: f64 = 0.0
-    let floor = vm.roots.len()
+    let here = savepoint(vm)
     while iter_next(mut vm, code, at)? is .Some(v) {
         let _ = hold(mut vm, v)
         try {
@@ -196,10 +199,10 @@ priv fn combine_all(mut vm: Vm, code: Code, out: ObjId, list: Value, how: Combin
             let _ = hold(mut vm, err)
             let _ = invoke_then(mut vm, code, .Object(p), ok, err, "then")?
         } catch {
-            Fault.Throw(e) => fail close_with(mut vm, code, at, e)?
+            Fault.Throw(e) => fail close_with(mut vm, code, at, caught(mut vm, here, e))?
             Fault.Halt(k) => fail .Halt(k)
         }
-        vm.roots.truncate(floor)
+        vm.roots.truncate(here.roots)
         i += 1.0
     }
     drop_values(mut vm, 2)

@@ -34,6 +34,7 @@ pass array_sort_stable
 pass array_splice
 pass array_to_sorted
 pass array_to_string
+pass array_tostring_uncounted
 pass array_with
 pass array_write_inherited_setter
 pass arrow_lexical_this
@@ -193,6 +194,7 @@ pass date_string_forms
 pass date_utc_iso
 pass deep_recursion
 pass default_param_chain
+pass default_param_scope
 pass define_property_descriptor_fields
 pass destruct_prop_cache
 pass destructure_hot_loop
@@ -311,9 +313,11 @@ pass ic_proto_invalidation
 pass ic_slots_saturate
 pass infinite_recursion_range_error
 pass int_text_concat
+pass iter_proto_getters
 pass iter_proto_throwing_getters
 pass iterable_array_walk
 pass iterator_generator_close
+pass iterator_getter_read_once
 pass iterator_helper_depth
 pass iterator_helper_limit_no_close
 pass iterator_return_not_object
@@ -654,6 +658,7 @@ pass protector_field_define
 pass protector_ic_next_write
 pass protector_ic_symiter_write
 pass protector_redefine
+pass protector_symiter_define
 pass recursion_native_frame_cap
 pass regex_backreference
 pass regex_dot_astral
@@ -703,6 +708,7 @@ pass spread_args_stack
 pass spread_bare_objects
 pass spread_call_inline
 pass spread_forin_chain_shapes
+pass spread_iter_getters
 pass spread_map_iter_drain
 pass spread_size_hint
 pass stack_line_terminators
@@ -797,6 +803,8 @@ pass syntax_html_open_expr
 pass syntax_html_open_mid_line
 pass syntax_let_newline_bracket
 pass syntax_obj_spread_nonlast_lit
+pass syntax_param_default_body_function_01
+pass syntax_param_default_body_function_02
 pass syntax_param_default_body_function_03
 pass syntax_qdot_kw
 pass syntax_regex_ug
@@ -915,7 +923,9 @@ place syntax_after_dot_end
 place syntax_after_dot_kw
 place syntax_after_dot_num
 place syntax_arg_clash
+place syntax_args_field_arrow
 place syntax_args_static_fn
+place syntax_arguments_in_field
 place syntax_arr_spread_mid_assign2
 place syntax_array_literal_target_before_error
 place syntax_array_literal_target_unterminated_comment
@@ -925,7 +935,6 @@ place syntax_array_rest_assign
 place syntax_array_rest_literal_cover
 place syntax_array_rest_not_last
 place syntax_array_rest_pattern_not_last_cover
-place syntax_array_rest_trailing_comma_cover
 place syntax_array_sequence_element_cover
 place syntax_array_spread_not_last_unterminated_comment
 place syntax_arrow_duplicate_params
@@ -971,6 +980,7 @@ place syntax_aw_t3_f
 place syntax_aw_t3_g
 place syntax_aw_t3_i
 place syntax_aw_top_var
+place syntax_await_arrow_param
 place syntax_await_binding_arrow_param
 place syntax_await_binding_order_w2
 place syntax_await_binding_order_w3
@@ -989,6 +999,7 @@ place syntax_await_hash_17
 place syntax_await_ident
 place syntax_await_ident_expr
 place syntax_await_ident_param
+place syntax_await_in_async_param
 place syntax_await_label_top
 place syntax_await_lexer_end_w1
 place syntax_await_lexer_end_w10
@@ -996,7 +1007,7 @@ place syntax_await_lexer_end_w2
 place syntax_await_lexer_end_w6
 place syntax_await_lexer_end_w9
 place syntax_await_name_before_binding
-place syntax_await_param_before_cover
+place syntax_await_param
 place syntax_await_ref_stop_parsed_q1
 place syntax_await_ref_stop_parsed_q10
 place syntax_await_ref_stop_parsed_q11
@@ -1063,6 +1074,7 @@ place syntax_catch_rest
 place syntax_class_dup_ctor
 place syntax_class_dup_ctor_str
 place syntax_class_eval_binding
+place syntax_class_field_args
 place syntax_class_field_ctor2
 place syntax_class_private_undeclared
 place syntax_comma_paren2
@@ -1237,7 +1249,6 @@ place syntax_export_top
 place syntax_export_undeclared
 place syntax_export_var
 place syntax_export_with
-place syntax_field_arguments_before_cover
 place syntax_field_ctor_str_init
 place syntax_flow_comment_c
 place syntax_flow_comment_d
@@ -1368,6 +1379,7 @@ place syntax_new_dot_paren
 place syntax_new_import
 place syntax_new_optional
 place syntax_new_optional_chain
+place syntax_new_super
 place syntax_new_super_args_error
 place syntax_new_target_arrow_top
 place syntax_new_target_assign_cover
@@ -1409,13 +1421,14 @@ place syntax_obj_pattern_colon
 place syntax_obj_proto_dup
 place syntax_obj_rest_assign
 place syntax_obj_rest_mid_decl
+place syntax_obj_rest_trailing
 place syntax_obj_shorthand_assign
+place syntax_obj_spread_assign_comma
 place syntax_obj_spread_mid_assign
 place syntax_object_literal_target_unterminated_comment
 place syntax_object_rest_not_last_cover
 place syntax_object_rest_optional_unterminated_comment
 place syntax_object_rest_pattern
-place syntax_object_rest_trailing_comma_cover
 place syntax_object_value_binary_target_cover
 place syntax_oct_19n
 place syntax_oct_8
@@ -1465,6 +1478,7 @@ place syntax_regex_uv
 place syntax_reserved_impl
 place syntax_reserved_kw
 place syntax_rest_arr_decl
+place syntax_rest_arr_decl_comma
 place syntax_rest_init_ident
 place syntax_rest_obj_nested_decl
 place syntax_rest_param_not_last
@@ -1503,7 +1517,10 @@ place syntax_sep_last
 place syntax_setter_arity
 place syntax_setter_no_param_before_cover
 place syntax_setter_params
-place syntax_setter_rest_unterminated_comment
+place syntax_setter_rest
+place syntax_setter_rest_before_cover
+place syntax_spread_assign_comma
+place syntax_spread_trailing_comma_pattern
 place syntax_str_newline
 place syntax_str_octal_strict
 place syntax_str_unterminated
@@ -1589,6 +1606,7 @@ place syntax_var_through_lexical_a_02
 place syntax_var_through_lexical_a_03
 place syntax_var_through_lexical_a_04
 place syntax_var_through_lexical_a_05
+place syntax_var_through_lexical_a_06
 place syntax_var_through_lexical_a_07
 place syntax_var_through_lexical_a_09
 place syntax_var_through_lexical_a_10
@@ -1600,6 +1618,7 @@ place syntax_var_through_lexical_b_01
 place syntax_var_through_lexical_b_02
 place syntax_var_through_lexical_b_05
 place syntax_var_through_lexical_b_07
+place syntax_var_through_lexical_b_08
 place syntax_var_through_lexical_b_13
 place syntax_var_through_lexical_b_14
 place syntax_var_through_lexical_b_15
@@ -1620,7 +1639,7 @@ place syntax_with_stmt
 place syntax_with_strict
 place syntax_yield_generator_binding
 place syntax_yield_ident
-place syntax_yield_in_params_before_cover
+place syntax_yield_param
 place ts_js
 reject class_js_async_field
 reject class_js_async_field_noinit
@@ -1672,6 +1691,7 @@ reject regexp_unicode_escape_out_of_range
 reject syntax_arguments_static_block
 reject syntax_array_compound_default_cover
 reject syntax_array_pattern_compound_unterminated_comment
+reject syntax_array_rest_trailing_comma_cover
 reject syntax_arrow_bad_params
 reject syntax_async_constructor_before_cover
 reject syntax_async_constructor_unterminated_comment
@@ -1737,6 +1757,7 @@ reject syntax_await_lexer_end_w5
 reject syntax_await_lexer_end_w7
 reject syntax_await_lexer_end_w8
 reject syntax_await_outside
+reject syntax_await_param_before_cover
 reject syntax_await_ref_stop_parsed_q5
 reject syntax_await_ref_stop_parsed_q6
 reject syntax_await_ref_stop_r19
@@ -1828,6 +1849,7 @@ reject syntax_export_str_after_ok
 reject syntax_export_then_err
 reject syntax_export_two_default
 reject syntax_export_using
+reject syntax_field_arguments_before_cover
 reject syntax_field_ctor_noinit
 reject syntax_field_named_constructor
 reject syntax_float_space_digit
@@ -1990,6 +2012,7 @@ reject syntax_numsep_exponent_d
 reject syntax_object_getter_target_cover
 reject syntax_object_method_target_cover
 reject syntax_object_rest_array_cover
+reject syntax_object_rest_trailing_comma_cover
 reject syntax_param_semantic_order_c11
 reject syntax_param_semantic_order_c12
 reject syntax_param_semantic_order_c14
@@ -2058,6 +2081,7 @@ reject syntax_semantic_order_p10
 reject syntax_semantic_order_p12
 reject syntax_semantic_order_p14
 reject syntax_semantic_order_p15
+reject syntax_semantic_order_p16
 reject syntax_semantic_order_p2
 reject syntax_semantic_order_p22
 reject syntax_semantic_order_p23
@@ -2076,7 +2100,7 @@ reject syntax_semantic_order_p9
 reject syntax_sep_double
 reject syntax_setter_no_body
 reject syntax_setter_no_param_unterminated_comment
-reject syntax_setter_rest_before_cover
+reject syntax_setter_rest_unterminated_comment
 reject syntax_single_statement_decl_s1
 reject syntax_single_statement_decl_s10
 reject syntax_single_statement_decl_s11
@@ -2194,5 +2218,6 @@ reject syntax_with_body_jump_s3
 reject syntax_with_body_jump_s4
 reject syntax_with_body_jump_t1
 reject syntax_with_body_jump_t12
+reject syntax_yield_in_params_before_cover
 reject syntax_yield_outside
 reject ts_merge_fk_js

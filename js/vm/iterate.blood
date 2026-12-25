@@ -42,7 +42,7 @@ priv fn plain_array(mut vm: Vm, v: Value) -> Option<ObjId> {
 }
 
 /// Opens an iterator over the top of the stack in slots `at` and `at + 1`.
-priv fn iter_init(mut vm: Vm, code: Code, at: u32, delegate: bool) needs { Host } fails { Fault } {
+priv fn iter_init(mut vm: Vm, code: Code, at: u32, delegate: bool, spread: bool = false) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
     if !delegate && plain_array(mut vm, v) is .Some(_) {
         vm.stack[at] = v
@@ -51,19 +51,23 @@ priv fn iter_init(mut vm: Vm, code: Code, at: u32, delegate: bool) needs { Host 
         return
     }
     vm.stack[at] = .Undefined
-    let it = open_iterator(mut vm, code, v)?
+    let it = open_iterator(mut vm, code, v, spread)?
     vm.stack[at] = .Object(it)
     let next = get(mut vm, code, .Object(it), it, K_NEXT)?
+    if !is_callable(vm, next) { fail type_error(mut vm, code, "Iterator next must be a function.") }
     vm.stack[at + 1] = if !delegate && steps_directly(vm, it, next) { .Bool(true) } else { next }
     let _ = pop(mut vm)
 }
 
-/// Calls the iterator method of `v`.
-priv fn open_iterator(mut vm: Vm, code: Code, v: Value) -> ObjId needs { Host } fails { Fault } {
+/// Calls the iterator method of `v`, for a spread or a loop.
+priv fn open_iterator(mut vm: Vm, code: Code, v: Value, spread: bool = false) -> ObjId needs { Host } fails { Fault } {
     let f: Value = if is_nullish(v) { .Undefined } else { get_value(mut vm, code, v, S_ITERATOR)? }
-    if !is_callable(vm, f) { fail type_error(mut vm, code, "for...of requires an iterable value, received ${describe(vm, v)}.") }
+    if is_nullish(f) {
+        fail type_error(mut vm, code, if spread { "Spread requires a synchronous iterable." } else { "for...of requires an iterable value, received ${describe(vm, v)}." })
+    }
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "Iterator method must be a function.") }
     let it = call(mut vm, code, f, v, [])?
-    let .Object(o) = it else { fail type_error(mut vm, code, "Result of the Symbol.iterator method is not an object") }
+    let .Object(o) = it else { fail type_error(mut vm, code, "Iterator method result must be an object.") }
     o
 }
 
@@ -204,12 +208,11 @@ priv fn array_spread(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
         let _ = pop(mut vm)
         return
     }
-    if is_nullish(v) || !is_callable(vm, get_value(mut vm, code, v, S_ITERATOR)?) { fail type_error(mut vm, code, "Spread requires a synchronous iterable.") }
     let at = vm.stack.len().to_u32()
     push(mut vm, .Undefined)
     push(mut vm, .Undefined)
     push(mut vm, v)
-    iter_init(mut vm, code, at, false)?
+    iter_init(mut vm, code, at, false, true)?
     while iter_next(mut vm, code, at)? is .Some(x) {
         charge(mut vm.heap, 1)
         push_item(mut vm.heap, a, x)
@@ -290,7 +293,7 @@ priv fn async_iter_init(mut vm: Vm, code: Code, at: u32) needs { Host } fails { 
         set_items(mut vm.heap, it, [.Object(inner), next])
     } else {
         let r = call(mut vm, code, f, v, [])?
-        let .Object(o) = r else { fail type_error(mut vm, code, "Result of the Symbol.asyncIterator method is not an object") }
+        let .Object(o) = r else { fail type_error(mut vm, code, "Iterator method result must be an object.") }
         it = o
     }
     vm.stack[at] = .Object(it)

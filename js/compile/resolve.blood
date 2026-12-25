@@ -42,12 +42,17 @@ priv struct Scope {
     funcs: Vec<FuncId>
     /// A `switch` body can be entered past a declaration, so every use in it is checked.
     is_switch: bool
+    /// The scope of the parameters, when this one holds the body's bindings apart from them.
+    params: Option<ScopeId>
 }
 
 /// What the walk learns about one function.
 priv struct FuncInfo {
     scope: ScopeId
     parent: Option<FuncId>
+    /// Where the body's bindings are: `scope`, or a scope inside it when a parameter has an expression,
+    /// which must not see them.
+    body: ScopeId
     /// The outer bindings the function uses, in the order it holds their cells.
     captures: Vec<SymId>
     /// Whether every parameter is a plain name, so arguments land in their bindings.
@@ -91,7 +96,7 @@ priv fn resolve(ast: Ast, nesting: u32) -> Resolution fails { SyntaxError } {
         out: Resolution {
             syms: [], scopes: [], idents: Vec.filled(ast.exprs.len(), .None), checks: Vec.filled(ast.exprs.len(), false)
             stmt_scopes: Vec.filled(ast.stmts.len(), .None), catch_scopes: Vec.filled(ast.stmts.len(), .None)
-            funcs: Vec.from_fn(ast.funcs.len(), { _ => FuncInfo { scope: none, parent: .None, captures: [], simple_params: true } })
+            funcs: Vec.from_fn(ast.funcs.len(), { _ => FuncInfo { scope: none, body: none, parent: .None, captures: [], simple_params: true } })
             class_scopes: Vec.filled(ast.classes.len(), none)
         }
         table: Map.new(), scope: none, func: ast.program, depth: 0, max_depth: nesting
@@ -101,7 +106,7 @@ priv fn resolve(ast: Ast, nesting: u32) -> Resolution fails { SyntaxError } {
 }
 
 priv fn open_scope(mut r: Resolver, is_top: bool, is_switch: bool, parent: Option<ScopeId>) -> ScopeId {
-    r.out.scopes.push(Scope { parent, func: r.func, is_top, syms: [], funcs: [], is_switch })
+    r.out.scopes.push(Scope { parent, func: r.func, is_top, syms: [], funcs: [], is_switch, params: .None })
     r.scope = ScopeId { at: (r.out.scopes.len() - 1).to_u32() }
     r.scope
 }
@@ -119,6 +124,9 @@ priv fn add_sym(mut r: Resolver, s: ScopeId, name: NameId, kind: SymKind) -> Sym
 
 /// Declares `name` in `s`, refusing a clash.
 priv fn declare(mut r: Resolver, ast: Ast, s: ScopeId, name: NameId, kind: SymKind, pos: u32) fails { SyntaxError } {
+    if is_lexical(kind) && r.out.scopes[s.at].params is .Some(params) {
+        if find_in(r, params, name) is .Some(_) { fail error_at(pos, "Identifier '${ast.name(name)}' has already been declared") }
+    }
     if find_in(r, s, name) is .Some(old) {
         let had = r.out.syms[old.at].kind
         let shares = (kind is .Var | .Function) && (had is .Var | .Function | .Param | .Internal)
@@ -243,6 +251,30 @@ priv fn check_var_clash(mut r: Resolver, ast: Ast, e: ExprId) fails { SyntaxErro
     }
 }
 
+/// Declares in `s` everything a function body binds at its top.
+priv fn declare_body(mut r: Resolver, ast: Ast, s: ScopeId, body: [StmtId]) fails { SyntaxError } {
+    for x in body { hoist_vars(mut r, ast, s, x)? }
+    declare_block(mut r, ast, s, body)?
+}
+
+/// Whether binding pattern `e` runs an expression: a default or a computed key.
+priv fn has_expression(ast: Ast, e: ExprId) -> bool {
+    match ast.expr(e) {
+        .Assign { .. } => return true
+        .Spread(x) => return has_expression(ast, x)
+        .Array(list) => {
+            for x in list { if has_expression(ast, x) { return true } }
+        }
+        .Object(props) => {
+            for x in props {
+                if x.kind != .Spread && x.key is .Computed(_) || has_expression(ast, x.value) { return true }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>) fails { SyntaxError } {
     let f = ast.func(id)
     let func = r.func
@@ -265,13 +297,21 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
         }
         declare_pattern(mut r, ast, own, x, if simple { .Param } else { .Let })?
     }
-    for s in f.body { hoist_vars(mut r, ast, own, s)? }
-    declare_block(mut r, ast, own, f.body)?
+    let split = false
+    for x in f.params { if has_expression(ast, x) { split = true } }
+    if !split { declare_body(mut r, ast, own, f.body)? }
     if f.binds_name && f.name is .Some(name) {
         if find_in(r, own, name) is .None { let _ = add_sym(mut r, own, name, .SelfName) }
     }
 
     for x in f.params { walk_target(mut r, ast, x, true)? }
+    r.out.funcs[id.at].body = own
+    if split {
+        let body = open_scope(mut r, true, false, .Some(own))
+        r.out.scopes[body.at].params = .Some(own)
+        r.out.funcs[id.at].body = body
+        declare_body(mut r, ast, body, f.body)?
+    }
     for s in f.body { walk_stmt(mut r, ast, s)? }
     if f.result is .Some(e) { walk_expr(mut r, ast, e)? }
     r.func = func
@@ -420,7 +460,7 @@ priv fn walk_stmt(mut r: Resolver, ast: Ast, id: StmtId) fails { SyntaxError } {
                 let s = open_scope(mut r, false, false, .Some(outer))
                 r.out.catch_scopes[id.at] = .Some(s)
                 if param is .Some(x) {
-                    declare_pattern(mut r, ast, s, x, .Catch)?
+                    declare_pattern(mut r, ast, s, x, if ast.expr(x) is .Ident(_) { .Catch } else { .Let })?
                     if ast.stmt(h) is .Block(list) { check_catch_clash(mut r, ast, s, list)? }
                     walk_target(mut r, ast, x, true)?
                 }

@@ -570,6 +570,11 @@ priv fn exec(mut vm: Vm, code: Code) -> Outcome needs { Host } fails { Fault } {
                     set_top(mut vm, v)
                 }
                 .GetElemKeep => {
+                    // The write that follows uses the key again, so an object converts to one only here.
+                    if peek(vm, 0) is .Object(_) && !is_nullish(peek(vm, 1)) {
+                        let k = to_key(mut vm, code, peek(vm, 0))?
+                        set_top(mut vm, key_value(mut vm.heap, k))
+                    }
                     let v = elem_slow(mut vm, code)?
                     push(mut vm, v)
                 }

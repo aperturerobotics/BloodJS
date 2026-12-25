@@ -344,7 +344,21 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
             }
         }
     }
-    init_functions(mut g, ast, res, info.scope)
+    if info.body == info.scope { init_functions(mut g, ast, res, info.scope) } else {
+        enter_scope(mut g, ast, res, info.body)
+
+        // A `var` starts undefined, or with the value of the parameter that has its name.
+        for sym in res.scopes[info.body.at].syms {
+            if res.syms[sym.at].kind != .Var { continue }
+            if scope_sym(res, info.scope, res.syms[sym.at].name) is .Some(param) {
+                load_sym(mut g, ast, res, param, false)
+                init_sym(mut g, res, sym)
+            } else if res.syms[sym.at].captured {
+                emit(mut g, .Undefined)
+                init_sym(mut g, res, sym)
+            }
+        }
+    }
     if f.is_generator { emit(mut g, .GeneratorStart) }
     for s in f.body { gen_stmt(mut g, ast, res, s) }
     if f.result is .Some(e) {
@@ -1578,15 +1592,8 @@ priv fn gen_assign(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, op: AssignO
             emit(mut g, if want { .SetElem } else { .PutElem })
         }
         .SuperMember(_) | .SuperIndex(_) => {
-            // The reference is kept in slots, because a compound form reads it and then writes it.
             let mark = g.body.next
-            let this_slot = new_slot(mut g)
-            let home_slot = new_slot(mut g)
-            let key_slot = new_slot(mut g)
-            gen_super_ref(mut g, ast, res, target)
-            emit(mut g, .Set(key_slot))
-            emit(mut g, .Set(home_slot))
-            emit(mut g, .Set(this_slot))
+            let (this_slot, home_slot, key_slot) = keep_super_ref(mut g, ast, res, target)
             let short: Option<u64> = .None
             if op != .Plain {
                 push_slots(mut g, this_slot, home_slot, key_slot)
@@ -1610,6 +1617,18 @@ priv fn gen_assign(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, op: AssignO
             bind(mut g, ast, res, target, false)
         }
     }
+}
+
+/// Evaluates super reference `target` once and keeps its parts in slots, to read it and then write it.
+priv fn keep_super_ref(mut g: Gen, ast: Ast, res: Resolution, target: ExprId) -> (u32, u32, u32) {
+    let this_slot = new_slot(mut g)
+    let home_slot = new_slot(mut g)
+    let key_slot = new_slot(mut g)
+    gen_super_ref(mut g, ast, res, target)
+    emit(mut g, .Set(key_slot))
+    emit(mut g, .Set(home_slot))
+    emit(mut g, .Set(this_slot))
+    (this_slot, home_slot, key_slot)
 }
 
 priv fn push_slots(mut g: Gen, a: u32, b: u32, c: u32) {
@@ -1676,14 +1695,15 @@ priv fn gen_update(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, inc: bool, 
             let mark = g.body.next
             let old = new_slot(mut g)
             let next = new_slot(mut g)
-            gen_super_ref(mut g, ast, res, target)
+            let (this_slot, home_slot, key_slot) = keep_super_ref(mut g, ast, res, target)
+            push_slots(mut g, this_slot, home_slot, key_slot)
             emit(mut g, .GetSuper)
             emit(mut g, .ToNumeric)
             emit(mut g, .Dup)
             emit(mut g, .Set(old))
             emit(mut g, step)
             emit(mut g, .Set(next))
-            gen_super_ref(mut g, ast, res, target)
+            push_slots(mut g, this_slot, home_slot, key_slot)
             emit(mut g, .Get(next))
             emit(mut g, .SetSuper)
             emit(mut g, .Pop)

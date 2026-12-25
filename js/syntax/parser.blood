@@ -16,6 +16,8 @@ priv struct Context {
     loops: u32 = 0
     switches: u32 = 0
     no_in: bool = false
+    /// In a class field's initializer, which has no `arguments`.
+    field: bool = false
 }
 
 @derive(Copy)
@@ -30,6 +32,10 @@ priv struct Parser {
     labels: Vec<Label>
     /// Where a `{ a = 1 }` was read that is only valid once it turns out to be a pattern.
     cover: Option<u32>
+    /// The last `await` or `yield` read in the current function, which arrow parameters may not have.
+    waits: Option<u32>
+    /// Where a comma follows a spread, by the expression spread. A pattern may not have one.
+    rest_commas: Map<u32, u32>
     depth: u32
     max_depth: u32
     exprs: Vec<Expr>
@@ -45,7 +51,7 @@ pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
     let p = Parser {
         lx: Lexer { src, pos: 0, names: new_names(), texts: [] }
         tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
-        last_end: 0, ctx: Context { is_async: true }, labels: [], cover: .None, depth: 0, max_depth: nesting
+        last_end: 0, ctx: Context { is_async: true }, labels: [], cover: .None, waits: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
         exprs: [], expr_pos: [], stmts: [], stmt_pos: [], funcs: [], classes: []
     }
     p.tok = next_token(mut p.lx)?
@@ -639,6 +645,7 @@ priv fn check_pattern(p: Parser, e: ExprId, binding: bool) fails { SyntaxError }
                     .Hole => {}
                     .Spread(inner) => {
                         if i + 1 != list.len() { fail error_at(p.expr_pos[list[i].at], "A rest element must be last in a destructuring pattern") }
+                        if p.rest_commas.get_cloned(inner.at) is .Some(at) { fail error_at(at, "A comma cannot follow a rest element") }
                         if p.exprs[inner.at] is .Assign { .. } { fail error_at(p.expr_pos[inner.at], "A rest element cannot have an initializer") }
                         check_pattern(p, inner, binding)?
                     }
@@ -653,6 +660,7 @@ priv fn check_pattern(p: Parser, e: ExprId, binding: bool) fails { SyntaxError }
                     .Spread => {
                         if i + 1 != props.len() { fail error_at(props[i].pos, "A rest element must be last in a destructuring pattern") }
                         let at = props[i].value
+                        if p.rest_commas.get_cloned(at.at) is .Some(c) { fail error_at(c, "A comma cannot follow a rest element") }
                         if p.exprs[at.at] is .Array(_) | .Object(_) { fail error_at(p.expr_pos[at.at], "Invalid rest element in an object pattern") }
                         check_pattern(p, at, binding)?
                     }
@@ -682,6 +690,11 @@ priv fn check_element(p: Parser, e: ExprId, binding: bool) fails { SyntaxError }
     check_pattern(p, e, binding)?
 }
 
+/// Refuses parameters, read from `from` on, that wait for something.
+priv fn no_waits(p: Parser, from: u32) fails { SyntaxError } {
+    if p.waits is .Some(at) && at >= from { fail error_at(at, "A parameter cannot have an await or yield expression") }
+}
+
 priv fn parse_arrow(mut p: Parser, move params: Vec<ExprId>, is_async: bool, pos: u32) -> ExprId fails { SyntaxError } {
     for i in 0..params.len() {
         if p.exprs[params[i].at] is .Spread(inner) {
@@ -692,6 +705,8 @@ priv fn parse_arrow(mut p: Parser, move params: Vec<ExprId>, is_async: bool, pos
         }
     }
     if p.tok.kind != .Arrow || p.tok.nl { fail unexpected(p) }
+    let waits = p.waits
+    no_waits(p, pos)?
     advance(mut p)?
     let outer = p.ctx
     p.ctx.is_async = is_async
@@ -710,6 +725,7 @@ priv fn parse_arrow(mut p: Parser, move params: Vec<ExprId>, is_async: bool, pos
         result = .Some(parse_assign(mut p)?)
         p.ctx = outer
     }
+    p.waits = waits
     p.labels = move labels
     let end = p.last_end
     let f = add_func(mut p, Func { name: .None, kind: .Arrow, is_async, is_generator: false, binds_name: false, params: move params, body: move body, result, pos, end })
@@ -731,6 +747,7 @@ priv fn parse_body(mut p: Parser, outer: Context) -> Vec<StmtId> fails { SyntaxE
 
 priv fn parse_yield(mut p: Parser) -> ExprId fails { SyntaxError } {
     let pos = p.tok.start
+    p.waits = .Some(pos)
     advance(mut p)?
     if p.tok.nl { return add_expr(mut p, pos, .Yield { arg: .None, delegate: false }) }
     let delegate = eat(mut p, .Star)?
@@ -853,6 +870,7 @@ priv fn parse_unary(mut p: Parser) -> ExprId fails { SyntaxError } {
         advance(mut p)?
         let arg = parse_unary(mut p)?
         p.depth -= 1
+        p.waits = .Some(pos)
         return add_expr(mut p, pos, .Await(arg))
     }
     let e = parse_postfix(mut p)?
@@ -908,6 +926,7 @@ priv fn parse_new(mut p: Parser) -> ExprId fails { SyntaxError } {
         return add_expr(mut p, pos, .NewTarget)
     }
     let callee = if p.tok.kind == .New { parse_new(mut p)? } else { parse_primary(mut p)? }
+    if p.exprs[callee.at] is .SuperCall(_) { fail error_at(p.expr_pos[callee.at], "'new super()' is not allowed") }
     while true {
         match p.tok.kind {
             .Dot => {
@@ -1031,6 +1050,7 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
                 }
             }
             check_name(p, t.name, pos)?
+            if p.ctx.field && t.name == N_ARGUMENTS { fail error_at(pos, "A class field initializer cannot use 'arguments'") }
             advance(mut p)?
             add_expr(mut p, pos, .Ident(t.name))
         }
@@ -1160,6 +1180,7 @@ priv fn parse_array(mut p: Parser) -> ExprId fails { SyntaxError } {
         }
         if eat(mut p, .Ellipsis)? {
             let e = parse_assign_cover(mut p)?
+            if p.tok.kind == .Comma { p.rest_commas.insert(e.at, p.tok.start) }
             list.push(add_expr(mut p, at, .Spread(e)))
         } else {
             list.push(parse_assign_cover(mut p)?)
@@ -1258,6 +1279,7 @@ priv fn parse_object(mut p: Parser) -> ExprId fails { SyntaxError } {
         let at = p.tok.start
         if eat(mut p, .Ellipsis)? {
             let value = parse_assign_cover(mut p)?
+            if p.tok.kind == .Comma { p.rest_commas.insert(value.at, p.tok.start) }
             props.push(Prop { kind: .Spread, key: .Computed(value), value, pos: at })
         } else {
             let m = parse_modifiers(mut p)?
@@ -1306,6 +1328,7 @@ priv fn parse_method(mut p: Parser, key: PropKey, kind: PropKind, m: Modifiers, 
     let f = parse_function_rest(mut p, k, m.is_async, m.is_generator, key_name(key), pos)?
     if k == .Getter && p.funcs[f.at].params.len() != 0 { fail error_at(at, "A 'get' accessor must not have any formal parameters.") }
     if k == .Setter && p.funcs[f.at].params.len() != 1 { fail error_at(at, "A 'set' accessor must have exactly one parameter.") }
+    if k == .Setter && p.exprs[p.funcs[f.at].params[0].at] is .Spread(_) { fail error_at(p.expr_pos[p.funcs[f.at].params[0].at], "A 'set' accessor cannot have a rest parameter") }
     f
 }
 
@@ -1352,6 +1375,8 @@ priv fn parse_function_rest(mut p: Parser, kind: FuncKind, is_async: bool, is_ge
     let labels = std.mem.take(mut p.labels)
     let cover = p.cover
     p.cover = .None
+    let waits = p.waits
+    let open = p.tok.start
     expect(mut p, .LParen, "(")?
     let params: Vec<ExprId> = []
     while p.tok.kind != .RParen {
@@ -1370,8 +1395,10 @@ priv fn parse_function_rest(mut p: Parser, kind: FuncKind, is_async: bool, is_ge
         params.push(e)
         if p.tok.kind != .RParen { expect(mut p, .Comma, ",")? }
     }
+    no_waits(p, open)?
     advance(mut p)?
     let body = parse_body(mut p, outer)?
+    p.waits = waits
     check_directives(p, params, body, pos)?
     p.labels = move labels
     p.cover = cover
@@ -1425,7 +1452,7 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
         let func: Option<FuncId> = .None
         if eat(mut p, .Assign)? {
             let outer = p.ctx
-            p.ctx = Context { super_member: true, new_target: true }
+            p.ctx = Context { super_member: true, new_target: true, field: true }
             let value = parse_assign(mut p)?
             p.ctx = outer
             let end = p.last_end

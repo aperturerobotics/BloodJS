@@ -21,6 +21,7 @@ test "parses the expression forms" {
     assert parses(r#"`a${b}c${`d${e}`}`; tag`x`; /a[/]b/g.test(c) / 2"#)
     assert parses("[a, b] = [b, a]; ({a, b = 2} = c); [a.b, c[0]] = d")
     assert parses("function* g() { yield; yield 1; yield* h() }")
+    assert parses("await a((b = async () => await 1) => b); [...a, 1]; ({ ...a, })")
 }
 
 test "refuses what is not JavaScript" {
@@ -37,6 +38,9 @@ test "refuses what is not JavaScript" {
     assert !parses("let {a}")
     assert !parses("const a")
     assert !parses("if (a) let b = 1")
+    assert !parses("async (a = await 1) => a") && !parses("function* g(a = yield) {}")
+    assert !parses("let [...a,] = b") && !parses("({ ...a, } = b)") && !parses("({ set x(...a) {} })")
+    assert !parses("class A { x = () => arguments }") && !parses("class A extends B { constructor() { new super() } }")
 }
 
 test "an error says where it is" {

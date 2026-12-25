@@ -243,12 +243,31 @@ priv fn array_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     let from = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
     let end = relative(mut vm, code, a, 2, n, n)?.to_u64()
     if end <= from { return .Object(o) }
-    let items = take_items(mut vm, o)
-    let part = items.view_of()[from..std.num.min(end, items.len())].to_vec()
-    for i in 0..part.len() {
-        if to + i < items.len() { items[to + i] = part[i] }
+    let count = std.num.min(end - from, n.to_u64() - to)
+    let row = vm.heap.objs.index(o)
+
+    // Converting the arguments may have resized the array, and a hole reads through to the prototype.
+    let plain = !obj_has(vm.heap, o, O_SEALED) && std.num.max(from, to) + count <= vm.heap.objs.slots[row].value.items.len()
+    if plain {
+        for i in from..from + count { if vm.heap.objs.slots[row].value.items[i] is .Hole { plain = false } }
     }
-    put_items(mut vm, o, move items)
+    if plain {
+        let part = vm.heap.objs.slots[row].value.items.view_of()[from..from + count].to_vec()
+        for i in 0..count { vm.heap.objs.slots[row].value.items[to + i] = part[i] }
+        return .Object(o)
+    }
+    let back = from < to && to < from + count
+    for k in 0..count {
+        tick(mut vm, code)?
+        let i = if back { count - 1 - k } else { k }
+        let key = pos_key(mut vm, to + i)
+        if has_index(mut vm, code, o, from + i)? {
+            let v = get_index(mut vm, code, o, from + i)?
+            set(mut vm, code, o, key, v)?
+        } else if !delete(mut vm, code, o, key)? {
+            fail type_error(mut vm, code, "Cannot delete property '${key_show(vm.heap, key)}'.")
+        }
+    }
     .Object(o)
 }
 

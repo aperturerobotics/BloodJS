@@ -376,7 +376,7 @@ priv fn iterator_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     let f = get_method(mut vm, code, v, S_ITERATOR)?
     let it = v
     if !(f is .Undefined) { it = hold(mut vm, call(mut vm, code, f, v, [])?) }
-    let .Object(o) = it else { fail type_error(mut vm, code, "Result of the Symbol.iterator method is not an object") }
+    let .Object(o) = it else { fail type_error(mut vm, code, "An iterator must be an object.") }
     let next = hold(mut vm, get(mut vm, code, it, o, K_NEXT)?)
     let at = proto_of(vm.heap, o)
     while at is .Some(p) {

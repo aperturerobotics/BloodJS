@@ -132,6 +132,7 @@ pub struct Vm {
     priv visiting: Vec<ObjId>
     priv iter_guard: IterGuard
     priv console: ConsoleState
+    priv tables: TextTables
     /// What the heap held before the program ran, which its limit leaves out.
     priv base: u64
     /// Whether the last collection left more than the memory limit.
@@ -156,7 +157,7 @@ pub fn Vm.new(move limits: Limits) -> Vm {
         max_depth: levels.to_u32()
         heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new()
         realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, base: 0, over: false
+        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, base: 0, over: false, tables: TextTables { case: .None, normal: .None }
         console: ConsoleState { indent: "", counts: [], timers: [] }
     }
     install(mut vm)

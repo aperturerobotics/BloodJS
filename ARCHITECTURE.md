@@ -61,6 +61,7 @@ native stack.
 | `js/syntax` | text, numbers, lexer, parser, AST | `syntax`, `strings`, parts of `compiler` |
 | `js/compile` | scopes and captures, bytecode | `compiler`, `bytecode` |
 | `js/regexp` | pattern compiler, backtracking matcher | `regex` |
+| `js/unicode` | character sets, case, normalization, and the tables behind them | `strings`, `regex` |
 | `js/heap` | arenas, values, shapes, tables, collector | `value`, `collector`, `internal/table` |
 | `js/vm` | interpreter, calls, properties, conversion, iteration, coroutines, jobs | `vm`, `exec`, `runtime` |
 | `js/builtins` | the standard library | `builtins/*` |
@@ -70,6 +71,9 @@ native stack.
 
 IsoJS's `sessions`, `snapshot`, `hostfunc`, `foundation` and `std` have no counterpart yet. Its `gpu`,
 `mobile`, `mobilegpu` and `live` packages are outside this rewrite.
+
+`perl tools/unicode.pl > js/unicode/tables.blood` writes the Unicode tables from the data that comes with
+Perl. They are at Unicode 17.0.0.
 
 ## Tests
 
@@ -95,6 +99,7 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `new String`, `new Number` and `new Boolean` make wrapper objects.
 - `super.x` works in every method, arrow and destructuring target.
 - `await` is always a keyword at the top level.
+- `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.
 - Functions convert to text in arithmetic. IsoJS throws.
 
 BloodJS also counts steps and live bytes its own way. A limit stops the same runaway programs, but
@@ -104,8 +109,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 - No `import`, `export`, private members, static blocks, `using` or TypeScript.
 - No typed arrays, `TextEncoder`, `URL`, `Headers`, `Buffer` or `crypto`.
-- `String.prototype.normalize` returns its receiver unchanged.
-- `\p{…}` in a pattern knows the common properties only, some of them by approximate ranges.
+- `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - Weak collections hold their keys strongly.
 - An array stores every index up to its length, and all its elements share one set of attributes.
 - Local time is UTC, and locale options cover `en-US` only.
@@ -114,7 +118,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 1. **Core** (done): syntax, bytecode, machine, collector, objects, built-ins, promises, the ratchet.
 2. **ECMAScript parity**: typed arrays, the rest of regular expressions, private members, static
-   blocks, sparse arrays, full Unicode tables.
+   blocks, sparse arrays.
 3. **Embedding**: host functions, sessions that keep bindings, modules.
 4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
    data, so a snapshot is a write of the arenas and not a graph walk.

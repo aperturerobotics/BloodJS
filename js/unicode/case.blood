@@ -1,0 +1,78 @@
+/// Upper and lower case of whole text.
+namespace js
+
+/// What the standard library's mapping of one character to one leaves out.
+pub struct CaseTables {
+    /// Characters whose uppercase is several.
+    priv upper: Map<u32, Vec<u32>>
+    priv cased: Vec<CharRange>
+    /// Characters to look past when deciding whether a sigma ends a word.
+    priv ignorable: Vec<CharRange>
+}
+
+pub fn CaseTables.new() -> CaseTables {
+    let upper: Map<u32, Vec<u32>> = Map.new()
+    for x in decode_strings(UPPER_STRINGS) { upper.insert(x.0, x.1.clone()) }
+    CaseTables { upper: move upper, cased: property_set("Cased") ?? [], ignorable: property_set("Case_Ignorable") ?? [] }
+}
+
+/// The tables text functions use, each read once by the first text that needs it.
+priv struct TextTables { case: Option<CaseTables>, normal: Option<Normalizer> }
+
+priv const CAPITAL_SIGMA: u32 = 0x3a3
+priv const FINAL_SIGMA: u32 = 0x3c2
+priv const DOTTED_I: u32 = 0x130
+
+/// `t` in upper or lower case.
+pub fn CaseTables.change(k: CaseTables, t: Text, upper: bool) -> Text {
+    let out = TextBuilder.new()
+    // The text from here on is not in `out` yet. Characters with a rule of their own end a run of it.
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.scalar(i)
+        let next = i + scalar_units(c)
+        // A lone surrogate has no case, and would not survive UTF-8.
+        let own: Option<Vec<u32>> = if c >= 0xd800 && c < 0xe000 { .Some([c]) }
+            else if upper { if c < 0xdf { .None } else { k.upper.get_cloned(c) } }
+            else if c == DOTTED_I { .Some(['i', 0x307]) }
+            else if c == CAPITAL_SIGMA && k.ends_word(t, i) { .Some([FINAL_SIGMA]) }
+            else { .None }
+        if own is .Some(list) {
+            push_cased(mut out, t.slice(from, i), upper)
+            for x in list { out.push_scalar(x) }
+            from = next
+        }
+        i = next
+    }
+    push_cased(mut out, t.slice(from, t.len()), upper)
+    out.finish()
+}
+
+/// Whether the sigma at `at` follows a letter and comes before none.
+priv fn CaseTables.ends_word(k: CaseTables, t: Text, at: u64) -> bool {
+    let i = at
+    let after = false
+    while i > 0 {
+        i -= 1
+        if i > 0 && std.utf16.is_low_surrogate(t.unit(i)) && std.utf16.is_high_surrogate(t.unit(i - 1)) { i -= 1 }
+        let c = t.scalar(i)
+        if in_ranges(k.ignorable, c) { continue }
+        after = in_ranges(k.cased, c)
+        break
+    }
+    if !after { return false }
+    i = at + 1
+    while i < t.len() {
+        let c = t.scalar(i)
+        if !in_ranges(k.ignorable, c) { return !in_ranges(k.cased, c) }
+        i += scalar_units(c)
+    }
+    true
+}
+
+priv fn push_cased(mut out: TextBuilder, t: Text, upper: bool) {
+    if t.is_empty() { return }
+    let s = t.to_utf8()
+    out.push_str(if upper { std.text.upper(s) } else { std.text.lower(s) })
+}

@@ -356,56 +356,47 @@ priv fn padded(mut vm: Vm, code: Code, a: Args, start: bool, name: str) -> Value
 priv fn string_pad_start(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { padded(mut vm, code, a, true, "padStart")? }
 priv fn string_pad_end(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { padded(mut vm, code, a, false, "padEnd")? }
 
-/// `t` in upper or lower case.
-priv fn change_case(t: Text, upper: bool) -> Text {
+/// `s` in upper or lower case.
+priv fn change_case(mut vm: Vm, s: StrId, upper: bool) -> Value {
+    let t = text_of(vm.heap, s).to_owned()
     match t {
-        .Ascii(s) => .Ascii(if upper { std.text.ascii_upper_str(s) } else { std.text.ascii_lower_str(s) })
-        .Wide(w) => {
-            // A lone surrogate has no case, and would not survive UTF-8, so text around one is done apart.
-            let out = TextBuilder.new()
-            let from: u64 = 0
-            let i: u64 = 0
-            while i < w.len() {
-                let c = t.scalar(i)
-                if c >= 0xd800 && c < 0xe000 {
-                    push_cased(mut out, t.slice(from, i), upper)
-                    out.push_unit(w[i])
-                    from = i + 1
-                }
-                i += scalar_units(c)
-            }
-            push_cased(mut out, t.slice(from, w.len()), upper)
-            out.finish()
+        .Ascii(x) => text_value(mut vm, .Ascii(if upper { std.text.ascii_upper_str(x) } else { std.text.ascii_lower_str(x) }))
+        .Wide(_) => {
+            if vm.tables.case is .None { vm.tables.case = .Some(CaseTables.new()) }
+            let out = Text.empty()
+            if vm.tables.case is .Some(k) { out = k.change(t, upper) }
+            text_value(mut vm, move out)
         }
     }
 }
 
-priv fn push_cased(mut out: TextBuilder, t: Text, upper: bool) {
-    if t.is_empty() { return }
-    let s = t.to_utf8()
-    out.push_str(if upper { std.text.upper(s) } else { std.text.lower(s) })
-}
-
 priv fn string_to_upper_case(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = this_str(mut vm, code, a, "toUpperCase")?
-    let t = change_case(text_of(vm.heap, s), true)
-    text_value(mut vm, move t)
+    change_case(mut vm, s, true)
 }
 
 priv fn string_to_lower_case(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = this_str(mut vm, code, a, "toLowerCase")?
-    let t = change_case(text_of(vm.heap, s), false)
-    text_value(mut vm, move t)
+    change_case(mut vm, s, false)
 }
 
-/// Text outside ASCII comes back unchanged: the standard library has no normalization tables yet.
 priv fn string_normalize(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = this_str(mut vm, code, a, "normalize")?
+    let form: NormalForm = .Nfc
     if !(arg(vm, a, 0) is .Undefined) {
-        let f = to_text(mut vm, code, arg(vm, a, 0))?.to_utf8()
-        if f != "NFC" && f != "NFD" && f != "NFKC" && f != "NFKD" { fail range_error(mut vm, code, "The normalization form should be one of NFC, NFD, NFKC, NFKD.") }
+        match to_text(mut vm, code, arg(vm, a, 0))?.to_utf8() {
+            "NFC" => {}
+            "NFD" => { form = .Nfd }
+            "NFKC" => { form = .Nfkc }
+            "NFKD" => { form = .Nfkd }
+            _ => { fail range_error(mut vm, code, "The normalization form should be one of NFC, NFD, NFKC, NFKD.") }
+        }
     }
-    .Str(s)
+    if text_of(vm.heap, s) is .Ascii(_) { return .Str(s) }
+    if vm.tables.normal is .None { vm.tables.normal = .Some(Normalizer.new()) }
+    let out = Text.empty()
+    if vm.tables.normal is .Some(n) { out = n.text(text_of(vm.heap, s), form) }
+    text_value(mut vm, move out)
 }
 
 /// Whether every surrogate in `t` is half of a pair.

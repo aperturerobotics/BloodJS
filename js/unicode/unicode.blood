@@ -1,0 +1,142 @@
+/// Sets of characters, case folding, and the Unicode data behind them.
+namespace js
+
+@derive(Copy) priv struct CharRange { lo: u32, hi: u32 }
+
+priv const CHAR_MAX: u32 = 0x10ffff
+
+/// Reads the numbers of a table string. See tools/unicode.pl for the encoding.
+pub struct NumReader { priv data: str, priv at: u64 }
+
+pub fn NumReader.done(r: NumReader) -> bool { r.at >= r.data.len() }
+
+pub fn NumReader.next(mut r: NumReader) -> u32 {
+    let bytes: [u8] = r.data
+    let n: u32 = 0
+    let shift: u32 = 0
+    while r.at < bytes.len() {
+        let b = bytes[r.at]
+        r.at += 1
+        let d = if b == '~' { 44 } else { (b - 48).to_u32() }
+        n |= (d & 31) << shift
+        if d < 32 { break }
+        shift += 5
+    }
+    n
+}
+
+// Sets: ranges in order that neither touch nor overlap.
+
+/// The set a table string holds.
+priv fn decode_set(data: str) -> Vec<CharRange> {
+    let out: Vec<CharRange> = []
+    let r = NumReader { data: data.clone(), at: 0 }
+    let at: u32 = 0
+    while !r.done() {
+        at += r.next()
+        let lo = at
+        if r.done() { at = CHAR_MAX + 1 } else { at += r.next() }
+        out.push(CharRange { lo, hi: at - 1 })
+    }
+    out
+}
+
+/// The characters with property `name`, as in `\p{name}`.
+priv fn property_set(name: str) -> Option<Vec<CharRange>> {
+    if property_data(name) is .Some(d) { .Some(decode_set(d)) } else { .None }
+}
+
+/// Puts any ranges in order and joins the ones that meet.
+priv fn tidy_set(mut s: Vec<CharRange>) {
+    if s.len() < 2 { return }
+    s.sort_by { a, b => a.lo.cmp(b.lo) }
+    let last: u64 = 0
+    for i in 1..s.len() {
+        let r = s[i]
+        if r.lo <= s[last].hi + 1 {
+            if r.hi > s[last].hi { s[last].hi = r.hi }
+        } else {
+            last += 1
+            s[last] = r
+        }
+    }
+    s.truncate(last + 1)
+}
+
+priv fn negate_set(s: [CharRange]) -> Vec<CharRange> {
+    let out: Vec<CharRange> = []
+    let from: u32 = 0
+    for r in s {
+        if r.lo > from { out.push(CharRange { lo: from, hi: r.lo - 1 }) }
+        from = r.hi + 1
+    }
+    if from <= CHAR_MAX { out.push(CharRange { lo: from, hi: CHAR_MAX }) }
+    out
+}
+
+priv fn intersect_sets(a: [CharRange], b: [CharRange]) -> Vec<CharRange> {
+    let out: Vec<CharRange> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let lo = std.num.max(a[i].lo, b[j].lo)
+        let hi = std.num.min(a[i].hi, b[j].hi)
+        if lo <= hi { out.push(CharRange { lo, hi }) }
+        if a[i].hi < b[j].hi { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+/// Whether `c` is in `s`.
+priv fn in_ranges(s: [CharRange], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s[mid].hi < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo < s.len() && s[lo].lo <= c
+}
+
+// Case.
+
+/// The image of `c` in a table of runs such as [[FOLDS]], or `c`.
+priv fn run_image(runs: [u64], c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if (runs[mid] >> 42).to_u32() <= c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return c }
+    let r = runs[lo - 1]
+    let off = c - (r >> 42).to_u32()
+    if off < ((r >> 21) & 0x1f_ffff).to_u32() { (r & 0x1f_ffff).to_u32() + off } else { c }
+}
+
+/// `c` without the difference between cases, as a pattern with `i` compares it.
+priv fn fold_case(c: u32, unicode: bool) -> u32 {
+    if c < 128 {
+        return if unicode { if c >= 'A' && c <= 'Z' { c + 32 } else { c } } else if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    }
+    if unicode { run_image(FOLDS, c) } else { run_image(UNIT_FOLDS, c) }
+}
+
+/// The folded forms of the characters in `s`. A character matches one of `s` when its own folded form is
+/// among them.
+priv fn fold_set(s: [CharRange], unicode: bool) -> Vec<CharRange> {
+    let runs: [u64] = if unicode { FOLDS } else { UNIT_FOLDS }
+    let moved: Vec<CharRange> = []
+    let images: Vec<CharRange> = []
+    for r in runs {
+        let lo = (r >> 42).to_u32()
+        let hi = lo + ((r >> 21) & 0x1f_ffff).to_u32() - 1
+        let to = (r & 0x1f_ffff).to_u32()
+        moved.push(CharRange { lo, hi })
+        for part in intersect_sets(s, [CharRange { lo, hi }]) { images.push(CharRange { lo: part.lo - lo + to, hi: part.hi - lo + to }) }
+    }
+    tidy_set(mut moved)
+    images.append_copy(intersect_sets(s, negate_set(moved)))
+    tidy_set(mut images)
+    images
+}

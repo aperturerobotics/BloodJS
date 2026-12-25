@@ -69,6 +69,12 @@ test "strings and regular expressions" {
     check(r#"let s = ''; for (let i = 0; i < 100; i++) s += i; return [s.length, s.slice(-4), s.charCodeAt(0)]"#, r#"[190,"9899",48]"#)
 }
 
+test "Unicode text" {
+    check(r#"return ['Stra\u00dfe \ufb01'.toUpperCase(), '\u039f\u03a3 \u03a3\u0391 \u03a3.'.toLowerCase(), '\u0130'.toLowerCase().length, ('\ud800' + '\u00e9').toUpperCase().length]"#, r#"["STRASSE FI","ος σα σ.",2,2]"#)
+    check(r#"const u = (s, f) => [...s.normalize(f)].map(c => c.codePointAt(0).toString(16)).join(' '); return [u('e\u0301'), u('\u1e9b\u0323', 'NFD'), u('\u1e9b\u0323', 'NFKC'), u('\ud55c', 'NFD'), u('\u1112\u1161\u11ab'), u('a\u0315\u0300'), u('\u0958')]"#, r#"["e9","17f 323 307","1e69","1112 1161 11ab","d55c","e0 315","915 93c"]"#)
+    check(r#"return ['a\u{1F600}b'.split(/(?:)/u).length, 'a\u{1F600}b'.split(/(?:)/).length, RegExp.escape('1+a-\n\u2028'), new RegExp(RegExp.escape('a.b')).test('axb')]"#, r#"[3,4,"\\x31\\+a\\x2d\\n\\u2028",false]"#)
+}
+
 test "iterators and generators" {
     check(r#"function* g() { const x = yield 1; try { yield x * 2 } finally { yield 'cleanup' } } const i = g(); return [i.next(), i.next(21), i.return('r'), i.next(), i.next()]"#, r#"[{"value":1,"done":false},{"value":42,"done":false},{"value":"cleanup","done":false},{"value":"r","done":true},{"done":true}]"#)
     check(r#"function* a() { return yield* b() } function* b() { yield 1; return 2 } const i = a(); return [i.next().value, i.next()]"#, r#"[1,{"value":2,"done":true}]"#)

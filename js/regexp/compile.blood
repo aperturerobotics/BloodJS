@@ -5,11 +5,12 @@ namespace js
 /// and move left.
 @derive(Copy)
 priv enum Inst {
-    Char { c: u32, back: bool }
+    /// Character `c`, folded already when `fold` is set.
+    Char { c: u32, back: bool, fold: bool }
     /// Any character, or any but a line terminator.
     Any { all: bool, back: bool }
     /// A character in class `at`.
-    Set { at: u32, back: bool }
+    Set { at: u32, back: bool, fold: bool }
     /// Tries `first`, then `second`.
     Split { first: u32, second: u32 }
     Jump(u32)
@@ -21,9 +22,9 @@ priv enum Inst {
     End
     LineStart
     LineEnd
-    Word { is: bool }
+    Word { is: bool, fold: bool }
     /// What group `group` matched.
-    Ref { group: u32, back: bool }
+    Ref { group: u32, back: bool, fold: bool }
     /// Matches the instructions after it up to `Matched` at the position, then goes on at `next`.
     Look { ahead: bool, not: bool, next: u32 }
     Set0(u32)
@@ -38,27 +39,35 @@ priv enum Inst {
     Matched
 }
 
-@derive(Copy) priv struct CharRange { lo: u32, hi: u32 }
+/// A class as the pattern writes it.
+priv struct CharSet {
+    ranges: Vec<CharRange>
+    /// The members of a `v` class that are not one character.
+    strings: Vec<Vec<u32>>
+    not: bool
+}
 
-/// A named set of characters that is a test rather than a list.
-@derive(Copy, Eq) priv enum CharTest { Letter, Upper, Lower }
-
-priv struct CharSet { ranges: Vec<CharRange>, tests: Vec<(CharTest, bool)>, not: bool }
+/// A class as the matcher tests it.
+priv struct Tester {
+    /// Which of the first 128 characters match.
+    low: [bool; 128]
+    ranges: Vec<CharRange>
+    not: bool
+}
 
 priv struct Regex {
     insts: Vec<Inst>
-    sets: Vec<CharSet>
+    sets: Vec<Tester>
     /// Capture groups, counting the whole match.
     groups: u32
     counters: u32
+    /// Group names in order. Groups in different alternatives may share one.
     names: Vec<(Text, u32)>
-    ignore_case: bool
-    multiline: bool
     unicode: bool
 }
 
 impl std.Default for Regex {
-    fn default() -> Self { Regex { insts: [], sets: [], groups: 1, counters: 0, names: [], ignore_case: false, multiline: false, unicode: false } }
+    fn default() -> Self { Regex { insts: [], sets: [], groups: 1, counters: 0, names: [], unicode: false } }
 }
 
 /// The parsed pattern.
@@ -77,7 +86,12 @@ priv enum Node {
     Ref(u32)
     NamedRef(Text)
     Look { inner: Box<Node>, ahead: bool, not: bool }
+    /// Matches `inner` under other flags.
+    Under { inner: Box<Node>, mode: Mode }
 }
+
+/// The flags that hold for part of a pattern.
+@derive(Copy) priv struct Mode { fold: bool, lines: bool, dot_all: bool }
 
 priv const NO_MAX: u32 = 0xffff_ffff
 /// The deepest nesting of groups.
@@ -94,7 +108,9 @@ priv struct ReParser {
     total: u32
     unicode: bool
     sets: bool
-    ignore_case: bool
+    mode: Mode
+    /// Names of the groups before this place that a match can go through together with one here.
+    taken: Vec<Text>
     depth: u32
 }
 
@@ -122,14 +138,13 @@ priv fn compile_regex(source: Text, flags: str) -> Regex fails { RegexError } {
             i += 1
         }
     }
-    let p = ReParser { src: move src, at: 0, groups: 1, names: [], named: false, total: 1, unicode, sets: flags.contains("v"), ignore_case: flags.contains("i"), depth: 0 }
+    let p = ReParser { src: move src, at: 0, groups: 1, names: [], named: false, total: 1, unicode, sets: flags.contains("v"), mode: Mode { fold: flags.contains("i"), lines: flags.contains("m"), dot_all: flags.contains("s") }, taken: [], depth: 0 }
     count_groups(mut p)
     let node = re_alt(mut p)?
     if p.at < p.src.len() { fail re_error(p, if p.src[p.at] == ')' { "Unmatched ')'" } else { "Unexpected character" }) }
-    let out = Regex { groups: p.groups, ignore_case: p.ignore_case, multiline: flags.contains("m"), unicode, ..std.Default.default() }
-    let dot_all = flags.contains("s")
+    let out = Regex { groups: p.groups, unicode, ..std.Default.default() }
     out.insts.push(.Save(0))
-    gen_node(mut out, p.names, node, false, dot_all)?
+    gen_node(mut out, p.names, node, false, p.mode)?
     out.insts.push(.Save(1))
     out.insts.push(.Matched)
     out.names = move p.names
@@ -171,11 +186,24 @@ priv fn re_eat(mut p: ReParser, c: u32) -> bool {
     true
 }
 
+/// Takes the names after the first `n` out of `p.taken`.
+priv fn names_from(mut p: ReParser, n: u64) -> Vec<Text> {
+    let out = p.taken.view_of()[n..].to_vec()
+    p.taken.truncate(n)
+    out
+}
+
 priv fn re_alt(mut p: ReParser) -> Node fails { RegexError } {
     p.depth += 1
     if p.depth > RE_DEPTH { fail re_error(p, "Regular expression too large") }
+    let outer = p.taken.len()
     let list: Vec<Node> = [re_seq(mut p)?]
-    while re_eat(mut p, '|') { list.push(re_seq(mut p)?) }
+    let names = names_from(mut p, outer)
+    while re_eat(mut p, '|') {
+        list.push(re_seq(mut p)?)
+        names.append_move(names_from(mut p, outer))
+    }
+    p.taken.append_move(move names)
     p.depth -= 1
     if list.len() == 1 { return list.pop() ?? .Empty }
     .Alt(move list)
@@ -249,7 +277,7 @@ priv fn re_atom(mut p: ReParser) -> Node fails { RegexError } {
         '$' => return .End
         '.' => return .Any
         '(' => return re_group(mut p)?
-        '[' => return .Set(re_class(mut p)?)
+        '[' => return class_node(re_class(mut p)?)
         '\\' => return re_escape(mut p)?
         '*' | '+' | '?' => fail re_error(p, "Nothing to repeat")
         '{' => {
@@ -281,13 +309,20 @@ priv fn re_group(mut p: ReParser) -> Node fails { RegexError } {
         } else if c == '<' {
             p.at += 1
             let name = re_name(mut p)?
-            for n in p.names {
-                if n.0 == name { fail re_error(p, "Duplicate capture group name") }
+            for n in p.taken {
+                if n == name { fail re_error(p, "Duplicate capture group name") }
             }
+            p.taken.push(name.clone())
             index = p.groups
             p.names.push((move name, index))
         } else {
-            fail re_error(p, "Invalid group")
+            let mode = re_modifiers(mut p)?
+            let outer = p.mode
+            p.mode = mode
+            let inner = re_alt(mut p)?
+            p.mode = outer
+            if !re_eat(mut p, ')') { fail re_error(p, "Unterminated group") }
+            return .Under { inner: Box.new(move inner), mode }
         }
     } else {
         index = p.groups
@@ -299,6 +334,31 @@ priv fn re_group(mut p: ReParser) -> Node fails { RegexError } {
     .Group { index, inner: Box.new(move inner) }
 }
 
+/// Reads the flags of a group such as `(?i-s:`, and gives the ones that hold in it.
+priv fn re_modifiers(mut p: ReParser) -> Mode fails { RegexError } {
+    let mode = p.mode
+    let seen: Vec<u32> = []
+    let on = true
+    while true {
+        let c = re_peek(p, 0)
+        p.at += 1
+        match c {
+            'i' => { mode.fold = on }
+            'm' => { mode.lines = on }
+            's' => { mode.dot_all = on }
+            '-' if on => {
+                on = false
+                continue
+            }
+            ':' if on || seen.len() > 0 => return mode
+            _ => fail re_error(p, "Invalid group")
+        }
+        if seen.contains(c) { fail re_error(p, "Invalid group") }
+        seen.push(c)
+    }
+    mode
+}
+
 /// Reads a group name up to its `>`.
 priv fn re_name(mut p: ReParser) -> Text fails { RegexError } {
     let out = TextBuilder.new()
@@ -307,7 +367,18 @@ priv fn re_name(mut p: ReParser) -> Text fails { RegexError } {
         if c == 0xffff_ffff { fail re_error(p, "Invalid capture group name") }
         p.at += 1
         if c == '>' { break }
-        let ok = c == '$' || c == '_' || c >= 128 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' && out.len() > 0
+        if c == '\\' {
+            // A name may escape a character as the `u` flag allows, whatever the pattern's flags.
+            if re_peek(p, 0) != 'u' { fail re_error(p, "Invalid capture group name") }
+            let unicode = p.unicode
+            p.unicode = true
+            c = re_char_escape(mut p, false)?
+            p.unicode = unicode
+        } else if c >= 0xd800 && c < 0xdc00 && re_peek(p, 0) >= 0xdc00 && re_peek(p, 0) < 0xe000 {
+            c = 0x10000 + ((c - 0xd800) << 10) + (re_peek(p, 0) - 0xdc00)
+            p.at += 1
+        }
+        let ok = c == '$' || c == '_' || out.len() > 0 && (c == 0x200c || c == 0x200d) || has_property(if out.len() == 0 { "ID_Start" } else { "ID_Continue" }, c)
         if !ok { fail re_error(p, "Invalid capture group name") }
         out.push_scalar(c)
     }
@@ -315,10 +386,14 @@ priv fn re_name(mut p: ReParser) -> Text fails { RegexError } {
     out.finish()
 }
 
+priv fn has_property(name: str, c: u32) -> bool {
+    if property_set(name) is .Some(s) { in_ranges(s, c) } else { false }
+}
+
 priv fn set_of_ranges(list: [(u32, u32)], not: bool) -> CharSet {
     let ranges: Vec<CharRange> = []
     for r in list { ranges.push(CharRange { lo: r.0, hi: r.1 }) }
-    CharSet { ranges: move ranges, tests: [], not }
+    CharSet { ranges: if not { negate_set(ranges) } else { move ranges }, strings: [], not: false }
 }
 
 /// The class a `\\d`, `\\w` or `\\s` escape names, or nothing for another letter.
@@ -368,44 +443,14 @@ priv fn re_class_escape(mut p: ReParser) -> Option<CharSet> fails { RegexError }
         while re_peek(p, 0) != '}' {
             let x = re_peek(p, 0)
             if x >= 128 { fail re_error(p, "Invalid property name") }
-            name.push_byte(x.to_u8() & 127)
+            name.push(std.text.from_scalar(x))
             p.at += 1
         }
         p.at += 1
         let .Some(s) = property_set(name) else { fail re_error(p, "Invalid property name") }
-        if c == 'P' { s.not = !s.not }
-        return .Some(move s)
+        return .Some(CharSet { ranges: if c == 'P' { negate_set(s) } else { move s }, strings: [], not: false })
     }
     .None
-}
-
-/// The Unicode properties the engine knows. Letters come from the standard library's tables; the rest
-/// are the ranges in common use.
-priv fn property_set(name: str) -> Option<CharSet> {
-    let kind: Option<CharTest> = match name {
-        "L" | "Letter" | "Alphabetic" | "Alpha" | "General_Category=Letter" | "gc=L" => .Some(.Letter)
-        "Lu" | "Uppercase_Letter" | "Uppercase" => .Some(.Upper)
-        "Ll" | "Lowercase_Letter" | "Lowercase" => .Some(.Lower)
-        _ => .None
-    }
-    if kind is .Some(t) { return .Some(CharSet { ranges: [], tests: [(t, true)], not: false }) }
-    .Some(match name {
-        "Any" => set_of_ranges([(0, 0x10ffff)], false)
-        "ASCII" => set_of_ranges([(0, 127)], false)
-        "N" | "Number" | "Nd" | "Decimal_Number" => set_of_ranges([(48, 57), (0x660, 0x669), (0x6f0, 0x6f9), (0x966, 0x96f), (0xff10, 0xff19)], false)
-        "P" | "Punctuation" => set_of_ranges([(33, 35), (37, 42), (44, 47), (58, 59), (63, 64), (91, 93), (95, 95), (123, 123), (125, 125), (0xa1, 0xa1), (0xa7, 0xa7), (0xab, 0xab), (0xb6, 0xb7), (0xbb, 0xbb), (0xbf, 0xbf), (0x2010, 0x2027), (0x2030, 0x205e), (0x3001, 0x3003), (0x3008, 0x3011)], false)
-        "S" | "Symbol" => set_of_ranges([(36, 36), (43, 43), (60, 62), (94, 94), (96, 96), (124, 124), (126, 126), (0xa2, 0xa6), (0xa8, 0xa9), (0xac, 0xac), (0xae, 0xb1), (0xb4, 0xb4), (0xd7, 0xd7), (0xf7, 0xf7), (0x20a0, 0x20c0), (0x2190, 0x23ff), (0x2500, 0x27bf), (0x1f300, 0x1faff)], false)
-        "Z" | "Zs" | "Space_Separator" => set_of_ranges([(32, 32), (0xa0, 0xa0), (0x1680, 0x1680), (0x2000, 0x200a), (0x202f, 0x202f), (0x205f, 0x205f), (0x3000, 0x3000)], false)
-        "White_Space" | "space" => class_escape('s') ?? return .None
-        "Emoji" | "Extended_Pictographic" | "Emoji_Presentation" => set_of_ranges([(0xa9, 0xa9), (0xae, 0xae), (0x203c, 0x203c), (0x2049, 0x2049), (0x2122, 0x2122), (0x2139, 0x2139), (0x2194, 0x21aa), (0x231a, 0x23ff), (0x25aa, 0x27bf), (0x2934, 0x2935), (0x2b05, 0x2b55), (0x1f000, 0x1faff)], false)
-        "Script=Latin" | "sc=Latin" | "Script=Latn" => set_of_ranges([(65, 90), (97, 122), (0xaa, 0xaa), (0xba, 0xba), (0xc0, 0xd6), (0xd8, 0xf6), (0xf8, 0x2b8), (0x1e00, 0x1eff)], false)
-        "Script=Greek" | "sc=Greek" | "Script=Grek" => set_of_ranges([(0x370, 0x3ff), (0x1f00, 0x1fff)], false)
-        "Script=Cyrillic" | "sc=Cyrillic" | "Script=Cyrl" => set_of_ranges([(0x400, 0x52f)], false)
-        "Script=Han" | "sc=Han" | "Script=Hani" => set_of_ranges([(0x2e80, 0x2fd5), (0x3005, 0x3005), (0x3400, 0x4dbf), (0x4e00, 0x9fff), (0xf900, 0xfaff), (0x20000, 0x323af)], false)
-        "Script=Hiragana" | "sc=Hiragana" => set_of_ranges([(0x3041, 0x309f)], false)
-        "Script=Katakana" | "sc=Katakana" => set_of_ranges([(0x30a1, 0x30ff)], false)
-        _ => return .None
-    })
 }
 
 /// Reads one escaped character after its backslash.
@@ -504,16 +549,22 @@ priv fn re_hex(p: ReParser, at: u64, n: u64) -> Option<u32> {
 /// Reads a class after its `[`.
 priv fn re_class(mut p: ReParser) -> CharSet fails { RegexError } {
     let not = re_eat(mut p, '^')
-    let out = CharSet { ranges: [], tests: [], not }
+    let out = CharSet { ranges: [], strings: [], not: false }
+    if p.sets {
+        p.depth += 1
+        if p.depth > RE_DEPTH { fail re_error(p, "Regular expression too large") }
+        re_class_members(mut p, mut out)?
+        p.depth -= 1
+        if not {
+            if !out.strings.is_empty() { fail re_error(p, "Negated character class may contain strings") }
+            out.ranges = complement(p, out.ranges)
+        }
+        return out
+    }
+    out.not = not
     while true {
         if p.at >= p.src.len() { fail re_error(p, "Unterminated character class") }
         if re_eat(mut p, ']') { break }
-        if p.sets && re_peek(p, 0) == '[' {
-            p.at += 1
-            let inner = re_class(mut p)?
-            add_set(mut out, move inner)
-            continue
-        }
         let lo = re_class_atom(mut p, mut out)?
         if re_peek(p, 0) == '-' && re_peek(p, 1) != ']' && re_peek(p, 1) != 0xffff_ffff {
             p.at += 1
@@ -529,7 +580,93 @@ priv fn re_class(mut p: ReParser) -> CharSet fails { RegexError } {
         }
         if lo is .Some(a) { out.ranges.push(CharRange { lo: a, hi: a }) }
     }
+    tidy_set(mut out.ranges)
     out
+}
+
+@derive(Copy, Eq) priv enum SetOp { Union, And, Minus }
+
+/// Reads the members of a `v` class up to its `]`, which are a union, an intersection or a difference.
+priv fn re_class_members(mut p: ReParser, mut out: CharSet) fails { RegexError } {
+    let op: Option<SetOp> = .None
+    let first = true
+    while true {
+        if p.at >= p.src.len() { fail re_error(p, "Unterminated character class") }
+        if re_eat(mut p, ']') { break }
+        let c = re_peek(p, 0)
+        let next: SetOp = if c == '&' && re_peek(p, 1) == '&' { .And } else if c == '-' && re_peek(p, 1) == '-' { .Minus } else { .Union }
+        if next != .Union {
+            p.at += 2
+            if first || re_peek(p, 0) == '&' { fail re_error(p, "Invalid set operation in character class") }
+        }
+        if !first && (op ?? next) != next { fail re_error(p, "Invalid set operation in character class") }
+        if !first { op = .Some(next) }
+        let member = CharSet { ranges: [], strings: [], not: false }
+        let lo = re_class_member(mut p, mut member)?
+        if lo is .Some(a) {
+            let hi = a
+            if re_peek(p, 0) == '-' && re_peek(p, 1) != '-' {
+                p.at += 1
+                if next != .Union { fail re_error(p, "Invalid set operation in character class") }
+                let .Some(b) = re_class_member(mut p, mut member)? else { fail re_error(p, "Invalid character class") }
+                if a > b { fail re_error(p, "Range out of order in character class") }
+                hi = b
+                op = .Some(.Union)
+            }
+            member.ranges.push(CharRange { lo: a, hi })
+        }
+        tidy_set(mut member.ranges)
+        if next == .Union {
+            out.ranges.append_copy(member.ranges)
+            for s in member.strings { if !out.strings.contains(s) { out.strings.push(s.clone()) } }
+            tidy_set(mut out.ranges)
+        } else {
+            // Under `i`, sets are compared by the folded forms of their members.
+            let keep = next == .And
+            let have = if p.mode.fold { fold_set(out.ranges, true) } else { out.ranges.clone() }
+            let other = if p.mode.fold { fold_set(member.ranges, true) } else { member.ranges.clone() }
+            out.ranges = intersect_sets(have, if keep { move other } else { negate_set(other) })
+            out.strings.retain { s => member.strings.contains(s) == keep }
+        }
+        first = false
+    }
+}
+
+/// The characters outside `s`. Under `i` these are the folded forms no member of `s` has.
+priv fn complement(p: ReParser, s: [CharRange]) -> Vec<CharRange> {
+    if !p.mode.fold { return negate_set(s) }
+    let every = fold_set([CharRange { lo: 0, hi: CHAR_MAX }], true)
+    intersect_sets(every, negate_set(fold_set(s, true)))
+}
+
+/// Reads one member of a `v` class: a character, or a set put in `out`.
+priv fn re_class_member(mut p: ReParser, mut out: CharSet) -> Option<u32> fails { RegexError } {
+    let c = re_peek(p, 0)
+    if c == '[' {
+        p.at += 1
+        out = re_class(mut p)?
+        return .None
+    }
+    if c == '\\' && re_peek(p, 1) == 'q' && re_peek(p, 2) == '{' {
+        p.at += 3
+        let s: Vec<u32> = []
+        while true {
+            if p.at >= p.src.len() { fail re_error(p, "Invalid escape") }
+            let x = re_peek(p, 0)
+            if x == '|' || x == '}' {
+                p.at += 1
+                if s.len() == 1 { out.ranges.push(CharRange { lo: s[0], hi: s[0] }) } else if !out.strings.contains(s) { out.strings.push(s.clone()) }
+                s.clear()
+                if x == '}' { return .None }
+                continue
+            }
+            let .Some(y) = re_class_atom(mut p, mut out)? else { fail re_error(p, "Invalid escape") }
+            s.push(y)
+        }
+    }
+    if c < 128 && "()[]{}/-|".contains(std.text.from_scalar(c)) { fail re_error(p, "Invalid character in character class") }
+    if c == re_peek(p, 1) && c < 128 && "&!#$$%*+,.:;<=>?@^`~".contains(std.text.from_scalar(c)) { fail re_error(p, "Invalid set operation in character class") }
+    re_class_atom(mut p, mut out)?
 }
 
 /// Reads one member of a class: a character, or a set added to `out`.
@@ -547,53 +684,54 @@ priv fn re_class_atom(mut p: ReParser, mut out: CharSet) -> Option<u32> fails { 
 }
 
 /// Adds the members of `s` to `out`.
-priv fn add_set(mut out: CharSet, move s: CharSet) {
-    if !s.not {
-        out.ranges.append_copy(s.ranges)
-        out.tests.append_copy(s.tests)
-        return
-    }
-    for t in s.tests { out.tests.push((t.0, !t.1)) }
-    if s.ranges.is_empty() { return }
-
-    // The gaps between the ranges, which are in order for every set that can be negated here.
-    s.ranges.sort_by { a, b => a.lo.cmp(b.lo) }
-    let from: u32 = 0
-    for r in s.ranges {
-        if r.lo > from { out.ranges.push(CharRange { lo: from, hi: r.lo - 1 }) }
-        from = std.num.max(from, r.hi + 1)
-    }
-    if from <= 0x10ffff { out.ranges.push(CharRange { lo: from, hi: 0x10ffff }) }
-}
+priv fn add_set(mut out: CharSet, move s: CharSet) { out.ranges.append_copy(s.ranges) }
 
 // Emitting.
+
+/// The node of a class. Its strings are alternatives, longest first.
+priv fn class_node(move s: CharSet) -> Node {
+    if s.strings.is_empty() { return .Set(move s) }
+    let strings = std.mem.take(mut s.strings)
+    strings.sort_by { a, b => b.len().cmp(a.len()) }
+    let list: Vec<Node> = []
+    let ranges: Option<CharSet> = .Some(move s)
+    for x in strings {
+        if x.is_empty() { if ranges.take() is .Some(r) { list.push(.Set(move r)) } }
+        let chars: Vec<Node> = []
+        for c in x { chars.push(.Char(c)) }
+        list.push(.Seq(move chars))
+    }
+    if ranges.take() is .Some(r) { list.push(.Set(move r)) }
+    .Alt(move list)
+}
 
 /// The most instructions a pattern may compile to.
 priv const RE_MAX_INSTS: u64 = 1 << 20
 
-priv fn gen_node(mut r: Regex, names: [(Text, u32)], n: Node, back: bool, dot_all: bool) fails { RegexError } {
+priv fn gen_node(mut r: Regex, names: [(Text, u32)], n: Node, back: bool, mode: Mode) fails { RegexError } {
     if r.insts.len() > RE_MAX_INSTS { fail RegexError { message: "Invalid regular expression: Regular expression too large" } }
     match n {
         .Empty => {}
-        .Char(c) => r.insts.push(.Char { c: if r.ignore_case { fold_case(c, r.unicode) } else { c }, back })
-        .Any => r.insts.push(.Any { all: dot_all, back })
+        .Char(c) => r.insts.push(.Char { c: if mode.fold { fold_case(c, r.unicode) } else { c }, back, fold: mode.fold })
+        .Any => r.insts.push(.Any { all: mode.dot_all, back })
         .Set(s) => {
-            r.sets.push(s.clone())
-            r.insts.push(.Set { at: (r.sets.len() - 1).to_u32(), back })
+            r.sets.push(tester(s, mode.fold, r.unicode))
+            r.insts.push(.Set { at: (r.sets.len() - 1).to_u32(), back, fold: mode.fold })
         }
+        .Under { inner, mode: other } => gen_node(mut r, names, inner.view(), back, other)?
         .Seq(list) => {
-            for i in 0..list.len() { gen_node(mut r, names, list[if back { list.len() - 1 - i } else { i }], back, dot_all)? }
+            for i in 0..list.len() { gen_node(mut r, names, list[if back { list.len() - 1 - i } else { i }], back, mode)? }
         }
         .Alt(list) => {
             let ends: Vec<u64> = []
             for i in 0..list.len() {
                 if i + 1 == list.len() {
-                    gen_node(mut r, names, list[i], back, dot_all)?
+                    gen_node(mut r, names, list[i], back, mode)?
                     break
                 }
                 let split = r.insts.len()
                 r.insts.push(.Split { first: split.to_u32() + 1, second: 0 })
-                gen_node(mut r, names, list[i], back, dot_all)?
+                gen_node(mut r, names, list[i], back, mode)?
                 ends.push(r.insts.len())
                 r.insts.push(.Jump(0))
                 r.insts[split] = .Split { first: split.to_u32() + 1, second: r.insts.len().to_u32() }
@@ -603,26 +741,29 @@ priv fn gen_node(mut r: Regex, names: [(Text, u32)], n: Node, back: bool, dot_al
         }
         .Group { index, inner } => {
             r.insts.push(.Save(if back { index * 2 + 1 } else { index * 2 }))
-            gen_node(mut r, names, inner.view(), back, dot_all)?
+            gen_node(mut r, names, inner.view(), back, mode)?
             r.insts.push(.Save(if back { index * 2 } else { index * 2 + 1 }))
         }
-        .Repeat { inner, min, max, greedy, from, to } => gen_repeat(mut r, names, inner.view(), min, max, greedy, from, to, back, dot_all)?
-        .Start => r.insts.push(if r.multiline { .LineStart } else { .Start })
-        .End => r.insts.push(if r.multiline { .LineEnd } else { .End })
-        .Word(is) => r.insts.push(.Word { is })
-        .Ref(group) => r.insts.push(.Ref { group, back })
+        .Repeat { inner, min, max, greedy, from, to } => gen_repeat(mut r, names, inner.view(), min, max, greedy, from, to, back, mode)?
+        .Start => r.insts.push(if mode.lines { .LineStart } else { .Start })
+        .End => r.insts.push(if mode.lines { .LineEnd } else { .End })
+        .Word(is) => r.insts.push(.Word { is, fold: mode.fold })
+        .Ref(group) => r.insts.push(.Ref { group, back, fold: mode.fold })
         .NamedRef(name) => {
-            let group: u32 = 0
+            // Of the groups that share a name at most one has matched, and a reference to one that has not
+            // matches nothing.
+            let found = false
             for x in names {
-                if x.0 == name { group = x.1 }
+                if x.0 != name { continue }
+                found = true
+                r.insts.push(.Ref { group: x.1, back, fold: mode.fold })
             }
-            if group == 0 { fail RegexError { message: "Invalid regular expression: Invalid named capture referenced" } }
-            r.insts.push(.Ref { group, back })
+            if !found { fail RegexError { message: "Invalid regular expression: Invalid named capture referenced" } }
         }
         .Look { inner, ahead, not } => {
             let at = r.insts.len()
             r.insts.push(.Look { ahead, not, next: 0 })
-            gen_node(mut r, names, inner.view(), !ahead, dot_all)?
+            gen_node(mut r, names, inner.view(), !ahead, mode)?
             r.insts.push(.Matched)
             r.insts[at] = .Look { ahead, not, next: r.insts.len().to_u32() }
         }
@@ -642,12 +783,13 @@ priv fn always_moves(n: Node) -> bool {
             true
         }
         .Group { inner, .. } => always_moves(inner.view())
+        .Under { inner, .. } => always_moves(inner.view())
         .Repeat { inner, min, .. } => min > 0 && always_moves(inner.view())
         _ => false
     }
 }
 
-priv fn gen_repeat(mut r: Regex, names: [(Text, u32)], inner: Node, min: u32, max: u32, greedy: bool, from: u32, to: u32, back: bool, dot_all: bool) fails { RegexError } {
+priv fn gen_repeat(mut r: Regex, names: [(Text, u32)], inner: Node, min: u32, max: u32, greedy: bool, from: u32, to: u32, back: bool, mode: Mode) fails { RegexError } {
     if max == 0 { return }
     let forget = to > from
     if min == 0 && max == 1 {
@@ -660,7 +802,7 @@ priv fn gen_repeat(mut r: Regex, names: [(Text, u32)], inner: Node, min: u32, ma
             r.counters += 1
             r.insts.push(.Mark(mark))
         }
-        gen_node(mut r, names, inner, back, dot_all)?
+        gen_node(mut r, names, inner, back, mode)?
         if check { r.insts.push(.Moved(mark)) }
         r.insts[split] = choice(greedy, split + 1, r.insts.len())
         return
@@ -672,7 +814,7 @@ priv fn gen_repeat(mut r: Regex, names: [(Text, u32)], inner: Node, min: u32, ma
     let reg = r.counters
     let mark = r.counters + 1
     r.counters += 2
-    if min == 1 && !counted { gen_body(mut r, names, inner, from, to, forget, back, dot_all)? }
+    if min == 1 && !counted { gen_body(mut r, names, inner, from, to, forget, back, mode)? }
     if counted { r.insts.push(.Set0(reg)) }
     let top = r.insts.len()
     if counted && min > 0 { r.insts.push(.IfBelow { reg, n: min, to: 0 }) }
@@ -682,7 +824,7 @@ priv fn gen_repeat(mut r: Regex, names: [(Text, u32)], inner: Node, min: u32, ma
     if counted && min > 0 { r.insts[top] = .IfBelow { reg, n: min, to: body.to_u32() } }
     let check = !always_moves(inner)
     if check { r.insts.push(.Mark(mark)) }
-    gen_body(mut r, names, inner, from, to, forget, back, dot_all)?
+    gen_body(mut r, names, inner, from, to, forget, back, mode)?
     if counted { r.insts.push(.Count(reg)) }
 
     // A pass that read nothing would go round for ever; past the minimum it fails instead.
@@ -694,32 +836,20 @@ priv fn gen_repeat(mut r: Regex, names: [(Text, u32)], inner: Node, min: u32, ma
     r.insts[split] = choice(greedy, body, r.insts.len())
 }
 
-priv fn gen_body(mut r: Regex, names: [(Text, u32)], inner: Node, from: u32, to: u32, forget: bool, back: bool, dot_all: bool) fails { RegexError } {
+priv fn gen_body(mut r: Regex, names: [(Text, u32)], inner: Node, from: u32, to: u32, forget: bool, back: bool, mode: Mode) fails { RegexError } {
     if forget { r.insts.push(.Forget { from, to }) }
-    gen_node(mut r, names, inner, back, dot_all)?
+    gen_node(mut r, names, inner, back, mode)?
 }
 
 priv fn choice(greedy: bool, body: u64, end: u64) -> Inst {
     if greedy { .Split { first: body.to_u32(), second: end.to_u32() } } else { .Split { first: end.to_u32(), second: body.to_u32() } }
 }
 
-/// `c` with the difference between cases removed.
-priv fn fold_case(c: u32, unicode: bool) -> u32 {
-    if c < 128 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
-    let u = upper_of(c)
-    if !unicode && u < 128 { c } else { u }
-}
-
-priv fn upper_of(c: u32) -> u32 {
-    if c >= 0xd800 && c < 0xe000 { return c }
-    if c > 0x10ffff { return c }
-    let x: u32 = std.text.upper_char(std.text.Char(c))
-    x
-}
-
-priv fn lower_of(c: u32) -> u32 {
-    if c >= 0xd800 && c < 0xe000 { return c }
-    if c > 0x10ffff { return c }
-    let x: u32 = std.text.lower_char(std.text.Char(c))
-    x
+priv fn tester(s: CharSet, fold: bool, unicode: bool) -> Tester {
+    let ranges = if fold { fold_set(s.ranges, unicode) } else { s.ranges.clone() }
+    let low = [false; 128]
+    for r in ranges {
+        for c in r.lo..std.num.min(r.hi + 1, 128) { low[c] = true }
+    }
+    Tester { low, ranges: move ranges, not: s.not }
 }

@@ -1,0 +1,145 @@
+/// Unicode normalization.
+namespace js
+
+@derive(Copy, Eq) priv enum NormalForm { Nfc, Nfd, Nfkc, Nfkd }
+
+/// The normalization tables, read once by the first text that needs them.
+pub struct Normalizer {
+    priv canonical: Map<u32, Vec<u32>>
+    priv compatible: Map<u32, Vec<u32>>
+    /// Combining classes other than zero.
+    priv classes: Map<u32, u32>
+    /// What two characters compose to, by the first and the second.
+    priv pairs: Map<u64, u32>
+}
+
+/// Reads a table of characters that each stand for several.
+priv fn decode_strings(data: str) -> Vec<(u32, Vec<u32>)> {
+    let out: Vec<(u32, Vec<u32>)> = []
+    let r = NumReader { data: data.clone(), at: 0 }
+    let c: u32 = 0
+    while !r.done() {
+        c += r.next()
+        let to: Vec<u32> = []
+        for _ in 0..r.next() { to.push(r.next()) }
+        out.push((c, move to))
+    }
+    out
+}
+
+priv fn pair_key(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+
+pub fn Normalizer.new() -> Normalizer {
+    let n = Normalizer { canonical: Map.new(), compatible: Map.new(), classes: Map.new(), pairs: Map.new() }
+    let never = decode_set(NOT_COMPOSED)
+    for x in decode_strings(CANONICAL) {
+        if x.1.len() == 2 && !in_ranges(never, x.0) { n.pairs.insert(pair_key(x.1[0], x.1[1]), x.0) }
+        n.canonical.insert(x.0, x.1.clone())
+    }
+    for x in decode_strings(COMPATIBLE) { n.compatible.insert(x.0, x.1.clone()) }
+    let r = NumReader { data: COMBINING.clone(), at: 0 }
+    let at: u32 = 0
+    while !r.done() {
+        at += r.next()
+        let len = r.next()
+        let class = r.next()
+        for c in at..at + len { n.classes.insert(c, class) }
+        at += len
+    }
+    n
+}
+
+priv fn Normalizer.class(n: Normalizer, c: u32) -> u32 { if c < 0x300 { 0 } else { n.classes.get_cloned(c) ?? 0 } }
+
+// Hangul syllables are composed by arithmetic.
+priv const HANGUL: u32 = 0xac00
+priv const HANGUL_COUNT: u32 = 11172
+priv const LEAD: u32 = 0x1100
+priv const VOWEL: u32 = 0x1161
+priv const TRAIL: u32 = 0x11a7
+
+/// Appends the full decomposition of `c`. Its characters keep their order until [[Normalizer.reorder]].
+priv fn Normalizer.decompose(n: Normalizer, c: u32, compatible: bool, mut out: Vec<u32>) {
+    if c < 0xa0 {
+        out.push(c)
+        return
+    }
+    if c >= HANGUL && c < HANGUL + HANGUL_COUNT {
+        let s = c - HANGUL
+        out.push(LEAD + s / 588)
+        out.push(VOWEL + s % 588 / 28)
+        if s % 28 != 0 { out.push(TRAIL + s % 28) }
+        return
+    }
+    let to = n.canonical.get_cloned(c)
+    if to is .None && compatible { to = n.compatible.get_cloned(c) }
+    if to is .Some(list) {
+        // The tables nest a few levels at most.
+        for x in list { n.decompose(x, compatible, mut out) }
+    } else {
+        out.push(c)
+    }
+}
+
+/// Puts each run of combining characters in the order of their classes.
+priv fn Normalizer.reorder(n: Normalizer, mut s: Vec<u32>) {
+    let i: u64 = 0
+    while i < s.len() {
+        if n.class(s[i]) == 0 {
+            i += 1
+            continue
+        }
+        let end = i
+        let run: Vec<(u32, u32)> = []
+        while end < s.len() && n.class(s[end]) != 0 {
+            run.push((n.class(s[end]), s[end]))
+            end += 1
+        }
+        run.sort_by { a, b => a.0.cmp(b.0) }
+        for k in 0..run.len() { s[i + k] = run[k].1 }
+        i = end
+    }
+}
+
+priv fn Normalizer.pair(n: Normalizer, a: u32, b: u32) -> Option<u32> {
+    if a >= LEAD && a < LEAD + 19 && b >= VOWEL && b < VOWEL + 21 { return .Some(HANGUL + ((a - LEAD) * 21 + (b - VOWEL)) * 28) }
+    if a >= HANGUL && a < HANGUL + HANGUL_COUNT && (a - HANGUL) % 28 == 0 && b > TRAIL && b < TRAIL + 28 { return .Some(a + b - TRAIL) }
+    n.pairs.get_cloned(pair_key(a, b))
+}
+
+/// Composes each character with the last starter that nothing between them blocks.
+priv fn Normalizer.compose(n: Normalizer, s: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let starter: Option<u64> = .None
+    let last: u32 = 0
+    for c in s {
+        let class = n.class(c)
+        if starter is .Some(at) {
+            if out.len() == at + 1 || last < class && last != 0 {
+                if n.pair(out[at], c) is .Some(both) {
+                    out[at] = both
+                    continue
+                }
+            }
+        }
+        if class == 0 { starter = .Some(out.len()) }
+        last = class
+        out.push(c)
+    }
+    out
+}
+
+pub fn Normalizer.text(n: Normalizer, t: Text, form: NormalForm) -> Text {
+    let s: Vec<u32> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.scalar(i)
+        i += scalar_units(c)
+        n.decompose(c, form is .Nfkc | .Nfkd, mut s)
+    }
+    n.reorder(mut s)
+    if form is .Nfc | .Nfkc { s = n.compose(s) }
+    let out = TextBuilder.new()
+    for c in s { out.push_scalar(c) }
+    out.finish()
+}

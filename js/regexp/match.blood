@@ -65,9 +65,9 @@ priv fn run_match(r: Regex, t: Text, start: u32, from: u32, mut m: Matcher) -> M
         if m.fuel < 0 { return .Exhausted }
         let ok = true
         match r.insts[pc] {
-            .Char { c, back } => {
+            .Char { c, back, fold } => {
                 if read(r, t, at, n, back) is .Some((x, next)) {
-                    ok = (if r.ignore_case { fold_case(x, r.unicode) } else { x }) == c
+                    ok = (if fold { fold_case(x, r.unicode) } else { x }) == c
                     at = next
                 } else {
                     ok = false
@@ -81,9 +81,10 @@ priv fn run_match(r: Regex, t: Text, start: u32, from: u32, mut m: Matcher) -> M
                     ok = false
                 }
             }
-            .Set { at: s, back } => {
+            .Set { at: s, back, fold } => {
                 if read(r, t, at, n, back) is .Some((x, next)) {
-                    ok = in_set(r, r.sets[s], x)
+                    let k = if fold { fold_case(x, r.unicode) } else { x }
+                    ok = (if k < 128 { r.sets[s].low[k] } else { in_ranges(r.sets[s].ranges, k) }) != r.sets[s].not
                     at = next
                 } else {
                     ok = false
@@ -106,8 +107,8 @@ priv fn run_match(r: Regex, t: Text, start: u32, from: u32, mut m: Matcher) -> M
             .End => { ok = at == n }
             .LineStart => { ok = at == 0 || is_terminator(t.unit((at - 1).to_u64()).to_u32()) }
             .LineEnd => { ok = at == n || is_terminator(t.unit(at.to_u64()).to_u32()) }
-            .Word { is } => { ok = (is_word(r, t, at, n, true) != is_word(r, t, at, n, false)) == is }
-            .Ref { group, back } => {
+            .Word { is, fold } => { ok = (is_word(r, t, at, n, true, fold) != is_word(r, t, at, n, false, fold)) == is }
+            .Ref { group, back, fold } => {
                 let a = m.saves[group * 2]
                 let b = m.saves[group * 2 + 1]
                 if a != UNSET && b != UNSET {
@@ -117,7 +118,7 @@ priv fn run_match(r: Regex, t: Text, start: u32, from: u32, mut m: Matcher) -> M
                         for i in 0..len {
                             let x = t.unit((a + i).to_u64()).to_u32()
                             let y = t.unit((p + i).to_u64()).to_u32()
-                            if x != y && !(r.ignore_case && fold_case(x, r.unicode) == fold_case(y, r.unicode)) { ok = false }
+                            if x != y && !(fold && fold_case(x, r.unicode) == fold_case(y, r.unicode)) { ok = false }
                         }
                         at = if back { p } else { p + len }
                     }
@@ -204,33 +205,23 @@ priv fn read(r: Regex, t: Text, at: u32, n: u32, back: bool) -> Option<(u32, u32
 @inline priv fn is_terminator(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
 
 /// Whether the unit before `at`, or at it, is a word character.
-priv fn is_word(r: Regex, t: Text, at: u32, n: u32, before: bool) -> bool {
+priv fn is_word(r: Regex, t: Text, at: u32, n: u32, before: bool, fold: bool) -> bool {
     if before && at == 0 || !before && at >= n { return false }
     let c = t.unit((if before { at - 1 } else { at }).to_u64()).to_u32()
-    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || r.unicode && r.ignore_case && (c == 0x17f || c == 0x212a)
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || r.unicode && fold && (c == 0x17f || c == 0x212a)
 }
 
-priv fn in_set(r: Regex, s: CharSet, c: u32) -> bool {
-    let yes = has_char(s, c)
-    if !yes && r.ignore_case { yes = has_char(s, lower_of(c)) || has_char(s, fold_case(c, r.unicode)) }
-    yes != s.not
-}
-
-priv fn has_char(s: CharSet, c: u32) -> bool {
-    for x in s.ranges {
-        if c >= x.lo && c <= x.hi { return true }
+/// The names of `r` in order, each with the group that has matched of those that share it.
+priv fn named_groups(r: Regex, bounds: [u32]) -> Vec<(Text, u32)> {
+    let out: Vec<(Text, u32)> = []
+    for x in r.names {
+        let seen = false
+        for y in mut out {
+            if y.0 != x.0 { continue }
+            seen = true
+            if bounds[x.1 * 2 + 1] != UNSET { y.1 = x.1 }
+        }
+        if !seen { out.push((x.0.clone(), x.1)) }
     }
-    for x in s.tests {
-        if char_test(x.0, c) == x.1 { return true }
-    }
-    false
-}
-
-priv fn char_test(t: CharTest, c: u32) -> bool {
-    if c >= 0xd800 && c < 0xe000 { return false }
-    match t {
-        .Letter => c <= 0x10ffff && std.text.is_alphabetic(std.text.Char(c))
-        .Upper => lower_of(c) != c
-        .Lower => upper_of(c) != c || c == 0xdf
-    }
+    out
 }

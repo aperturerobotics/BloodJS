@@ -14,7 +14,8 @@ priv const MATCH_FUEL: i64 = 1 << 27
 priv fn install_regexp(mut vm: Vm) {
     let p = proto_object(mut vm, vm.realm.object)
     vm.realm.regexp = p
-    let _ = constructor(mut vm, "RegExp", 2, .RegExpConstructor, p)
+    let c = constructor(mut vm, "RegExp", 2, .RegExpConstructor, p)
+    methods(mut vm, c, [("escape", 1, .RegExpEscape)])
     methods(mut vm, p, [("exec", 1, .RegExpExec), ("test", 1, .RegExpTest), ("toString", 0, .RegExpToString)])
     if find_data(vm, p, K_EXEC) is .Some(v) { vm.realm.regexp_exec = v }
     let _ = symbol_method(mut vm, p, S_MATCH, "[Symbol.match]", 1, .RegExpMatch)
@@ -122,12 +123,11 @@ priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -
 
 /// The unit every match of `r` must start with, if there is one.
 priv fn first_unit(r: Regex) -> Option<u16> {
-    if r.ignore_case { return .None }
     let i: u64 = 0
     while i < r.insts.len() {
         match r.insts[i] {
             .Save(_) => {}
-            .Char { c, back } => return if !back && c < 0xd800 { .Some(c.to_u16()) } else { .None }
+            .Char { c, back, fold } => return if !back && !fold && c < 0xd800 { .Some(c.to_u16()) } else { .None }
             _ => return .None
         }
         i += 1
@@ -179,7 +179,7 @@ priv fn group_text(vm: Vm, s: StrId, bounds: [u32], g: u64) -> Option<Text> {
 priv fn found_of(vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Found {
     let f = Found { from: bounds[0].to_u64(), to: bounds[1].to_u64(), groups: [], names: [] }
     for g in 1..bounds.len() / 2 { f.groups.push(group_text(vm, s, bounds, g)) }
-    for n in vm.heap.regexps.rows[row].program.names { f.names.push((n.0.clone(), group_text(vm, s, bounds, n.1.to_u64()))) }
+    for n in named_groups(vm.heap.regexps.rows[row].program, bounds) { f.names.push((n.0.clone(), group_text(vm, s, bounds, n.1.to_u64()))) }
     f
 }
 
@@ -195,7 +195,7 @@ priv fn match_array(mut vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Value {
     add_prop(mut vm.heap, o, K_INDEX, .Num(bounds[0].to_f64()), F_ALL)
     add_prop(mut vm.heap, o, K_INPUT, .Str(s), F_ALL)
     let groups: Value = .Undefined
-    let pairs: Vec<(Text, u32)> = vm.heap.regexps.rows[row].program.names.clone()
+    let pairs = named_groups(vm.heap.regexps.rows[row].program, bounds)
     if !pairs.is_empty() {
         let g = add_obj(mut vm.heap, .None, .Plain)
         for p in pairs {
@@ -447,6 +447,7 @@ priv fn reg_exp_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     let usual = vm.realm.regexp
     let .Object(c) = hold(mut vm, make_regexp(mut vm, code, usual, source, fl)?) else { return .Undefined }
     let .RegExp(row) = kind_of(vm.heap, c) else { return .Undefined }
+    let whole = flags.contains("u") || flags.contains("v")
     let n = str_len(vm.heap, s)
     if n == 0 {
         if search_regexp(mut vm, row, s, 0, true)? is .None { push_item(mut vm.heap, out, .Str(s)) }
@@ -461,7 +462,8 @@ priv fn reg_exp_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
         let end = b[1].to_u64()
         if start >= n { break }
         if end == start && start == from || end == from {
-            at = std.num.max(at, start) + 1
+            at = std.num.max(at, start)
+            at += if whole { scalar_units(text_of(vm.heap, s).scalar(at)) } else { 1 }
             continue
         }
         let piece = text_value(mut vm, text_of(vm.heap, s).slice(from, start))
@@ -473,7 +475,7 @@ priv fn reg_exp_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
             if vm.heap.objs.get(out).items.len() >= max.to_u64() { return .Object(out) }
         }
         from = end
-        at = if end == start { end + 1 } else { end }
+        at = end
     }
     let rest = text_value(mut vm, text_of(vm.heap, s).slice(from, n))
     push_item(mut vm.heap, out, rest)
@@ -499,6 +501,48 @@ priv fn shown_source(t: Text) -> Text {
         i += 1
     }
     out.finish()
+}
+
+/// The characters `RegExp.escape` writes in hex: punctuation that means something in some pattern.
+priv const ESCAPED: str = ",-=<>#&!%:;@~'`\""
+
+priv fn is_one_of(set: str, c: u32) -> bool {
+    let bytes: [u8] = set
+    for b in bytes { if b.to_u32() == c { return true } }
+    false
+}
+
+/// `t` as a pattern that matches just that text, wherever it is put in a larger one.
+priv fn escape_pattern(t: Text) -> Text {
+    let out = TextBuilder.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.scalar(i)
+        let first = i == 0 && c < 128 && std.text.is_ascii_alnum(c.to_u8())
+        i += scalar_units(c)
+        if is_one_of("^$$\\.*+?()[]{}|/", c) {
+            out.push_unit('\\')
+            out.push_scalar(c)
+        } else if c >= 9 && c <= 13 {
+            out.push_unit('\\')
+            let letters: [u8] = "tnvfr"
+            out.push_unit(letters[c - 9].to_u16())
+        } else if first || is_one_of(ESCAPED, c) || is_js_space(c) || c >= 0xd800 && c < 0xe000 {
+            out.push_str(if c < 0x100 { "\\x" } else { "\\u" })
+            for s in [12u32, 8, 4, 0] {
+                if s < 8 || c >= 0x100 { out.push_unit(HEX[((c >> s) & 15).to_u64()].to_u16()) }
+            }
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.finish()
+}
+
+priv fn reg_exp_escape(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let .Str(s) = arg(vm, a, 0) else { fail type_error(mut vm, code, "RegExp.escape expects a string.") }
+    let t = escape_pattern(flat_text(mut vm, s))
+    text_value(mut vm, move t)
 }
 
 priv fn reg_exp_source(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {

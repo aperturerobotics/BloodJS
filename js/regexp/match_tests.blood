@@ -43,3 +43,32 @@ test "mistakes in a pattern" {
     assert at_start("(a", "", "") == "Invalid regular expression: /(a/: Unterminated group"
     assert at_start("a", "gg", "") == "Invalid flags supplied to RegExp constructor 'gg'"
 }
+
+test "flags for part of a pattern" {
+    assert at_start("a(?i:b)c", "", "aBc") == "0-3"
+    assert at_start("a(?i:b)c", "", "aBC") == "no"
+    assert at_start("(?-i:a)b", "i", "aB") == "0-2"
+    assert at_start("(?s:.)", "", "\n") == "0-1"
+    assert at_start("(?i-i:a)", "", "") == "Invalid regular expression: /(?i-i:a)/: Invalid group"
+}
+
+test "a name may repeat in alternatives only" {
+    assert at_start("(?:(?<y>\\d)|(?<y>\\w))\\k<y>", "", "aa") == "0-2 - 0-1"
+    assert at_start("(?<y>a)(?<y>b)", "", "") == "Invalid regular expression: /(?<y>a)(?<y>b)/: Duplicate capture group name"
+}
+
+test "sets of characters and strings" {
+    assert at_start("[\\p{L}--[a-z]]+", "v", "\u{c9}Aa") == "0-2"
+    assert at_start("[\\w&&[^\\d]]+", "v", "ab1") == "0-2"
+    assert at_start("[\\q{abc|a}x]", "v", "abc") == "0-3"
+    assert at_start("[^\\q{ab}]", "v", "") == "Invalid regular expression: /[^\\q{ab}]/: Negated character class may contain strings"
+}
+
+test "properties and case" {
+    assert at_start("\\p{Script=Greek}\\p{Lu}\\P{ASCII}", "u", "\u{3b1}\u{c9}\u{1F600}") == "0-4"
+    assert at_start("\\p{Nope}", "u", "") == "Invalid regular expression: /\\p{Nope}/: Invalid property name"
+    // The Kelvin sign is a k only to a pattern that knows Unicode.
+    assert at_start("k", "i", "\u{212a}") == "no"
+    assert at_start("k", "iu", "\u{212a}") == "0-1"
+    assert at_start("[^\u{df}]", "iu", "\u{1e9e}") == "no"
+}

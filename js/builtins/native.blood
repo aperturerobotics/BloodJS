@@ -51,7 +51,7 @@ pub enum Native {
     ProxyRevoke, QueueMicrotask, ReflectApply, ReflectConstruct, ReflectDefineProperty
     ReflectDeleteProperty, ReflectGet, ReflectGetOwnPropertyDescriptor, ReflectGetPrototypeOf
     ReflectHas, ReflectIsExtensible, ReflectOwnKeys, ReflectPreventExtensions, ReflectSet
-    ReflectSetPrototypeOf, RegExpConstructor, RegExpDotAll, RegExpExec, RegExpFlags, RegExpGlobal
+    ReflectSetPrototypeOf, RegExpConstructor, RegExpDotAll, RegExpEscape, RegExpExec, RegExpFlags, RegExpGlobal
     RegExpHasIndices, RegExpIgnoreCase, RegExpMatch, RegExpMatchAll, RegExpMultiline, RegExpReplace
     RegExpSearch, RegExpSource, RegExpSplit, RegExpSticky, RegExpTest, RegExpToString, RegExpUnicode
     RegExpUnicodeSets, ReturnThis, SetAdd, SetClear, SetConstructor, SetDelete, SetDifference
@@ -360,6 +360,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ReflectSetPrototypeOf => reflect_set_prototype_of(mut vm, code, a)?
         .RegExpConstructor => reg_exp_constructor(mut vm, code, a)?
         .RegExpDotAll => reg_exp_dot_all(mut vm, code, a)?
+        .RegExpEscape => reg_exp_escape(mut vm, code, a)?
         .RegExpExec => reg_exp_exec(mut vm, code, a)?
         .RegExpFlags => reg_exp_flags(mut vm, code, a)?
         .RegExpGlobal => reg_exp_global(mut vm, code, a)?

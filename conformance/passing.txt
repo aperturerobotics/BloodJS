@@ -660,18 +660,26 @@ pass protector_ic_symiter_write
 pass protector_redefine
 pass protector_symiter_define
 pass recursion_native_frame_cap
+pass regex_ascii_subject
 pass regex_backreference
+pass regex_capture_reset
+pass regex_class_sets
 pass regex_dot_astral
 pass regex_last_index
 pass regex_lookbehind
 pass regex_match_all
+pass regex_modifiers
 pass regex_named_groups
+pass regex_property_names
 pass regex_sticky
 pass regex_to_string
 pass regex_unicode_escape
 pass regexp_flag_d
 pass regexp_flag_v
+pass regexp_group_name_escape_r10
+pass regexp_group_name_escape_r3
 pass regexp_group_name_escape_r9
+pass regexp_named_groups_object
 pass regexp_replace_string_cap_01
 pass regexp_split_source
 pass rem_store_local
@@ -714,7 +722,9 @@ pass spread_size_hint
 pass stack_line_terminators
 pass str_ascii_view
 pass str_buffer_reuse_gc
+pass str_methods_short
 pass str_plane16_append
+pass strict_eq_chars
 pass strict_this_undefined
 pass string_at
 pass string_builder_aliases
@@ -727,6 +737,7 @@ pass string_limit_replace_joins
 pass string_line_separators
 pass string_locale_compare
 pass string_lone_surrogates
+pass string_normalize
 pass string_pad
 pass string_raw
 pass string_repeat_huge
@@ -736,6 +747,7 @@ pass string_replace_named
 pass string_split_regex_limit
 pass string_starts_with_position
 pass string_substring
+pass string_to_upper_special
 pass strings_base_concat_metered
 pass strings_compare_units
 pass strings_concat_shapes
@@ -856,6 +868,7 @@ pass uncaught_throw_symbol_01
 pass undeclared_assign_reference_error
 pass unhandled_rejection_after
 pass unhandled_rejection_boolean_01
+pass unicode_case_ascii_mix
 pass uri_codec_edges
 pass uri_decode_escapes_01
 pass uri_encode_lone_surrogate_01
@@ -2046,6 +2059,7 @@ reject syntax_regex_bad_property
 reject syntax_regex_bad_unicode_escape
 reject syntax_regex_class_bad
 reject syntax_regex_class_range_u
+reject syntax_regex_class_set_v
 reject syntax_regex_dup_flag
 reject syntax_regex_dup_flag2
 reject syntax_regex_dup_group_name
@@ -2057,6 +2071,7 @@ reject syntax_regex_flag_unknown2
 reject syntax_regex_incomplete_quantifier
 reject syntax_regex_literal
 reject syntax_regex_lone_bracket
+reject syntax_regex_negated_strings
 reject syntax_regex_unmatched_paren
 reject syntax_regex_v_nested_open
 reject syntax_rest_arrow_not_last

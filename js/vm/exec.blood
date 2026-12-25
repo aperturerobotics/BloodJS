@@ -918,7 +918,7 @@ priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: 
 }
 
 @inline
-priv fn is_exotic(k: Kind) -> bool { k is .Array | .Arguments | .String(_) }
+priv fn is_exotic(k: Kind) -> bool { k is .Array | .Arguments | .String(_) | .TypedArray(_) }
 
 /// The prototype of `o` that holds data property `key` in a slot, if every one before it is ordinary.
 priv fn find_holder(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<(ObjId, u32)> {
@@ -1044,6 +1044,12 @@ priv fn elem_slow(mut vm: Vm, code: Code) -> Value needs { Host } fails { Fault 
     let v = peek(vm, 1)
     let k = peek(vm, 0)
     if elem_fast(vm, v, k) is .Some(x) { return x }
+    if v is .Object(o) && k is .Num(n) {
+        if typed_view(vm.heap, o) is .Some(w) {
+            let i = n.to_u64()
+            if i.to_f64() == n && i < w.len { return read_elem(mut vm, w, i) }
+        }
+    }
     if is_nullish(v) {
         let what = key_text(mut vm, k)
         fail type_error(mut vm, code, "Cannot read properties of ${describe(vm, v)} (reading '$what').")
@@ -1088,6 +1094,13 @@ priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
                         vm.heap.objs.slots[row].value.items.push(v)
                         return
                     }
+                }
+            } else if vm.heap.objs.slots[row].value.kind is .TypedArray(_) {
+                let i = n.to_u64()
+                let len = (typed_view(vm.heap, o) ?? std.Default.default()).len
+                if i.to_f64() == n && i < len {
+                    set_typed(mut vm, code, o, .Some(i.to_u32()), v)?
+                    return
                 }
             }
         }

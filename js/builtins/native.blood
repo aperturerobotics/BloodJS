@@ -3,19 +3,23 @@ namespace js
 
 @derive(Copy, Eq)
 pub enum Native {
-    AggregateErrorConstructor, ArrayAt, ArrayConcat, ArrayConstructor, ArrayCopyWithin, ArrayEntries
-    ArrayEvery, ArrayFill, ArrayFilter, ArrayFind, ArrayFindIndex, ArrayFindLast, ArrayFindLastIndex
-    ArrayFlat, ArrayFlatMap, ArrayForEach, ArrayFrom, ArrayIncludes, ArrayIndexOf, ArrayIsArray
-    ArrayJoin, ArrayKeys, ArrayLastIndexOf, ArrayMap, ArrayOf, ArrayPop, ArrayPush, ArrayReduce
-    ArrayReduceRight, ArrayReverse, ArrayShift, ArraySlice, ArraySome, ArraySort, ArraySplice
-    ArrayToLocaleString, ArrayToReversed, ArrayToSorted, ArrayToSpliced, ArrayToString, ArrayUnshift
-    ArrayValues, ArrayWith, AsyncFromSyncNext, AsyncFromSyncReturn, AsyncFromSyncThrow
-    AsyncGeneratorFailed, AsyncGeneratorNext, AsyncGeneratorReturn, AsyncGeneratorReturned
-    AsyncGeneratorThrow, BigIntAsIntN, BigIntAsUintN, BigIntConstructor, BigIntToLocaleString
-    BigIntToString, BigIntValueOf, BooleanConstructor, BooleanToString, BooleanValueOf, CombineElement
-    CombineFulfilled, CombineRejected, ConsoleAssert, ConsoleCount, ConsoleCountReset, ConsoleDebug
-    ConsoleDir, ConsoleError, ConsoleGroup, ConsoleGroupEnd, ConsoleLog, ConsoleTable, ConsoleTime
-    ConsoleTimeEnd, ConsoleTimeLog, ConsoleTrace, ConsoleWarn, DateConstructor, DateGetDate
+    AggregateErrorConstructor, ArrayAt, ArrayBufferByteLength, ArrayBufferConstructor
+    ArrayBufferIsView, ArrayBufferSlice, ArrayConcat, ArrayConstructor, ArrayCopyWithin
+    ArrayEntries, ArrayEvery, ArrayFill, ArrayFilter, ArrayFind, ArrayFindIndex, ArrayFindLast
+    ArrayFindLastIndex, ArrayFlat, ArrayFlatMap, ArrayForEach, ArrayFrom, ArrayIncludes
+    ArrayIndexOf, ArrayIsArray, ArrayJoin, ArrayKeys, ArrayLastIndexOf, ArrayMap, ArrayOf, ArrayPop
+    ArrayPush, ArrayReduce, ArrayReduceRight, ArrayReverse, ArrayShift, ArraySlice, ArraySome
+    ArraySort, ArraySplice, ArrayToLocaleString, ArrayToReversed, ArrayToSorted, ArrayToSpliced
+    ArrayToString, ArrayUnshift, ArrayValues, ArrayWith, AsyncFromSyncNext, AsyncFromSyncReturn
+    AsyncFromSyncThrow, AsyncGeneratorFailed, AsyncGeneratorNext, AsyncGeneratorReturn
+    AsyncGeneratorReturned, AsyncGeneratorThrow, Atob, BigIntAsIntN, BigIntAsUintN
+    BigIntConstructor, BigIntToLocaleString, BigIntToString, BigIntValueOf, BooleanConstructor
+    BooleanToString, BooleanValueOf, Btoa, BytesFromBase64, BytesFromHex, BytesSetFromBase64
+    BytesSetFromHex, BytesToBase64, BytesToHex, CombineElement, CombineFulfilled, CombineRejected
+    ConsoleAssert, ConsoleCount, ConsoleCountReset, ConsoleDebug, ConsoleDir, ConsoleError
+    ConsoleGroup, ConsoleGroupEnd, ConsoleLog, ConsoleTable, ConsoleTime, ConsoleTimeEnd
+    ConsoleTimeLog, ConsoleTrace, ConsoleWarn, DataViewBuffer, DataViewByteLength
+    DataViewByteOffset, DataViewConstructor, DataViewGet, DataViewSet, DateConstructor, DateGetDate
     DateGetDay, DateGetFullYear, DateGetHours, DateGetMilliseconds, DateGetMinutes, DateGetMonth
     DateGetSeconds, DateGetTime, DateGetTimezoneOffset, DateGetUtcDate, DateGetUtcDay
     DateGetUtcFullYear, DateGetUtcHours, DateGetUtcMilliseconds, DateGetUtcMinutes, DateGetUtcMonth
@@ -30,16 +34,16 @@ pub enum Native {
     FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
     HelperReturn, IteratorConstructor, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
     IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
-    IteratorSome, IteratorTake, IteratorToArray, JsonParse, JsonStringify, MapClearAll, MapConstructor
-    MapDelete, MapEntries, MapForEach, MapGet, MapGroupBy, MapHas, MapKeys, MapSet, MapSize, MapValues
-    MathAbs, MathAcos, MathAcosh, MathAsin, MathAsinh, MathAtan, MathAtan2, MathAtanh, MathCbrt
-    MathCeil, MathClz32, MathCos, MathCosh, MathExp, MathExpm1, MathFloor, MathFround, MathHypot
-    MathImul, MathLog, MathLog10, MathLog1p, MathLog2, MathMax, MathMin, MathPow, MathRandom
-    MathRound, MathSign, MathSin, MathSinh, MathSqrt, MathTan, MathTanh, MathTrunc, Nothing
-    NumberConstructor, NumberIsFinite, NumberIsInteger, NumberIsNaN, NumberIsSafeInteger
-    NumberToExponential, NumberToFixed, NumberToLocaleString, NumberToPrecision, NumberToString
-    NumberValueOf, ObjectAssign, ObjectConstructor, ObjectCreate, ObjectDefineProperties
-    ObjectDefineProperty, ObjectEntries, ObjectFreeze, ObjectFromEntries
+    IteratorSome, IteratorTake, IteratorToArray, JsonParse, JsonStringify, MapClearAll
+    MapConstructor, MapDelete, MapEntries, MapForEach, MapGet, MapGroupBy, MapHas, MapKeys, MapSet
+    MapSize, MapValues, MathAbs, MathAcos, MathAcosh, MathAsin, MathAsinh, MathAtan, MathAtan2
+    MathAtanh, MathCbrt, MathCeil, MathClz32, MathCos, MathCosh, MathExp, MathExpm1, MathFloor
+    MathFround, MathHypot, MathImul, MathLog, MathLog10, MathLog1p, MathLog2, MathMax, MathMin
+    MathPow, MathRandom, MathRound, MathSign, MathSin, MathSinh, MathSqrt, MathTan, MathTanh
+    MathTrunc, Nothing, NumberConstructor, NumberIsFinite, NumberIsInteger, NumberIsNaN
+    NumberIsSafeInteger, NumberToExponential, NumberToFixed, NumberToLocaleString, NumberToPrecision
+    NumberToString, NumberValueOf, ObjectAssign, ObjectConstructor, ObjectCreate
+    ObjectDefineProperties, ObjectDefineProperty, ObjectEntries, ObjectFreeze, ObjectFromEntries
     ObjectGetOwnPropertyDescriptor, ObjectGetOwnPropertyDescriptors, ObjectGetOwnPropertyNames
     ObjectGetOwnPropertySymbols, ObjectGetPrototypeOf, ObjectGroupBy, ObjectHasOwn
     ObjectHasOwnProperty, ObjectIs, ObjectIsExtensible, ObjectIsFrozen, ObjectIsPrototypeOf
@@ -51,22 +55,28 @@ pub enum Native {
     ProxyRevoke, QueueMicrotask, ReflectApply, ReflectConstruct, ReflectDefineProperty
     ReflectDeleteProperty, ReflectGet, ReflectGetOwnPropertyDescriptor, ReflectGetPrototypeOf
     ReflectHas, ReflectIsExtensible, ReflectOwnKeys, ReflectPreventExtensions, ReflectSet
-    ReflectSetPrototypeOf, RegExpConstructor, RegExpDotAll, RegExpEscape, RegExpExec, RegExpFlags, RegExpGlobal
-    RegExpHasIndices, RegExpIgnoreCase, RegExpMatch, RegExpMatchAll, RegExpMultiline, RegExpReplace
-    RegExpSearch, RegExpSource, RegExpSplit, RegExpSticky, RegExpTest, RegExpToString, RegExpUnicode
-    RegExpUnicodeSets, ReturnThis, SetAdd, SetClear, SetConstructor, SetDelete, SetDifference
-    SetEntries, SetForEach, SetHas, SetIntersection, SetIsDisjointFrom, SetIsSubsetOf, SetIsSupersetOf
-    SetSize, SetSymmetricDifference, SetUnion, SetValues, StringAt, StringCharAt, StringCharCodeAt
-    StringCodePointAt, StringConcat, StringConstructor, StringEndsWith, StringFromCharCode
-    StringFromCodePoint, StringIncludes, StringIndexOf, StringIsWellFormed, StringIterator
-    StringLastIndexOf, StringLocaleCompare, StringMatch, StringMatchAll, StringNormalize, StringPadEnd
-    StringPadStart, StringRaw, StringRepeat, StringReplace, StringReplaceAll, StringSearch
-    StringSlice, StringSplit, StringStartsWith, StringSubstr, StringSubstring, StringToLowerCase
-    StringToString, StringToUpperCase, StringToWellFormed, StringTrim, StringTrimEnd, StringTrimStart
-    StringValueOf, StructuredClone, SymbolConstructor, SymbolDescription, SymbolFor, SymbolKeyFor
-    SymbolToString, SymbolValueOf, WeakMapConstructor, WeakMapDelete, WeakMapGet, WeakMapHas
-    WeakMapSet, WeakSetAdd, WeakSetConstructor, WeakSetDelete, WeakSetHas, WrapResult, WrapperNext
-    WrapperReturn
+    ReflectSetPrototypeOf, RegExpConstructor, RegExpDotAll, RegExpEscape, RegExpExec, RegExpFlags
+    RegExpGlobal, RegExpHasIndices, RegExpIgnoreCase, RegExpMatch, RegExpMatchAll, RegExpMultiline
+    RegExpReplace, RegExpSearch, RegExpSource, RegExpSplit, RegExpSticky, RegExpTest, RegExpToString
+    RegExpUnicode, RegExpUnicodeSets, ReturnThis, SetAdd, SetClear, SetConstructor, SetDelete
+    SetDifference, SetEntries, SetForEach, SetHas, SetIntersection, SetIsDisjointFrom, SetIsSubsetOf
+    SetIsSupersetOf, SetSize, SetSymmetricDifference, SetUnion, SetValues, StringAt, StringCharAt
+    StringCharCodeAt, StringCodePointAt, StringConcat, StringConstructor, StringEndsWith
+    StringFromCharCode, StringFromCodePoint, StringIncludes, StringIndexOf, StringIsWellFormed
+    StringIterator, StringLastIndexOf, StringLocaleCompare, StringMatch, StringMatchAll
+    StringNormalize, StringPadEnd, StringPadStart, StringRaw, StringRepeat, StringReplace
+    StringReplaceAll, StringSearch, StringSlice, StringSplit, StringStartsWith, StringSubstr
+    StringSubstring, StringToLowerCase, StringToString, StringToUpperCase, StringToWellFormed
+    StringTrim, StringTrimEnd, StringTrimStart, StringValueOf, StructuredClone, SymbolConstructor
+    SymbolDescription, SymbolFor, SymbolKeyFor, SymbolToString, SymbolValueOf
+    TextDecoderConstructor, TextDecoderDecode, TextDecoderEncoding, TextDecoderFatal
+    TextDecoderIgnoreBom, TextEncoderConstructor, TextEncoderEncode, TextEncoderEncodeInto
+    TextEncoderEncoding, TypedAbstract, TypedBuffer, TypedByteLength, TypedByteOffset
+    TypedConstructor, TypedCopyWithin, TypedFill, TypedFilter, TypedFrom, TypedLength, TypedMap
+    TypedOf, TypedReverse, TypedSet, TypedShared, TypedSlice, TypedSort, TypedSubarray, TypedTag
+    TypedToReversed, TypedToSorted, TypedWith, WeakMapConstructor, WeakMapDelete, WeakMapGet
+    WeakMapHas, WeakMapSet, WeakSetAdd, WeakSetConstructor, WeakSetDelete, WeakSetHas, WrapResult
+    WrapperNext, WrapperReturn
 }
 
 /// Runs built-in `n` on the arguments `a` names.
@@ -74,6 +84,10 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
     match n {
         .AggregateErrorConstructor => aggregate_error_constructor(mut vm, code, a)?
         .ArrayAt => array_at(mut vm, code, a)?
+        .ArrayBufferByteLength => array_buffer_byte_length(mut vm, code, a)?
+        .ArrayBufferConstructor => array_buffer_constructor(mut vm, code, a)?
+        .ArrayBufferIsView => array_buffer_is_view(vm, code, a)
+        .ArrayBufferSlice => array_buffer_slice(mut vm, code, a)?
         .ArrayConcat => array_concat(mut vm, code, a)?
         .ArrayConstructor => array_constructor(mut vm, code, a)?
         .ArrayCopyWithin => array_copy_within(mut vm, code, a)?
@@ -123,6 +137,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .AsyncGeneratorReturn => async_generator_return(mut vm, code, a)?
         .AsyncGeneratorReturned => async_generator_returned(mut vm, code, a)?
         .AsyncGeneratorThrow => async_generator_throw(mut vm, code, a)?
+        .Atob => atob(mut vm, code, a)?
         .BigIntAsIntN => big_int_as_int_n(mut vm, code, a)?
         .BigIntAsUintN => big_int_as_uint_n(mut vm, code, a)?
         .BigIntConstructor => big_int_constructor(mut vm, code, a)?
@@ -132,6 +147,13 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .BooleanConstructor => boolean_constructor(mut vm, code, a)?
         .BooleanToString => boolean_to_string(mut vm, code, a)?
         .BooleanValueOf => boolean_value_of(mut vm, code, a)?
+        .Btoa => btoa(mut vm, code, a)?
+        .BytesFromBase64 => bytes_from_base64(mut vm, code, a)?
+        .BytesFromHex => bytes_from_hex(mut vm, code, a)?
+        .BytesSetFromBase64 => bytes_set_from_base64(mut vm, code, a)?
+        .BytesSetFromHex => bytes_set_from_hex(mut vm, code, a)?
+        .BytesToBase64 => bytes_to_base64(mut vm, code, a)?
+        .BytesToHex => bytes_to_hex(mut vm, code, a)?
         .CombineElement => combine_element(mut vm, code, a)?
         .CombineFulfilled => combine_fulfilled(mut vm, code, a)?
         .CombineRejected => combine_rejected(mut vm, code, a)?
@@ -150,6 +172,12 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ConsoleTimeLog => console_time_log(mut vm, code, a)?
         .ConsoleTrace => console_trace(mut vm, code, a)
         .ConsoleWarn => console_warn(mut vm, code, a)
+        .DataViewBuffer => data_view_buffer(mut vm, code, a)?
+        .DataViewByteLength => data_view_byte_length(mut vm, code, a)?
+        .DataViewByteOffset => data_view_byte_offset(mut vm, code, a)?
+        .DataViewConstructor => data_view_constructor(mut vm, code, a)?
+        .DataViewGet => data_view_get(mut vm, code, a)?
+        .DataViewSet => data_view_set(mut vm, code, a)?
         .DateConstructor => date_constructor(mut vm, code, a)?
         .DateGetDate => date_get_date(mut vm, code, a)?
         .DateGetDay => date_get_day(mut vm, code, a)?
@@ -440,6 +468,37 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .SymbolKeyFor => symbol_key_for(mut vm, code, a)?
         .SymbolToString => symbol_to_string(mut vm, code, a)?
         .SymbolValueOf => symbol_value_of(mut vm, code, a)?
+        .TextDecoderConstructor => text_decoder_constructor(mut vm, code, a)?
+        .TextDecoderDecode => text_decoder_decode(mut vm, code, a)?
+        .TextDecoderEncoding => text_decoder_encoding(mut vm, code, a)?
+        .TextDecoderFatal => text_decoder_fatal(mut vm, code, a)?
+        .TextDecoderIgnoreBom => text_decoder_ignore_bom(mut vm, code, a)?
+        .TextEncoderConstructor => text_encoder_constructor(mut vm, code, a)?
+        .TextEncoderEncode => text_encoder_encode(mut vm, code, a)?
+        .TextEncoderEncodeInto => text_encoder_encode_into(mut vm, code, a)?
+        .TextEncoderEncoding => text_encoder_encoding(mut vm, code, a)?
+        .TypedAbstract => typed_abstract(mut vm, code, a)?
+        .TypedBuffer => typed_buffer(mut vm, code, a)?
+        .TypedByteLength => typed_byte_length(mut vm, code, a)?
+        .TypedByteOffset => typed_byte_offset(mut vm, code, a)?
+        .TypedConstructor => typed_constructor(mut vm, code, a)?
+        .TypedCopyWithin => typed_copy_within(mut vm, code, a)?
+        .TypedFill => typed_fill(mut vm, code, a)?
+        .TypedFilter => typed_filter(mut vm, code, a)?
+        .TypedFrom => typed_from(mut vm, code, a)?
+        .TypedLength => typed_length(mut vm, code, a)?
+        .TypedMap => typed_map(mut vm, code, a)?
+        .TypedOf => typed_of(mut vm, code, a)?
+        .TypedReverse => typed_reverse(mut vm, code, a)?
+        .TypedSet => typed_set(mut vm, code, a)?
+        .TypedShared => typed_shared(mut vm, code, a)?
+        .TypedSlice => typed_slice(mut vm, code, a)?
+        .TypedSort => typed_sort(mut vm, code, a)?
+        .TypedSubarray => typed_subarray(mut vm, code, a)?
+        .TypedTag => typed_tag(mut vm, code, a)
+        .TypedToReversed => typed_to_reversed(mut vm, code, a)?
+        .TypedToSorted => typed_to_sorted(mut vm, code, a)?
+        .TypedWith => typed_with(mut vm, code, a)?
         .WeakMapConstructor => weak_map_constructor(mut vm, code, a)?
         .WeakMapDelete => weak_map_delete(mut vm, code, a)?
         .WeakMapGet => weak_map_get(mut vm, code, a)?
@@ -457,5 +516,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor
 }

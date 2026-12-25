@@ -1,0 +1,462 @@
+/// Text and binary encodings: `TextEncoder`, `TextDecoder`, base64 and hex.
+namespace js
+
+priv fn install_codecs(mut vm: Vm) {
+    let object = vm.realm.object
+    let e = proto_object(mut vm, object)
+    vm.realm.text_encoder = e
+    let _ = constructor(mut vm, "TextEncoder", 0, .TextEncoderConstructor, e)
+    getter(mut vm, e, name(mut vm.heap, "encoding"), "encoding", .TextEncoderEncoding)
+    methods(mut vm, e, [("encode", 0, .TextEncoderEncode), ("encodeInto", 2, .TextEncoderEncodeInto)])
+    tag(mut vm, e, "TextEncoder")
+    let d = proto_object(mut vm, object)
+    vm.realm.text_decoder = d
+    let _ = constructor(mut vm, "TextDecoder", 0, .TextDecoderConstructor, d)
+    for g in [("encoding", Native.TextDecoderEncoding), ("fatal", Native.TextDecoderFatal), ("ignoreBOM", Native.TextDecoderIgnoreBom)] {
+        getter(mut vm, d, name(mut vm.heap, g.0), g.0, g.1)
+    }
+    methods(mut vm, d, [("decode", 0, .TextDecoderDecode)])
+    tag(mut vm, d, "TextDecoder")
+    for f in [("atob", Native.Atob), ("btoa", Native.Btoa)] {
+        let x = native_fn(mut vm, f.0, 1, f.1, [])
+        global(mut vm, f.0, .Object(x))
+    }
+}
+
+/// A new Uint8Array holding `bytes`.
+priv fn bytes_value(mut vm: Vm, code: Code, bytes: [u8]) -> Value fails { Fault } {
+    let proto = vm.realm.typed_protos[1]
+    let (o, w) = new_typed(mut vm, code, .Uint8, bytes.len().to_f64(), proto)?
+    write_bytes(mut vm.heap, w, bytes)
+    .Object(o)
+}
+
+priv fn write_bytes(mut h: Heap, w: View, bytes: [u8]) {
+    for i in 0..bytes.len() { h.buffers.rows[w.row].bytes[w.from + i] = bytes[i] }
+}
+
+/// A copy of the bytes `w` covers.
+priv fn view_bytes(h: Heap, w: View) -> Vec<u8> { h.buffers.rows[w.row].bytes.view_of()[w.from..w.from + w.len * elem_size(w.elem)].to_vec() }
+
+/// `{ read, written }`
+priv fn progress(mut vm: Vm, read: u64, written: u64) -> Value {
+    let o = new_object(mut vm)
+    for x in [("read", read), ("written", written)] {
+        let k = name(mut vm.heap, x.0)
+        add_prop(mut vm.heap, o, k, .Num(x.1.to_f64()), F_ALL)
+    }
+    .Object(o)
+}
+
+/// Option `key` of the object `v`, which may be undefined, for method `name`.
+priv fn option(mut vm: Vm, code: Code, v: Value, method: str, key: str) -> Value needs { Host } fails { Fault } {
+    if v is .Undefined { return v }
+    let .Object(o) = v else { fail type_error(mut vm, code, "$method requires that options be an object.") }
+    let k = name(mut vm.heap, key)
+    get(mut vm, code, v, o, k)?
+}
+
+/// String option `key`, which must be one of `allowed`; the first is the default.
+priv fn option_among(mut vm: Vm, code: Code, v: Value, name: str, key: str, allowed: [str]) -> u64 needs { Host } fails { Fault } {
+    let x = option(mut vm, code, v, name, key)?
+    if x is .Undefined { return 0 }
+    if x is .Str(s) {
+        let t = flat_text(mut vm, s).to_utf8()
+        for i in 0..allowed.len() { if allowed[i] == t { return i } }
+    }
+    let list = ""
+    for i in 0..allowed.len() {
+        if i > 0 { list.push(" or ") }
+        list.push("\"${allowed[i]}\"")
+    }
+    fail type_error(mut vm, code, "$name requires that $key be $list.")
+}
+
+// TextEncoder.
+
+priv fn text_encoder_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor TextEncoder requires 'new'.") }
+    let usual = vm.realm.text_encoder
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    .Object(add_obj(mut vm.heap, .Some(proto), .TextEncoder))
+}
+
+priv fn check_encoder(mut vm: Vm, code: Code, a: Args, name: str) fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .TextEncoder { return } }
+    fail type_error(mut vm, code, "TextEncoder.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn text_encoder_encoding(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    check_encoder(mut vm, code, a, "encoding")?
+    str_value(mut vm.heap, "utf-8")
+}
+
+priv fn text_encoder_encode(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    check_encoder(mut vm, code, a, "encode")?
+    let s = ""
+    if !(arg(vm, a, 0) is .Undefined) { s = to_text(mut vm, code, arg(vm, a, 0))?.to_utf8() }
+    bytes_value(mut vm, code, s)?
+}
+
+priv fn text_encoder_encode_into(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    check_encoder(mut vm, code, a, "encodeInto")?
+    let t = to_text(mut vm, code, arg(vm, a, 0))?
+    let to: Option<View> = .None
+    if arg(vm, a, 1) is .Object(o) { to = typed_view(vm.heap, o) }
+    let w = to ?? std.Default.default()
+    if to is .None || w.elem != .Uint8 { fail type_error(mut vm, code, "TextEncoder.encodeInto expects a Uint8Array, received ${describe(vm, arg(vm, a, 1))}.") }
+    let read: u64 = 0
+    let written: u64 = 0
+    while read < t.len() {
+        let c = t.scalar(read)
+        let s = Text.from_scalar(c).to_utf8()
+        if written + s.len() > w.len { break }
+        write_bytes(mut vm.heap, View { elem: w.elem, row: w.row, from: w.from + written, len: s.len() }, s)
+        written += s.len()
+        read += scalar_units(c)
+    }
+    progress(mut vm, read, written)
+}
+
+// TextDecoder.
+
+priv const D_FATAL: u8 = 1
+priv const D_KEEP_BOM: u8 = 2
+/// A character of the stream has been given, so a byte order mark is now one like any other.
+priv const D_STARTED: u8 = 4
+
+/// The labels of UTF-8.
+priv const UTF8_LABELS: [str; 6] = ["utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8"]
+
+priv fn text_decoder_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor TextDecoder requires 'new'.") }
+    if !(arg(vm, a, 0) is .Undefined) {
+        let label = to_text(mut vm, code, arg(vm, a, 0))?.to_utf8()
+        let plain = std.text.ascii_lower_str(std.text.trim(label))
+        let known = false
+        for x in UTF8_LABELS { if x == plain { known = true } }
+        if !known { fail range_error(mut vm, code, "The \"$label\" encoding is not supported; only UTF-8 is.") }
+    }
+    let bits: u8 = 0
+    let o = arg(vm, a, 1)
+    if truthy(vm, option(mut vm, code, o, "TextDecoder", "fatal")?) { bits |= D_FATAL }
+    if truthy(vm, option(mut vm, code, o, "TextDecoder", "ignoreBOM")?) { bits |= D_KEEP_BOM }
+    let usual = vm.realm.text_decoder
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    .Object(add_obj(mut vm.heap, .Some(proto), .TextDecoder { bits, held: 0 }))
+}
+
+/// The receiver with its flags and the bytes it holds back.
+priv fn this_decoder(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, u8, u32) fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .TextDecoder { bits, held } { return (o, bits, held) } }
+    fail type_error(mut vm, code, "TextDecoder.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn text_decoder_encoding(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let _ = this_decoder(mut vm, code, a, "encoding")?
+    str_value(mut vm.heap, "utf-8")
+}
+
+priv fn text_decoder_fatal(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Bool(this_decoder(mut vm, code, a, "fatal")?.1 & D_FATAL != 0) }
+priv fn text_decoder_ignore_bom(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Bool(this_decoder(mut vm, code, a, "ignoreBOM")?.1 & D_KEEP_BOM != 0) }
+
+/// The bytes of buffer or view `v`.
+priv fn bytes_of(vm: Vm, v: Value) -> Option<Vec<u8>> {
+    let .Object(o) = v else { return .None }
+    match kind_of(vm.heap, o) {
+        .ArrayBuffer(row) => .Some(vm.heap.buffers.rows[row].bytes.clone())
+        .TypedArray(at) | .DataView(at) => .Some(view_bytes(vm.heap, vm.heap.views.rows[at]))
+        _ => .None
+    }
+}
+
+priv fn text_decoder_decode(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, bits, held) = this_decoder(mut vm, code, a, "decode")?
+    let input: Vec<u8> = []
+
+    // The held bytes are the low ones, first on top, under their count.
+    for i in 0..held >> 24 { input.push((held >> ((held >> 24) - 1 - i) * 8 & 255).to_u8()) }
+    let src = arg(vm, a, 0)
+    if !(src is .Undefined) {
+        let .Some(more) = bytes_of(vm, src) else { fail type_error(mut vm, code, "TextDecoder.decode expects an ArrayBuffer or a Uint8Array, received ${describe(vm, src)}.") }
+        input.append_copy(more)
+    }
+    let opts = arg(vm, a, 1)
+    if !(opts is .Undefined | .Object(_)) { fail type_error(mut vm, code, "TextDecoder.decode expects an options object.") }
+    let stream = truthy(vm, option(mut vm, code, opts, "TextDecoder.decode", "stream")?)
+    charge(mut vm.heap, input.len() / 16)
+    let d = decode_utf8(input, stream, bits & (D_STARTED | D_KEEP_BOM) == 0)
+    let next = bits & ~D_STARTED
+    let keep: u32 = 0
+    if stream {
+        if bits & D_STARTED != 0 || d.any { next |= D_STARTED }
+        for i in d.rest..input.len() { keep = keep << 8 | input[i].to_u32() }
+        keep |= (input.len() - d.rest).to_u32() << 24
+    }
+    if d.bad && bits & D_FATAL != 0 {
+        set_kind(mut vm.heap, o, .TextDecoder { bits: bits & ~D_STARTED, held: 0 })
+        fail type_error(mut vm, code, "TextDecoder.decode: the input is not valid utf-8.")
+    }
+    set_kind(mut vm.heap, o, .TextDecoder { bits: next, held: keep })
+    text_value(mut vm, d.text.clone())
+}
+
+/// Decoded text, whether any of it was malformed or there was any at all, and where an unfinished
+/// character at the end starts.
+priv struct Decoded { text: Text, bad: bool, any: bool, rest: u64 }
+
+/// Decodes UTF-8 as the Encoding Standard does: each longest start of a character that cannot go on gives one replacement
+/// character. A `stream` may end inside a character.
+priv fn decode_utf8(b: [u8], stream: bool, skip_mark: bool) -> Decoded {
+    let out = TextBuilder.new()
+    let bad = false
+    let any = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i].to_u32()
+        if c < 0x80 {
+            out.push_scalar(c)
+            any = true
+            i += 1
+            continue
+        }
+        let need: u64 = if c >= 0xc2 && c <= 0xdf { 1 } else if c >= 0xe0 && c <= 0xef { 2 } else if c >= 0xf0 && c <= 0xf4 { 3 } else { 0 }
+        let lo: u32 = match c { 0xe0 => 0xa0, 0xf0 => 0x90, _ => 0x80 }
+        let hi: u32 = match c { 0xed => 0x9f, 0xf4 => 0x8f, _ => 0xbf }
+        let x = if need == 1 { c & 31 } else if need == 2 { c & 15 } else { c & 7 }
+        let k = i + 1
+        let whole = need > 0
+        while whole && k <= i + need {
+            if k == b.len() {
+                if stream { return Decoded { text: out.finish(), bad, any, rest: i } }
+                whole = false
+                break
+            }
+            let n = b[k].to_u32()
+            if n < lo || n > hi {
+                whole = false
+                break
+            }
+            x = x << 6 | n & 63
+            lo = 0x80
+            hi = 0xbf
+            k += 1
+        }
+        if !whole { bad = true }
+        if !(whole && x == 0xfeff && skip_mark && !any) { out.push_scalar(if whole { x } else { 0xfffd }) }
+        any = true
+        i = k
+    }
+    Decoded { text: out.finish(), bad, any, rest: b.len() }
+}
+
+// Base64.
+
+priv const BASE64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn encode_base64(b: [u8], url: bool, pad: bool) -> str {
+    let letters: [u8] = BASE64
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let n = std.num.min(b.len() - i, 3)
+        let x: u32 = 0
+        for k in 0..3u64 { x = x << 8 | (if k < n { b[i + k].to_u32() } else { 0 }) }
+        for k in 0..4u32 {
+            if k.to_u64() > n {
+                if pad { out.push("=") }
+                continue
+            }
+            let c = letters[(x >> (18 - 6 * k) & 63).to_u64()]
+            out.push_byte((if !url { c } else if c == '+' { '-' } else if c == '/' { '_' } else { c }) & 127)
+        }
+        i += 3
+    }
+    out
+}
+
+priv fn base64_digit(c: u16, url: bool) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u32()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a' + 26).to_u32()) }
+    if c >= '0' && c <= '9' { return .Some((c - '0' + 52).to_u32()) }
+    if c == (if url { '-' } else { '+' }) { return .Some(62) }
+    if c == (if url { '_' } else { '/' }) { return .Some(63) }
+    .None
+}
+
+/// What to do with a last group of fewer than four digits and no padding.
+@derive(Copy, Eq) priv enum LastChunk { Loose, Strict, Stop }
+
+/// What a decoder read before it stopped, and whether it stopped at a mistake.
+priv struct Bytes { bytes: Vec<u8>, read: u64, ok: bool }
+
+priv fn skip_ascii_space(t: Text, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && t.unit(i) is 9 | 10 | 12 | 13 | 32 { i += 1 }
+    i
+}
+
+/// Decodes at most `most` bytes, as `Uint8Array.fromBase64` is defined.
+priv fn decode_base64(t: Text, url: bool, last: LastChunk, most: u64) -> Bytes {
+    let out: Vec<u8> = []
+    let read: u64 = 0
+    let group: u32 = 0
+    let have: u64 = 0
+    let i: u64 = 0
+    if most == 0 { return Bytes { bytes: [], read: 0, ok: true } }
+    while true {
+        i = skip_ascii_space(t, i)
+        if i == t.len() {
+            if have == 0 { return Bytes { bytes: move out, read: i, ok: true } }
+            if last == .Stop { return Bytes { bytes: move out, read, ok: true } }
+            if last == .Strict || have == 1 { return Bytes { bytes: move out, read, ok: false } }
+            push_partial(mut out, group, have)
+            return Bytes { bytes: move out, read: i, ok: true }
+        }
+        let c = t.unit(i)
+        i += 1
+        if c == '=' {
+            if have < 2 { return Bytes { bytes: move out, read, ok: false } }
+            i = skip_ascii_space(t, i)
+            if have == 2 {
+                if i == t.len() { return Bytes { bytes: move out, read, ok: last == .Stop } }
+                if t.unit(i) == '=' { i = skip_ascii_space(t, i + 1) }
+            }
+            let extra = group & (if have == 2 { 15 } else { 3 })
+            if i < t.len() || last == .Strict && extra != 0 { return Bytes { bytes: move out, read, ok: false } }
+            push_partial(mut out, group, have)
+            return Bytes { bytes: move out, read: i, ok: true }
+        }
+        let .Some(x) = base64_digit(c, url) else { return Bytes { bytes: move out, read, ok: false } }
+        let room = most - out.len()
+        if room == 1 && have == 2 || room == 2 && have == 3 { return Bytes { bytes: move out, read, ok: true } }
+        group = group << 6 | x
+        have += 1
+        if have == 4 {
+            for s in [16u32, 8, 0] { out.push((group >> s & 255).to_u8()) }
+            group = 0
+            have = 0
+            read = i
+            if out.len() == most { return Bytes { bytes: move out, read, ok: true } }
+        }
+    }
+    Bytes { bytes: move out, read, ok: true }
+}
+
+/// Appends the bytes a group of two or three digits holds.
+priv fn push_partial(mut out: Vec<u8>, group: u32, have: u64) {
+    if have == 2 {
+        out.push((group >> 4 & 255).to_u8())
+    } else {
+        out.push((group >> 10 & 255).to_u8())
+        out.push((group >> 2 & 255).to_u8())
+    }
+}
+
+priv fn decode_hex(t: Text, most: u64) -> Bytes {
+    let out: Vec<u8> = []
+    if t.len() % 2 != 0 { return Bytes { bytes: [], read: 0, ok: false } }
+    let i: u64 = 0
+    while i < t.len() && out.len() < most {
+        let .Some(hi) = hex_digit(t.unit(i)) else { return Bytes { bytes: move out, read: i, ok: false } }
+        let .Some(lo) = hex_digit(t.unit(i + 1)) else { return Bytes { bytes: move out, read: i, ok: false } }
+        out.push((hi << 4 | lo).to_u8())
+        i += 2
+    }
+    Bytes { bytes: move out, read: i, ok: true }
+}
+
+priv fn hex_digit(c: u16) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { .Some((l - 'a' + 10).to_u32()) } else { .None }
+}
+
+/// The receiver of a method only Uint8Array has.
+priv fn this_bytes(mut vm: Vm, code: Code, a: Args, name: str) -> View fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if typed_view(vm.heap, o) is .Some(w) { if w.elem == .Uint8 { return w } } }
+    fail type_error(mut vm, code, "Uint8Array.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+/// The first argument, which must be a string already.
+priv fn encoded_arg(mut vm: Vm, code: Code, a: Args, name: str) -> Text fails { Fault } {
+    let .Str(s) = arg(vm, a, 0) else { fail type_error(mut vm, code, "$name expects a string.") }
+    flat_text(mut vm, s).to_owned()
+}
+
+priv fn read_base64(mut vm: Vm, code: Code, a: Args, name: str, most: u64) -> Bytes needs { Host } fails { Fault } {
+    let t = encoded_arg(mut vm, code, a, name)?
+    let url = option_among(mut vm, code, arg(vm, a, 1), name, "alphabet", ["base64", "base64url"])? == 1
+    let last: LastChunk = match option_among(mut vm, code, arg(vm, a, 1), name, "lastChunkHandling", ["loose", "strict", "stop-before-partial"])? { 1 => .Strict, 2 => .Stop, _ => .Loose }
+    decode_base64(t, url, last, most)
+}
+
+/// Writes what was decoded into `w`, and then refuses a mistake.
+priv fn set_decoded(mut vm: Vm, code: Code, w: View, b: Bytes, name: str, what: str) -> Value fails { Fault } {
+    write_bytes(mut vm.heap, w, b.bytes)
+    if !b.ok { fail throw_error(mut vm, code, .SyntaxError, "$name: the string is not valid $what.") }
+    progress(mut vm, b.read, b.bytes.len())
+}
+
+priv fn bytes_from_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let b = read_base64(mut vm, code, a, "Uint8Array.fromBase64", MAX_STRING)?
+    if !b.ok { fail throw_error(mut vm, code, .SyntaxError, "Uint8Array.fromBase64: the string is not valid base64.") }
+    bytes_value(mut vm, code, b.bytes)?
+}
+
+priv fn bytes_set_from_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let w = this_bytes(mut vm, code, a, "setFromBase64")?
+    let b = read_base64(mut vm, code, a, "Uint8Array.prototype.setFromBase64", w.len)?
+    set_decoded(mut vm, code, w, b, "Uint8Array.prototype.setFromBase64", "base64")?
+}
+
+priv fn bytes_from_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let b = decode_hex(encoded_arg(mut vm, code, a, "Uint8Array.fromHex")?, MAX_STRING)
+    if !b.ok { fail throw_error(mut vm, code, .SyntaxError, "Uint8Array.fromHex: the string is not valid hex.") }
+    bytes_value(mut vm, code, b.bytes)?
+}
+
+priv fn bytes_set_from_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let w = this_bytes(mut vm, code, a, "setFromHex")?
+    let b = decode_hex(encoded_arg(mut vm, code, a, "Uint8Array.prototype.setFromHex")?, w.len)
+    set_decoded(mut vm, code, w, b, "Uint8Array.prototype.setFromHex", "hex")?
+}
+
+priv fn bytes_to_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let w = this_bytes(mut vm, code, a, "toBase64")?
+    let name = "Uint8Array.prototype.toBase64"
+    let url = option_among(mut vm, code, arg(vm, a, 0), name, "alphabet", ["base64", "base64url"])? == 1
+    let bare = truthy(vm, option(mut vm, code, arg(vm, a, 0), name, "omitPadding")?)
+    str_value(mut vm.heap, encode_base64(view_bytes(vm.heap, w), url, !bare))
+}
+
+priv fn bytes_to_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let w = this_bytes(mut vm, code, a, "toHex")?
+    let out = ""
+    for b in view_bytes(vm.heap, w) {
+        for x in [b >> 4, b & 15] { out.push_byte((if x < 10 { x + '0' } else { x + 87 }) & 127) }
+    }
+    str_value(mut vm.heap, out)
+}
+
+priv fn btoa(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.count == 0 { fail type_error(mut vm, code, "btoa requires 1 argument (a string)") }
+    let t = to_text(mut vm, code, arg(vm, a, 0))?
+    let bytes: Vec<u8> = []
+    for i in 0..t.len() {
+        if t.unit(i) > 255 { fail throw_error(mut vm, code, .Error, "InvalidCharacterError: btoa found a character outside of the Latin1 range.") }
+        bytes.push(t.unit(i).to_u8())
+    }
+    str_value(mut vm.heap, encode_base64(bytes, false, true))
+}
+
+priv fn atob(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.count == 0 { fail type_error(mut vm, code, "atob requires 1 argument (a string)") }
+    let b = decode_base64(to_text(mut vm, code, arg(vm, a, 0))?, false, .Loose, MAX_STRING)
+    if !b.ok { fail throw_error(mut vm, code, .Error, "InvalidCharacterError: the string to be decoded is not correctly encoded.") }
+    let units = [x.to_u16() for x in b.bytes]
+    text_value(mut vm, Text.from_units(units))
+}

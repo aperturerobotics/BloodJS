@@ -57,6 +57,11 @@ priv fn describe(vm: Vm, v: Value) -> str {
             .Promise(_) => "an un-awaited Promise"
             .Generator(_) => "a generator"
             .MapIter { .. } | .SetIter { .. } | .ArrayIter { .. } | .StringIter { .. } => "an iterator"
+            .ArrayBuffer(_) => "an ArrayBuffer"
+            .TypedArray(at) => {
+                let e = vm.heap.views.rows[at].elem
+                "${if e is .Int8 | .Int16 | .Int32 { "an" } else { "a" }} ${elem_name(e)}Array"
+            }
             other => {
                 let tag = kind_tag(other)
                 if tag == "Object" { "a data object" } else if tag == "Error" || tag == "AsyncGenerator" { "an $tag" } else { "a $tag" }
@@ -98,6 +103,11 @@ priv fn kind_tag(k: Kind) -> str {
         .Promise(_) => "Promise"
         .Generator(_) => "Generator"
         .AsyncGenerator(_) => "AsyncGenerator"
+        .ArrayBuffer(_) => "ArrayBuffer"
+        .TypedArray(_) => "TypedArray"
+        .DataView(_) => "DataView"
+        .TextEncoder => "TextEncoder"
+        .TextDecoder { .. } => "TextDecoder"
         .Plain | .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .IterHelper { .. } | .IterWrapper | .AsyncFromSync | .RegExpIter | .Coroutine(_) | .Accessor | .Proxy { .. } => "Object"
     }
 }

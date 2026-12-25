@@ -29,6 +29,7 @@ priv fn install_array(mut vm: Vm) {
 /// ToLength(o.length).
 priv fn length_of(mut vm: Vm, code: Code, o: ObjId) -> f64 needs { Host } fails { Fault } {
     if kind_of(vm.heap, o) is .Array { return vm.heap.objs.get(o).items.len().to_f64() }
+    if typed_view(vm.heap, o) is .Some(w) { return w.len.to_f64() }
     let v = get(mut vm, code, .Object(o), o, K_LENGTH)?
     std.f64.min(std.f64.max(to_int(mut vm, code, v)?, 0.0), MAX_SAFE_INTEGER)
 }
@@ -43,6 +44,7 @@ priv fn get_index(mut vm: Vm, code: Code, o: ObjId, i: u64) -> Value needs { Hos
         let v = vm.heap.objs.slots[row].value.items[i]
         if !(v is .Hole) { return v }
     }
+    if typed_view(vm.heap, o) is .Some(w) { if i < w.len { return read_elem(mut vm, w, i) } }
     let k = pos_key(mut vm, i)
     get(mut vm, code, .Object(o), o, k)?
 }
@@ -56,6 +58,9 @@ priv fn has_index(mut vm: Vm, code: Code, o: ObjId, i: u64) -> bool needs { Host
     let k = pos_key(mut vm, i)
     has_prop(mut vm, code, o, k)?
 }
+
+/// What messages call the class of the list `o`.
+priv fn list_name(vm: Vm, o: ObjId) -> str { if typed_view(vm.heap, o) is .Some(w) { typed_name(w) } else { "Array" } }
 
 /// The receiver as an object, held, for method `name`.
 priv fn this_object(mut vm: Vm, code: Code, a: Args, name: str) -> ObjId fails { Fault } {
@@ -447,7 +452,7 @@ priv fn array_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
 
 priv fn search(mut vm: Vm, code: Code, a: Args, how: Search, name: str) -> Value needs { Host } fails { Fault } {
     let o = this_object(mut vm, code, a, name)?
-    let f = arg_fn(mut vm, code, a, 0, "Array.$name")?
+    let f = arg_fn(mut vm, code, a, 0, "${list_name(vm, o)}.$name")?
     let this = arg(vm, a, 1)
     let n = length_of(mut vm, code, o)?.to_u64()
     let back = how is .FindLast | .FindLastIndex
@@ -485,7 +490,7 @@ priv fn array_find_last_index(mut vm: Vm, code: Code, a: Args) -> Value needs { 
 
 priv fn array_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_object(mut vm, code, a, "forEach")?
-    let f = arg_fn(mut vm, code, a, 0, "Array.forEach")?
+    let f = arg_fn(mut vm, code, a, 0, "${list_name(vm, o)}.forEach")?
     let this = arg(vm, a, 1)
     let n = length_of(mut vm, code, o)?.to_u64()
     for i in 0..n {
@@ -538,7 +543,7 @@ priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
 
 priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value needs { Host } fails { Fault } {
     let o = this_object(mut vm, code, a, name)?
-    let f = arg_fn(mut vm, code, a, 0, "Array.$name")?
+    let f = arg_fn(mut vm, code, a, 0, "${list_name(vm, o)}.$name")?
     let n = length_of(mut vm, code, o)?.to_u64()
     let k: u64 = 0
     let acc: Value = .Hole
@@ -548,7 +553,7 @@ priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value ne
             if has_index(mut vm, code, o, i)? { acc = get_index(mut vm, code, o, i)? }
             k += 1
         }
-        if acc is .Hole { fail type_error(mut vm, code, "Array.reduce of an empty array with no initial value.") }
+        if acc is .Hole { fail type_error(mut vm, code, "${list_name(vm, o)}.reduce of an empty array with no initial value.") }
     }
     let floor = vm.roots.len()
     while k < n {

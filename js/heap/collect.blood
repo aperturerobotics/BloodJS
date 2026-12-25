@@ -180,6 +180,11 @@ priv fn release_row(mut h: Heap, at: u64) {
         .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => h.coroutines.release(row)
         .Promise(row) => h.promises.release(row)
         .RegExp(row) => h.regexps.release(row)
+        .ArrayBuffer(row) => {
+            h.buffer_bytes -= h.buffers.rows[row].bytes.len()
+            h.buffers.release(row)
+        }
+        .TypedArray(row) | .DataView(row) => h.views.release(row)
         .MapIter { .. } | .SetIter { .. } => {
             // An iterator dropped part way through no longer needs its table's entries kept in place.
             if h.objs.slots[at].value.items.len() == 0 { return }
@@ -208,7 +213,7 @@ priv fn table_row(h: Heap, o: ObjId) -> Option<u32> {
 
 /// About how many bytes the live heap takes.
 priv fn heap_bytes(h: Heap) -> u64 {
-    let n = h.objs.live() * 160 + h.cells.live() * 24 + h.bigs.live() * 48
+    let n = h.objs.live() * 160 + h.cells.live() * 24 + h.bigs.live() * 48 + h.buffer_bytes
     for i in 0..h.objs.slots.len() { n += (h.objs.slots[i].value.slots.len() + h.objs.slots[i].value.items.len()) * 16 }
     for i in 0..h.strs.slots.len() {
         if h.strs.slots[i].value.body is .Flat(t) { n += 56 + (match t { .Ascii(s) => s.len(), .Wide(w) => w.len() * 2 }) } else { n += 56 }

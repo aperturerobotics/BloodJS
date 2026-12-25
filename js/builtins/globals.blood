@@ -163,6 +163,9 @@ priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value) -> Value ne
             r
         }
         .Error => clone_error(mut vm, code, o)?
+        .ArrayBuffer(row) => clone_buffer(mut vm, code, row)?
+        .TypedArray(at) => clone_view(mut vm, code, mut c, o, vm.heap.views.rows[at], false)?
+        .DataView(at) => clone_view(mut vm, code, mut c, o, vm.heap.views.rows[at], true)?
         _ => fail type_error(mut vm, code, "DataCloneError: ${describe(vm, v)} could not be cloned.")
     }
     c.seen.insert(id, to)
@@ -480,6 +483,18 @@ priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<Ob
         .Boolean(b) => out.push(if b { "true" } else { "false" })
         .Number(n) => out.push(num_to_str(n))
         .String(s) => out.push(quoted(flat_text(mut vm, s)))
+        .ArrayBuffer(row) => out.push("ArrayBuffer { byteLength: ${vm.heap.buffers.rows[row].bytes.len()} }")
+        .TypedArray(at) => {
+            let w = vm.heap.views.rows[at]
+            out.push("${elem_name(w.elem)}Array(${w.len}) [")
+            for i in 0..w.len {
+                if out.len() > SHOW_MAX { return }
+                if i > 0 { out.push(",") }
+                let v = read_elem(mut vm, w, i)
+                show_inner(mut vm, code, mut out, v, seen)
+            }
+            out.push("]")
+        }
         .Function(row) => {
             if code.protos[vm.heap.closures.rows[row].proto].kind is .Constructor | .DerivedConstructor { out.push(shown_class(mut vm, code, o)) } else { out.push("[opaque reference]") }
         }

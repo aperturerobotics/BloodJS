@@ -36,6 +36,13 @@ priv struct Realm {
     weak_set: ObjId
     regexp: ObjId
     date: ObjId
+    array_buffer: ObjId
+    data_view: ObjId
+    /// `%TypedArray%.prototype`, and the prototypes under it in the order of [[ELEMS]].
+    typed: ObjId
+    typed_protos: [ObjId; 12]
+    text_encoder: ObjId
+    text_decoder: ObjId
     has_instance: ObjId
     promise_ctor: Value
     array_values: Value
@@ -52,7 +59,8 @@ priv fn blank_realm(o: ObjId) -> Realm {
         errors: [o, o, o, o, o, o, o, o], iterator: o, async_iterator: o, array_iter: o, map_iter: o, set_iter: o
         string_iter: o, regexp_iter: o, helper: o, wrapper: o, async_from_sync: o, generator: o, async_generator: o
         generator_function: o, async_generator_function: o, async_function: o, promise: o, map: o, set: o
-        weak_map: o, weak_set: o, regexp: o, date: o, has_instance: o, promise_ctor: .Undefined
+        weak_map: o, weak_set: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o
+        typed_protos: [o, o, o, o, o, o, o, o, o, o, o, o], text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined
         array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, iter_next: .Undefined, generator_next: .Undefined
     }
 }
@@ -63,8 +71,10 @@ priv fn mark_realm(mut h: Heap, mut m: Marker, r: Realm) {
         r.async_iterator, r.array_iter, r.map_iter, r.set_iter, r.string_iter, r.regexp_iter, r.helper, r.wrapper
         r.async_from_sync, r.generator, r.async_generator, r.generator_function, r.async_generator_function
         r.async_function, r.promise, r.map, r.set, r.weak_map, r.weak_set, r.regexp, r.date, r.has_instance
+        r.array_buffer, r.data_view, r.typed, r.text_encoder, r.text_decoder
     ] { mark_obj(mut h, mut m, o) }
     for o in r.errors { mark_obj(mut h, mut m, o) }
+    for o in r.typed_protos { mark_obj(mut h, mut m, o) }
     for v in [r.promise_ctor, r.array_values, r.array_to_string, r.regexp_exec, r.iter_next, r.generator_next] { mark(mut h, mut m, v) }
 }
 
@@ -105,14 +115,20 @@ priv fn tag(mut vm: Vm, o: ObjId, name: str) {
     add_prop(mut vm.heap, o, S_TO_STRING_TAG, s, F_CONFIGURABLE)
 }
 
-/// Makes global constructor `n` for `proto`.
-priv fn constructor(mut vm: Vm, name: str, length: u8, n: Native, proto: ObjId) -> ObjId {
+/// Makes constructor `n` for `proto`.
+priv fn class_fn(mut vm: Vm, name: str, length: u8, n: Native, proto: ObjId) -> ObjId {
     let f = native_fn(mut vm, name, length, n, [])
     add_prop(mut vm.heap, f, K_LENGTH, .Num(length.to_f64()), F_CONFIGURABLE)
     let s = item(vm.heap, f, 0)
     add_prop(mut vm.heap, f, K_NAME, s, F_CONFIGURABLE)
     add_prop(mut vm.heap, f, K_PROTOTYPE, .Object(proto), F_NONE)
     add_prop(mut vm.heap, proto, K_CONSTRUCTOR, .Object(f), F_HIDDEN)
+    f
+}
+
+/// Makes global constructor `n` for `proto`.
+priv fn constructor(mut vm: Vm, name: str, length: u8, n: Native, proto: ObjId) -> ObjId {
+    let f = class_fn(mut vm, name, length, n, proto)
     global(mut vm, name, .Object(f))
     f
 }
@@ -161,5 +177,7 @@ priv fn install(mut vm: Vm) {
     install_json(mut vm)
     install_regexp(mut vm)
     install_date(mut vm)
+    install_typed(mut vm)
+    install_codecs(mut vm)
     install_globals(mut vm)
 }

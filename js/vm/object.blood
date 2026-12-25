@@ -14,6 +14,10 @@ priv enum Own {
     Length
     /// A character of a `String` object.
     Unit(u32)
+    /// An element of a typed array.
+    Typed(u32)
+    /// A number that is no index of a typed array, which has no such property and never takes one.
+    NoElem
     /// The handler decides.
     Proxy
 }
@@ -56,6 +60,10 @@ priv fn own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Own {
                 if i.to_u64() < str_len(vm.heap, s) { return .Unit(i) }
             }
             if key == K_LENGTH { return .Length }
+        }
+        .TypedArray(at) => {
+            if key_index(key) is .Some(i) { return if i.to_u64() < vm.heap.views.rows[at].len { .Typed(i) } else { .NoElem } }
+            if is_number_name(vm.heap, key) { return .NoElem }
         }
         .Proxy { .. } => return .Proxy
         _ => {}
@@ -124,7 +132,11 @@ priv fn own_data(mut vm: Vm, o: ObjId, p: Own) -> Value {
                 .Undefined
             }
         }
-        .Missing | .Proxy => .Undefined
+        .Typed(i) => {
+            let w = typed_view(vm.heap, o) ?? return .Undefined
+            read_elem(mut vm, w, i.to_u64())
+        }
+        .Missing | .NoElem | .Proxy => .Undefined
     }
 }
 
@@ -210,6 +222,7 @@ priv fn has_prop(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Hos
         match own(mut vm, code, at, key) {
             .Missing => {}
             .Proxy => return ascend(mut vm, proxy_has(mut vm, code, at, key)?)
+            .NoElem => return false
             _ => return true
         }
         at = proto_of(vm.heap, at) ?? return false
@@ -221,7 +234,7 @@ priv fn has_prop(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Hos
 priv fn get_own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<PropView> needs { Host } fails { Fault } {
     let p = own(mut vm, code, o, key)
     match p {
-        .Missing => .None
+        .Missing | .NoElem => .None
         .Proxy => ascend(mut vm, proxy_get_own(mut vm, code, o, key)?)
         .Slot { at, flags } => {
             let v = slot_value(vm, o, at)
@@ -231,6 +244,7 @@ priv fn get_own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<PropView> 
             }
             .Some(PropView { value: v, getter: .Undefined, setter: .Undefined, flags })
         }
+        .Typed(_) => .Some(PropView { value: own_data(mut vm, o, p), getter: .Undefined, setter: .Undefined, flags: F_ALL })
         .Elem(_) => .Some(PropView { value: own_data(mut vm, o, p), getter: .Undefined, setter: .Undefined, flags: elem_flags(vm, o) })
         .Length => {
             let w = kind_of(vm.heap, o) is .Array && !obj_has(vm.heap, o, O_FROZEN | O_FIXED_LENGTH)
@@ -323,6 +337,17 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
                 break
             }
             .Unit(_) => return .ReadOnly
+            .Typed(i) => {
+                if recv is .Object(r) && r == at {
+                    set_typed(mut vm, code, at, .Some(i), v)?
+                    return .Done
+                }
+                break
+            }
+            .NoElem => {
+                if recv is .Object(r) && r == at { set_typed(mut vm, code, at, .None, v)? }
+                return .Done
+            }
         }
         at = proto_of(vm.heap, at) ?? break
     }
@@ -339,6 +364,13 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
     if !obj_has(vm.heap, r, O_EXTENSIBLE) { return if obj_has(vm.heap, r, O_FROZEN) && key_index(key) is .Some(_) { .ReadOnly } else { .NotExtensible } }
     if !add_own(mut vm, code, r, key, v)? { return .NotExtensible }
     .Done
+}
+
+/// Converts `v` for typed array `o`, which it does even for no element, and writes it at `i`.
+priv fn set_typed(mut vm: Vm, code: Code, o: ObjId, i: Option<u32>, v: Value) needs { Host } fails { Fault } {
+    let .Some(w) = typed_view(vm.heap, o) else { return }
+    let bits = to_elem(mut vm, code, w.elem, v)?
+    if i is .Some(at) { set_view_bits(mut vm.heap, w, at.to_u64(), bits) }
 }
 
 /// Adds property `key`, which `o` lacks; whether it could.
@@ -428,6 +460,12 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
     let accessor = d.getter is .Some(_) || d.setter is .Some(_)
     match p {
         .Proxy => return ascend(mut vm, proxy_define(mut vm, code, o, key, d)?)
+        .NoElem => return false
+        .Typed(i) => {
+            if accessor || merged(F_ALL, d) != F_ALL { return false }
+            if d.value is .Some(v) { set_typed(mut vm, code, o, .Some(i), v)? }
+            return true
+        }
         .Missing => {
             if !obj_has(vm.heap, o, O_EXTENSIBLE) { return false }
             let flags = merged(F_NONE, d)
@@ -568,7 +606,8 @@ priv fn delete(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Host 
             set_item(mut vm.heap, o, i.to_u64(), .Hole)
             true
         }
-        .Length | .Unit(_) => false
+        .Length | .Unit(_) | .Typed(_) => false
+        .NoElem => true
     }
 }
 
@@ -595,6 +634,9 @@ priv fn plain_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> {
         .String(s) => {
             for i in 0..str_len(vm.heap, s) { out.push(index_key(i.to_u32())) }
             length = true
+        }
+        .TypedArray(at) => {
+            for i in 0..vm.heap.views.rows[at].len { out.push(index_key(i.to_u32())) }
         }
         _ => {}
     }

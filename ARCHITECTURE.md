@@ -46,9 +46,9 @@ generators are one mechanism, the `Coroutine`: its frame, operands and handlers 
 `yield` or `await` and back on resumption.
 
 **The collector is mark and sweep, at known points.** It runs only when the machine spends fuel, at a
-call or a backward jump, when every live value is on the stack, in a root list or in a global. A
-built-in that holds a value across a call into the program calls `hold`. With `Limits.stress` the
-collector runs at each of those points, and the engine tests run their programs that way too.
+call or a backward jump, or before it makes an `ArrayBuffer`. At those points every live value is on
+the stack, in a root list or in a global. A built-in that keeps a value across one calls `hold`. With
+`Limits.stress` the collector runs at each of them, and the engine tests run their programs that way too.
 
 **Failures are typed.** `fails { Fault }` marks what can throw. A `Fault` is a `Throw` the program can catch
 or a `Halt` it cannot. Limits cover steps, live bytes, objects, strings, array length, wall time and
@@ -62,7 +62,7 @@ native stack.
 | `js/compile` | scopes and captures, bytecode | `compiler`, `bytecode` |
 | `js/regexp` | pattern compiler, backtracking matcher | `regex` |
 | `js/unicode` | character sets, case, normalization, and the tables behind them | `strings`, `regex` |
-| `js/heap` | arenas, values, shapes, tables, collector | `value`, `collector`, `internal/table` |
+| `js/heap` | arenas, values, shapes, tables, buffers, collector | `value`, `collector`, `internal/table` |
 | `js/vm` | interpreter, calls, properties, conversion, iteration, coroutines, jobs | `vm`, `exec`, `runtime` |
 | `js/builtins` | the standard library | `builtins/*` |
 | `js/engine.blood` | public API, results as JSON | `core`, `engine`, `isojs.go` |
@@ -97,6 +97,7 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `sort()` with no comparator compares text. IsoJS sorts numbers by value.
 - `Reflect`, `Proxy`, `Symbol()` and `Symbol.for` exist, and classes can extend built-ins.
 - `new String`, `new Number` and `new Boolean` make wrapper objects.
+- Typed arrays inherit their methods from `%TypedArray%`, and `Uint8Array` converts arguments as the others do.
 - `super.x` works in every method, arrow and destructuring target.
 - `await` is always a keyword at the top level.
 - `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.
@@ -108,7 +109,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 ## Known gaps
 
 - No `import`, `export`, private members, static blocks, `using` or TypeScript.
-- No typed arrays, `TextEncoder`, `URL`, `Headers`, `Buffer` or `crypto`.
+- No `URL`, `Headers`, `Buffer` or `crypto`. An `ArrayBuffer` cannot be resized or transferred.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - Weak collections hold their keys strongly.
 - An array stores every index up to its length, and all its elements share one set of attributes.
@@ -117,10 +118,9 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 ## Milestones
 
 1. **Core** (done): syntax, bytecode, machine, collector, objects, built-ins, promises, the ratchet.
-2. **ECMAScript parity**: typed arrays, the rest of regular expressions, private members, static
-   blocks, sparse arrays.
+2. **ECMAScript parity**: private members, static blocks and sparse arrays. IsoJS refuses the first two.
 3. **Embedding**: host functions, sessions that keep bindings, modules.
 4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
    data, so a snapshot is a write of the arenas and not a graph walk.
-5. **Web and Node library**: `URL`, `Headers`, `Buffer`, text codecs, `Intl` data.
+5. **Web and Node library**: `URL`, `Headers`, `Buffer`, `Intl` data.
 6. **Speed**: IsoJS's fast paths, measured against its `conformance/bench` programs.

@@ -1,0 +1,608 @@
+/// `ArrayBuffer`, `DataView` and the typed arrays.
+namespace js
+
+/// Typed array methods that are an `Array` method on a checked receiver.
+priv const SHARED: [(str, u8, Native); 20] = [
+    ("at", 1, .ArrayAt), ("entries", 0, .ArrayEntries), ("every", 1, .ArrayEvery), ("find", 1, .ArrayFind)
+    ("findIndex", 1, .ArrayFindIndex), ("findLast", 1, .ArrayFindLast), ("findLastIndex", 1, .ArrayFindLastIndex)
+    ("forEach", 1, .ArrayForEach), ("includes", 1, .ArrayIncludes), ("indexOf", 1, .ArrayIndexOf), ("join", 1, .ArrayJoin)
+    ("keys", 0, .ArrayKeys), ("lastIndexOf", 1, .ArrayLastIndexOf), ("reduce", 1, .ArrayReduce), ("reduceRight", 1, .ArrayReduceRight)
+    ("some", 1, .ArraySome), ("toLocaleString", 0, .ArrayToLocaleString), ("values", 0, .ArrayValues)
+    ("toReversed", 0, .TypedToReversed), ("toSorted", 1, .TypedToSorted)
+]
+
+priv fn install_typed(mut vm: Vm) {
+    let object = vm.realm.object
+    let ab = proto_object(mut vm, object)
+    vm.realm.array_buffer = ab
+    let c = constructor(mut vm, "ArrayBuffer", 1, .ArrayBufferConstructor, ab)
+    methods(mut vm, c, [("isView", 1, .ArrayBufferIsView)])
+    getter(mut vm, ab, name(mut vm.heap, "byteLength"), "byteLength", .ArrayBufferByteLength)
+    methods(mut vm, ab, [("slice", 2, .ArrayBufferSlice)])
+    tag(mut vm, ab, "ArrayBuffer")
+
+    let dv = proto_object(mut vm, object)
+    vm.realm.data_view = dv
+    let _ = constructor(mut vm, "DataView", 1, .DataViewConstructor, dv)
+    for g in [("buffer", Native.DataViewBuffer), ("byteLength", Native.DataViewByteLength), ("byteOffset", Native.DataViewByteOffset)] {
+        getter(mut vm, dv, name(mut vm.heap, g.0), g.0, g.1)
+    }
+    for i in 0..ELEMS.len() {
+        if ELEMS[i].0 == .Uint8Clamped { continue }
+        for m in [("get", 1u8, Native.DataViewGet), ("set", 2u8, Native.DataViewSet)] {
+            let s = "${m.0}${ELEMS[i].1}"
+            let f = native_fn(mut vm, s, m.1, m.2, [.Num(i.to_f64())])
+            add_prop(mut vm.heap, dv, name(mut vm.heap, s), .Object(f), F_HIDDEN)
+        }
+    }
+    tag(mut vm, dv, "DataView")
+
+    // %TypedArray%, which every typed array constructor inherits from and no global names.
+    let p = proto_object(mut vm, object)
+    vm.realm.typed = p
+    let base = class_fn(mut vm, "TypedArray", 0, .TypedAbstract, p)
+    methods(mut vm, base, [("from", 1, .TypedFrom), ("of", 0, .TypedOf)])
+    for x in [("buffer", Native.TypedBuffer), ("byteLength", Native.TypedByteLength), ("byteOffset", Native.TypedByteOffset), ("length", Native.TypedLength)] {
+        getter(mut vm, p, name(mut vm.heap, x.0), x.0, x.1)
+    }
+    getter(mut vm, p, S_TO_STRING_TAG, "[Symbol.toStringTag]", .TypedTag)
+    methods(mut vm, p, [
+        ("copyWithin", 2, .TypedCopyWithin), ("fill", 1, .TypedFill), ("filter", 1, .TypedFilter), ("map", 1, .TypedMap)
+        ("reverse", 0, .TypedReverse), ("set", 1, .TypedSet), ("slice", 2, .TypedSlice), ("sort", 1, .TypedSort)
+        ("subarray", 2, .TypedSubarray), ("with", 2, .TypedWith)
+    ])
+    for i in 0..SHARED.len() {
+        let f = native_fn(mut vm, SHARED[i].0, SHARED[i].1, .TypedShared, [.Num(i.to_f64())])
+        let key = name(mut vm.heap, SHARED[i].0)
+        add_prop(mut vm.heap, p, key, .Object(f), F_HIDDEN)
+        if SHARED[i].0 == "values" { add_prop(mut vm.heap, p, S_ITERATOR, .Object(f), F_HIDDEN) }
+    }
+    add_prop(mut vm.heap, p, K_TO_STRING, vm.realm.array_to_string, F_HIDDEN)
+
+    for i in 0..ELEMS.len() {
+        let proto = proto_object(mut vm, p)
+        vm.realm.typed_protos[i] = proto
+        let s = "${ELEMS[i].1}Array"
+        let f = constructor(mut vm, s, 3, .TypedConstructor, proto)
+        push_item(mut vm.heap, f, .Num(i.to_f64()))
+        set_proto(mut vm.heap, f, .Some(base))
+        for o in [f, proto] { constants(mut vm, o, [("BYTES_PER_ELEMENT", ELEMS[i].2.to_f64())]) }
+        if ELEMS[i].0 == .Uint8 {
+            methods(mut vm, f, [("fromBase64", 1, .BytesFromBase64), ("fromHex", 1, .BytesFromHex)])
+            methods(mut vm, proto, [
+                ("setFromBase64", 1, .BytesSetFromBase64), ("setFromHex", 1, .BytesSetFromHex), ("toBase64", 0, .BytesToBase64), ("toHex", 0, .BytesToHex)
+            ])
+        }
+    }
+}
+
+// Making and finding bytes.
+
+/// The most bytes in one buffer.
+priv const MAX_BUFFER: f64 = 2147483648.0
+
+/// A new ArrayBuffer of `n` zero bytes. This may collect garbage, so a caller holds what it needs after.
+priv fn new_buffer(mut vm: Vm, code: Code, n: f64, proto: ObjId) -> ObjId fails { Fault } {
+    if n > MAX_BUFFER { fail range_error(mut vm, code, "Array buffer allocation failed") }
+    let size = n.to_u64()
+
+    // A buffer can be larger than everything else together, so it is counted before it is made.
+    if vm.limits.stress || vm.heap.buffer_bytes + size > vm.limits.memory {
+        let _ = hold_obj(mut vm, proto)
+        collect(mut vm, code)
+        if vm.heap.buffer_bytes + size > vm.limits.memory { fail .Halt(.Memory) }
+    }
+    charge(mut vm.heap, size / 16)
+    vm.heap.buffer_bytes += size
+    let row = vm.heap.buffers.add(ByteData { bytes: Vec.filled(size, 0) })
+    add_obj(mut vm.heap, .Some(proto), .ArrayBuffer(row))
+}
+
+/// A view of `buffer`, which something else holds.
+priv fn new_view(mut vm: Vm, buffer: ObjId, elem: Elem, from: u64, len: u64, proto: ObjId, is_data: bool) -> ObjId {
+    let .ArrayBuffer(row) = kind_of(vm.heap, buffer) else { return buffer }
+    let at = vm.heap.views.add(View { elem, row, from, len })
+    let o = add_obj(mut vm.heap, .Some(proto), if is_data { .DataView(at) } else { .TypedArray(at) })
+    set_items(mut vm.heap, o, [.Object(buffer)])
+    o
+}
+
+priv fn elem_index(e: Elem) -> u64 {
+    for i in 0..ELEMS.len() { if ELEMS[i].0 == e { return i } }
+    0
+}
+
+/// A new held typed array of `n` zeros.
+priv fn new_typed(mut vm: Vm, code: Code, elem: Elem, n: f64, proto: ObjId) -> (ObjId, View) fails { Fault } {
+    let _ = hold_obj(mut vm, proto)
+    let usual = vm.realm.array_buffer
+    let b = hold_obj(mut vm, new_buffer(mut vm, code, n * elem_size(elem).to_f64(), usual)?)
+    let o = hold_obj(mut vm, new_view(mut vm, b, elem, 0, n.to_u64(), proto, false))
+    (o, typed_view(vm.heap, o) ?? std.Default.default())
+}
+
+/// A new held typed array of the same type as `w`.
+priv fn new_like(mut vm: Vm, code: Code, w: View, n: f64) -> (ObjId, View) fails { Fault } {
+    let proto = vm.realm.typed_protos[elem_index(w.elem)]
+    new_typed(mut vm, code, w.elem, n, proto)?
+}
+
+priv fn read_elem(mut vm: Vm, w: View, i: u64) -> Value { elem_value(mut vm, w.elem, view_bits(vm.heap, w, i)) }
+
+priv fn elem_value(mut vm: Vm, e: Elem, bits: u64) -> Value {
+    match e {
+        .BigInt64 => big_value(mut vm, std.bigint.BigInt.from_i64(bits.to_i64()))
+        .BigUint64 => big_value(mut vm, std.bigint.BigInt.from_u64(bits))
+        _ => .Num(bits_to_num(e, bits))
+    }
+}
+
+/// Converts `v` to an element's bits, which may run the program's code.
+priv fn to_elem(mut vm: Vm, code: Code, e: Elem, v: Value) -> u64 needs { Host } fails { Fault } {
+    if is_big_elem(e) {
+        let .BigInt(b) = to_big(mut vm, code, v)? else { return 0 }
+        return vm.heap.bigs.get(b).to_u64_wrapping()
+    }
+    num_to_bits(e, if v is .Num(n) { n } else { to_number(mut vm, code, v)? })
+}
+
+/// `Uint8Array`, or the name all other typed arrays share in messages.
+priv fn typed_name(w: View) -> str { if w.elem == .Uint8 { "Uint8Array" } else { "TypedArray" } }
+
+/// The receiver as a typed array.
+priv fn this_typed(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, View) fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if typed_view(vm.heap, o) is .Some(w) { return (o, w) } }
+    fail type_error(mut vm, code, "TypedArray.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+/// ToIndex, which refuses what is no length or offset with `message`.
+priv fn to_index(mut vm: Vm, code: Code, v: Value, message: str) -> f64 needs { Host } fails { Fault } {
+    if v is .Undefined { return 0.0 }
+    let n = to_int(mut vm, code, v)?
+    if n < 0.0 || n > MAX_SAFE_INTEGER { fail range_error(mut vm, code, message) }
+    n
+}
+
+// ArrayBuffer.
+
+priv fn array_buffer_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor ArrayBuffer requires 'new'.") }
+    let n = to_index(mut vm, code, arg(vm, a, 0), "Array buffer allocation failed")?
+    let usual = vm.realm.array_buffer
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    .Object(new_buffer(mut vm, code, n, proto)?)
+}
+
+priv fn array_buffer_is_view(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Object(o) && kind_of(vm.heap, o) is .TypedArray(_) | .DataView(_)) }
+
+priv fn this_buffer(mut vm: Vm, code: Code, a: Args, name: str) -> u32 fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .ArrayBuffer(row) { return row } }
+    fail type_error(mut vm, code, "ArrayBuffer.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn array_buffer_byte_length(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_buffer(mut vm, code, a, "byteLength")?
+    .Num(vm.heap.buffers.rows[row].bytes.len().to_f64())
+}
+
+priv fn array_buffer_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_buffer(mut vm, code, a, "slice")?
+    let n = vm.heap.buffers.rows[row].bytes.len().to_f64()
+    let from = relative(mut vm, code, a, 0, n, 0.0)?
+    let to = std.f64.max(relative(mut vm, code, a, 1, n, n)?, from)
+    let usual = vm.realm.array_buffer
+    let o = new_buffer(mut vm, code, to - from, usual)?
+    if kind_of(vm.heap, o) is .ArrayBuffer(at) { copy_bytes(mut vm.heap, row, from.to_u64(), at, 0, (to - from).to_u64()) }
+    .Object(o)
+}
+
+/// Copies `n` bytes between buffer rows, which may be one row, as if by way of another.
+priv fn copy_bytes(mut h: Heap, row: u32, from: u64, to_row: u32, to: u64, n: u64) {
+    if row != to_row || to <= from {
+        for i in 0..n { h.buffers.rows[to_row].bytes[to + i] = h.buffers.rows[row].bytes[from + i] }
+    } else {
+        for k in 0..n { h.buffers.rows[to_row].bytes[to + n - 1 - k] = h.buffers.rows[row].bytes[from + n - 1 - k] }
+    }
+}
+
+// DataView.
+
+priv fn data_view_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor DataView requires 'new'.") }
+    let row: Option<u32> = .None
+    if arg(vm, a, 0) is .Object(o) { if kind_of(vm.heap, o) is .ArrayBuffer(at) { row = .Some(at) } }
+    let .Some(at) = row else { fail type_error(mut vm, code, "First argument to DataView constructor must be an ArrayBuffer") }
+    let n = vm.heap.buffers.rows[at].bytes.len().to_f64()
+    let from = to_int(mut vm, code, arg(vm, a, 1))?
+    if from < 0.0 || from > n { fail range_error(mut vm, code, "Start offset ${num_to_str(from)} is outside the bounds of the buffer") }
+    let len = n - from
+    if !(arg(vm, a, 2) is .Undefined) {
+        let want = to_int(mut vm, code, arg(vm, a, 2))?
+        if want < 0.0 || want > len { fail range_error(mut vm, code, "Invalid DataView length ${num_to_str(want)}") }
+        len = want
+    }
+    let usual = vm.realm.data_view
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    let .Object(b) = arg(vm, a, 0) else { return .Undefined }
+    .Object(new_view(mut vm, b, .Uint8, from.to_u64(), len.to_u64(), proto, true))
+}
+
+priv fn this_data_view(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, View) fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .DataView(at) { return (o, vm.heap.views.rows[at]) } }
+    fail type_error(mut vm, code, "DataView.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn data_view_buffer(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_data_view(mut vm, code, a, "buffer")?.0, 0) }
+priv fn data_view_byte_length(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Num(this_data_view(mut vm, code, a, "byteLength")?.1.len.to_f64()) }
+priv fn data_view_byte_offset(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Num(this_data_view(mut vm, code, a, "byteOffset")?.1.from.to_f64()) }
+
+/// The element type a `DataView` method or a constructor was made for.
+priv fn captured_elem(vm: Vm, a: Args) -> Elem { if captured(vm, a, 0) is .Num(n) { ELEMS[n.to_u64()].0 } else { .Uint8 } }
+
+priv const OUTSIDE: str = "Offset is outside the bounds of the DataView"
+
+priv fn data_view_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let e = captured_elem(vm, a)
+    let (_, w) = this_data_view(mut vm, code, a, "get${elem_name(e)}")?
+    let at = to_index(mut vm, code, arg(vm, a, 0), OUTSIDE)?
+    let size = elem_size(e)
+    if at + size.to_f64() > w.len.to_f64() { fail range_error(mut vm, code, OUTSIDE) }
+    let bits = load_bits(vm.heap.buffers.rows[w.row].bytes, w.from + at.to_u64(), size)
+    if !truthy(vm, arg(vm, a, 1)) { bits = swap_bytes(bits, size) }
+    elem_value(mut vm, e, bits)
+}
+
+priv fn data_view_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let e = captured_elem(vm, a)
+    let (_, w) = this_data_view(mut vm, code, a, "set${elem_name(e)}")?
+    let at = to_index(mut vm, code, arg(vm, a, 0), OUTSIDE)?
+    let bits = to_elem(mut vm, code, e, arg(vm, a, 1))?
+    let size = elem_size(e)
+    if at + size.to_f64() > w.len.to_f64() { fail range_error(mut vm, code, OUTSIDE) }
+    if !truthy(vm, arg(vm, a, 2)) { bits = swap_bytes(bits, size) }
+    store_bits(mut vm.heap, w.row, w.from + at.to_u64(), size, bits)
+    .Undefined
+}
+
+// Typed array constructors.
+
+priv fn typed_abstract(mut vm: Vm, code: Code, _a: Args) -> Value fails { Fault } { fail type_error(mut vm, code, "Abstract class TypedArray not directly constructable") }
+
+priv fn typed_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let e = captured_elem(vm, a)
+    let class = "${elem_name(e)}Array"
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor $class requires 'new'.") }
+    let usual = vm.realm.typed_protos[elem_index(e)]
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    let .Object(src) = arg(vm, a, 0) else {
+        let n = to_index(mut vm, code, arg(vm, a, 0), "Invalid typed array length: ${key_text(mut vm, arg(vm, a, 0))}")?
+        return .Object(new_typed(mut vm, code, e, n, proto)?.0)
+    }
+    if kind_of(vm.heap, src) is .ArrayBuffer(row) {
+        let size = elem_size(e).to_f64()
+        let from = to_index(mut vm, code, arg(vm, a, 1), "Invalid typed array offset")?
+        if from % size != 0.0 { fail range_error(mut vm, code, "start offset of $class should be a multiple of ${elem_size(e)}") }
+        let all = vm.heap.buffers.rows[row].bytes.len().to_f64()
+        let n = 0.0
+        if arg(vm, a, 2) is .Undefined {
+            if all % size != 0.0 { fail range_error(mut vm, code, "byte length of $class should be a multiple of ${elem_size(e)}") }
+            if from > all { fail range_error(mut vm, code, "Start offset ${num_to_str(from)} is outside the bounds of the buffer") }
+            n = (all - from) / size
+        } else {
+            n = to_index(mut vm, code, arg(vm, a, 2), "Invalid typed array length: ${key_text(mut vm, arg(vm, a, 2))}")?
+            if from + n * size > all { fail range_error(mut vm, code, "Invalid typed array length: ${num_to_str(n)}") }
+        }
+        return .Object(new_view(mut vm, src, e, from.to_u64(), n.to_u64(), proto, false))
+    }
+    if typed_view(vm.heap, src) is .Some(w) {
+        let (o, to) = new_typed(mut vm, code, e, w.len.to_f64(), proto)?
+        copy_elems(mut vm, code, w, to, 0)?
+        return .Object(o)
+    }
+    let list = src
+    if !(get_method(mut vm, code, .Object(src), S_ITERATOR)? is .Undefined) { list = collect_values(mut vm, code, .Object(src))? }
+    let n = length_of(mut vm, code, list)?
+    let (o, to) = new_typed(mut vm, code, e, n, proto)?
+    fill_from(mut vm, code, list, to, 0, to.len)?
+    .Object(o)
+}
+
+/// Writes the first `n` elements of array-like `list` from position `at` of `to` on.
+priv fn fill_from(mut vm: Vm, code: Code, list: ObjId, to: View, at: u64, n: u64) needs { Host } fails { Fault } {
+    for i in 0..n {
+        let v = get_index(mut vm, code, list, i)?
+        let bits = to_elem(mut vm, code, to.elem, v)?
+        set_view_bits(mut vm.heap, to, at + i, bits)
+    }
+}
+
+/// Writes every element of `w` from position `at` of `to` on. The two may overlap.
+priv fn copy_elems(mut vm: Vm, code: Code, w: View, to: View, at: u64) fails { Fault } {
+    if is_big_elem(w.elem) != is_big_elem(to.elem) { fail type_error(mut vm, code, "Cannot mix BigInt and other types, use explicit conversions") }
+    if w.elem == to.elem || is_big_elem(w.elem) {
+        let size = elem_size(w.elem)
+        copy_bytes(mut vm.heap, w.row, w.from, to.row, to.from + at * size, w.len * size)
+        return
+    }
+    let bits = [num_to_bits(to.elem, bits_to_num(w.elem, view_bits(vm.heap, w, i))) for i in 0..w.len]
+    for i in 0..w.len { set_view_bits(mut vm.heap, to, at + i, bits[i]) }
+}
+
+/// What `new c(n)` makes, for the static methods, which take any typed array constructor.
+priv fn construct_typed(mut vm: Vm, code: Code, c: Value, n: f64) -> (ObjId, View) needs { Host } fails { Fault } {
+    let v = hold(mut vm, construct(mut vm, code, c, [.Num(n)], c)?)
+    if v is .Object(o) {
+        if typed_view(vm.heap, o) is .Some(w) {
+            if w.len.to_f64() < n { fail type_error(mut vm, code, "The constructor made a typed array that is too short.") }
+            return (o, w)
+        }
+    }
+    fail type_error(mut vm, code, "The constructor did not make a typed array.")
+}
+
+/// The class a static method was called on, as messages name it.
+priv fn this_class(mut vm: Vm, code: Code, a: Args) -> str fails { Fault } {
+    let c = this_of(vm, a)
+    if !is_constructor(vm, code, c) { fail type_error(mut vm, code, "${describe(vm, c)} is not a constructor.") }
+    let .Object(o) = c else { return "" }
+    own_name(mut vm, code, o)
+}
+
+priv fn typed_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let class = this_class(mut vm, code, a)?
+    let f = arg(vm, a, 1)
+    let mapped = !(f is .Undefined)
+    if mapped && !is_callable(vm, f) { fail type_error(mut vm, code, "$class.from expects a function callback.") }
+    let src = arg(vm, a, 0)
+    if is_nullish(src) { fail type_error(mut vm, code, "$class.from expects a Uint8Array, an array, an iterable, or an array-like of numbers, received ${describe(vm, src)}.") }
+    let list = if get_method(mut vm, code, src, S_ITERATOR)? is .Undefined { hold_obj(mut vm, to_object(mut vm, code, src)?) } else { collect_values(mut vm, code, src)? }
+    let n = length_of(mut vm, code, list)?
+    let (o, to) = construct_typed(mut vm, code, this_of(vm, a), n)?
+    if !mapped {
+        fill_from(mut vm, code, list, to, 0, n.to_u64())?
+        return .Object(o)
+    }
+    for i in 0..n.to_u64() {
+        let v = get_index(mut vm, code, list, i)?
+        let x = call(mut vm, code, f, arg(vm, a, 2), [v, .Num(i.to_f64())])?
+        let bits = to_elem(mut vm, code, to.elem, x)?
+        set_view_bits(mut vm.heap, to, i, bits)
+    }
+    .Object(o)
+}
+
+priv fn typed_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let _ = this_class(mut vm, code, a)?
+    let (o, to) = construct_typed(mut vm, code, this_of(vm, a), a.count.to_f64())?
+    for i in 0..a.count {
+        let bits = to_elem(mut vm, code, to.elem, arg(vm, a, i))?
+        set_view_bits(mut vm.heap, to, i.to_u64(), bits)
+    }
+    .Object(o)
+}
+
+// Typed array methods.
+
+priv fn typed_buffer(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_typed(mut vm, code, a, "buffer")?.0, 0) }
+priv fn typed_length(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Num(this_typed(mut vm, code, a, "length")?.1.len.to_f64()) }
+priv fn typed_byte_offset(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Num(this_typed(mut vm, code, a, "byteOffset")?.1.from.to_f64()) }
+
+priv fn typed_byte_length(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, w) = this_typed(mut vm, code, a, "byteLength")?
+    .Num((w.len * elem_size(w.elem)).to_f64())
+}
+
+priv fn typed_tag(mut vm: Vm, _code: Code, a: Args) -> Value {
+    if this_of(vm, a) is .Object(o) {
+        if typed_view(vm.heap, o) is .Some(w) { return str_value(mut vm.heap, "${elem_name(w.elem)}Array") }
+    }
+    .Undefined
+}
+
+priv fn typed_shared(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let i: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { 0 }
+    let _ = this_typed(mut vm, code, a, SHARED[i].0)?
+    call_native(mut vm, code, SHARED[i].2, a)?
+}
+
+priv fn typed_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, to) = this_typed(mut vm, code, a, "set")?
+    let at = arg_int(mut vm, code, a, 1)?
+    let far = "${elem_name(to.elem)}Array.set: the source does not fit at that offset."
+    if at < 0.0 { fail range_error(mut vm, code, far) }
+    let src = hold_obj(mut vm, to_object(mut vm, code, arg(vm, a, 0))?)
+    if typed_view(vm.heap, src) is .Some(w) {
+        if at + w.len.to_f64() > to.len.to_f64() { fail range_error(mut vm, code, far) }
+        copy_elems(mut vm, code, w, to, at.to_u64())?
+        return .Undefined
+    }
+    let n = length_of(mut vm, code, src)?
+    if at + n > to.len.to_f64() { fail range_error(mut vm, code, far) }
+    fill_from(mut vm, code, src, to, at.to_u64(), n.to_u64())?
+    .Undefined
+}
+
+priv fn typed_subarray(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, w) = this_typed(mut vm, code, a, "subarray")?
+    let n = w.len.to_f64()
+    let from = relative(mut vm, code, a, 0, n, 0.0)?
+    let to = std.f64.max(relative(mut vm, code, a, 1, n, n)?, from)
+    let .Object(b) = item(vm.heap, o, 0) else { return .Undefined }
+    let proto = vm.realm.typed_protos[elem_index(w.elem)]
+    .Object(new_view(mut vm, b, w.elem, w.from + from.to_u64() * elem_size(w.elem), (to - from).to_u64(), proto, false))
+}
+
+priv fn typed_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, w) = this_typed(mut vm, code, a, "slice")?
+    let n = w.len.to_f64()
+    let from = relative(mut vm, code, a, 0, n, 0.0)?
+    let to = std.f64.max(relative(mut vm, code, a, 1, n, n)?, from)
+    let (o, x) = new_like(mut vm, code, w, to - from)?
+    let size = elem_size(w.elem)
+    copy_bytes(mut vm.heap, w.row, w.from + from.to_u64() * size, x.row, 0, x.len * size)
+    .Object(o)
+}
+
+priv fn typed_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, w) = this_typed(mut vm, code, a, "fill")?
+    let bits = to_elem(mut vm, code, w.elem, arg(vm, a, 0))?
+    let n = w.len.to_f64()
+    let from = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
+    let to = relative(mut vm, code, a, 2, n, n)?.to_u64()
+    for i in from..to { set_view_bits(mut vm.heap, w, i, bits) }
+    .Object(o)
+}
+
+priv fn typed_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, w) = this_typed(mut vm, code, a, "copyWithin")?
+    let n = w.len.to_f64()
+    let to = relative(mut vm, code, a, 0, n, 0.0)?
+    let from = relative(mut vm, code, a, 1, n, 0.0)?
+    let end = relative(mut vm, code, a, 2, n, n)?
+    let count = std.f64.min(end - from, n - to)
+    if count > 0.0 {
+        let size = elem_size(w.elem)
+        copy_bytes(mut vm.heap, w.row, w.from + from.to_u64() * size, w.row, w.from + to.to_u64() * size, count.to_u64() * size)
+    }
+    .Object(o)
+}
+
+priv fn reverse_view(mut h: Heap, w: View) {
+    for i in 0..w.len / 2 {
+        let x = view_bits(h, w, i)
+        let y = view_bits(h, w, w.len - 1 - i)
+        set_view_bits(mut h, w, i, y)
+        set_view_bits(mut h, w, w.len - 1 - i, x)
+    }
+}
+
+priv fn typed_reverse(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (o, w) = this_typed(mut vm, code, a, "reverse")?
+    reverse_view(mut vm.heap, w)
+    .Object(o)
+}
+
+/// A new held copy of `w`.
+priv fn copy_view(mut vm: Vm, code: Code, w: View) -> (ObjId, View) fails { Fault } {
+    let (o, x) = new_like(mut vm, code, w, w.len.to_f64())?
+    copy_bytes(mut vm.heap, w.row, w.from, x.row, 0, w.len * elem_size(w.elem))
+    (o, x)
+}
+
+priv fn typed_to_reversed(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, w) = this_typed(mut vm, code, a, "toReversed")?
+    let (o, x) = copy_view(mut vm, code, w)?
+    reverse_view(mut vm.heap, x)
+    .Object(o)
+}
+
+priv fn typed_with(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, w) = this_typed(mut vm, code, a, "with")?
+    let i = arg_int(mut vm, code, a, 0)?
+    if i < 0.0 { i += w.len.to_f64() }
+    let bits = to_elem(mut vm, code, w.elem, arg(vm, a, 1))?
+    if i < 0.0 || i >= w.len.to_f64() {
+        fail range_error(mut vm, code, if w.elem == .Uint8 { "Uint8Array.with index is out of range." } else { "Invalid typed array index" })
+    }
+    let (o, x) = copy_view(mut vm, code, w)?
+    set_view_bits(mut vm.heap, x, i.to_u64(), bits)
+    .Object(o)
+}
+
+/// A key that orders elements as numbers: minus zero before zero, and NaN last.
+priv fn order_key(e: Elem, bits: u64) -> u64 {
+    let top: u64 = 1 << 63
+    if e == .BigUint64 { return bits }
+    if e == .BigInt64 { return bits ^ top }
+    let x = bits_to_num(e, bits)
+    if x.is_nan() { return 0xffff_ffff_ffff_ffff }
+    let b = std.f64.to_bits(x)
+    if b & top != 0 { ~b } else { b | top }
+}
+
+/// Sorts `w`'s elements into `to`, of the same type and length, which may be the same view.
+priv fn sort_view(mut vm: Vm, code: Code, w: View, to: View, f: Value) needs { Host } fails { Fault } {
+    if f is .Undefined {
+        let list: Vec<(u64, u64)> = []
+        for i in 0..w.len {
+            let bits = view_bits(vm.heap, w, i)
+            list.push((order_key(w.elem, bits), bits))
+        }
+        vm.heap.fuel -= (w.len / 4).to_i64()
+        list.sort_by { x, y => x.0.cmp(y.0) }
+        for i in 0..to.len { set_view_bits(mut vm.heap, to, i, list[i].1) }
+        return
+    }
+    let c = hold_obj(mut vm, new_array(mut vm, []))
+    charge(mut vm.heap, w.len)
+    for i in 0..w.len {
+        let v = read_elem(mut vm, w, i)
+        push_item(mut vm.heap, c, v)
+    }
+    let out = sort_values(mut vm, code, vm.heap.objs.get(c).items.clone(), f)?
+    for i in 0..to.len {
+        let bits = to_elem(mut vm, code, to.elem, out[i])?
+        set_view_bits(mut vm.heap, to, i, bits)
+    }
+}
+
+priv fn typed_sort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = comparator(mut vm, code, a, "TypedArray.sort")?
+    let (o, w) = this_typed(mut vm, code, a, "sort")?
+    sort_view(mut vm, code, w, w, f)?
+    .Object(o)
+}
+
+priv fn typed_to_sorted(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = comparator(mut vm, code, a, "TypedArray.toSorted")?
+    let (_, w) = this_typed(mut vm, code, a, "toSorted")?
+    let (o, x) = new_like(mut vm, code, w, w.len.to_f64())?
+    sort_view(mut vm, code, w, x, f)?
+    .Object(o)
+}
+
+priv fn typed_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, w) = this_typed(mut vm, code, a, "map")?
+    let f = arg_fn(mut vm, code, a, 0, "${typed_name(w)}.map")?
+    let (out, to) = new_like(mut vm, code, w, w.len.to_f64())?
+    for i in 0..w.len {
+        let v = read_elem(mut vm, w, i)
+        let x = call(mut vm, code, f, arg(vm, a, 1), [v, .Num(i.to_f64()), .Object(o)])?
+        let bits = to_elem(mut vm, code, w.elem, x)?
+        set_view_bits(mut vm.heap, to, i, bits)
+    }
+    .Object(out)
+}
+
+priv fn typed_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, w) = this_typed(mut vm, code, a, "filter")?
+    let f = arg_fn(mut vm, code, a, 0, "${typed_name(w)}.filter")?
+    let kept: Vec<u64> = []
+    for i in 0..w.len {
+        let bits = view_bits(vm.heap, w, i)
+        let v = elem_value(mut vm, w.elem, bits)
+        let r = call(mut vm, code, f, arg(vm, a, 1), [v, .Num(i.to_f64()), .Object(o)])?
+        if truthy(vm, r) { kept.push(bits) }
+    }
+    let (out, to) = new_like(mut vm, code, w, kept.len().to_f64())?
+    for i in 0..kept.len() { set_view_bits(mut vm.heap, to, i, kept[i]) }
+    .Object(out)
+}
+
+/// A copy of buffer, view or typed array `o` for structuredClone, over the copy of its buffer.
+priv fn clone_view(mut vm: Vm, code: Code, mut c: Cloner, o: ObjId, w: View, is_data: bool) -> ObjId needs { Host } fails { Fault } {
+    let .Object(b) = clone_value(mut vm, code, mut c, item(vm.heap, o, 0))? else { return o }
+    let proto = if is_data { vm.realm.data_view } else { vm.realm.typed_protos[elem_index(w.elem)] }
+    new_view(mut vm, b, w.elem, w.from, w.len, proto, is_data)
+}
+
+priv fn clone_buffer(mut vm: Vm, code: Code, row: u32) -> ObjId fails { Fault } {
+    let n = vm.heap.buffers.rows[row].bytes.len()
+    let usual = vm.realm.array_buffer
+    let o = new_buffer(mut vm, code, n.to_f64(), usual)?
+    if kind_of(vm.heap, o) is .ArrayBuffer(at) { copy_bytes(mut vm.heap, row, 0, at, 0, n) }
+    o
+}

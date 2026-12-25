@@ -188,6 +188,8 @@ priv fn restrict_any(mut vm: Vm, code: Code, v: Value, seal: bool, freeze: bool)
         }
         return v
     }
+    let len = (typed_view(vm.heap, o) ?? std.Default.default()).len
+    if (seal || freeze) && len > 0 { fail type_error(mut vm, code, "Cannot ${if freeze { "freeze" } else { "seal" }} array buffer views with elements") }
     restrict(mut vm, code, o, seal, freeze)
     v
 }

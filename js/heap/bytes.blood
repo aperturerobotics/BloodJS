@@ -1,0 +1,168 @@
+/// Raw bytes and the typed views of them.
+namespace js
+
+/// The type of a view's elements.
+@derive(Copy, Eq)
+pub enum Elem { Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float16, Float32, Float64, BigInt64, BigUint64 }
+
+/// Every element type, with its name and size in bytes.
+priv const ELEMS: [(Elem, str, u64); 12] = [
+    (.Int8, "Int8", 1), (.Uint8, "Uint8", 1), (.Uint8Clamped, "Uint8Clamped", 1), (.Int16, "Int16", 2), (.Uint16, "Uint16", 2)
+    (.Int32, "Int32", 4), (.Uint32, "Uint32", 4), (.Float16, "Float16", 2), (.Float32, "Float32", 4), (.Float64, "Float64", 8)
+    (.BigInt64, "BigInt64", 8), (.BigUint64, "BigUint64", 8)
+]
+
+@inline priv fn elem_size(e: Elem) -> u64 {
+    match e {
+        .Int8 | .Uint8 | .Uint8Clamped => 1
+        .Int16 | .Uint16 | .Float16 => 2
+        .Int32 | .Uint32 | .Float32 => 4
+        .Float64 | .BigInt64 | .BigUint64 => 8
+    }
+}
+
+priv fn elem_name(e: Elem) -> str {
+    for x in ELEMS { if x.0 == e { return x.1.clone() } }
+    ""
+}
+
+@inline priv fn is_big_elem(e: Elem) -> bool { e is .BigInt64 | .BigUint64 }
+
+/// The bytes of an ArrayBuffer. They never move or change length, so a view's bounds hold for good.
+priv struct ByteData { bytes: Vec<u8> }
+
+impl std.Default for ByteData {
+    fn default() -> Self { ByteData { bytes: [] } }
+}
+
+/// `len` elements from byte `from` of buffer row `row`. The view's object keeps the buffer's object, which owns
+/// the row, in its first item.
+@derive(Copy)
+priv struct View { elem: Elem, row: u32, from: u64, len: u64 }
+
+impl std.Default for View {
+    fn default() -> Self { View { elem: .Uint8, row: 0, from: 0, len: 0 } }
+}
+
+/// The `size` bytes at `at` as a little-endian number.
+priv fn load_bits(b: [u8], at: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    let i = size
+    while i > 0 {
+        i -= 1
+        n = n << 8 | b[at + i].to_u64()
+    }
+    n
+}
+
+priv fn swap_bytes(bits: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    let rest = bits
+    for _ in 0..size {
+        n = n << 8 | rest & 255
+        rest = rest >> 8
+    }
+    n
+}
+
+/// The number an element's bits hold, for an element that is not a BigInt.
+priv fn bits_to_num(e: Elem, bits: u64) -> f64 {
+    match e {
+        .Int8 => bits.to_i8().to_f64()
+        .Uint8 | .Uint8Clamped | .Uint16 | .Uint32 => bits.to_f64()
+        .Int16 => bits.to_i16().to_f64()
+        .Int32 => bits.to_i32().to_f64()
+        .Float16 => half_to_num(bits)
+        .Float32 => std.f32.from_bits(bits.to_u32()).to_f64()
+        .Float64 | .BigInt64 | .BigUint64 => std.f64.from_bits(bits)
+    }
+}
+
+/// `x` as an element's bits.
+priv fn num_to_bits(e: Elem, x: f64) -> u64 {
+    match e {
+        .Int8 | .Uint8 => to_uint32(x).to_u64() & 0xff
+        .Int16 | .Uint16 => to_uint32(x).to_u64() & 0xffff
+        .Int32 | .Uint32 => to_uint32(x).to_u64()
+        .Uint8Clamped => {
+            if !(x > 0.0) { return 0 }
+            if x >= 255.0 { return 255 }
+
+            // Halves go to the even neighbor.
+            let low = x.floor()
+            let n = low.to_u64()
+            let part = x - low
+            if part > 0.5 || part == 0.5 && n & 1 == 1 { n + 1 } else { n }
+        }
+        .Float16 => num_to_half(x)
+        .Float32 => std.f32.to_bits(x.to_f32()).to_u64()
+        .Float64 | .BigInt64 | .BigUint64 => std.f64.to_bits(x)
+    }
+}
+
+priv fn half_to_num(bits: u64) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 }
+    let exp = bits >> 10 & 31
+    let part = (bits & 1023).to_f64()
+    if exp == 31 { return if part == 0.0 { sign * std.f64.from_bits(0x7ff0_0000_0000_0000) } else { std.f64.from_bits(0x7ff8_0000_0000_0000) } }
+    if exp == 0 { return sign * part / 16777216.0 }
+
+    // (1 + part / 1024) * 2^(exp - 15), with the power built from its bits.
+    sign * (1.0 + part / 1024.0) * std.f64.from_bits((exp + 1008) << 52)
+}
+
+/// `x` rounded once to a half, ties to even.
+priv fn num_to_half(x: f64) -> u64 {
+    if x.is_nan() { return 0x7e00 }
+    let bits = std.f64.to_bits(x)
+    let sign = bits >> 48 & 0x8000
+    let size = std.f64.from_bits(bits & 0x7fff_ffff_ffff_ffff)
+    if size >= 65520.0 { return sign | 0x7c00 }
+    let exp = bits >> 52 & 2047
+
+    // Below 2^-14 the step is 2^-24, and above it 2^(exponent - 10).
+    if exp < 1009 { return sign | round_even(size * 16777216.0) }
+    let step = std.f64.from_bits((exp - 10) << 52)
+    sign | ((exp - 1009) << 10) + round_even(size / step)
+}
+
+priv fn round_even(x: f64) -> u64 {
+    let low = x.floor()
+    let n = low.to_u64()
+    let part = x - low
+    if part > 0.5 || part == 0.5 && n & 1 == 1 { n + 1 } else { n }
+}
+
+@inline
+priv fn view_bits(h: Heap, w: View, i: u64) -> u64 {
+    let size = elem_size(w.elem)
+    load_bits(h.buffers.rows[w.row].bytes, w.from + i * size, size)
+}
+
+@inline
+priv fn set_view_bits(mut h: Heap, w: View, i: u64, bits: u64) {
+    let size = elem_size(w.elem)
+    store_bits(mut h, w.row, w.from + i * size, size, bits)
+}
+
+priv fn store_bits(mut h: Heap, row: u32, at: u64, size: u64, bits: u64) {
+    let rest = bits
+    for i in 0..size {
+        h.buffers.rows[row].bytes[at + i] = (rest & 255).to_u8()
+        rest = rest >> 8
+    }
+}
+
+/// The view a typed array is.
+@inline
+priv fn typed_view(h: Heap, o: ObjId) -> Option<View> { if kind_of(h, o) is .TypedArray(at) { .Some(h.views.rows[at]) } else { .None } }
+
+/// Whether name `k` is how some number prints, which a typed array never looks up as a property.
+priv fn is_number_name(h: Heap, k: Key) -> bool {
+    if !is_name(k) { return false }
+    let .Ascii(s) = text_of(h, key_str(k)) else { return false }
+    if s.is_empty() { return false }
+    let b = s.byte(0)
+    if !(b >= '0' && b <= '9' || b == '-' || b == 'I' || b == 'N') { return false }
+    s == "-0" || num_to_str(text_to_num(.Ascii(s.clone()))) == s
+}

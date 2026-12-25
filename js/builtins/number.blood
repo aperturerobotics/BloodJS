@@ -280,8 +280,7 @@ priv fn to_big(mut vm: Vm, code: Code, v: Value) -> Value needs { Host } fails {
             big_value(mut vm, move b)
         }
         other => {
-            let what = key_text(mut vm, other)
-            fail type_error(mut vm, code, "Cannot convert $what to a BigInt")
+            fail type_error(mut vm, code, "Cannot convert ${describe(vm, other)} to a BigInt.")
         }
     }
 }

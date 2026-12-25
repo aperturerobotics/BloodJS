@@ -282,11 +282,15 @@ pub struct Proto {
     pub arguments: Option<u32>
     /// Where each run of instructions came from: the first instruction and its source offset.
     pub lines: Vec<Line>
+    /// What the source calls the callee of each call instruction that names one, in order.
+    pub callees: Vec<Callee>
     /// Whether the class wrote no constructor, which hides the frame from stacks.
     pub implicit: bool
     pub pos: u32
     pub end: u32
 }
+
+pub struct Callee { pub at: u32, pub name: str }
 
 @derive(Copy)
 pub struct Line { pub at: u32, pub pos: u32 }

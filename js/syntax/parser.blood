@@ -40,7 +40,7 @@ priv struct Parser {
     classes: Vec<Class>
 }
 
-/// Parses `src` as a program body.
+/// Parses `src` as a program body. A program that ends in an expression statement returns its value.
 pub fn parse(src: str) -> Ast fails { SyntaxError } {
     let p = Parser {
         lx: Lexer { src, pos: 0, names: new_names(), texts: [] }
@@ -51,9 +51,14 @@ pub fn parse(src: str) -> Ast fails { SyntaxError } {
     p.tok = next_token(mut p.lx)?
     let body: Vec<StmtId> = []
     while p.tok.kind != .Eof { body.push(parse_statement(mut p, true)?) }
+    let result: Option<ExprId> = .None
+    if body.len() > 0 && p.stmts[body[body.len() - 1].at] is .Expr(e) {
+        result = .Some(e)
+        body.truncate(body.len() - 1)
+    }
     let program = add_func(mut p, Func {
         name: .None, kind: .Program, is_async: true, is_generator: false, binds_name: false
-        params: [], body: move body, result: .None, pos: 0, end: src.len().to_u32()
+        params: [], body: move body, result, pos: 0, end: src.len().to_u32()
     })
     Ast {
         exprs: move p.exprs, expr_pos: move p.expr_pos, stmts: move p.stmts, stmt_pos: move p.stmt_pos
@@ -698,6 +703,7 @@ priv fn parse_arrow(mut p: Parser, move params: Vec<ExprId>, is_async: bool, pos
         p.ctx.no_in = false
         // Leave the arrow's context before reading what follows its body.
         body = parse_body(mut p, outer)?
+        check_directives(p, params, body, pos)?
     } else {
         result = .Some(parse_assign(mut p)?)
         p.ctx = outer
@@ -1046,7 +1052,9 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
             lex_regex(mut p.lx, mut p.tok)?
             let r = p.tok
             advance(mut p)?
-            add_expr(mut p, pos, .Regex { pattern: r.text, flags: r.extra ?? NO_TEXT })
+            let flags = r.extra ?? NO_TEXT
+            let _ = compile_regex(p.lx.texts[r.text.at], p.lx.texts[flags.at].to_utf8()) catch { e => fail error_at(pos, e.message) }
+            add_expr(mut p, pos, .Regex { pattern: r.text, flags })
         }
         .Null => simple(mut p, .Null)?
         .True => simple(mut p, .True)?
@@ -1323,6 +1331,18 @@ priv fn parse_function(mut p: Parser, is_async: bool, declares: bool) -> FuncId 
     f
 }
 
+/// Refuses a `'use strict'` directive in a function whose parameters it would come too late for.
+priv fn check_directives(p: Parser, params: [ExprId], body: [StmtId], pos: u32) fails { SyntaxError } {
+    let simple = true
+    for x in params { if !(p.exprs[x.at] is .Ident(_)) { simple = false } }
+    if simple { return }
+    for s in body {
+        let .Expr(e) = p.stmts[s.at] else { return }
+        let .Str(t) = p.exprs[e.at] else { return }
+        if p.lx.texts[t.at].to_utf8() == "use strict" { fail error_at(pos, "Illegal 'use strict' directive in function with non-simple parameter list") }
+    }
+}
+
 priv fn parse_function_rest(mut p: Parser, kind: FuncKind, is_async: bool, is_generator: bool, name: Option<NameId>, pos: u32) -> FuncId fails { SyntaxError } {
     let outer = p.ctx
     let is_method = !(kind == .Normal)
@@ -1350,6 +1370,7 @@ priv fn parse_function_rest(mut p: Parser, kind: FuncKind, is_async: bool, is_ge
     }
     advance(mut p)?
     let body = parse_body(mut p, outer)?
+    check_directives(p, params, body, pos)?
     p.labels = move labels
     p.cover = cover
     let end = p.last_end

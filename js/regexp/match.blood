@@ -1,0 +1,236 @@
+/// Matching a compiled regular expression: backtracking with an explicit stack that logs what to undo.
+namespace js
+
+/// Something to do when the match backs up.
+@derive(Copy)
+priv enum Undo {
+    /// Go on from here instead.
+    Branch { pc: u32, at: u32 }
+    Save { slot: u32, old: u32 }
+    Counter { reg: u32, old: u32 }
+}
+
+/// A position that has not been saved.
+priv const UNSET: u32 = 0xffff_ffff
+
+priv struct Matcher {
+    saves: Vec<u32>
+    counters: Vec<u32>
+    log: Vec<Undo>
+    /// Steps left before the match gives up.
+    fuel: i64
+}
+
+@derive(Copy, Eq) priv enum MatchEnd { Yes, No, Exhausted }
+
+/// Matches `r` at exactly `at`. On success `m.saves` holds each group's bounds.
+priv fn match_at(r: Regex, t: Text, at: u64, mut m: Matcher) -> MatchEnd {
+    m.saves = Vec.filled(r.groups.to_u64() * 2, UNSET)
+    m.counters = Vec.filled(r.counters.to_u64(), 0)
+    m.log.clear()
+    run_match(r, t, 0, at.to_u32(), mut m)
+}
+
+priv fn set_save(mut m: Matcher, slot: u32, v: u32) {
+    if m.saves[slot] == v { return }
+    m.log.push(.Save { slot, old: m.saves[slot] })
+    m.saves[slot] = v
+}
+
+priv fn set_counter(mut m: Matcher, reg: u32, v: u32) {
+    m.log.push(.Counter { reg, old: m.counters[reg] })
+    m.counters[reg] = v
+}
+
+/// Undoes the log down to `floor`, stopping at a branch, which it gives.
+priv fn back_up(mut m: Matcher, floor: u64) -> Option<(u32, u32)> {
+    while m.log.len() > floor {
+        match m.log.try_pop() ?? return .None {
+            .Branch { pc, at } => return .Some((pc, at))
+            .Save { slot, old } => { m.saves[slot] = old }
+            .Counter { reg, old } => { m.counters[reg] = old }
+        }
+    }
+    .None
+}
+
+/// Runs from instruction `pc` at `from` until `Matched`, trying every branch it logs itself.
+priv fn run_match(r: Regex, t: Text, start: u32, from: u32, mut m: Matcher) -> MatchEnd {
+    let floor = m.log.len()
+    let n = t.len().to_u32()
+    let pc = start
+    let at = from
+    while true {
+        m.fuel -= 1
+        if m.fuel < 0 { return .Exhausted }
+        let ok = true
+        match r.insts[pc] {
+            .Char { c, back } => {
+                if read(r, t, at, n, back) is .Some((x, next)) {
+                    ok = (if r.ignore_case { fold_case(x, r.unicode) } else { x }) == c
+                    at = next
+                } else {
+                    ok = false
+                }
+            }
+            .Any { all, back } => {
+                if read(r, t, at, n, back) is .Some((x, next)) {
+                    ok = all || !is_terminator(x)
+                    at = next
+                } else {
+                    ok = false
+                }
+            }
+            .Set { at: s, back } => {
+                if read(r, t, at, n, back) is .Some((x, next)) {
+                    ok = in_set(r, r.sets[s], x)
+                    at = next
+                } else {
+                    ok = false
+                }
+            }
+            .Split { first, second } => {
+                m.log.push(.Branch { pc: second, at })
+                pc = first
+                continue
+            }
+            .Jump(to) => {
+                pc = to
+                continue
+            }
+            .Save(slot) => set_save(mut m, slot, at)
+            .Forget { from: a, to: b } => {
+                for g in a * 2..b * 2 { set_save(mut m, g, UNSET) }
+            }
+            .Start => { ok = at == 0 }
+            .End => { ok = at == n }
+            .LineStart => { ok = at == 0 || is_terminator(t.unit((at - 1).to_u64()).to_u32()) }
+            .LineEnd => { ok = at == n || is_terminator(t.unit(at.to_u64()).to_u32()) }
+            .Word { is } => { ok = (is_word(r, t, at, n, true) != is_word(r, t, at, n, false)) == is }
+            .Ref { group, back } => {
+                let a = m.saves[group * 2]
+                let b = m.saves[group * 2 + 1]
+                if a != UNSET && b != UNSET {
+                    let len = b - a
+                    if back && at < len || !back && at + len > n { ok = false } else {
+                        let p = if back { at - len } else { at }
+                        for i in 0..len {
+                            let x = t.unit((a + i).to_u64()).to_u32()
+                            let y = t.unit((p + i).to_u64()).to_u32()
+                            if x != y && !(r.ignore_case && fold_case(x, r.unicode) == fold_case(y, r.unicode)) { ok = false }
+                        }
+                        at = if back { p } else { p + len }
+                    }
+                }
+            }
+            .Look { not, next, .. } => {
+                let height = m.log.len()
+                match run_match(r, t, pc + 1, at, mut m) {
+                    .Exhausted => return .Exhausted
+                    .Yes => {
+                        if not {
+                            while back_up(mut m, height) is .Some(_) {}
+                            ok = false
+                        } else {
+                            // The look does not back up into itself, but its saves still undo.
+                            keep_saves(mut m, height)
+                        }
+                    }
+                    .No => { ok = not }
+                }
+                if ok {
+                    pc = next
+                    continue
+                }
+            }
+            .Set0(reg) => set_counter(mut m, reg, 0)
+            .Count(reg) => {
+                let v = m.counters[reg] + 1
+                set_counter(mut m, reg, v)
+            }
+            .IfBelow { reg, n: k, to } => {
+                if m.counters[reg] < k {
+                    pc = to
+                    continue
+                }
+            }
+            .Mark(reg) => set_counter(mut m, reg, at)
+            .Moved(reg) => { ok = m.counters[reg] != at }
+            .Matched => return .Yes
+        }
+        if ok {
+            pc += 1
+            continue
+        }
+        let .Some((p, a)) = back_up(mut m, floor) else { return .No }
+        pc = p
+        at = a
+    }
+    .No
+}
+
+/// Drops the branches logged above `height`, keeping the rest.
+priv fn keep_saves(mut m: Matcher, height: u64) {
+    let to = height
+    for i in height..m.log.len() {
+        let u = m.log[i]
+        if u is .Branch { .. } { continue }
+        m.log[to] = u
+        to += 1
+    }
+    m.log.truncate(to)
+}
+
+/// The character at `at`, or before it when `back` is set, and the position past it.
+@inline
+priv fn read(r: Regex, t: Text, at: u32, n: u32, back: bool) -> Option<(u32, u32)> {
+    if back {
+        if at == 0 { return .None }
+        let u = t.unit((at - 1).to_u64()).to_u32()
+        if r.unicode && at >= 2 && u >= 0xdc00 && u < 0xe000 {
+            let c = t.scalar((at - 2).to_u64())
+            if c >= 0x10000 { return .Some((c, at - 2)) }
+        }
+        return .Some((u, at - 1))
+    }
+    if at >= n { return .None }
+    if r.unicode {
+        let c = t.scalar(at.to_u64())
+        return .Some((c, at + scalar_units(c).to_u32()))
+    }
+    .Some((t.unit(at.to_u64()).to_u32(), at + 1))
+}
+
+@inline priv fn is_terminator(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+/// Whether the unit before `at`, or at it, is a word character.
+priv fn is_word(r: Regex, t: Text, at: u32, n: u32, before: bool) -> bool {
+    if before && at == 0 || !before && at >= n { return false }
+    let c = t.unit((if before { at - 1 } else { at }).to_u64()).to_u32()
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || r.unicode && r.ignore_case && (c == 0x17f || c == 0x212a)
+}
+
+priv fn in_set(r: Regex, s: CharSet, c: u32) -> bool {
+    let yes = has_char(s, c)
+    if !yes && r.ignore_case { yes = has_char(s, lower_of(c)) || has_char(s, fold_case(c, r.unicode)) }
+    yes != s.not
+}
+
+priv fn has_char(s: CharSet, c: u32) -> bool {
+    for x in s.ranges {
+        if c >= x.lo && c <= x.hi { return true }
+    }
+    for x in s.tests {
+        if char_test(x.0, c) == x.1 { return true }
+    }
+    false
+}
+
+priv fn char_test(t: CharTest, c: u32) -> bool {
+    if c >= 0xd800 && c < 0xe000 { return false }
+    match t {
+        .Letter => c <= 0x10ffff && std.text.is_alphabetic(std.text.Char(c))
+        .Upper => lower_of(c) != c
+        .Lower => upper_of(c) != c || c == 0xdf
+    }
+}

@@ -1,0 +1,45 @@
+namespace js
+
+/// Matches `pattern` at the start of `subject`, giving the bounds of each group.
+priv fn at_start(pattern: str, flags: str, subject: str) -> str {
+    let r = match try compile_regex(Text.of(pattern), flags) {
+        .Ok(x) => x
+        .Err(e) => return e.message
+    }
+    let m = Matcher { saves: [], counters: [], log: [], fuel: 100_000 }
+    match match_at(r, Text.of(subject), 0, mut m) {
+        .No => "no"
+        .Exhausted => "exhausted"
+        .Yes => {
+            let out = ""
+            for i in 0..m.saves.len() / 2 {
+                if i > 0 { out.push(" ") }
+                out.push(if m.saves[i * 2] == UNSET { "-" } else { "${m.saves[i * 2]}-${m.saves[i * 2 + 1]}" })
+            }
+            out
+        }
+    }
+}
+
+test "quantifiers, groups and backtracking" {
+    assert at_start("a*ab", "", "aaab") == "0-4"
+    assert at_start("(a|ab)(c|bcd)(d*)", "", "abcd") == "0-4 0-1 1-4 4-4"
+    assert at_start("a{2,3}?", "", "aaaa") == "0-2"
+    assert at_start("(?:a|(b))+", "", "ba") == "0-2 -"
+    assert at_start("(a*)*", "", "b") == "0-0 -"
+}
+
+test "assertions and classes" {
+    assert at_start("(?=(a+))a*b\\1", "", "baaabac") == "no"
+    assert at_start("(?!x)[^\\d]\\b", "", "a 1") == "0-1"
+    assert at_start("[\\w-]+$$", "i", "Ab-9") == "0-4"
+}
+
+test "a match that would take forever gives up" {
+    assert at_start("(a+)+b", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == "exhausted"
+}
+
+test "mistakes in a pattern" {
+    assert at_start("(a", "", "") == "Invalid regular expression: /(a/: Unterminated group"
+    assert at_start("a", "gg", "") == "Invalid flags supplied to RegExp constructor 'gg'"
+}

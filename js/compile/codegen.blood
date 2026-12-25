@@ -35,6 +35,7 @@ priv struct Body {
     func: FuncId
     ops: Vec<Op>
     lines: Vec<Line>
+    callees: Vec<Callee>
     /// The next free slot, and the most that were ever in use.
     next: u32
     most: u32
@@ -69,7 +70,7 @@ pub fn compile(src: str) -> Module fails { SyntaxError } {
 }
 
 priv fn new_body(func: FuncId, pos: u32) -> Body {
-    Body { func, ops: [], lines: [], next: 0, most: 0, slots: Map.new(), controls: [], labels: [], chains: [], pos }
+    Body { func, ops: [], lines: [], callees: [], next: 0, most: 0, slots: Map.new(), controls: [], labels: [], chains: [], pos }
 }
 
 priv fn emit(mut g: Gen, op: Op) { let _ = jump(mut g, op) }
@@ -354,7 +355,7 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
     let b = std.mem.replace(mut g.body, move outer)
     g.out.protos.push(Proto {
         name, kind: f.kind, is_async: f.is_async, is_generator: f.is_generator, params, length, slots: b.most
-        ops: move b.ops, captures: [], rest, arguments, lines: move b.lines, implicit: false, pos: f.pos, end: f.end
+        ops: move b.ops, captures: [], rest, arguments, lines: move b.lines, callees: move b.callees, implicit: false, pos: f.pos, end: f.end
     })
     (g.out.protos.len() - 1).to_u32()
 }
@@ -369,7 +370,7 @@ priv fn implicit_ctor(mut g: Gen, name: u32, derived: bool, pos: u32, end: u32) 
     g.out.protos.push(Proto {
         name, kind: if derived { .DerivedConstructor } else { .Constructor }, is_async: false, is_generator: false
         params: 0, length: 0, slots: if derived { 1 } else { 0 }, ops: move ops, captures: []
-        rest: if derived { .Some(0) } else { .None }, arguments: .None, lines: [Line { at: 0, pos }], implicit: true, pos, end
+        rest: if derived { .Some(0) } else { .None }, arguments: .None, lines: [Line { at: 0, pos }], callees: [], implicit: true, pos, end
     })
     (g.out.protos.len() - 1).to_u32()
 }
@@ -1100,6 +1101,7 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
             emit(mut g, .Template(at))
             for x in parts { gen_expr(mut g, ast, res, x) }
             g.body.pos = pos
+            note_callee(mut g, ast, tag)
             emit(mut g, .Call((parts.len() + 1).to_u32()))
         }
         .Ident(name) => load_ident(mut g, ast, res, e, name)
@@ -1136,6 +1138,7 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
             gen_callee(mut g, ast, res, callee, optional)
             gen_args(mut g, ast, res, args)
             g.body.pos = pos
+            note_callee(mut g, ast, callee)
             emit(mut g, if has_spread(ast, args) { .CallSpread } else { .Call(args.len().to_u32()) })
         }
         .New { callee, args } => {
@@ -1143,6 +1146,7 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
             emit(mut g, .Hole)
             gen_args(mut g, ast, res, args)
             g.body.pos = pos
+            note_callee(mut g, ast, callee)
             emit(mut g, if has_spread(ast, args) { .NewSpread } else { .New(args.len().to_u32()) })
         }
         .Member { object, name, optional } => {
@@ -1394,6 +1398,35 @@ priv fn gen_delete(mut g: Gen, ast: Ast, res: Resolution, arg: ExprId, pos: u32)
             gen_effect(mut g, ast, res, arg)
             emit(mut g, .Bool(true))
         }
+    }
+}
+
+/// Records what the source calls callee `e` of the next instruction, for the error if it is not one.
+priv fn note_callee(mut g: Gen, ast: Ast, e: ExprId) {
+    let name = callee_text(ast, e) ?? return
+    let at = here(g)
+    g.body.callees.push(Callee { at, name })
+}
+
+/// `f`, `o.k`, `o["k"]` as `o.k`, or `f(...)`; nothing for any other expression.
+priv fn callee_text(ast: Ast, e: ExprId) -> Option<str> {
+    match ast.expr(e) {
+        .Ident(n) => .Some(ast.names[n.at].clone())
+        .This => .Some("this")
+        .Paren(x) => callee_text(ast, x)
+        .Member { object, name, .. } => {
+            let o = callee_text(ast, object)?
+            .Some("$o.${ast.names[name.at]}")
+        }
+        .Index { object, key, .. } => {
+            let o = callee_text(ast, object)?
+            if ast.expr(key) is .Str(t) { .Some("$o.${ast.text(t).to_utf8()}") } else { .None }
+        }
+        .Call { callee, .. } => {
+            let f = callee_text(ast, callee)?
+            .Some("$f(...)")
+        }
+        _ => .None
     }
 }
 

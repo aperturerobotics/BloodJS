@@ -1024,9 +1024,10 @@ priv fn remember_write(mut vm: Vm, code: Code, o: ObjId, from: u32, key: Key, ic
         return
     }
 
-    // A setter may have done anything to the object, so the write must be known to be one step.
+    // A setter may have done anything to the object, so the write must be known to be one step, and one that
+    // added a plain property.
     let step = false
-    for t in vm.heap.shapes[from].next { step = step || t.to == now && t.key == key }
+    for t in vm.heap.shapes[from].next { step = step || t.to == now && t.key == key && t.flags == F_ALL }
     if !step { return }
 
     // An addition is safe to repeat while no prototype gains the key, which the epoch tells.

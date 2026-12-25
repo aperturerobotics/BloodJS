@@ -117,6 +117,7 @@ priv fn run_match(r: Regex, t: Text, start: u32, from: u32, mut m: Matcher) -> M
                         let p = if back { at - len } else { at }
                         for i in 0..len {
                             m.fuel -= 1
+                            if m.fuel < 0 { return .Exhausted }
                             let x = t.unit((a + i).to_u64()).to_u32()
                             let y = t.unit((p + i).to_u64()).to_u32()
                             if x != y && !(fold && fold_case(x, r.unicode) == fold_case(y, r.unicode)) {

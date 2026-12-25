@@ -65,6 +65,10 @@ test "what grows an array stops at the longest one" {
     assert eval("const a = Array(1000).fill(1); return [a.slice().length, [...a].length, a.flat().length, a.filter(x => x).length, a.concat().length, 'a'.repeat(1000).split('').length, 'a,'.repeat(999).split(',').length]", Limits { array: 1000 }) == "[1000,1000,1000,1000,1000,1000,1000]"
 }
 
+test "open console groups take no memory" {
+    assert eval("for (let i = 0; i < 1000000; i++) console.group(); console.log('a\\n'.repeat(10000)); for (let i = 0; i < 1000001; i++) console.groupEnd(); return 1", Limits { memory: 1 << 22 }) == "1"
+}
+
 test "a pattern's own exec stops at the limits" {
     assert unstopped("const r = m => { const x = /a/g; x.exec = () => m; return x }", [
         "'a'.search(r({ length: 2 ** 40 }))", "'a'.replace(r({ length: 2 ** 40 }), '')", "'a'.replace(r({ length: 0 }), '')", "'a'.match(r({ 0: 'a' }))"

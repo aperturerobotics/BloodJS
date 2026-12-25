@@ -159,7 +159,7 @@ pub fn Vm.new(move limits: Limits) -> Vm {
         heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new()
         realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
         threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, base: 0, over: false, tables: TextTables { case: .None, normal: .None }
-        console: ConsoleState { indent: "", counts: [], timers: [] }
+        console: ConsoleState { groups: 0, counts: [], timers: [] }
     }
     install(mut vm)
     vm
@@ -540,7 +540,7 @@ priv fn vm_bytes(vm: Vm) -> u64 {
     let n = (vm.stack.len() + vm.roots.len()) * 16 + vm.frames.len() * 64 + vm.tries.len() * 8 + vm.jobs.len() * JOB_BYTES
     for x in vm.console.counts { n += 40 + x.0.len() }
     for x in vm.console.timers { n += 40 + x.0.len() }
-    n + vm.console.indent.len()
+    n
 }
 
 priv const JOB_BYTES: u64 = 64

@@ -232,18 +232,22 @@ priv fn clone_error(mut vm: Vm, code: Code, o: ObjId) -> ObjId needs { Host } fa
 
 /// What `count`, `group` and `time` remember between calls.
 priv struct ConsoleState {
-    indent: str
+    /// How many groups are open.
+    groups: u64
     counts: Vec<(str, f64)>
     timers: Vec<(str, f64)>
 }
 
+/// The most groups that indent a line. A program can open any number, and write as many lines in them.
+priv const GROUPS_SHOWN: u64 = 64
+
 /// Sends one line to the host, each of its lines indented by the open groups.
 priv fn console_push(vm: Vm, prefix: str, message: str) needs { Host } {
-    let indent = vm.console.indent
-    if indent == "" {
+    if vm.console.groups == 0 {
         Host.log("$prefix$message")
         return
     }
+    let indent = "  ".repeat(std.num.min(vm.console.groups, GROUPS_SHOWN))
     let body = message.replace("\n", "\n$indent")
     Host.log("$prefix$indent$body")
 }
@@ -295,13 +299,12 @@ priv fn console_assert(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
 
 priv fn console_group(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } {
     if a.count > 0 { let _ = console_line(mut vm, code, a, "") }
-    vm.console.indent.push("  ")
+    vm.console.groups += 1
     .Undefined
 }
 
 priv fn console_group_end(mut vm: Vm, _code: Code, _a: Args) -> Value {
-    let n = vm.console.indent.len()
-    if n >= 2 { vm.console.indent = "  ".repeat(n / 2 - 1) }
+    if vm.console.groups > 0 { vm.console.groups -= 1 }
     .Undefined
 }
 

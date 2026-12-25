@@ -181,5 +181,6 @@ test "a cached write that adds to a prototype is seen below it" {
 }
 
 test "a setter that defines what it was asked to set runs each time" {
+    check(r#"const P = {}; const s = x => { x.k = 1 }; Object.defineProperty(P, 'k', { configurable: true, set(v) { delete P.k; Object.defineProperty(this, 'k', { value: v, writable: true, configurable: true }) } }); const got = []; for (let i = 0; i < 4; i++) { const o = Object.create(P); s(o); got.push(Object.keys(o).length) } return got"#, r#"[0,1,1,1]"#)
     check(r#"let n = 0; const P = { set k(v) { n++; Object.defineProperty(this, 'k', { value: v * 2, writable: true, enumerable: true, configurable: true }) } }; const s = x => { x.k = 1; return x.k }; const got = []; for (let i = 0; i < 4; i++) got.push(s(Object.create(P))); return [n, got]"#, r#"[4,[2,2,2,2]]"#)
 }

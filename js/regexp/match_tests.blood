@@ -80,6 +80,12 @@ test "a back reference spends fuel for what it compares" {
     assert at_start("(a{1000})$ahead", "i", "$long${"A".repeat(1000)}") == "exhausted"
     assert at_start("(a{1000})(?=\\1)", "", "$long$long") == "0-1000 0-1000"
 
+    // It gives up where the fuel ends and not at the end of the text.
+    let r = compile_regex(Text.of("(a{1000})\\1"), "")?
+    let m = Matcher { saves: [], counters: [], log: [], fuel: 3100 }
+    assert match_at(r, Text.of("$long$long"), 0, mut m) == .Exhausted
+    assert m.fuel == -1
+
     // It stops at the first unit that differs.
     assert at_start("(a{1000})${"(?!\\1)".repeat(200)}", "", "$long${"b".repeat(1000)}") == "0-1000 0-1000"
 }

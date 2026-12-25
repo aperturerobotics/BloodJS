@@ -244,12 +244,13 @@ priv fn day_period(f: DateForm, c: Civil) -> str {
 
 /// Reads the name of a time zone: UTC under any of its names, or an offset.
 priv fn read_zone(s: str) -> Option<Zone> {
+    if !s.is_ascii() { return .None }
     let low = std.text.lower(s)
     let bare = if low.starts_with("etc/") { low[4..].clone() } else { low.clone() }
     if lists(["utc", "uct", "zulu", "universal"], bare) { return .Some(Zone { minutes: 0, name: "UTC", long: "Coordinated Universal Time" }) }
     if lists(["gmt", "gmt0", "gmt+0", "gmt-0", "greenwich"], bare) { return .Some(Zone { minutes: 0, name: "GMT", long: "Greenwich Mean Time" }) }
     let minutes: i64 = 0
-    if low.starts_with("etc/gmt") && bare.len() > 4 && is_digits(bare[4..]) && bare.len() < 7 && bare.byte(4) != '0' {
+    if low.starts_with("etc/gmt") && bare.len() > 4 && (bare.byte(3) == '+' || bare.byte(3) == '-') && is_digits(bare[4..]) && bare.len() < 7 && bare.byte(4) != '0' {
         // These count hours behind Greenwich.
         let h = std.num.parse_i64(bare[4..]) ?? return .None
         minutes = if bare.byte(3) == '+' { 0 - h * 60 } else { h * 60 }

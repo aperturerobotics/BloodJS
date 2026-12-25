@@ -118,6 +118,7 @@ priv struct ReParser {
 
 /// Compiles `source` under `flags`.
 priv fn compile_regex(source: Text, flags: str) -> Regex fails { RegexError } {
+    if !flags.is_ascii() { fail bad_flags(flags) }
     let seen = ""
     for i in 0..flags.len() {
         let f = flags[i..i + 1]

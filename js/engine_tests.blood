@@ -436,6 +436,15 @@ test "what an argument's conversion does to an array" {
     check(r#"const out = []; for (const f of [a => { a[4e9] = 9 }, a => Object.freeze(a), a => { a.push(8) }, a => { a.length = 1 }]) { const a = [3, 1, 2]; let n = 0; try { a.sort((x, y) => { if (!n++) f(a); return x - y }) } catch (e) { out.push(e.name) } out.push([a.length, a[0], a[1], a[2], a[3]]) } return out"#, r#"["RangeError",[4000000001,3,1,2,null],"TypeError",[3,3,1,2,null],[4,1,2,3,8],[3,1,2,3,null]]"#)
 }
 
+test "names of zones and flags that are not ASCII" {
+    check(r#"const t = f => { try { return f() } catch (e) { return e.name } }; const z = timeZone => t(() => new Date(0).toLocaleTimeString('en', { timeZone })); return ['+\u{1f600}', '-\u00e9', '+0\u00e9', '+01\u00e9', '+01:\u{1f600}', 'Etc/GMT\u00e91', 'Etc/GMT+\u00e9', 'Etc/GMT_1', 'Etc/GMT12', 'etc/\u00e9', '\u00e9', '+0', '+', ''].map(z).concat(z('Etc/GMT+1'), z('Etc/GMT-1'))"#, r#"["RangeError","RangeError","RangeError","RangeError","RangeError","RangeError","RangeError","RangeError","RangeError","RangeError","RangeError","RangeError","RangeError","RangeError","11:00:00 PM","1:00:00 AM"]"#)
+    check(r#"const t = f => { try { return f() } catch (e) { return e.name } }; return ['\u00e9', 'g\u{1f600}', '\ud800', 'gg', 'gi'].map(f => t(() => String(new RegExp('a', f))))"#, r#"["SyntaxError","SyntaxError","SyntaxError","SyntaxError","/a/gi"]"#)
+}
+
+test "bigints of any size in the forms of a locale" {
+    check(r#"const n = 10n ** 5000n + 7n; return [n.toLocaleString('en').length, n.toLocaleString('en', { maximumSignificantDigits: 2 }).slice(0, 5), 1234567n.toLocaleString('en', { maximumSignificantDigits: 3 }), ...['morePrecision', 'lessPrecision', 'auto'].map(roundingPriority => (1234.5678).toLocaleString('en', { maximumSignificantDigits: 3, maximumFractionDigits: 2, roundingPriority }))]"#, r#"[6667,"100,0","1,230,000","1,234.57","1,230","1,230"]"#)
+}
+
 test "paths with many segments" {
     check(r#"const p = (s, b) => { try { return new URL(s, b).href } catch { return 'invalid' } }; return [p('http://a/' + 'x/'.repeat(3) + '../..'), p('../../..//c', 'http://a/b/c/d'), p('..', 'file:///C:/a/b'), p('../../x', 'file:///C:/a'), p('/x', 'file:///C:/a'), p('/D|/x', 'file:///C:/a'), p('.', 'http://a//'), p('http://a/' + 'b/../'.repeat(1000)), p('http://1.2.3/'), p('http://1.2.3.4./'), p('http://a.0x1.b/'), p('http://a./'), p('http://1.2.3.4.5/')]"#, r#"["http://a/x/","http://a//c","file:///C:/","file:///C:/x","file:///C:/x","file:///D:/x","http://a//","http://a/","http://1.2.0.3/","http://1.2.3.4/","http://a.0x1.b/","http://a./","invalid"]"#)
 }

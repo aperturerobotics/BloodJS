@@ -419,14 +419,13 @@ priv fn write_number(l: Locale, f: NumberForm, negative: bool, p: Places, shown:
     let zero = false
     if shown is .None {
         let q = Places { digits: p.digits.clone(), exp: if f.style == .Percent { p.exp + 2 } else { p.exp } }
-        let start = first_place(q)
-        let by_count = round_places(q, start - f.sig_hi.to_i64() + 1, 1, f.rounding, negative)
-        let use_count = match f.precision {
-            .Fraction => false
-            .Significant => true
-            _ => (first_place(by_count) - f.sig_hi.to_i64() + 1 <= 0 - f.hi.to_i64()) == (f.precision == .More)
+        let use_count = f.precision != .Fraction
+        let r = Places { digits: std.bigint.BigInt.zero(), exp: 0 }
+        if use_count {
+            r = round_places(q, first_place(q) - f.sig_hi.to_i64() + 1, 1, f.rounding, negative)
+            if f.precision != .Significant { use_count = (first_place(r) - f.sig_hi.to_i64() + 1 <= 0 - f.hi.to_i64()) == (f.precision == .More) }
         }
-        let r = if use_count { move by_count } else { round_places(q, 0 - f.hi.to_i64(), f.step, f.rounding, negative) }
+        if !use_count { r = round_places(q, 0 - f.hi.to_i64(), f.step, f.rounding, negative) }
         zero = r.digits.is_zero()
         let lo = if use_count { std.num.max(f.sig_lo.to_i64() - 1 - first_place(r), 0).to_u64() } else { f.lo }
         let parts = split_places(r, lo)

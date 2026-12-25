@@ -1,0 +1,310 @@
+/// The instruction set. The machine is a stack machine whose frames keep their parameters, captured
+/// cells and locals in numbered slots under the operands. An instruction is a 16-byte `Copy` enum, so
+/// the operand's type says what it is and a `match` covers every instruction.
+namespace js
+
+/// Which half of a property `DefMethod` defines.
+@derive(Copy, Eq, Show)
+pub enum MethodKind { Method, Get, Set }
+
+/// The error constructor a compiled-in failure uses.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind { Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError, AggregateError }
+
+/// One instruction. Each comment gives its effect on the operands, `before -> after`.
+@derive(Copy, Show)
+pub enum Op {
+    /// `-> undefined`
+    Undefined
+    /// `-> null`
+    Null
+    /// `-> bool`
+    Bool(bool)
+    /// `-> hole`, the placeholder for a missing element or a constructor's `this`.
+    Hole
+    /// `-> number`
+    Num(f64)
+    /// `-> constant`
+    Const(u32)
+    /// `a ->`
+    Pop
+    /// `a -> a a`
+    Dup
+    /// `a b -> a b a b`
+    Dup2
+    /// `a b -> b a`
+    Swap
+    /// `a b c -> c a b`
+    Rot3
+    /// `a b c d -> d a b c`
+    Rot4
+    /// Drops every operand of the frame.
+    Reset
+
+    /// `-> slot`
+    Get(u32)
+    /// `-> slot`, or a ReferenceError naming `name` while it is a hole.
+    GetChecked { slot: u32, name: u32 }
+    /// `v ->`
+    Set(u32)
+    /// `v ->`, or a ReferenceError while the slot is a hole.
+    SetChecked { slot: u32, name: u32 }
+    /// Makes the slot a hole.
+    Clear(u32)
+    /// Moves the slot's value into a new cell the slot then holds.
+    Box(u32)
+    /// Replaces the slot's cell by a new one with the same value, for a loop's next iteration.
+    Rebox(u32)
+    /// `-> the value in the slot's cell`
+    GetCell(u32)
+    GetCellChecked { slot: u32, name: u32 }
+    /// `v ->` into the slot's cell.
+    SetCell(u32)
+    SetCellChecked { slot: u32, name: u32 }
+    /// `-> the global `, or a ReferenceError when there is none.
+    GetGlobal { name: u32, ic: u32 }
+    /// `-> typeof the global`, "undefined" when there is none.
+    TypeofGlobal(u32)
+    /// `v ->`, or a ReferenceError when there is no such global.
+    SetGlobal(u32)
+
+    /// `a b -> a + b`
+    Add
+    Sub
+    Mul
+    Lt
+    Le
+    Gt
+    Ge
+    StrictEq
+    StrictNe
+    /// `a b -> a op b` for the operators without their own instruction.
+    Binary(BinaryOp)
+    Neg
+    /// `a -> ToNumber(a)`
+    Plus
+    Not
+    BitNot
+    Typeof
+    /// `a -> ToNumeric(a)`
+    ToNumeric
+    Inc
+    Dec
+    /// `a -> ToPropertyKey(a)`, so a key used twice is converted once.
+    ToKey
+    /// `v1..vn -> their strings joined`
+    Concat(u32)
+    /// Adds `by` to the numeric value of a slot that is not captured, as `++` and `--` do.
+    Step { slot: u32, by: i32 }
+
+    Jump(u32)
+    /// `v ->`, jumping when it is falsy.
+    JumpIfFalse(u32)
+    JumpIfTrue(u32)
+    /// `v -> v` jumping when it is falsy, else `v ->`.
+    JumpIfFalseKeep(u32)
+    JumpIfTrueKeep(u32)
+    /// `v -> v` jumping when it is neither undefined nor null, else `v ->`.
+    JumpIfPresentKeep(u32)
+    /// `v -> v` jumping when it is not undefined, else `v ->`.
+    JumpIfDefinedKeep(u32)
+    /// `v ->` jumping when it is undefined or null, else `v -> v`.
+    JumpIfNullish(u32)
+    /// `f this ->` jumping when `f` is undefined or null, else unchanged.
+    JumpIfNoCallee(u32)
+    /// `a b ->`, jumping when `a < b`.
+    JumpIfLess(u32)
+    JumpUnlessLess(u32)
+    /// `a b ->`, jumping when `a === b`.
+    JumpIfSame(u32)
+    JumpUnlessSame(u32)
+
+    /// Sends a throw to the instruction, with the operands cut back to now and the thrown value pushed.
+    PushTry(u32)
+    PopTry
+    /// `v ->`
+    Throw
+    /// Throws a TypeError for assigning the constant `name`.
+    ThrowConst(u32)
+    /// `v ->`, throwing a ReferenceError unless it is a hole: `super()` ran twice.
+    RequireHole
+    /// `v -> v`, throwing a TypeError when it is undefined or null.
+    RequireObject
+
+    /// `-> {}`
+    NewObject
+    /// `v1..vn -> [v1..vn]`
+    NewArray(u32)
+    /// `array v -> array`
+    ArrayPush
+    /// `array iterable -> array`
+    ArraySpread
+    /// `object v -> object`
+    DefField { name: u32, ic: u32 }
+    /// `object key v -> object`
+    DefElem
+    /// `object v -> object`, setting its prototype when `v` is an object or null.
+    DefProto
+    /// `object source -> object`, copying the source's own enumerable properties.
+    DefSpread
+    /// `object key function -> object`
+    DefMethod { kind: MethodKind, enumerable: bool }
+    /// `key function -> key function`, naming an anonymous function by its computed key.
+    NameFunction
+    /// `source keys -> the source's other own enumerable properties`
+    ObjectRest
+    /// `object -> value`
+    GetProp { name: u32, ic: u32 }
+    /// `object -> value object`, for a call.
+    GetMethod { name: u32, ic: u32 }
+    /// `object v -> v`
+    SetProp { name: u32, ic: u32 }
+    /// `object v ->`
+    PutProp { name: u32, ic: u32 }
+    /// `object key -> value`
+    GetElem
+    /// `object key -> object key value`
+    GetElemKeep
+    /// `object key -> value object`
+    GetElemMethod
+    /// `object key v -> v`
+    SetElem
+    /// `object key v ->`
+    PutElem
+    /// `object -> bool`
+    DelProp(u32)
+    /// `object key -> bool`
+    DelElem
+    /// `this home key -> value`
+    GetSuper
+    /// `this home key v -> v`
+    SetSuper
+    /// `-> RegExp` from a constant pattern and flags.
+    Regex { pattern: u32, flags: u32 }
+    /// `-> the strings array of template `
+    Template(u32)
+
+    /// `-> function`
+    Closure(u32)
+    /// `f this a1..an -> result`
+    Call(u32)
+    /// `f this array -> result`
+    CallSpread
+    /// `f hole a1..an -> object`
+    New(u32)
+    /// `f hole array -> object`
+    NewSpread
+    /// `parent hole a1..an newTarget -> object`
+    SuperCall(u32)
+    /// `parent hole array newTarget -> object`
+    SuperCallSpread
+    /// `function -> its prototype, which super() constructs`
+    SuperCtor
+    /// `this function ->`, defining the class's fields on `this`.
+    InitFields
+    /// `v ->` and leaves the frame.
+    Return
+    /// `v -> v` jumping when `v` is an object, `undefined ->`, else a TypeError.
+    JumpIfObject(u32)
+    This
+    Callee
+    NewTarget
+    Home
+
+    /// `parent? constructor -> constructor prototype`
+    Class { extends: bool }
+    /// `constructor prototype key init -> constructor prototype`, adding an instance field.
+    AddField
+    /// `constructor key init -> constructor`, defining a static field.
+    StaticField
+
+    /// `iterable ->`, opening an iterator in the slot and the one after it.
+    IterInit(u32)
+    /// As `IterInit`, always calling the iterable's method, for a delegate that is passed values.
+    DelegateInit(u32)
+    /// `-> value`, or jumps when the iterator is done.
+    IterNext { slot: u32, to: u32 }
+    /// `-> value`, or undefined once the iterator is done.
+    IterStep(u32)
+    /// `-> array` of what the iterator has left.
+    IterRest(u32)
+    /// Closes the iterator unless it is done.
+    IterClose(u32)
+    /// As `IterClose`, ignoring what closing throws.
+    IterCloseQuiet(u32)
+    /// `iterable ->`, opening an async iterator.
+    AsyncIterInit(u32)
+    /// `-> the promise of the next result`
+    AsyncIterNext(u32)
+    /// `result -> value`, or `result ->` and a jump when it is done.
+    IterResult { slot: u32, to: u32 }
+    /// `-> what return() gave`, or jumps when the iterator is done or has none.
+    AsyncIterClose { slot: u32, to: u32 }
+    /// `result ->`, throwing a TypeError unless it is an object.
+    CheckResult
+    /// `object ->`, listing its enumerable keys in the slot and the one after it.
+    ForInInit(u32)
+    ForInNext { slot: u32, to: u32 }
+
+    /// Ends the call that made a generator: returns the generator, which resumes after this.
+    GeneratorStart
+    /// `v -> sent`, suspending; a `return()` resumes at the operand with its value pushed.
+    Yield(u32)
+    /// `v -> result`, suspending until the promise settles.
+    Await
+    /// `received -> result`, passing `received` to the delegate in the slot by its mode slot, or
+    /// jumping with `received` when a `return()` finds no method to forward to.
+    DelegateCall { slot: u32, to: u32 }
+    /// `result -> value`, jumping when the delegate is done.
+    DelegateResult(u32)
+    /// `value -> received`, suspending without wrapping, and noting how it was resumed in the slot.
+    DelegateYield(u32)
+}
+
+/// A compiled function.
+pub struct Proto {
+    pub name: u32
+    pub kind: FuncKind
+    pub is_async: bool
+    pub is_generator: bool
+    /// Slots the arguments fill.
+    pub params: u32
+    /// The `length` property.
+    pub length: u32
+    /// Slots in all: parameters, captured cells, then locals.
+    pub slots: u32
+    pub ops: Vec<Op>
+    /// The enclosing frame's slots whose cells the function captures.
+    pub captures: Vec<u32>
+    /// The slot for the arguments past `params` as an array.
+    pub rest: Option<u32>
+    /// The slot for the `arguments` object.
+    pub arguments: Option<u32>
+    /// Where each run of instructions came from: the first instruction and its source offset.
+    pub lines: Vec<Line>
+    /// Whether the class wrote no constructor, which hides the frame from stacks.
+    pub implicit: bool
+    pub pos: u32
+    pub end: u32
+}
+
+@derive(Copy)
+pub struct Line { pub at: u32, pub pos: u32 }
+
+/// A constant that needs the heap.
+pub enum Const { Text(Text), BigInt(std.bigint.BigInt) }
+
+/// A tagged template's strings, as constants.
+pub struct TemplateSite { pub cooked: Vec<Option<u32>>, pub raw: Vec<u32> }
+
+/// What compiling a source gives. Its instructions name entries in these tables.
+pub struct Module {
+    pub protos: Vec<Proto>
+    pub names: Vec<str>
+    pub consts: Vec<Const>
+    pub templates: Vec<TemplateSite>
+    /// Inline cache sites in use.
+    pub ics: u32
+    /// The proto of the program body.
+    pub entry: u32
+}

@@ -1,0 +1,1769 @@
+/// Code generation: one walk over the resolved tree that writes each function's instructions.
+///
+/// Statements start and end with no operands, so a jump between them never has a stack to fix up.
+/// What a jump must undo on its way out (an exception handler, an open iterator, a `finally`) is on
+/// the `controls` list, and [[leave]] is the one place that unwinds it.
+namespace js
+
+/// A way out of a `finally`'s region, which runs after the finalizer does.
+@derive(Copy)
+priv enum Exit { Break(u64), Continue(u64), Return }
+
+@derive(Copy)
+priv enum ControlKind {
+    Loop, Switch, Label
+    /// An active handler with nothing to run on the way out.
+    Try
+    /// An open iterator, closed on the way out.
+    Iter { slot: u32, is_async: bool }
+    /// A `finally`, told by `how` which exit it was entered for and by `value` what it carries.
+    Finally { how: u32, value: u32 }
+}
+
+priv struct Control {
+    kind: ControlKind
+    labels: Vec<NameId>
+    breaks: Vec<u64>
+    continues: Vec<u64>
+    exits: Vec<Exit>
+    /// Jumps into the finalizer.
+    entries: Vec<u64>
+}
+
+/// The function being compiled.
+priv struct Body {
+    func: FuncId
+    ops: Vec<Op>
+    lines: Vec<Line>
+    /// The next free slot, and the most that were ever in use.
+    next: u32
+    most: u32
+    /// The slot of each binding the function uses.
+    slots: Map<u32, u32>
+    controls: Vec<Control>
+    /// Labels waiting for the statement they name.
+    labels: Vec<NameId>
+    /// Jumps out of each enclosing optional chain.
+    chains: Vec<Vec<u64>>
+    pos: u32
+}
+
+priv struct Gen {
+    out: Module
+    body: Body
+    name_index: Map<str, u32>
+    text_index: Map<str, u32>
+}
+
+/// Compiles `src` as a program body, an async function of its own.
+pub fn compile(src: str) -> Module fails { SyntaxError } {
+    let ast = parse(src)?
+    let res = resolve(ast)?
+    let g = Gen {
+        out: Module { protos: [], names: [], consts: [], templates: [], ics: 0, entry: 0 }
+        body: new_body(ast.program, 0), name_index: Map.new(), text_index: Map.new()
+    }
+    let entry = gen_func(mut g, ast, res, ast.program, .None)
+    g.out.entry = entry
+    move g.out
+}
+
+priv fn new_body(func: FuncId, pos: u32) -> Body {
+    Body { func, ops: [], lines: [], next: 0, most: 0, slots: Map.new(), controls: [], labels: [], chains: [], pos }
+}
+
+priv fn emit(mut g: Gen, op: Op) { let _ = jump(mut g, op) }
+
+/// Adds an instruction and gives its index, for [[patch]] to point later.
+priv fn jump(mut g: Gen, op: Op) -> u64 {
+    let at = g.body.ops.len()
+    let n = g.body.lines.len()
+    if n == 0 || g.body.lines[n - 1].pos != g.body.pos { g.body.lines.push(Line { at: at.to_u32(), pos: g.body.pos }) }
+    g.body.ops.push(op)
+    at
+}
+
+priv fn here(g: Gen) -> u32 { g.body.ops.len().to_u32() }
+
+/// Points the jump at `at` to `to`.
+priv fn patch_to(mut g: Gen, at: u64, to: u32) {
+    let op: Op = match g.body.ops[at] {
+        .Jump(_) => .Jump(to)
+        .JumpIfFalse(_) => .JumpIfFalse(to)
+        .JumpIfTrue(_) => .JumpIfTrue(to)
+        .JumpIfFalseKeep(_) => .JumpIfFalseKeep(to)
+        .JumpIfTrueKeep(_) => .JumpIfTrueKeep(to)
+        .JumpIfPresentKeep(_) => .JumpIfPresentKeep(to)
+        .JumpIfDefinedKeep(_) => .JumpIfDefinedKeep(to)
+        .JumpIfNullish(_) => .JumpIfNullish(to)
+        .JumpIfNoCallee(_) => .JumpIfNoCallee(to)
+        .JumpIfLess(_) => .JumpIfLess(to)
+        .JumpUnlessLess(_) => .JumpUnlessLess(to)
+        .JumpIfSame(_) => .JumpIfSame(to)
+        .JumpUnlessSame(_) => .JumpUnlessSame(to)
+        .JumpIfObject(_) => .JumpIfObject(to)
+        .PushTry(_) => .PushTry(to)
+        .IterNext { slot, .. } => .IterNext { slot, to }
+        .IterResult { slot, .. } => .IterResult { slot, to }
+        .AsyncIterClose { slot, .. } => .AsyncIterClose { slot, to }
+        .ForInNext { slot, .. } => .ForInNext { slot, to }
+        .Yield(_) => .Yield(to)
+        .DelegateCall { slot, .. } => .DelegateCall { slot, to }
+        .DelegateResult(_) => .DelegateResult(to)
+        other => other
+    }
+    g.body.ops[at] = op
+}
+
+priv fn patch(mut g: Gen, at: u64) {
+    let to = here(g)
+    patch_to(mut g, at, to)
+}
+
+priv fn patch_all(mut g: Gen, list: [u64]) {
+    for at in list { patch(mut g, at) }
+}
+
+priv fn new_slot(mut g: Gen) -> u32 {
+    let s = g.body.next
+    g.body.next += 1
+    if g.body.next > g.body.most { g.body.most = g.body.next }
+    s
+}
+
+/// The program's entry for name `s`.
+priv fn name_entry(mut g: Gen, s: str) -> u32 {
+    if g.name_index.get_view_str(s) is .Some(at) { return at.to_owned() }
+    let at = g.out.names.len().to_u32()
+    g.out.names.push(s.clone())
+    g.name_index.insert(s.clone(), at)
+    at
+}
+
+priv fn name_of(mut g: Gen, ast: Ast, n: NameId) -> u32 { name_entry(mut g, ast.names[n.at]) }
+
+priv fn text_const(mut g: Gen, t: Text) -> u32 {
+    if t is .Ascii(s) {
+        if g.text_index.get_view_str(s) is .Some(at) { return at.to_owned() }
+        g.text_index.insert(s.clone(), g.out.consts.len().to_u32())
+    }
+    g.out.consts.push(.Text(t.clone()))
+    (g.out.consts.len() - 1).to_u32()
+}
+
+priv fn push_name(mut g: Gen, ast: Ast, n: NameId) {
+    let c = text_const(mut g, Text.of(ast.names[n.at]))
+    emit(mut g, .Const(c))
+}
+
+priv fn new_ic(mut g: Gen) -> u32 {
+    g.out.ics += 1
+    g.out.ics - 1
+}
+
+// Bindings.
+
+/// The slot of `sym` in the current frame, and whether it holds a cell.
+priv fn place(g: Gen, res: Resolution, sym: SymId) -> (u32, bool) {
+    let slot = g.body.slots.get_cloned(sym.at) ?? 0
+    (slot, res.syms[sym.at].captured)
+}
+
+priv fn load_sym(mut g: Gen, ast: Ast, res: Resolution, sym: SymId, check: bool) {
+    let (slot, cell) = place(g, res, sym)
+    if check {
+        let name = name_of(mut g, ast, res.syms[sym.at].name)
+        emit(mut g, if cell { .GetCellChecked { slot, name } } else { .GetChecked { slot, name } })
+    } else {
+        emit(mut g, if cell { .GetCell(slot) } else { .Get(slot) })
+    }
+}
+
+/// Stores the top of the stack to `sym`, initializing it.
+priv fn init_sym(mut g: Gen, res: Resolution, sym: SymId) {
+    let (slot, cell) = place(g, res, sym)
+    emit(mut g, if cell { .SetCell(slot) } else { .Set(slot) })
+}
+
+/// Assigns the top of the stack to the binding `e` names.
+priv fn assign_ident(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, name: NameId) {
+    let .Some(sym) = res.idents[e.at] else {
+        let n = name_of(mut g, ast, name)
+        emit(mut g, .SetGlobal(n))
+        return
+    }
+    let s = res.syms[sym.at]
+    if s.kind is .Const | .SelfName {
+        if res.checks[e.at] {
+            load_sym(mut g, ast, res, sym, true)
+            emit(mut g, .Pop)
+        }
+        let n = name_of(mut g, ast, name)
+        emit(mut g, .ThrowConst(n))
+        return
+    }
+    if res.checks[e.at] {
+        let (slot, cell) = place(g, res, sym)
+        let n = name_of(mut g, ast, name)
+        emit(mut g, if cell { .SetCellChecked { slot, name: n } } else { .SetChecked { slot, name: n } })
+        return
+    }
+    init_sym(mut g, res, sym)
+}
+
+priv fn load_ident(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, name: NameId) {
+    if res.idents[e.at] is .Some(sym) {
+        load_sym(mut g, ast, res, sym, res.checks[e.at])
+        return
+    }
+    let n = name_of(mut g, ast, name)
+    let ic = new_ic(mut g)
+    emit(mut g, .GetGlobal { name: n, ic })
+}
+
+/// Gives every binding of `scope` a slot and its state before the scope runs. A slot may hold what an
+/// earlier iteration left, so a binding that is captured or checked is reset first.
+priv fn enter_scope(mut g: Gen, ast: Ast, res: Resolution, scope: ScopeId) {
+    let s = res.scopes[scope.at]
+    for sym in s.syms {
+        let slot = new_slot(mut g)
+        g.body.slots.insert(sym.at, slot)
+        let b = res.syms[sym.at]
+        if b.captured || b.checked { emit(mut g, .Clear(slot)) }
+        if b.captured { emit(mut g, .Box(slot)) }
+    }
+    init_functions(mut g, ast, res, scope)
+}
+
+/// Creates the functions `scope` declares.
+priv fn init_functions(mut g: Gen, ast: Ast, res: Resolution, scope: ScopeId) {
+    for f in res.scopes[scope.at].funcs {
+        let .Some(name) = ast.func(f).name else { continue }
+        let .Some(sym) = scope_sym(res, scope, name) else { continue }
+        gen_closure(mut g, ast, res, f, .None)
+        init_sym(mut g, res, sym)
+    }
+}
+
+priv fn scope_sym(res: Resolution, scope: ScopeId, name: NameId) -> Option<SymId> {
+    for sym in res.scopes[scope.at].syms {
+        if res.syms[sym.at].name == name { return .Some(sym) }
+    }
+    .None
+}
+
+// Functions.
+
+/// Emits the creation of function `f`, named `hint` when it has no name.
+priv fn gen_closure(mut g: Gen, ast: Ast, res: Resolution, f: FuncId, hint: Option<u32>) {
+    let pos = g.body.pos
+    let p = gen_func(mut g, ast, res, f, hint)
+
+    // Fill in which of this frame's slots hold the cells the function captures.
+    let slots = [g.body.slots.get_cloned(sym.at) ?? 0 for sym in res.funcs[f.at].captures]
+    g.out.protos[p].captures = move slots
+    g.body.pos = pos
+    emit(mut g, .Closure(p))
+}
+
+/// Compiles function `id` and gives its proto's index.
+priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option<u32>) -> u32 {
+    let f = ast.func(id)
+    let info = res.funcs[id.at]
+    let outer = std.mem.replace(mut g.body, new_body(id, f.pos))
+    let name = match f.name { .Some(n) => name_of(mut g, ast, n), .None => hint ?? name_entry(mut g, "") }
+    if f.kind == .Getter { name = name_entry(mut g, "get ${g.out.names[name]}") }
+    if f.kind == .Setter { name = name_entry(mut g, "set ${g.out.names[name]}") }
+
+    // Lay the frame out: arguments, then captured cells, then the function's own bindings.
+    let params: u32 = 0
+    let length: u32 = 0
+    let counting = true
+    for p in f.params {
+        if ast.expr(p) is .Spread(_) { break }
+        if ast.expr(p) is .Assign { .. } { counting = false }
+        params += 1
+        if counting { length += 1 }
+    }
+    g.body.next = params
+    g.body.most = params
+    for sym in info.captures {
+        let slot = new_slot(mut g)
+        g.body.slots.insert(sym.at, slot)
+    }
+    let arguments: Option<u32> = .None
+    let rest: Option<u32> = .None
+    let scope = res.scopes[info.scope.at]
+    let index: u32 = 0
+    for sym in scope.syms {
+        let b = res.syms[sym.at]
+        let slot: u32 = 0
+        if info.simple_params && index < params {
+            // Simple parameters are the scope's first bindings, in order.
+            slot = index
+            index += 1
+        } else {
+            slot = new_slot(mut g)
+        }
+        g.body.slots.insert(sym.at, slot)
+        if b.kind == .SelfName {
+            emit(mut g, .Callee)
+            emit(mut g, .Set(slot))
+        }
+        if b.kind == .Internal {
+            if b.name == N_ARGUMENTS {
+                arguments = .Some(slot)
+            } else if b.name == N_THIS && f.kind == .DerivedConstructor {
+                emit(mut g, .Clear(slot))
+            } else {
+                emit(mut g, if b.name == N_THIS { .This } else if b.name == N_HOME { .Home } else if b.name == N_FUNCTION { .Callee } else { .NewTarget })
+                emit(mut g, .Set(slot))
+            }
+        }
+        if is_lexical(b.kind) && (b.checked || b.captured) { emit(mut g, .Clear(slot)) }
+        if b.captured { emit(mut g, .Box(slot)) }
+    }
+
+    if !info.simple_params {
+        for i in 0..f.params.len() {
+            let p = f.params[i]
+            g.body.pos = ast.pos(p)
+            if ast.expr(p) is .Spread(inner) {
+                let slot = new_slot(mut g)
+                rest = .Some(slot)
+                emit(mut g, .Get(slot))
+                bind(mut g, ast, res, inner, true)
+            } else {
+                emit(mut g, .Get(i.to_u32()))
+                bind(mut g, ast, res, p, true)
+            }
+        }
+    }
+    init_functions(mut g, ast, res, info.scope)
+    if f.is_generator { emit(mut g, .GeneratorStart) }
+    for s in f.body { gen_stmt(mut g, ast, res, s) }
+    if f.result is .Some(e) {
+        gen_named(mut g, ast, res, e, hint)
+        emit(mut g, .Return)
+    } else {
+        g.body.pos = if f.end > f.pos { f.end - 1 } else { f.end }
+        emit(mut g, .Undefined)
+        gen_return(mut g, ast, res)
+    }
+
+    let b = std.mem.replace(mut g.body, move outer)
+    g.out.protos.push(Proto {
+        name, kind: f.kind, is_async: f.is_async, is_generator: f.is_generator, params, length, slots: b.most
+        ops: move b.ops, captures: [], rest, arguments, lines: move b.lines, implicit: false, pos: f.pos, end: f.end
+    })
+    (g.out.protos.len() - 1).to_u32()
+}
+
+/// The constructor of a class that writes none: it only passes its arguments on to the parent.
+priv fn implicit_ctor(mut g: Gen, name: u32, derived: bool, pos: u32, end: u32) -> u32 {
+    let ops: Vec<Op> = if derived {
+        [.Callee, .SuperCtor, .Hole, .Get(0), .NewTarget, .SuperCallSpread, .Dup, .Callee, .InitFields, .Return]
+    } else {
+        [.Undefined, .Return]
+    }
+    g.out.protos.push(Proto {
+        name, kind: if derived { .DerivedConstructor } else { .Constructor }, is_async: false, is_generator: false
+        params: 0, length: 0, slots: if derived { 1 } else { 0 }, ops: move ops, captures: []
+        rest: if derived { .Some(0) } else { .None }, arguments: .None, lines: [Line { at: 0, pos }], implicit: true, pos, end
+    })
+    (g.out.protos.len() - 1).to_u32()
+}
+
+/// Returns the top of the stack from the function, once nothing is left to unwind.
+priv fn gen_return(mut g: Gen, ast: Ast, res: Resolution) {
+    let id = g.body.func
+    let f = ast.func(id)
+    if f.kind == .DerivedConstructor {
+        // Only an object replaces `this`, which super() must have made by now.
+        let done = jump(mut g, .JumpIfObject(0))
+        gen_this(mut g, ast, res)
+        patch(mut g, done)
+    }
+    emit(mut g, .Return)
+}
+
+/// Pushes `this`.
+priv fn gen_this(mut g: Gen, ast: Ast, res: Resolution) {
+    let owner = this_owner(g, ast, res)
+    if scope_sym(res, res.funcs[owner.at].scope, N_THIS) is .Some(sym) {
+        load_sym(mut g, ast, res, sym, ast.func(owner).kind == .DerivedConstructor)
+    } else {
+        emit(mut g, .This)
+    }
+}
+
+/// Pushes one of the other bindings an arrow shares with the function around it.
+priv fn gen_internal(mut g: Gen, ast: Ast, res: Resolution, name: NameId, own: Op) {
+    let owner = this_owner(g, ast, res)
+    if owner != g.body.func {
+        if scope_sym(res, res.funcs[owner.at].scope, name) is .Some(sym) {
+            load_sym(mut g, ast, res, sym, false)
+            return
+        }
+    }
+    emit(mut g, own)
+}
+
+priv fn this_owner(g: Gen, ast: Ast, res: Resolution) -> FuncId {
+    let f = g.body.func
+    while ast.func(f).kind == .Arrow { f = res.funcs[f.at].parent ?? break }
+    f
+}
+
+// Statements.
+
+priv fn gen_stmts(mut g: Gen, ast: Ast, res: Resolution, list: [StmtId]) {
+    for s in list { gen_stmt(mut g, ast, res, s) }
+}
+
+priv fn gen_stmt(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
+    let slots = g.body.next
+    g.body.pos = ast.stmt_pos[id.at]
+    let labels = std.mem.take(mut g.body.labels)
+    match ast.stmt(id) {
+        .Empty | .Func(_) => {}
+        .Expr(e) => gen_effect(mut g, ast, res, e)
+        .Decl { kind, list } => {
+            for d in list { gen_declarator(mut g, ast, res, kind, d) }
+        }
+        .Class(c) => {
+            gen_class(mut g, ast, res, c, .None)
+            if ast.class(c).name is .Some(name) {
+                if find_class_sym(g, res, name, c) is .Some(sym) { init_sym(mut g, res, sym) }
+            }
+        }
+        .Return(value) => {
+            if value is .Some(e) {
+                gen_expr(mut g, ast, res, e)
+                let f = ast.func(g.body.func)
+                if f.is_async && f.is_generator { emit(mut g, .Await) }
+            } else {
+                emit(mut g, .Undefined)
+            }
+            g.body.pos = ast.stmt_pos[id.at]
+            leave(mut g, ast, res, .Return)
+        }
+        .If { cond, yes, no } => {
+            let skip = cond_jump(mut g, ast, res, cond, false)
+            gen_stmt(mut g, ast, res, yes)
+            if no is .Some(n) {
+                let end = jump(mut g, .Jump(0))
+                patch_all(mut g, skip)
+                gen_stmt(mut g, ast, res, n)
+                patch(mut g, end)
+            } else {
+                patch_all(mut g, skip)
+            }
+        }
+        .For { init, cond, update, body } => gen_for(mut g, ast, res, id, init, cond, update, body, move labels)
+        .ForIn { target, object, body, .. } => gen_for_in(mut g, ast, res, id, target, object, body, move labels)
+        .ForOf { target, object, body, is_await, .. } => gen_for_of(mut g, ast, res, id, target, object, body, is_await, move labels)
+        .While { cond, body } => {
+            let start = jump(mut g, .Jump(0))
+            let top = here(g)
+            push_control(mut g, .Loop, move labels)
+            gen_stmt(mut g, ast, res, body)
+            let c = pop_control(mut g)
+            patch_all(mut g, c.continues)
+            patch(mut g, start)
+            for at in cond_jump(mut g, ast, res, cond, true) { patch_to(mut g, at, top) }
+            patch_all(mut g, c.breaks)
+        }
+        .DoWhile { body, cond } => {
+            let top = here(g)
+            push_control(mut g, .Loop, move labels)
+            gen_stmt(mut g, ast, res, body)
+            let c = pop_control(mut g)
+            patch_all(mut g, c.continues)
+            for at in cond_jump(mut g, ast, res, cond, true) { patch_to(mut g, at, top) }
+            patch_all(mut g, c.breaks)
+        }
+        .Break(label) => leave(mut g, ast, res, .Break(find_control(g, label, true)))
+        .Continue(label) => leave(mut g, ast, res, .Continue(find_control(g, label, false)))
+        .Throw(e) => {
+            gen_expr(mut g, ast, res, e)
+            g.body.pos = ast.stmt_pos[id.at]
+            emit(mut g, .Throw)
+        }
+        .Try { block, param, handler, finalizer } => gen_try(mut g, ast, res, id, block, param, handler, finalizer)
+        .Switch { value, cases } => gen_switch(mut g, ast, res, id, value, cases, move labels)
+        .Labeled { label, body } => {
+            labels.push(label)
+            if ast.stmt(body) is .For { .. } | .ForIn { .. } | .ForOf { .. } | .While { .. } | .DoWhile { .. } | .Labeled { .. } {
+                g.body.labels = move labels
+                gen_stmt(mut g, ast, res, body)
+            } else {
+                push_control(mut g, .Label, move labels)
+                gen_stmt(mut g, ast, res, body)
+                let c = pop_control(mut g)
+                patch_all(mut g, c.breaks)
+            }
+        }
+        .Block(list) => {
+            if res.stmt_scopes[id.at] is .Some(s) { enter_scope(mut g, ast, res, s) }
+            gen_stmts(mut g, ast, res, list)
+        }
+    }
+    g.body.next = slots
+}
+
+/// The binding a class declaration initializes: the innermost of its name that the class does not own.
+priv fn find_class_sym(g: Gen, res: Resolution, name: NameId, c: ClassId) -> Option<SymId> {
+    let s = res.scopes[res.class_scopes[c.at].at].parent
+    while s is .Some(scope) {
+        if scope_sym(res, scope, name) is .Some(sym) { return .Some(sym) }
+        s = res.scopes[scope.at].parent
+    }
+    .None
+}
+
+priv fn gen_declarator(mut g: Gen, ast: Ast, res: Resolution, kind: DeclKind, d: Declarator) {
+    g.body.pos = ast.pos(d.target)
+    if d.init is .Some(e) {
+        let hint: Option<u32> = match ast.expr(d.target) { .Ident(name) => .Some(name_of(mut g, ast, name)), _ => .None }
+        gen_named(mut g, ast, res, e, hint)
+    } else {
+        if kind == .Var { return }
+        emit(mut g, .Undefined)
+    }
+    bind(mut g, ast, res, d.target, kind != .Var)
+}
+
+priv fn push_control(mut g: Gen, kind: ControlKind, move labels: Vec<NameId>) {
+    g.body.controls.push(Control { kind, labels: move labels, breaks: [], continues: [], exits: [], entries: [] })
+}
+
+priv fn pop_control(mut g: Gen) -> Control {
+    g.body.controls.pop() ?? Control { kind: .Label, labels: [], breaks: [], continues: [], exits: [], entries: [] }
+}
+
+/// The control a `break` or `continue` names, which the parser has checked is there.
+priv fn find_control(g: Gen, label: Option<NameId>, is_break: bool) -> u64 {
+    let i = g.body.controls.len()
+    while i > 0 {
+        i -= 1
+        let c = g.body.controls[i]
+        if label is .Some(name) {
+            if c.labels.contains(name) { return i }
+        } else if c.kind is .Loop || (is_break && c.kind is .Switch) {
+            return i
+        }
+    }
+    0
+}
+
+/// Leaves the statement for `exit`, undoing every control between here and there. A `finally` on the
+/// way takes over: it notes the exit, and its dispatch leaves again from outside it. For a return, the
+/// value is on top of the stack.
+priv fn leave(mut g: Gen, ast: Ast, res: Resolution, exit: Exit) {
+    let i = g.body.controls.len()
+    while i > 0 {
+        i -= 1
+        match exit {
+            .Break(to) if to == i => {
+                let at = jump(mut g, .Jump(0))
+                g.body.controls[i].breaks.push(at)
+                return
+            }
+            .Continue(to) if to == i => {
+                let at = jump(mut g, .Jump(0))
+                g.body.controls[i].continues.push(at)
+                return
+            }
+            _ => {}
+        }
+        match g.body.controls[i].kind {
+            .Loop | .Switch | .Label => {}
+            .Try => { emit(mut g, .PopTry) }
+            .Iter { slot, is_async } => {
+                emit(mut g, .PopTry)
+                gen_close(mut g, slot, is_async)
+            }
+            .Finally { how, value } => {
+                emit(mut g, .PopTry)
+                if exit is .Return { emit(mut g, .Set(value)) }
+                let k = g.body.controls[i].exits.len()
+                g.body.controls[i].exits.push(exit)
+                emit(mut g, .Num((k + 2).to_f64()))
+                emit(mut g, .Set(how))
+                let at = jump(mut g, .Jump(0))
+                g.body.controls[i].entries.push(at)
+                return
+            }
+        }
+    }
+    gen_return(mut g, ast, res)
+}
+
+/// Closes the iterator in `slot`, awaiting an async one.
+priv fn gen_close(mut g: Gen, slot: u32, is_async: bool) {
+    if !is_async {
+        emit(mut g, .IterClose(slot))
+        return
+    }
+    let skip = jump(mut g, .AsyncIterClose { slot, to: 0 })
+    emit(mut g, .Await)
+    emit(mut g, .CheckResult)
+    patch(mut g, skip)
+}
+
+/// The end of a region that guards an iterator: closes it, ignoring any new error, and throws on.
+priv fn gen_close_throw(mut g: Gen, slot: u32, is_async: bool) {
+    if !is_async {
+        emit(mut g, .IterCloseQuiet(slot))
+        emit(mut g, .Throw)
+        return
+    }
+    let guard = jump(mut g, .PushTry(0))
+    let skip = jump(mut g, .AsyncIterClose { slot, to: 0 })
+    emit(mut g, .Await)
+    emit(mut g, .Pop)
+    patch(mut g, skip)
+    emit(mut g, .PopTry)
+    emit(mut g, .Throw)
+    patch(mut g, guard)
+    emit(mut g, .Pop)
+    emit(mut g, .Throw)
+}
+
+priv fn gen_try(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, block: StmtId, param: Option<ExprId>, handler: Option<StmtId>, finalizer: Option<StmtId>) {
+    let .Some(fin) = finalizer else {
+        gen_catch(mut g, ast, res, id, block, param, handler)
+        return
+    }
+    let how = new_slot(mut g)
+    let value = new_slot(mut g)
+    let guard = jump(mut g, .PushTry(0))
+    push_control(mut g, .Finally { how, value }, [])
+    gen_catch(mut g, ast, res, id, block, param, handler)
+    let c = pop_control(mut g)
+    emit(mut g, .PopTry)
+    emit(mut g, .Num(0.0))
+    emit(mut g, .Set(how))
+    let normal = jump(mut g, .Jump(0))
+    patch(mut g, guard)
+    emit(mut g, .Set(value))
+    emit(mut g, .Num(1.0))
+    emit(mut g, .Set(how))
+    patch(mut g, normal)
+    patch_all(mut g, c.entries)
+    emit(mut g, .Reset)
+    gen_stmt(mut g, ast, res, fin)
+
+    // Go on to wherever the region was left for.
+    emit(mut g, .Get(how))
+    emit(mut g, .Num(1.0))
+    let next = jump(mut g, .JumpUnlessSame(0))
+    emit(mut g, .Get(value))
+    emit(mut g, .Throw)
+    patch(mut g, next)
+    for k in 0..c.exits.len() {
+        emit(mut g, .Get(how))
+        emit(mut g, .Num((k + 2).to_f64()))
+        let skip = jump(mut g, .JumpUnlessSame(0))
+        if c.exits[k] is .Return { emit(mut g, .Get(value)) }
+        leave(mut g, ast, res, c.exits[k])
+        patch(mut g, skip)
+    }
+}
+
+priv fn gen_catch(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, block: StmtId, param: Option<ExprId>, handler: Option<StmtId>) {
+    let .Some(h) = handler else {
+        gen_stmt(mut g, ast, res, block)
+        return
+    }
+    let guard = jump(mut g, .PushTry(0))
+    push_control(mut g, .Try, [])
+    gen_stmt(mut g, ast, res, block)
+    let _ = pop_control(mut g)
+    emit(mut g, .PopTry)
+    let end = jump(mut g, .Jump(0))
+    patch(mut g, guard)
+    let slots = g.body.next
+    if res.catch_scopes[id.at] is .Some(s) { enter_scope(mut g, ast, res, s) }
+    if param is .Some(p) { bind(mut g, ast, res, p, true) } else { emit(mut g, .Pop) }
+    gen_stmt(mut g, ast, res, h)
+    g.body.next = slots
+    patch(mut g, end)
+}
+
+priv fn gen_switch(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, value: ExprId, cases: [Case], move labels: Vec<NameId>) {
+    let slot = new_slot(mut g)
+    gen_expr(mut g, ast, res, value)
+    emit(mut g, .Set(slot))
+    if res.stmt_scopes[id.at] is .Some(s) { enter_scope(mut g, ast, res, s) }
+    let jumps: Vec<u64> = []
+    for c in cases {
+        if c.cond is .Some(e) {
+            emit(mut g, .Get(slot))
+            gen_expr(mut g, ast, res, e)
+            jumps.push(jump(mut g, .JumpIfSame(0)))
+        }
+    }
+    let none = jump(mut g, .Jump(0))
+    push_control(mut g, .Switch, move labels)
+    let i: u64 = 0
+    let has_default = false
+    for c in cases {
+        if c.cond is .Some(_) {
+            patch(mut g, jumps[i])
+            i += 1
+        } else {
+            has_default = true
+            patch(mut g, none)
+        }
+        gen_stmts(mut g, ast, res, c.body)
+    }
+    let done = pop_control(mut g)
+    if !has_default { patch(mut g, none) }
+    patch_all(mut g, done.breaks)
+}
+
+priv fn gen_for(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, init: Option<StmtId>, cond: Option<ExprId>, update: Option<ExprId>, body: StmtId, move labels: Vec<NameId>) {
+    let scope = res.stmt_scopes[id.at]
+    if scope is .Some(s) { enter_scope(mut g, ast, res, s) }
+    if init is .Some(i) { gen_stmt_keeping(mut g, ast, res, i) }
+    let start: Option<u64> = if cond is .Some(_) { .Some(jump(mut g, .Jump(0))) } else { .None }
+    let top = here(g)
+    push_control(mut g, .Loop, move labels)
+    gen_stmt(mut g, ast, res, body)
+    let c = pop_control(mut g)
+    patch_all(mut g, c.continues)
+
+    // A closure made in the body keeps this iteration's bindings, so the next gets new cells.
+    if scope is .Some(s) {
+        for sym in res.scopes[s.at].syms {
+            if res.syms[sym.at].captured && res.syms[sym.at].kind == .Let {
+                let (slot, _) = place(g, res, sym)
+                emit(mut g, .Rebox(slot))
+            }
+        }
+    }
+    if update is .Some(e) { gen_effect(mut g, ast, res, e) }
+    if start is .Some(at) { patch(mut g, at) }
+    if cond is .Some(e) {
+        for at in cond_jump(mut g, ast, res, e, true) { patch_to(mut g, at, top) }
+    } else {
+        emit(mut g, .Jump(top))
+    }
+    patch_all(mut g, c.breaks)
+}
+
+/// Compiles a `for`'s first statement without giving back the slots its bindings took.
+priv fn gen_stmt_keeping(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
+    match ast.stmt(id) {
+        .Decl { kind, list } => {
+            for d in list { gen_declarator(mut g, ast, res, kind, d) }
+        }
+        _ => gen_stmt(mut g, ast, res, id)
+    }
+}
+
+/// Opens the scope of a `for`-`in` or `for`-`of` twice: around the object, where its bindings are
+/// uninitialized, and for each iteration, where they are new.
+priv fn gen_for_in(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, target: ExprId, object: ExprId, body: StmtId, move labels: Vec<NameId>) {
+    let slot = new_slot(mut g)
+    let _ = new_slot(mut g)
+    let mark = g.body.next
+    let scope = res.stmt_scopes[id.at]
+    if scope is .Some(s) { enter_scope(mut g, ast, res, s) }
+    gen_expr(mut g, ast, res, object)
+    emit(mut g, .ForInInit(slot))
+    push_control(mut g, .Loop, move labels)
+    let top = here(g)
+    let next = jump(mut g, .ForInNext { slot, to: 0 })
+    g.body.next = mark
+    if scope is .Some(s) { enter_scope(mut g, ast, res, s) }
+    bind(mut g, ast, res, target, binds_target(ast, id))
+    gen_stmt(mut g, ast, res, body)
+    let c = pop_control(mut g)
+    patch_all(mut g, c.continues)
+    emit(mut g, .Jump(top))
+    patch_all(mut g, c.breaks)
+    patch(mut g, next)
+}
+
+/// Whether a `for`-`in` or `for`-`of` declares its target afresh.
+priv fn binds_target(ast: Ast, id: StmtId) -> bool {
+    match ast.stmt(id) {
+        .ForIn { decl, .. } => decl is .Some(k) && k != .Var
+        .ForOf { decl, .. } => decl is .Some(k) && k != .Var
+        _ => false
+    }
+}
+
+priv fn gen_for_of(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, target: ExprId, object: ExprId, body: StmtId, is_await: bool, move labels: Vec<NameId>) {
+    let slot = new_slot(mut g)
+    let _ = new_slot(mut g)
+    let mark = g.body.next
+    let scope = res.stmt_scopes[id.at]
+    if scope is .Some(s) { enter_scope(mut g, ast, res, s) }
+    gen_expr(mut g, ast, res, object)
+    g.body.pos = ast.pos(object)
+    emit(mut g, if is_await { .AsyncIterInit(slot) } else { .IterInit(slot) })
+    let guard = jump(mut g, .PushTry(0))
+    push_control(mut g, .Iter { slot, is_async: is_await }, [])
+    push_control(mut g, .Loop, move labels)
+    let top = here(g)
+    let next: u64 = 0
+    if is_await {
+        emit(mut g, .AsyncIterNext(slot))
+        emit(mut g, .Await)
+        next = jump(mut g, .IterResult { slot, to: 0 })
+    } else {
+        next = jump(mut g, .IterNext { slot, to: 0 })
+    }
+    g.body.next = mark
+    if scope is .Some(s) { enter_scope(mut g, ast, res, s) }
+    bind(mut g, ast, res, target, binds_target(ast, id))
+    gen_stmt(mut g, ast, res, body)
+    let c = pop_control(mut g)
+    let _ = pop_control(mut g)
+    patch_all(mut g, c.continues)
+    emit(mut g, .Jump(top))
+    let ends: Vec<u64> = []
+    if !c.breaks.is_empty() {
+        patch_all(mut g, c.breaks)
+        emit(mut g, .PopTry)
+        gen_close(mut g, slot, is_await)
+        ends.push(jump(mut g, .Jump(0)))
+    }
+    patch(mut g, guard)
+    gen_close_throw(mut g, slot, is_await)
+    patch(mut g, next)
+    emit(mut g, .PopTry)
+    patch_all(mut g, ends)
+}
+
+// Patterns.
+
+/// Consumes the top of the stack into pattern `e`: `init` starts the bindings it names, otherwise it
+/// assigns them.
+priv fn bind(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, init: bool) {
+    match ast.expr(e) {
+        .Ident(name) => {
+            if init && res.idents[e.at] is .Some(sym) { init_sym(mut g, res, sym) } else { assign_ident(mut g, ast, res, e, name) }
+        }
+        .Assign { target, value, .. } => {
+            gen_default(mut g, ast, res, target, value)
+            bind(mut g, ast, res, target, init)
+        }
+        .Paren(inner) => bind(mut g, ast, res, inner, init)
+        .Array(list) => bind_array(mut g, ast, res, list, init)
+        .Object(props) => bind_object(mut g, ast, res, props, init)
+        .Member { object, name, .. } => {
+            gen_expr(mut g, ast, res, object)
+            emit(mut g, .Swap)
+            put_member(mut g, ast, name)
+        }
+        .Index { object, key, .. } => {
+            gen_expr(mut g, ast, res, object)
+            gen_expr(mut g, ast, res, key)
+            emit(mut g, .Rot3)
+            emit(mut g, .Rot3)
+            emit(mut g, .PutElem)
+        }
+        .SuperMember(_) | .SuperIndex(_) => {
+            let slot = new_slot(mut g)
+            emit(mut g, .Set(slot))
+            gen_super_ref(mut g, ast, res, e)
+            emit(mut g, .Get(slot))
+            emit(mut g, .SetSuper)
+            emit(mut g, .Pop)
+        }
+        _ => { emit(mut g, .Pop) }
+    }
+}
+
+priv fn put_member(mut g: Gen, ast: Ast, name: NameId) {
+    let n = name_of(mut g, ast, name)
+    let ic = new_ic(mut g)
+    emit(mut g, .PutProp { name: n, ic })
+}
+
+/// Replaces an undefined top of the stack by `value`.
+priv fn gen_default(mut g: Gen, ast: Ast, res: Resolution, target: ExprId, value: ExprId) {
+    let skip = jump(mut g, .JumpIfDefinedKeep(0))
+    let hint: Option<u32> = match ast.expr(target) { .Ident(name) => .Some(name_of(mut g, ast, name)), _ => .None }
+    gen_named(mut g, ast, res, value, hint)
+    patch(mut g, skip)
+}
+
+priv fn bind_array(mut g: Gen, ast: Ast, res: Resolution, list: [ExprId], init: bool) {
+    let mark = g.body.next
+    let slot = new_slot(mut g)
+    let _ = new_slot(mut g)
+    emit(mut g, .IterInit(slot))
+    let guard = jump(mut g, .PushTry(0))
+    push_control(mut g, .Iter { slot, is_async: false }, [])
+    for x in list {
+        match ast.expr(x) {
+            .Hole => {
+                emit(mut g, .IterStep(slot))
+                emit(mut g, .Pop)
+            }
+            .Spread(inner) => {
+                emit(mut g, .IterRest(slot))
+                bind(mut g, ast, res, inner, init)
+            }
+            // A member target is evaluated before the iterator is stepped.
+            .Member { object, name, .. } => {
+                gen_expr(mut g, ast, res, object)
+                emit(mut g, .IterStep(slot))
+                put_member(mut g, ast, name)
+            }
+            .Index { object, key, .. } => {
+                gen_expr(mut g, ast, res, object)
+                gen_expr(mut g, ast, res, key)
+                emit(mut g, .IterStep(slot))
+                emit(mut g, .PutElem)
+            }
+            _ => {
+                emit(mut g, .IterStep(slot))
+                bind(mut g, ast, res, x, init)
+            }
+        }
+    }
+    let _ = pop_control(mut g)
+    emit(mut g, .PopTry)
+    emit(mut g, .IterClose(slot))
+    let end = jump(mut g, .Jump(0))
+    patch(mut g, guard)
+    gen_close_throw(mut g, slot, false)
+    patch(mut g, end)
+    g.body.next = mark
+}
+
+priv fn bind_object(mut g: Gen, ast: Ast, res: Resolution, props: [Prop], init: bool) {
+    let mark = g.body.next
+    emit(mut g, .RequireObject)
+    let has_rest = props.len() > 0 && props[props.len() - 1].kind == .Spread
+    let keys: u32 = 0
+    if has_rest {
+        keys = new_slot(mut g)
+        emit(mut g, .NewArray(0))
+        emit(mut g, .Set(keys))
+    }
+    for p in props {
+        g.body.pos = p.pos
+        emit(mut g, .Dup)
+        if p.kind == .Spread {
+            emit(mut g, .Get(keys))
+            emit(mut g, .ObjectRest)
+            bind(mut g, ast, res, p.value, init)
+            continue
+        }
+        match p.key {
+            .Name(name) => {
+                if has_rest {
+                    emit(mut g, .Get(keys))
+                    push_name(mut g, ast, name)
+                    emit(mut g, .ArrayPush)
+                    emit(mut g, .Pop)
+                }
+                let n = name_of(mut g, ast, name)
+                let ic = new_ic(mut g)
+                emit(mut g, .GetProp { name: n, ic })
+            }
+            .Computed(k) => {
+                gen_expr(mut g, ast, res, k)
+                emit(mut g, .ToKey)
+                if has_rest {
+                    emit(mut g, .Dup)
+                    emit(mut g, .Get(keys))
+                    emit(mut g, .Swap)
+                    emit(mut g, .ArrayPush)
+                    emit(mut g, .Pop)
+                }
+                emit(mut g, .GetElem)
+            }
+        }
+        bind(mut g, ast, res, p.value, init)
+    }
+    emit(mut g, .Pop)
+    g.body.next = mark
+}
+
+// Expressions.
+
+/// Evaluates `e` for its effects.
+priv fn gen_effect(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
+    match ast.expr(e) {
+        .Paren(inner) => gen_effect(mut g, ast, res, inner)
+        .Assign { op, target, value } => gen_assign(mut g, ast, res, e, op, target, value, false)
+        .Update { inc, arg, .. } => gen_update(mut g, ast, res, e, inc, true, arg, false)
+        .Seq(list) => {
+            for x in list { gen_effect(mut g, ast, res, x) }
+        }
+        .Logical { op, left, right } if op != .Nullish => {
+            let skip = cond_jump(mut g, ast, res, left, op == .Or)
+            gen_effect(mut g, ast, res, right)
+            patch_all(mut g, skip)
+        }
+        _ => {
+            gen_expr(mut g, ast, res, e)
+            emit(mut g, .Pop)
+        }
+    }
+}
+
+/// Emits jumps taken when the truth of `e` is `when`, falling through otherwise, and gives them for
+/// the caller to point.
+priv fn cond_jump(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, when: bool) -> Vec<u64> {
+    match ast.expr(e) {
+        .Paren(inner) => cond_jump(mut g, ast, res, inner, when)
+        .Unary { op, arg } if op == .Not => cond_jump(mut g, ast, res, arg, !when)
+        .Logical { op, left, right } if op != .Nullish => {
+            if (op == .And) == when {
+                // Both sides matter: a failing left falls past the right.
+                let skip = cond_jump(mut g, ast, res, left, !when)
+                let out = cond_jump(mut g, ast, res, right, when)
+                patch_all(mut g, skip)
+                out
+            } else {
+                let out = cond_jump(mut g, ast, res, left, when)
+                out.append_move(cond_jump(mut g, ast, res, right, when))
+                out
+            }
+        }
+        .Binary { op, left, right } if op is .Lt | .StrictEq | .StrictNe => {
+            gen_expr(mut g, ast, res, left)
+            gen_expr(mut g, ast, res, right)
+            g.body.pos = ast.pos(e)
+            let same = when == (op != .StrictNe)
+            let j: Op = if op == .Lt { if when { .JumpIfLess(0) } else { .JumpUnlessLess(0) } } else if same { .JumpIfSame(0) } else { .JumpUnlessSame(0) }
+            [jump(mut g, j)]
+        }
+        _ => {
+            gen_expr(mut g, ast, res, e)
+            [jump(mut g, if when { .JumpIfTrue(0) } else { .JumpIfFalse(0) })]
+        }
+    }
+}
+
+/// Evaluates `e`, naming an anonymous function or class `hint`.
+priv fn gen_named(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, hint: Option<u32>) {
+    match ast.expr(e) {
+        .Func(f) => gen_closure(mut g, ast, res, f, hint)
+        .Class(c) => gen_class(mut g, ast, res, c, hint)
+        _ => gen_expr(mut g, ast, res, e)
+    }
+}
+
+/// Whether `e` is a function or class with no name of its own.
+priv fn is_anonymous(ast: Ast, e: ExprId) -> bool {
+    match ast.expr(e) {
+        .Func(f) => ast.func(f).name is .None
+        .Class(c) => ast.class(c).name is .None
+        _ => false
+    }
+}
+
+priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
+    let pos = ast.pos(e)
+    g.body.pos = pos
+    match ast.expr(e) {
+        .Num(n) => { emit(mut g, .Num(n)) }
+        .Str(t) => {
+            let c = text_const(mut g, ast.text(t))
+            emit(mut g, .Const(c))
+        }
+        .BigInt(t) => {
+            g.out.consts.push(.BigInt(parse_bigint(ast.text(t).to_utf8())))
+            let c = (g.out.consts.len() - 1).to_u32()
+            emit(mut g, .Const(c))
+        }
+        .Null => { emit(mut g, .Null) }
+        .True => { emit(mut g, .Bool(true)) }
+        .False => { emit(mut g, .Bool(false)) }
+        .Hole => { emit(mut g, .Hole) }
+        .Regex { pattern, flags } => {
+            let a = text_const(mut g, ast.text(pattern))
+            let b = text_const(mut g, ast.text(flags))
+            emit(mut g, .Regex { pattern: a, flags: b })
+        }
+        .Template { quasis, parts } => gen_template(mut g, ast, res, quasis, parts)
+        .Tagged { tag, quasis, parts } => {
+            gen_callee(mut g, ast, res, tag, false)
+            let site = TemplateSite { cooked: [], raw: [] }
+            for q in quasis {
+                site.cooked.push(match q.cooked { .Some(t) => .Some(text_const(mut g, ast.text(t))), .None => .None })
+                site.raw.push(text_const(mut g, ast.text(q.raw)))
+            }
+            g.out.templates.push(move site)
+            let at = (g.out.templates.len() - 1).to_u32()
+            emit(mut g, .Template(at))
+            for x in parts { gen_expr(mut g, ast, res, x) }
+            g.body.pos = pos
+            emit(mut g, .Call((parts.len() + 1).to_u32()))
+        }
+        .Ident(name) => load_ident(mut g, ast, res, e, name)
+        .This => gen_this(mut g, ast, res)
+        .NewTarget => gen_internal(mut g, ast, res, N_NEW_TARGET, .NewTarget)
+        .Array(list) => gen_array(mut g, ast, res, list)
+        .Object(props) => gen_object(mut g, ast, res, props)
+        .Func(f) => gen_closure(mut g, ast, res, f, .None)
+        .Class(c) => gen_class(mut g, ast, res, c, .None)
+        .Unary { op, arg } => gen_unary(mut g, ast, res, op, arg, pos)
+        .Update { inc, prefix, arg } => gen_update(mut g, ast, res, e, inc, prefix, arg, true)
+        .Binary { op, left, right } => {
+            gen_expr(mut g, ast, res, left)
+            gen_expr(mut g, ast, res, right)
+            g.body.pos = pos
+            emit(mut g, binary_op(op))
+        }
+        .Logical { op, left, right } => {
+            gen_expr(mut g, ast, res, left)
+            let end = jump(mut g, short_circuit(op))
+            gen_expr(mut g, ast, res, right)
+            patch(mut g, end)
+        }
+        .Assign { op, target, value } => gen_assign(mut g, ast, res, e, op, target, value, true)
+        .Cond { cond, yes, no } => {
+            let skip = cond_jump(mut g, ast, res, cond, false)
+            gen_expr(mut g, ast, res, yes)
+            let end = jump(mut g, .Jump(0))
+            patch_all(mut g, skip)
+            gen_expr(mut g, ast, res, no)
+            patch(mut g, end)
+        }
+        .Call { callee, args, optional } => {
+            gen_callee(mut g, ast, res, callee, optional)
+            gen_args(mut g, ast, res, args)
+            g.body.pos = pos
+            emit(mut g, if has_spread(ast, args) { .CallSpread } else { .Call(args.len().to_u32()) })
+        }
+        .New { callee, args } => {
+            gen_expr(mut g, ast, res, callee)
+            emit(mut g, .Hole)
+            gen_args(mut g, ast, res, args)
+            g.body.pos = pos
+            emit(mut g, if has_spread(ast, args) { .NewSpread } else { .New(args.len().to_u32()) })
+        }
+        .Member { object, name, optional } => {
+            gen_expr(mut g, ast, res, object)
+            if optional { chain_exit(mut g, .JumpIfNullish(0)) }
+            g.body.pos = pos
+            let n = name_of(mut g, ast, name)
+            let ic = new_ic(mut g)
+            emit(mut g, .GetProp { name: n, ic })
+        }
+        .Index { object, key, optional } => {
+            gen_expr(mut g, ast, res, object)
+            if optional { chain_exit(mut g, .JumpIfNullish(0)) }
+            gen_expr(mut g, ast, res, key)
+            g.body.pos = pos
+            emit(mut g, .GetElem)
+        }
+        .SuperMember(_) | .SuperIndex(_) => {
+            gen_super_ref(mut g, ast, res, e)
+            emit(mut g, .GetSuper)
+        }
+        .SuperCall(args) => gen_super_call(mut g, ast, res, args, pos)
+        .Chain(inner) => {
+            g.body.chains.push([])
+            gen_expr(mut g, ast, res, inner)
+            end_chain(mut g, .Undefined)
+        }
+        .Seq(list) => {
+            for i in 0..list.len() {
+                if i + 1 == list.len() { gen_expr(mut g, ast, res, list[i]) } else { gen_effect(mut g, ast, res, list[i]) }
+            }
+        }
+        .Paren(inner) => gen_expr(mut g, ast, res, inner)
+        .Yield { arg, delegate } => gen_yield(mut g, ast, res, arg, delegate)
+        .Await(arg) => {
+            gen_expr(mut g, ast, res, arg)
+            g.body.pos = pos
+            emit(mut g, .Await)
+        }
+        .Spread(_) | .ArrowParams(_) => { emit(mut g, .Undefined) }
+    }
+}
+
+priv fn short_circuit(op: LogicalOp) -> Op {
+    match op {
+        .And => .JumpIfFalseKeep(0)
+        .Or => .JumpIfTrueKeep(0)
+        .Nullish => .JumpIfPresentKeep(0)
+    }
+}
+
+priv fn binary_op(op: BinaryOp) -> Op {
+    match op {
+        .Add => .Add
+        .Sub => .Sub
+        .Mul => .Mul
+        .Lt => .Lt
+        .Le => .Le
+        .Gt => .Gt
+        .Ge => .Ge
+        .StrictEq => .StrictEq
+        .StrictNe => .StrictNe
+        _ => .Binary(op)
+    }
+}
+
+/// Adds a jump out of the innermost optional chain.
+priv fn chain_exit(mut g: Gen, op: Op) {
+    let at = jump(mut g, op)
+    let n = g.body.chains.len()
+    g.body.chains[n - 1].push(at)
+}
+
+/// Ends an optional chain: its early exits give `other`.
+priv fn end_chain(mut g: Gen, other: Op) {
+    let exits = g.body.chains.pop() ?? []
+    if exits.is_empty() { return }
+    let end = jump(mut g, .Jump(0))
+    patch_all(mut g, exits)
+    emit(mut g, other)
+    patch(mut g, end)
+}
+
+priv fn gen_template(mut g: Gen, ast: Ast, res: Resolution, quasis: [Quasi], parts: [ExprId]) {
+    let n: u32 = 0
+    for i in 0..quasis.len() {
+        if quasis[i].cooked is .Some(t) {
+            if !ast.text(t).is_empty() || quasis.len() == 1 {
+                let c = text_const(mut g, ast.text(t))
+                emit(mut g, .Const(c))
+                n += 1
+            }
+        }
+        if i < parts.len() {
+            gen_expr(mut g, ast, res, parts[i])
+            n += 1
+        }
+    }
+    emit(mut g, .Concat(n))
+}
+
+priv fn has_spread(ast: Ast, list: [ExprId]) -> bool {
+    for x in list {
+        if ast.expr(x) is .Spread(_) { return true }
+    }
+    false
+}
+
+/// Pushes arguments one by one, or as one array when any is spread.
+priv fn gen_args(mut g: Gen, ast: Ast, res: Resolution, args: [ExprId]) {
+    if has_spread(ast, args) {
+        gen_array(mut g, ast, res, args)
+        return
+    }
+    for x in args { gen_expr(mut g, ast, res, x) }
+}
+
+priv fn gen_array(mut g: Gen, ast: Ast, res: Resolution, list: [ExprId]) {
+    // Build what comes before the first spread at once, then append.
+    let n: u64 = 0
+    while n < list.len() && n < 1024 && !(ast.expr(list[n]) is .Spread(_)) {
+        gen_expr(mut g, ast, res, list[n])
+        n += 1
+    }
+    emit(mut g, .NewArray(n.to_u32()))
+    for i in n..list.len() {
+        if ast.expr(list[i]) is .Spread(inner) {
+            gen_expr(mut g, ast, res, inner)
+            emit(mut g, .ArraySpread)
+        } else {
+            gen_expr(mut g, ast, res, list[i])
+            emit(mut g, .ArrayPush)
+        }
+    }
+}
+
+/// Pushes a property key: a constant name, or a computed one converted once.
+priv fn gen_key(mut g: Gen, ast: Ast, res: Resolution, key: PropKey) {
+    match key {
+        .Name(name) => push_name(mut g, ast, name)
+        .Computed(e) => {
+            gen_expr(mut g, ast, res, e)
+            emit(mut g, .ToKey)
+        }
+    }
+}
+
+priv fn gen_object(mut g: Gen, ast: Ast, res: Resolution, props: [Prop]) {
+    emit(mut g, .NewObject)
+    for p in props {
+        g.body.pos = p.pos
+        match p.kind {
+            .Spread => {
+                gen_expr(mut g, ast, res, p.value)
+                emit(mut g, .DefSpread)
+            }
+            .Method | .Get | .Set => gen_method(mut g, ast, res, p.key, p.value, method_kind(p.kind), true)
+            .Init | .Shorthand => match p.key {
+                .Name(name) => {
+                    if name == N_PROTO && p.kind == .Init {
+                        gen_expr(mut g, ast, res, p.value)
+                        emit(mut g, .DefProto)
+                    } else {
+                        let n = name_of(mut g, ast, name)
+                        gen_named(mut g, ast, res, p.value, .Some(n))
+                        let ic = new_ic(mut g)
+                        emit(mut g, .DefField { name: n, ic })
+                    }
+                }
+                .Computed(_) => {
+                    gen_key(mut g, ast, res, p.key)
+                    gen_expr(mut g, ast, res, p.value)
+                    if is_anonymous(ast, p.value) { emit(mut g, .NameFunction) }
+                    emit(mut g, .DefElem)
+                }
+            }
+        }
+    }
+}
+
+priv fn method_kind(k: PropKind) -> MethodKind { match k { .Get => .Get, .Set => .Set, _ => .Method } }
+
+/// Defines a method or accessor on the object on top of the stack.
+priv fn gen_method(mut g: Gen, ast: Ast, res: Resolution, key: PropKey, value: ExprId, kind: MethodKind, enumerable: bool) {
+    gen_key(mut g, ast, res, key)
+    gen_expr(mut g, ast, res, value)
+    if key is .Computed(_) { emit(mut g, .NameFunction) }
+    emit(mut g, .DefMethod { kind, enumerable })
+}
+
+priv fn gen_unary(mut g: Gen, ast: Ast, res: Resolution, op: UnaryOp, arg: ExprId, pos: u32) {
+    match op {
+        .Delete => gen_delete(mut g, ast, res, arg, pos)
+        .Typeof => {
+            if ast.expr(ast.bare(arg)) is .Ident(name) {
+                if res.idents[ast.bare(arg).at] is .None {
+                    let n = name_of(mut g, ast, name)
+                    emit(mut g, .TypeofGlobal(n))
+                    return
+                }
+            }
+            gen_expr(mut g, ast, res, arg)
+            emit(mut g, .Typeof)
+        }
+        .Void => {
+            gen_effect(mut g, ast, res, arg)
+            emit(mut g, .Undefined)
+        }
+        .Neg => {
+            if ast.expr(arg) is .Num(n) {
+                emit(mut g, .Num(-n))
+                return
+            }
+            gen_expr(mut g, ast, res, arg)
+            g.body.pos = pos
+            emit(mut g, .Neg)
+        }
+        .Plus | .Not | .BitNot => {
+            gen_expr(mut g, ast, res, arg)
+            g.body.pos = pos
+            emit(mut g, if op == .Plus { .Plus } else if op == .Not { .Not } else { .BitNot })
+        }
+    }
+}
+
+priv fn gen_delete(mut g: Gen, ast: Ast, res: Resolution, arg: ExprId, pos: u32) {
+    match ast.expr(arg) {
+        .Paren(inner) => gen_delete(mut g, ast, res, inner, pos)
+        .Chain(inner) => {
+            g.body.chains.push([])
+            gen_delete(mut g, ast, res, inner, pos)
+            end_chain(mut g, .Bool(true))
+        }
+        .Member { object, name, optional } => {
+            gen_expr(mut g, ast, res, object)
+            if optional { chain_exit(mut g, .JumpIfNullish(0)) }
+            g.body.pos = pos
+            let n = name_of(mut g, ast, name)
+            emit(mut g, .DelProp(n))
+        }
+        .Index { object, key, optional } => {
+            gen_expr(mut g, ast, res, object)
+            if optional { chain_exit(mut g, .JumpIfNullish(0)) }
+            gen_expr(mut g, ast, res, key)
+            g.body.pos = pos
+            emit(mut g, .DelElem)
+        }
+        _ => {
+            gen_effect(mut g, ast, res, arg)
+            emit(mut g, .Bool(true))
+        }
+    }
+}
+
+/// Pushes the function `e` names and the `this` a call of it gets.
+priv fn gen_callee(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, optional: bool) {
+    match ast.expr(e) {
+        .Paren(inner) => gen_callee(mut g, ast, res, inner, false)
+        .Member { object, name, optional: opt } => {
+            gen_expr(mut g, ast, res, object)
+            if opt { chain_exit(mut g, .JumpIfNullish(0)) }
+            g.body.pos = ast.pos(e)
+            let n = name_of(mut g, ast, name)
+            let ic = new_ic(mut g)
+            emit(mut g, .GetMethod { name: n, ic })
+        }
+        .Index { object, key, optional: opt } => {
+            gen_expr(mut g, ast, res, object)
+            if opt { chain_exit(mut g, .JumpIfNullish(0)) }
+            gen_expr(mut g, ast, res, key)
+            g.body.pos = ast.pos(e)
+            emit(mut g, .GetElemMethod)
+        }
+        .SuperMember(_) | .SuperIndex(_) => {
+            gen_super_ref(mut g, ast, res, e)
+            emit(mut g, .GetSuper)
+            gen_this(mut g, ast, res)
+        }
+        _ => {
+            gen_expr(mut g, ast, res, e)
+            emit(mut g, .Undefined)
+        }
+    }
+    if optional { chain_exit(mut g, .JumpIfNoCallee(0)) }
+}
+
+/// Pushes `this`, the home object and the key of a `super` member.
+priv fn gen_super_ref(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
+    gen_this(mut g, ast, res)
+    gen_internal(mut g, ast, res, N_HOME, .Home)
+    match ast.expr(e) {
+        .SuperMember(name) => push_name(mut g, ast, name)
+        .SuperIndex(key) => {
+            gen_expr(mut g, ast, res, key)
+            emit(mut g, .ToKey)
+        }
+        _ => {}
+    }
+}
+
+priv fn gen_super_call(mut g: Gen, ast: Ast, res: Resolution, args: [ExprId], pos: u32) {
+    gen_internal(mut g, ast, res, N_FUNCTION, .Callee)
+    emit(mut g, .SuperCtor)
+    emit(mut g, .Hole)
+    gen_args(mut g, ast, res, args)
+    gen_internal(mut g, ast, res, N_NEW_TARGET, .NewTarget)
+    g.body.pos = pos
+    emit(mut g, if has_spread(ast, args) { .SuperCallSpread } else { .SuperCall(args.len().to_u32()) })
+    let owner = this_owner(g, ast, res)
+    if scope_sym(res, res.funcs[owner.at].scope, N_THIS) is .Some(sym) {
+        load_sym(mut g, ast, res, sym, false)
+        emit(mut g, .RequireHole)
+        emit(mut g, .Dup)
+        init_sym(mut g, res, sym)
+    }
+    emit(mut g, .Dup)
+    gen_internal(mut g, ast, res, N_FUNCTION, .Callee)
+    emit(mut g, .InitFields)
+}
+
+priv fn gen_assign(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, op: AssignOp, target_in: ExprId, value: ExprId, want: bool) {
+    let pos = ast.pos(e)
+    let target = ast.bare(target_in)
+    match ast.expr(target) {
+        .Ident(name) => {
+            let hint: Option<u32> = if op is .Plain | .Logical(_) { .Some(name_of(mut g, ast, name)) } else { .None }
+            match op {
+                .Plain => gen_named(mut g, ast, res, value, hint)
+                .Binary(b) => {
+                    load_ident(mut g, ast, res, target, name)
+                    gen_expr(mut g, ast, res, value)
+                    g.body.pos = pos
+                    emit(mut g, binary_op(b))
+                }
+                .Logical(l) => {
+                    load_ident(mut g, ast, res, target, name)
+                    let end = jump(mut g, short_circuit(l))
+                    gen_named(mut g, ast, res, value, hint)
+                    emit(mut g, .Dup)
+                    assign_ident(mut g, ast, res, target, name)
+                    patch(mut g, end)
+                    if !want { emit(mut g, .Pop) }
+                    return
+                }
+            }
+            if want { emit(mut g, .Dup) }
+            g.body.pos = pos
+            assign_ident(mut g, ast, res, target, name)
+        }
+        .Member { object, name, .. } => {
+            gen_expr(mut g, ast, res, object)
+            let n = name_of(mut g, ast, name)
+            let short: Option<u64> = .None
+            if op != .Plain {
+                emit(mut g, .Dup)
+                let ic = new_ic(mut g)
+                emit(mut g, .GetProp { name: n, ic })
+            }
+            if op is .Logical(l) { short = .Some(jump(mut g, short_circuit(l))) }
+            gen_expr(mut g, ast, res, value)
+            g.body.pos = pos
+            if op is .Binary(b) { emit(mut g, binary_op(b)) }
+            let ic = new_ic(mut g)
+            if short is .Some(at) {
+                emit(mut g, .SetProp { name: n, ic })
+                let end = jump(mut g, .Jump(0))
+                patch(mut g, at)
+                emit(mut g, .Swap)
+                emit(mut g, .Pop)
+                patch(mut g, end)
+                if !want { emit(mut g, .Pop) }
+                return
+            }
+            emit(mut g, if want { .SetProp { name: n, ic } } else { .PutProp { name: n, ic } })
+        }
+        .Index { object, key, .. } => {
+            gen_expr(mut g, ast, res, object)
+            gen_expr(mut g, ast, res, key)
+            let short: Option<u64> = .None
+            if op != .Plain { emit(mut g, .GetElemKeep) }
+            if op is .Logical(l) { short = .Some(jump(mut g, short_circuit(l))) }
+            gen_expr(mut g, ast, res, value)
+            g.body.pos = pos
+            if op is .Binary(b) { emit(mut g, binary_op(b)) }
+            if short is .Some(at) {
+                emit(mut g, .SetElem)
+                let end = jump(mut g, .Jump(0))
+                patch(mut g, at)
+                emit(mut g, .Rot3)
+                emit(mut g, .Pop)
+                emit(mut g, .Pop)
+                patch(mut g, end)
+                if !want { emit(mut g, .Pop) }
+                return
+            }
+            emit(mut g, if want { .SetElem } else { .PutElem })
+        }
+        .SuperMember(_) | .SuperIndex(_) => {
+            // The reference is kept in slots, because a compound form reads it and then writes it.
+            let mark = g.body.next
+            let this_slot = new_slot(mut g)
+            let home_slot = new_slot(mut g)
+            let key_slot = new_slot(mut g)
+            gen_super_ref(mut g, ast, res, target)
+            emit(mut g, .Set(key_slot))
+            emit(mut g, .Set(home_slot))
+            emit(mut g, .Set(this_slot))
+            let short: Option<u64> = .None
+            if op != .Plain {
+                push_slots(mut g, this_slot, home_slot, key_slot)
+                emit(mut g, .GetSuper)
+                if op is .Logical(l) { short = .Some(jump(mut g, short_circuit(l))) }
+            }
+            gen_expr(mut g, ast, res, value)
+            if op is .Binary(b) { emit(mut g, binary_op(b)) }
+            let v = new_slot(mut g)
+            emit(mut g, .Set(v))
+            push_slots(mut g, this_slot, home_slot, key_slot)
+            emit(mut g, .Get(v))
+            emit(mut g, .SetSuper)
+            if short is .Some(at) { patch(mut g, at) }
+            if !want { emit(mut g, .Pop) }
+            g.body.next = mark
+        }
+        _ => {
+            gen_expr(mut g, ast, res, value)
+            if want { emit(mut g, .Dup) }
+            bind(mut g, ast, res, target, false)
+        }
+    }
+}
+
+priv fn push_slots(mut g: Gen, a: u32, b: u32, c: u32) {
+    emit(mut g, .Get(a))
+    emit(mut g, .Get(b))
+    emit(mut g, .Get(c))
+}
+
+priv fn gen_update(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, inc: bool, prefix: bool, arg: ExprId, want: bool) {
+    let pos = ast.pos(e)
+    let target = ast.bare(arg)
+    let step: Op = if inc { .Inc } else { .Dec }
+    let post = want && !prefix
+    match ast.expr(target) {
+        .Ident(name) => {
+            if res.idents[target.at] is .Some(sym) {
+                let s = res.syms[sym.at]
+                if !want && !s.captured && !res.checks[target.at] && !(s.kind is .Const | .SelfName) {
+                    let (slot, _) = place(g, res, sym)
+                    emit(mut g, .Step { slot, by: if inc { 1 } else { -1 } })
+                    return
+                }
+            }
+            load_ident(mut g, ast, res, target, name)
+            g.body.pos = pos
+            if post {
+                emit(mut g, .ToNumeric)
+                emit(mut g, .Dup)
+            }
+            emit(mut g, step)
+            if want && prefix { emit(mut g, .Dup) }
+            assign_ident(mut g, ast, res, target, name)
+        }
+        .Member { object, name, .. } => {
+            gen_expr(mut g, ast, res, object)
+            let n = name_of(mut g, ast, name)
+            emit(mut g, .Dup)
+            let read = new_ic(mut g)
+            g.body.pos = pos
+            emit(mut g, .GetProp { name: n, ic: read })
+            if post {
+                emit(mut g, .ToNumeric)
+                emit(mut g, .Dup)
+                emit(mut g, .Rot3)
+            }
+            emit(mut g, step)
+            let ic = new_ic(mut g)
+            emit(mut g, if want && prefix { .SetProp { name: n, ic } } else { .PutProp { name: n, ic } })
+        }
+        .Index { object, key, .. } => {
+            gen_expr(mut g, ast, res, object)
+            gen_expr(mut g, ast, res, key)
+            g.body.pos = pos
+            emit(mut g, .GetElemKeep)
+            if post {
+                emit(mut g, .ToNumeric)
+                emit(mut g, .Dup)
+                emit(mut g, .Rot4)
+            }
+            emit(mut g, step)
+            emit(mut g, if want && prefix { .SetElem } else { .PutElem })
+        }
+        .SuperMember(_) | .SuperIndex(_) => {
+            let mark = g.body.next
+            let old = new_slot(mut g)
+            let next = new_slot(mut g)
+            gen_super_ref(mut g, ast, res, target)
+            emit(mut g, .GetSuper)
+            emit(mut g, .ToNumeric)
+            emit(mut g, .Dup)
+            emit(mut g, .Set(old))
+            emit(mut g, step)
+            emit(mut g, .Set(next))
+            gen_super_ref(mut g, ast, res, target)
+            emit(mut g, .Get(next))
+            emit(mut g, .SetSuper)
+            emit(mut g, .Pop)
+            if want { emit(mut g, .Get(if prefix { next } else { old })) }
+            g.body.next = mark
+        }
+        _ => { emit(mut g, .Undefined) }
+    }
+}
+
+priv fn gen_yield(mut g: Gen, ast: Ast, res: Resolution, arg: Option<ExprId>, delegate: bool) {
+    let is_async = ast.func(g.body.func).is_async
+    if arg is .Some(e) { gen_expr(mut g, ast, res, e) } else { emit(mut g, .Undefined) }
+    if !delegate {
+        if is_async { emit(mut g, .Await) }
+        let at = jump(mut g, .Yield(0))
+        let next = jump(mut g, .Jump(0))
+        patch(mut g, at)
+        if is_async { emit(mut g, .Await) }
+        leave(mut g, ast, res, .Return)
+        patch(mut g, next)
+        return
+    }
+    let mark = g.body.next
+    let slot = new_slot(mut g)
+    let _ = new_slot(mut g)
+    let mode = new_slot(mut g)
+    emit(mut g, if is_async { .AsyncIterInit(slot) } else { .DelegateInit(slot) })
+    emit(mut g, .Num(0.0))
+    emit(mut g, .Set(mode))
+    emit(mut g, .Undefined)
+    let top = here(g)
+    let missing = jump(mut g, .DelegateCall { slot, to: 0 })
+    if is_async { emit(mut g, .Await) }
+    let done = jump(mut g, .DelegateResult(0))
+    emit(mut g, .DelegateYield(slot))
+    emit(mut g, .Jump(top))
+    patch(mut g, done)
+    emit(mut g, .Get(mode))
+    emit(mut g, .Num(2.0))
+    let end = jump(mut g, .JumpUnlessSame(0))
+    let out = jump(mut g, .Jump(0))
+    patch(mut g, missing)
+    if is_async { emit(mut g, .Await) }
+    patch(mut g, out)
+    leave(mut g, ast, res, .Return)
+    patch(mut g, end)
+    g.body.next = mark
+}
+
+priv fn gen_class(mut g: Gen, ast: Ast, res: Resolution, id: ClassId, hint: Option<u32>) {
+    let c = ast.class(id)
+    let mark = g.body.next
+    let scope = res.class_scopes[id.at]
+    enter_scope(mut g, ast, res, scope)
+    let name = match c.name { .Some(n) => name_of(mut g, ast, n), .None => hint ?? name_entry(mut g, "") }
+    if c.parent is .Some(p) { gen_expr(mut g, ast, res, p) }
+    g.body.pos = c.pos
+    if c.ctor is .Some(f) {
+        gen_closure(mut g, ast, res, f, .Some(name))
+    } else {
+        let p = implicit_ctor(mut g, name, c.parent is .Some(_), c.pos, c.end)
+        emit(mut g, .Closure(p))
+    }
+    emit(mut g, .Class { extends: c.parent is .Some(_) })
+
+    // Members in order, with a static field's computed key kept until its turn.
+    let keys: Vec<Option<u32>> = []
+    for m in c.members {
+        g.body.pos = m.pos
+        if m.kind != .Init {
+            let .Some(f) = m.func else { continue }
+            if m.is_static { emit(mut g, .Swap) }
+            gen_key(mut g, ast, res, m.key)
+            gen_closure(mut g, ast, res, f, match m.key { .Name(n) => .Some(name_of(mut g, ast, n)), .Computed(_) => .None })
+            if m.key is .Computed(_) { emit(mut g, .NameFunction) }
+            emit(mut g, .DefMethod { kind: method_kind(m.kind), enumerable: false })
+            if m.is_static { emit(mut g, .Swap) }
+        } else if m.is_static {
+            if m.key is .Computed(_) {
+                let slot = new_slot(mut g)
+                gen_key(mut g, ast, res, m.key)
+                emit(mut g, .Set(slot))
+                keys.push(.Some(slot))
+            } else {
+                keys.push(.None)
+            }
+        } else {
+            gen_key(mut g, ast, res, m.key)
+            gen_field_init(mut g, ast, res, m)
+            emit(mut g, .AddField)
+        }
+    }
+    emit(mut g, .Pop)
+    if c.name is .Some(n) {
+        if scope_sym(res, scope, n) is .Some(sym) {
+            emit(mut g, .Dup)
+            init_sym(mut g, res, sym)
+        }
+    }
+    let i: u64 = 0
+    for m in c.members {
+        if m.kind != .Init || !m.is_static { continue }
+        g.body.pos = m.pos
+        if keys[i] is .Some(slot) { emit(mut g, .Get(slot)) } else { gen_key(mut g, ast, res, m.key) }
+        i += 1
+        gen_field_init(mut g, ast, res, m)
+        emit(mut g, .StaticField)
+    }
+    g.body.next = mark
+}
+
+/// Pushes the function that gives a field's value, or undefined when it has no initializer.
+priv fn gen_field_init(mut g: Gen, ast: Ast, res: Resolution, m: ClassMember) {
+    if m.func is .Some(f) {
+        gen_closure(mut g, ast, res, f, match m.key { .Name(n) => .Some(name_of(mut g, ast, n)), .Computed(_) => .None })
+    } else {
+        emit(mut g, .Undefined)
+    }
+}

@@ -294,31 +294,6 @@ priv fn date_to_time_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fa
     str_value(mut vm.heap, if t.is_nan() { INVALID_DATE } else { "${clock_text(civil(t))} GMT+0000 (Coordinated Universal Time)" })
 }
 
-/// The en-US forms: `12/24/2026` and `8:00:00 AM`.
-priv fn locale_day(c: Civil) -> str { "${c.month + 1}/${c.day}/${c.year}" }
-priv fn locale_clock(c: Civil) -> str {
-    let h = if c.hour % 12 == 0 { 12 } else { c.hour % 12 }
-    let half = if c.hour < 12 { "AM" } else { "PM" }
-    "$h:${pad(c.minute, 2)}:${pad(c.second, 2)} $half"
-}
-
-priv fn date_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let (_, t) = this_date(mut vm, code, a, "toLocaleString")?
-    if t.is_nan() { return str_value(mut vm.heap, INVALID_DATE) }
-    let c = civil(t)
-    str_value(mut vm.heap, "${locale_day(c)}, ${locale_clock(c)}")
-}
-
-priv fn date_to_locale_date_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let (_, t) = this_date(mut vm, code, a, "toLocaleDateString")?
-    str_value(mut vm.heap, if t.is_nan() { INVALID_DATE } else { locale_day(civil(t)) })
-}
-
-priv fn date_to_locale_time_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let (_, t) = this_date(mut vm, code, a, "toLocaleTimeString")?
-    str_value(mut vm.heap, if t.is_nan() { INVALID_DATE } else { locale_clock(civil(t)) })
-}
-
 priv fn date_to_primitive(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let v = this_of(vm, a)
     if !(v is .Object(_)) { fail type_error(mut vm, code, "Date.prototype[Symbol.toPrimitive] called on incompatible receiver ${describe(vm, v)}.") }

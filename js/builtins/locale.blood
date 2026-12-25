@@ -1,0 +1,505 @@
+/// Text for people: locale tags, the options the toLocaleString methods take, and numbers written with them.
+/// [[NUMBER_MARKS]] has the marks of every locale. Words, such as the names of months, exist in English only.
+namespace js
+
+// Locales.
+
+/// A language tag read as far as formatting needs it, in the usual case: "en", "Latn" and "GB".
+priv struct Locale { language: str, script: str, area: str, numbers: str }
+
+/// Whether `list` has `s`.
+priv fn lists(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+priv fn is_letters(s: str) -> bool {
+    for c in s.chars() { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') { return false } }
+    !s.is_empty()
+}
+
+priv fn is_digits(s: str) -> bool {
+    for c in s.chars() { if c < '0' || c > '9' { return false } }
+    !s.is_empty()
+}
+
+/// Whether `s` is made of `from` to `to` ASCII letters and digits.
+priv fn is_subtag(s: str, from: u64, to: u64) -> bool {
+    for c in s.chars() { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') { return false } }
+    s.len() >= from && s.len() <= to
+}
+
+/// Reads a language tag; nothing when it is not well formed.
+priv fn read_locale(tag: str) -> Option<Locale> {
+    let parts = tag.split("-")
+    if !is_letters(parts[0]) || parts[0].len() < 2 || parts[0].len() > 3 { return .None }
+    let l = Locale { language: std.text.lower(parts[0]), script: "", area: "", numbers: "" }
+    let i: u64 = 1
+    if i < parts.len() && parts[i].len() == 4 && is_letters(parts[i]) {
+        l.script = "${std.text.upper(parts[i][0..1])}${std.text.lower(parts[i][1..])}"
+        i += 1
+    }
+    if i < parts.len() && (parts[i].len() == 2 && is_letters(parts[i]) || parts[i].len() == 3 && is_digits(parts[i])) {
+        l.area = std.text.upper(parts[i])
+        i += 1
+    }
+    let seen: Vec<str> = []
+    while i < parts.len() && (is_subtag(parts[i], 5, 8) || is_subtag(parts[i], 4, 4) && is_digits(parts[i][0..1])) {
+        let v = std.text.lower(parts[i])
+        if seen.contains(v) { return .None }
+        seen.push(move v)
+        i += 1
+    }
+
+    // Extensions, each a letter or digit and then its own subtags, and at last private ones.
+    seen = []
+    while i < parts.len() {
+        let kind = std.text.lower(parts[i])
+        if !is_subtag(kind, 1, 1) || seen.contains(kind) { return .None }
+        i += 1
+        let from = i
+        let private = kind == "x"
+        while i < parts.len() && is_subtag(parts[i], if private { 1 } else { 2 }, 8) {
+            if kind == "u" && std.text.lower(parts[i]) == "nu" && i + 1 < parts.len() && is_subtag(parts[i + 1], 3, 8) { l.numbers = std.text.lower(parts[i + 1]) }
+            i += 1
+        }
+        if i == from { return .None }
+        seen.push(move kind)
+    }
+    .Some(l)
+}
+
+/// The language tags a locales argument lists, checked, with the first one read.
+priv fn chosen_locale(mut vm: Vm, code: Code, v: Value) -> Locale needs { Host } fails { Fault } {
+    let first: Option<Locale> = .None
+    if v is .Null { fail type_error(mut vm, code, "Cannot convert undefined or null to object.") }
+    if v is .Str(_) { return checked_locale(mut vm, code, v)? }
+    if v is .Object(o) {
+        let n = length_of(mut vm, code, o)?
+        let i: u64 = 0
+        while i.to_f64() < n {
+            tick(mut vm, code)?
+            let k = pos_key(mut vm, i)
+            let floor = vm.roots.len()
+            let x = hold(mut vm, get(mut vm, code, v, o, k)?)
+            if !(x is .Str(_) | .Object(_) | .Undefined) { fail type_error(mut vm, code, "Incorrect locale information provided") }
+            if !(x is .Undefined) {
+                let l = checked_locale(mut vm, code, x)?
+                if first is .None { first = .Some(l) }
+            }
+            vm.roots.truncate(floor)
+            i += 1
+        }
+    }
+    (move first) ?? Locale { language: "en", script: "", area: "US", numbers: "" }
+}
+
+priv fn checked_locale(mut vm: Vm, code: Code, v: Value) -> Locale needs { Host } fails { Fault } {
+    let s = choice_text(mut vm, code, v)?
+    if s.len() <= 255 { if read_locale(s) is .Some(l) { return l } }
+    fail range_error(mut vm, code, "invalid language tag: $s")
+}
+
+/// The marks for numbers in locale `l` and numbering system `system`, or the locale's own system when that is empty
+/// or unknown to the locale. A locale without marks of its own takes those of its parent, and in the end
+/// those that most languages use.
+priv fn marks_of(l: Locale, system: str) -> u64 {
+    if !system.is_empty() {
+        if find_marks(l, "$system/") is .Some(i) { return i }
+    }
+    find_marks(l, "") ?? find_marks(Locale { language: "und", script: "", area: "", numbers: "" }, "") ?? 0
+}
+
+priv fn find_marks(l: Locale, under: str) -> Option<u64> {
+    let with_script = if l.script.is_empty() { l.language.clone() } else { "${l.language}-${l.script}" }
+    let tag = if l.area.is_empty() { with_script.clone() } else { "$with_script-${l.area}" }
+    for _ in 0..3u64 {
+        if marks_row("$under$tag") is .Some(i) { return .Some(i) }
+        let next = ""
+        for p in LOCALE_PARENTS { if p.1.contains(" $tag ") { next = p.0.clone() } }
+        if next.is_empty() { break }
+        tag = move next
+    }
+    if !l.script.is_empty() && !l.area.is_empty() {
+        if marks_row("$under${l.language}-${l.area}") is .Some(i) { return .Some(i) }
+    }
+    if marks_row("$under$with_script") is .Some(i) { return .Some(i) }
+    marks_row("$under${l.language}")
+}
+
+priv fn marks_row(tag: str) -> Option<u64> {
+    for i in 0..NUMBER_MARKS.len() { if NUMBER_MARKS[i].locales.contains(" $tag ") { return .Some(i) } }
+    .None
+}
+
+/// Appends digit `d` of the numbering system.
+priv fn push_digit(mut out: str, system: str, d: u8) {
+    if system == "hanidec" {
+        let han: [str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+        out.push(han[d.to_u64()])
+        return
+    }
+    for z in DIGIT_ZEROS {
+        if z.0 == system {
+            out.push_char(std.text.Char(z.1 + d.to_u32()))
+            return
+        }
+    }
+    out.push_char(std.text.Char('0' + d.to_u32()))
+}
+
+// Options.
+
+/// Reads the named options of `v`, in order, and then makes them primitive in the same order. They are held.
+priv fn read_choices(mut vm: Vm, code: Code, v: Value, names: [str]) -> Vec<Value> needs { Host } fails { Fault } {
+    let out: Vec<Value> = []
+    if v is .Null { fail type_error(mut vm, code, "Cannot convert undefined or null to object.") }
+    let .Object(o) = v else {
+        for _ in 0..names.len() { out.push(.Undefined) }
+        return out
+    }
+    for n in names {
+        let k = name(mut vm.heap, n)
+        out.push(hold(mut vm, get(mut vm, code, v, o, k)?))
+    }
+    for i in 0..names.len() {
+        if !(out[i] is .Object(_)) { continue }
+        let n = names[i]
+        if n == "hour12" { out[i] = .Bool(true) } else {
+            let hint: Hint = if n.ends_with("Digits") || n == "roundingIncrement" { .Number } else { .String }
+            let x = out[i]
+            out[i] = hold(mut vm, to_primitive(mut vm, code, x, hint)?)
+        }
+    }
+    out
+}
+
+priv fn choice_text(mut vm: Vm, code: Code, v: Value) -> str needs { Host } fails { Fault } {
+    let s = to_str(mut vm, code, v)?
+    flat_text(mut vm, s).to_utf8()
+}
+
+/// Which of the texts in `from` option `v` is, if it is given.
+priv fn choose(mut vm: Vm, code: Code, v: Value, name: str, from: [str]) -> Option<u64> needs { Host } fails { Fault } {
+    if v is .Undefined { return .None }
+    let s = choice_text(mut vm, code, v)?
+    for i in 0..from.len() { if from[i] == s { return .Some(i) } }
+    let list = ""
+    for i in 0..from.len() {
+        if i > 0 { list.push(if from.len() > 2 { ", " } else { " " }) }
+        if i + 1 == from.len() { list.push("or ") }
+        list.push("\"${from[i]}\"")
+    }
+
+    // The options for dates word it without "either".
+    fail range_error(mut vm, code, "$name must be ${if lists(DATE_CHOICES, name) { "" } else { "either " }}$list")
+}
+
+/// Option `v` as a whole number from `lo` to `hi`, if it is given.
+priv fn choose_count(mut vm: Vm, code: Code, v: Value, name: str, lo: u64, hi: u64) -> Option<u64> needs { Host } fails { Fault } {
+    if v is .Undefined { return .None }
+    let n = to_number(mut vm, code, v)?.floor()
+    if !(n >= lo.to_f64() && n <= hi.to_f64()) { fail range_error(mut vm, code, "$name is out of range") }
+    .Some(n.to_u64())
+}
+
+// Numbers.
+
+@derive(Copy, Eq) priv enum Grouping { Auto, Always, Min2, Never }
+@derive(Copy, Eq) priv enum SignShown { Auto, Never, Always, ExceptZero, Negative }
+@derive(Copy, Eq) priv enum Rounding { Ceil, Floor, Expand, Trunc, HalfCeil, HalfFloor, HalfExpand, HalfTrunc, HalfEven }
+@derive(Copy, Eq) priv enum Precision { Fraction, Significant, More, Less }
+@derive(Copy, Eq) priv enum NumberStyle { Decimal, Percent, Currency }
+
+/// How to write a number.
+priv struct NumberForm {
+    system: str
+    style: NumberStyle
+    /// What stands before the number for its currency.
+    money: str
+    accounting: bool
+    whole: u64
+    lo: u64
+    hi: u64
+    sig_lo: u64
+    sig_hi: u64
+    precision: Precision
+    step: u64
+    rounding: Rounding
+    strip: bool
+    grouping: Grouping
+    sign: SignShown
+}
+
+priv fn plain_form() -> NumberForm {
+    NumberForm {
+        system: "", style: .Decimal, money: "", accounting: false, whole: 1, lo: 0, hi: 3, sig_lo: 1, sig_hi: 21, precision: .Fraction, step: 1
+        rounding: .HalfExpand, strip: false, grouping: .Auto, sign: .Auto
+    }
+}
+
+priv const NUMBER_CHOICES: [str; 21] = [
+    "localeMatcher", "numberingSystem", "style", "currency", "currencyDisplay", "currencySign", "unit", "unitDisplay", "notation"
+    "minimumIntegerDigits", "minimumFractionDigits", "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits"
+    "roundingIncrement", "roundingMode", "roundingPriority", "trailingZeroDisplay", "compactDisplay", "useGrouping", "signDisplay"
+]
+
+priv const ROUNDINGS: [Rounding; 9] = [.Ceil, .Floor, .Expand, .Trunc, .HalfCeil, .HalfFloor, .HalfExpand, .HalfTrunc, .HalfEven]
+priv const STEPS: [u64; 15] = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000]
+
+/// Currencies with a symbol of their own in English, and those without cents.
+priv const MONEY: [(str, str); 18] = [
+    ("USD", "$$"), ("EUR", "€"), ("GBP", "£"), ("JPY", "¥"), ("INR", "₹"), ("CNY", "CN¥"), ("KRW", "₩"), ("BRL", "R$$"), ("CAD", "CA$$")
+    ("AUD", "A$$"), ("MXN", "MX$$"), ("NZD", "NZ$$"), ("HKD", "HK$$"), ("TWD", "NT$$"), ("ILS", "₪"), ("VND", "₫"), ("PHP", "₱"), ("XAF", "FCFA")
+]
+priv const NO_CENTS: str = " BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF "
+priv const THREE_CENTS: str = " BHD IQD JOD KWD LYD OMR TND "
+
+/// Reads the options of `Intl.NumberFormat` in its order.
+priv fn number_form(mut vm: Vm, code: Code, l: Locale, v: Value) -> NumberForm needs { Host } fails { Fault } {
+    let f = plain_form()
+    if v is .Undefined { return f }
+    let c = read_choices(mut vm, code, v, NUMBER_CHOICES)?
+    let _ = choose(mut vm, code, c[0], "localeMatcher", ["lookup", "best fit"])?
+    if !(c[1] is .Undefined) {
+        f.system = std.text.lower(choice_text(mut vm, code, c[1])?)
+        for p in f.system.split("-") {
+            if !is_subtag(p, 3, 8) { fail range_error(mut vm, code, "numberingSystem is not a well-formed numbering system value") }
+        }
+    }
+    let style = choose(mut vm, code, c[2], "style", ["decimal", "percent", "currency", "unit"])? ?? 0
+    let money = ""
+    if !(c[3] is .Undefined) {
+        money = choice_text(mut vm, code, c[3])?
+        if money.len() != 3 || !is_letters(money) { fail range_error(mut vm, code, "currency is not a well-formed currency code") }
+        money = std.text.upper(money)
+    }
+    let shown = choose(mut vm, code, c[4], "currencyDisplay", ["code", "symbol", "narrowSymbol", "name"])? ?? 1
+    f.accounting = choose(mut vm, code, c[5], "currencySign", ["standard", "accounting"])? == .Some(1)
+    if style == 2 && money.is_empty() { fail type_error(mut vm, code, "currency must be a string") }
+    if style == 3 && c[6] is .Undefined { fail type_error(mut vm, code, "unit must be a string") }
+    let notation = choose(mut vm, code, c[8], "notation", ["standard", "scientific", "engineering", "compact"])? ?? 0
+    f.whole = choose_count(mut vm, code, c[9], "minimumIntegerDigits", 1, 21)? ?? 1
+    f.step = choose_count(mut vm, code, c[14], "roundingIncrement", 1, 5000)? ?? 1
+    let known = false
+    for x in STEPS { if x == f.step { known = true } }
+    if !known {
+        fail range_error(mut vm, code, "roundingIncrement must be one of 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000")
+    }
+    f.rounding = ROUNDINGS[choose(mut vm, code, c[15], "roundingMode", ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"])? ?? 6]
+    let priority = choose(mut vm, code, c[16], "roundingPriority", ["auto", "morePrecision", "lessPrecision"])? ?? 0
+    f.strip = choose(mut vm, code, c[17], "trailingZeroDisplay", ["auto", "stripIfInteger"])? == .Some(1)
+
+    let cents: u64 = if style != 2 { 0 } else if NO_CENTS.contains(" $money ") { 0 } else if THREE_CENTS.contains(" $money ") { 3 } else { 2 }
+    f.lo = cents
+    f.hi = if style == 2 { cents } else if style == 1 || f.step != 1 { 0 } else { 3 }
+    let significant = !(c[12] is .Undefined && c[13] is .Undefined)
+    if significant {
+        f.sig_lo = choose_count(mut vm, code, c[12], "minimumSignificantDigits", 1, 21)? ?? 1
+        f.sig_hi = choose_count(mut vm, code, c[13], "maximumSignificantDigits", f.sig_lo, 21)? ?? 21
+    }
+    if priority != 0 || !significant {
+        let lo = choose_count(mut vm, code, c[10], "minimumFractionDigits", 0, 100)?
+        let hi = choose_count(mut vm, code, c[11], "maximumFractionDigits", 0, 100)?
+        if lo is .Some(x) {
+            if hi is .Some(y) { if x > y { fail range_error(mut vm, code, "Computed minimumFractionDigits is larger than maximumFractionDigits") } }
+            f.lo = x
+            f.hi = hi ?? std.num.max(f.hi, x)
+        } else if hi is .Some(y) {
+            f.lo = std.num.min(f.lo, y)
+            f.hi = y
+        }
+    }
+    f.precision = if priority == 1 { .More } else if priority == 2 { .Less } else if significant { .Significant } else { .Fraction }
+    if f.step != 1 {
+        if f.precision != .Fraction { fail type_error(mut vm, code, "rounding type is not fraction-digits while roundingIncrement is specified") }
+        if f.lo != f.hi {
+            fail range_error(mut vm, code, "maximumFractionDigits and minimumFractionDigits are different while roundingIncrement is specified")
+        }
+    }
+    let _ = choose(mut vm, code, c[18], "compactDisplay", ["short", "long"])?
+    f.grouping = choose_grouping(mut vm, code, c[19])?
+    f.sign = match choose(mut vm, code, c[20], "signDisplay", ["auto", "never", "always", "exceptZero", "negative"])? ?? 0 {
+        1 => .Never
+        2 => .Always
+        3 => .ExceptZero
+        4 => .Negative
+        _ => .Auto
+    }
+
+    // What cannot be written is refused, not written wrongly.
+    if notation != 0 { fail range_error(mut vm, code, "This notation is not supported, only \"standard\"") }
+    if style == 3 { fail range_error(mut vm, code, "The style \"unit\" is not supported; format the number and add the unit") }
+    if style != 0 && l.language != "en" { fail range_error(mut vm, code, "The styles \"percent\" and \"currency\" are supported in English only") }
+    if shown == 3 && style == 2 { fail range_error(mut vm, code, "The currencyDisplay \"name\" is not supported") }
+    if style == 1 { f.style = .Percent }
+    if style == 2 {
+        f.style = .Currency
+        f.money = "$money\u{a0}"
+        if shown != 0 {
+            for m in MONEY {
+                if m.0 != money { continue }
+                f.money = m.1.clone()
+                if shown == 2 && m.1.ends_with("$$") { f.money = "$$" }
+                if m.0 == "XAF" { f.money.push("\u{a0}") }
+            }
+        }
+    }
+    f
+}
+
+priv fn choose_grouping(mut vm: Vm, code: Code, v: Value) -> Grouping needs { Host } fails { Fault } {
+    if v is .Undefined { return .Auto }
+    if v is .Bool(b) { return if b { .Always } else { .Never } }
+    if !truthy(vm, v) { return .Never }
+    let s = choice_text(mut vm, code, v)?
+    if s == "true" || s == "false" || s == "auto" { return .Auto }
+    if s == "always" { return .Always }
+    if s == "min2" { return .Min2 }
+    fail range_error(mut vm, code, "useGrouping must be either true, false, \"min2\", \"auto\", or \"always\"")
+}
+
+/// The number `digits * 10^exp`, without its sign.
+priv struct Places { digits: std.bigint.BigInt, exp: i64 }
+
+priv fn ten_to(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(n.to_u32()) }
+
+/// Rounds `p` to a multiple of `step * 10^to`.
+priv fn round_places(p: Places, to: i64, step: u64, how: Rounding, negative: bool) -> Places {
+    let digits = if p.exp > to { p.digits.mul(ten_to(p.exp - to)) } else { p.digits.clone() }
+    if p.exp >= to && step == 1 { return Places { digits: move digits, exp: to } }
+    let by = std.bigint.BigInt.from_u64(step)
+    let unit = if p.exp < to { ten_to(to - p.exp).mul(by) } else { by.clone() }
+    let (q, r) = digits.div_rem(unit) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    let up = !r.is_zero() && match how {
+        .Ceil => !negative
+        .Floor => negative
+        .Expand => true
+        .Trunc => false
+        _ => {
+            let off = r.shl(1).sub(unit)
+            if !off.is_zero() { !off.is_neg() } else {
+                match how {
+                    .HalfCeil => !negative
+                    .HalfFloor => negative
+                    .HalfTrunc => false
+                    .HalfEven => !big_even(q)
+                    _ => true
+                }
+            }
+        }
+    }
+    Places { digits: (if up { q.add(std.bigint.BigInt.one()) } else { move q }).mul(by), exp: to }
+}
+
+/// Where the first digit of `p` is, as a power of ten.
+priv fn first_place(p: Places) -> i64 { if p.digits.is_zero() { 0 } else { p.digits.to_str().len().to_i64() - 1 + p.exp } }
+
+/// The digits of `p` before and after the point, with at least `lo` after it and no needless zeros.
+priv fn split_places(p: Places, lo: u64) -> (str, str) {
+    let s = p.digits.to_str()
+    if p.exp >= 0 { return (if p.digits.is_zero() { "0" } else { "$s${"0".repeat(p.exp.to_u64())}" }, "0".repeat(lo)) }
+    let after = (0 - p.exp).to_u64()
+    if s.len() <= after { s = "${"0".repeat(after + 1 - s.len())}$s" }
+    let at = s.len() - after
+    let end = s.len()
+    while end > at + lo && s.byte(end - 1) == '0' { end -= 1 }
+    let tail = s[at..end].clone()
+    if tail.len() < lo { tail = "$tail${"0".repeat(lo - tail.len())}" }
+    (s[0..at].clone(), tail)
+}
+
+/// Writes a number given by its digits, or by `shown` when it has none.
+priv fn write_number(l: Locale, f: NumberForm, negative: bool, p: Places, shown: Option<str>) -> str {
+    let system = if f.system.is_empty() { l.numbers.clone() } else { f.system.clone() }
+    let row = marks_of(l, system)
+    let m: view NumberMarks = NUMBER_MARKS[row]
+    if !(system == "hanidec" || knows_digits(system)) { system = m.system.clone() }
+    let (whole, tail) = ("0", "")
+    let zero = false
+    if shown is .None {
+        let q = Places { digits: p.digits.clone(), exp: if f.style == .Percent { p.exp + 2 } else { p.exp } }
+        let start = first_place(q)
+        let by_count = round_places(q, start - f.sig_hi.to_i64() + 1, 1, f.rounding, negative)
+        let use_count = match f.precision {
+            .Fraction => false
+            .Significant => true
+            _ => (first_place(by_count) - f.sig_hi.to_i64() + 1 <= 0 - f.hi.to_i64()) == (f.precision == .More)
+        }
+        let r = if use_count { move by_count } else { round_places(q, 0 - f.hi.to_i64(), f.step, f.rounding, negative) }
+        zero = r.digits.is_zero()
+        let lo = if use_count { std.num.max(f.sig_lo.to_i64() - 1 - first_place(r), 0).to_u64() } else { f.lo }
+        let parts = split_places(r, lo)
+        whole = parts.0.clone()
+        tail = parts.1.clone()
+        if f.strip && tail.replace("0", "").is_empty() { tail = "" }
+        if whole.len() < f.whole { whole = "${"0".repeat(f.whole - whole.len())}$whole" }
+    }
+
+    let nan = shown is .Some(t) && t == "NaN"
+    let minus = !nan && negative && match f.sign {
+        .Never => false
+        .ExceptZero | .Negative => !zero
+        _ => true
+    }
+    let plus = !minus && match f.sign {
+        .Always => true
+        .ExceptZero => !zero && !nan
+        _ => false
+    }
+    let out = ""
+    if minus { if f.accounting && f.style == .Currency { out.push("(") } else { out.push(m.minus) } }
+    if plus { out.push(m.plus) }
+    out.push(f.money)
+    if shown is .Some(t) { out.push(t) } else {
+        let lead = std.num.max(m.lead, if f.grouping == .Min2 { 2 } else { 1 })
+        if f.grouping == .Always { lead = 1 }
+        let grouped = f.grouping != .Never && whole.len() >= 3 + lead
+        let b: [u8] = whole
+        for i in 0..b.len() {
+            push_digit(mut out, system, b[i] - '0')
+            let left = b.len() - 1 - i
+            if grouped && left >= 3 && (left - 3) % m.group == 0 { out.push(m.comma) }
+        }
+        if !tail.is_empty() {
+            out.push(m.point)
+            let t: [u8] = tail
+            for d in t { push_digit(mut out, system, d - '0') }
+        }
+    }
+    if f.style == .Percent { out.push("%") }
+    if minus && f.accounting && f.style == .Currency { out.push(")") }
+    out
+}
+
+priv fn knows_digits(system: str) -> bool {
+    for z in DIGIT_ZEROS { if z.0 == system { return true } }
+    false
+}
+
+priv fn number_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = this_num(mut vm, code, a, "toLocaleString")?
+    let l = chosen_locale(mut vm, code, arg(vm, a, 0))?
+    let f = number_form(mut vm, code, l, arg(vm, a, 1))?
+    let negative = n < 0.0 || (n == 0.0 && n.to_bits() != 0)
+    let shown: Option<str> = if n.is_nan() { .Some("NaN") } else if n.is_infinite() { .Some("∞") } else { .None }
+    let p = Places { digits: std.bigint.BigInt.zero(), exp: 0 }
+    if shown is .None && n != 0.0 {
+        let raw = ""
+        raw.push_f64_shortest(n.abs())
+        let d = decimal_of(raw)
+        p.exp = d.point - d.digits.len().to_i64()
+        p.digits = std.bigint.BigInt.parse(d.digits) ?? std.bigint.BigInt.zero()
+    }
+    str_value(mut vm.heap, write_number(l, f, negative, p, shown))
+}
+
+priv fn big_int_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let b = this_big(mut vm, code, a)?
+    let l = chosen_locale(mut vm, code, arg(vm, a, 0))?
+    let f = number_form(mut vm, code, l, arg(vm, a, 1))?
+    spend_digits(mut vm.heap, b)
+    let x = vm.heap.bigs.get(b).abs()
+    let s = write_number(l, f, vm.heap.bigs.get(b).is_neg(), Places { digits: move x, exp: 0 }, .None)
+    str_value(mut vm.heap, s)
+}

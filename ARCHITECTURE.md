@@ -142,7 +142,11 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 - Weak collections hold their keys strongly.
 - `shift`, `splice`, `sort` and the other methods that move elements in place refuse an array longer than
   `Limits.array`, or one with an element that is an accessor or has attributes of its own.
-- Local time is UTC, and locale options cover `en-US` only.
+- Local time is UTC. A `timeZone` option takes UTC, GMT and fixed offsets, and refuses any other zone.
+- `toLocaleString` knows the number marks and digits of every CLDR locale. Percentages and currencies are
+  written for English only and refused elsewhere, and units and compact notation are always refused.
+- Dates have American and British forms. Every other locale and calendar gets the American, Gregorian one.
+- There is no `Intl` object.
 
 ## Milestones
 
@@ -151,5 +155,5 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 3. **Embedding**: host functions, sessions that keep bindings, modules a host supplies.
 4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
    data, so a snapshot is a write of the arenas and not a graph walk.
-5. **Web and Node library**: `Intl` data.
+5. **Web and Node library**: `Intl`, and names of months and zones beyond English.
 6. **Speed**: IsoJS's fast paths, measured against its `conformance/bench` programs.

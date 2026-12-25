@@ -1,0 +1,280 @@
+/// Dates and times written for people, in American and British English. Every other locale gets the American
+/// form, as ECMA-402 lets an implementation do for locales it does not know.
+namespace js
+
+priv const DATE_CHOICES: [str; 20] = [
+    "localeMatcher", "calendar", "numberingSystem", "hour12", "hourCycle", "timeZone", "weekday", "era", "year", "month", "day", "dayPeriod"
+    "hour", "minute", "second", "fractionalSecondDigits", "timeZoneName", "formatMatcher", "dateStyle", "timeStyle"
+]
+
+priv const LONG_DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+priv const LONG_MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"
+]
+
+/// Which of `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` is writing.
+@derive(Copy, Eq) priv enum DateKind { Both, Day, Time }
+@derive(Copy, Eq) priv enum Width { Narrow, Short, Long }
+@derive(Copy, Eq) priv enum Digits { Two, Plain }
+@derive(Copy, Eq) priv enum MonthForm { Digits(Digits), Name(Width) }
+@derive(Copy, Eq) priv enum HourCycle { H11, H12, H23, H24 }
+
+/// A time zone, all of which keep one offset from UTC.
+priv struct Zone { minutes: i64, name: str, long: str }
+
+/// The parts of a date to write.
+@derive(Copy) priv struct DateForm {
+    weekday: Option<Width>
+    era: Option<Width>
+    year: Option<Digits>
+    month: Option<MonthForm>
+    day: Option<Digits>
+    period: Option<Width>
+    hour: Option<Digits>
+    minute: Option<Digits>
+    second: Option<Digits>
+    fraction: u64
+    /// Which name of the zone: short, long, short offset or long offset.
+    zone: Option<u64>
+    cycle: HourCycle
+    british: bool
+}
+
+priv fn width_of(i: Option<u64>) -> Option<Width> { match i ?? return .None { 0 => .Some(.Narrow), 1 => .Some(.Short), _ => .Some(.Long) } }
+priv fn digits_of(i: Option<u64>) -> Option<Digits> { .Some(if (i ?? return .None) == 0 { .Two } else { .Plain }) }
+
+priv fn date_to_locale(mut vm: Vm, code: Code, a: Args, name: str, kind: DateKind) -> Value needs { Host } fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, name)?
+    let l = chosen_locale(mut vm, code, arg(vm, a, 0))?
+    let c = read_choices(mut vm, code, arg(vm, a, 1), DATE_CHOICES)?
+    let f = DateForm {
+        weekday: .None, era: .None, year: .None, month: .None, day: .None, period: .None, hour: .None, minute: .None, second: .None
+        fraction: 0, zone: .None, cycle: .H12, british: l.language == "en" && l.area == "GB"
+    }
+    if f.british { f.cycle = .H23 }
+    if !(c[3] is .Undefined) { f.cycle = if truthy(vm, c[3]) { .H12 } else { .H23 } } else {
+        match choose(mut vm, code, c[4], "hourCycle", ["h11", "h12", "h23", "h24"])? {
+            .Some(0) => { f.cycle = .H11 }
+            .Some(1) => { f.cycle = .H12 }
+            .Some(2) => { f.cycle = .H23 }
+            .Some(_) => { f.cycle = .H24 }
+            .None => {}
+        }
+    }
+    let zone = Zone { minutes: 0, name: "UTC", long: "Coordinated Universal Time" }
+    if !(c[5] is .Undefined) {
+        let s = choice_text(mut vm, code, c[5])?
+        let .Some(z) = read_zone(s) else { fail range_error(mut vm, code, "invalid time zone: $s") }
+        zone = move z
+    }
+    if t.is_nan() { return str_value(mut vm.heap, INVALID_DATE) }
+
+    let widths: [str; 3] = ["narrow", "short", "long"]
+    let digits: [str; 2] = ["2-digit", "numeric"]
+    let styles: [str; 4] = ["full", "long", "medium", "short"]
+    let day_style = choose(mut vm, code, c[18], "dateStyle", styles)?
+    let time_style = choose(mut vm, code, c[19], "timeStyle", styles)?
+    if day_style is .Some(_) || time_style is .Some(_) {
+        for i in 6..17u64 {
+            if !(c[i] is .Undefined) { fail type_error(mut vm, code, "dateStyle and timeStyle may not be used with other DateTimeFormat options") }
+        }
+        if kind == .Time && day_style is .Some(_) { fail type_error(mut vm, code, "dateStyle is specified while formatting time is requested") }
+        if kind == .Day && time_style is .Some(_) { fail type_error(mut vm, code, "timeStyle is specified while formatting date is requested") }
+        if day_style is .Some(s) {
+            if s == 0 { f.weekday = .Some(.Long) }
+            f.day = .Some(.Plain)
+            f.year = .Some(if s == 3 && !f.british { .Two } else { .Plain })
+            f.month = .Some(if s < 2 { .Name(.Long) } else if s == 2 { .Name(.Short) } else { .Digits(.Plain) })
+        }
+        if time_style is .Some(s) {
+            f.hour = .Some(.Plain)
+            f.minute = .Some(.Two)
+            if s < 3 { f.second = .Some(.Two) }
+            if s < 2 { f.zone = .Some(1 - s) }
+        }
+    } else {
+        f.weekday = width_of(choose(mut vm, code, c[6], "weekday", widths)?)
+        f.era = width_of(choose(mut vm, code, c[7], "era", widths)?)
+        f.year = digits_of(choose(mut vm, code, c[8], "year", digits)?)
+        f.month = match choose(mut vm, code, c[9], "month", ["2-digit", "numeric", "narrow", "short", "long"])? {
+            .None => .None
+            .Some(0) => .Some(.Digits(.Two))
+            .Some(1) => .Some(.Digits(.Plain))
+            .Some(i) => .Some(.Name((width_of(.Some(i - 2))) ?? .Long))
+        }
+        f.day = digits_of(choose(mut vm, code, c[10], "day", digits)?)
+        f.period = width_of(choose(mut vm, code, c[11], "dayPeriod", widths)?)
+        f.hour = digits_of(choose(mut vm, code, c[12], "hour", digits)?)
+        f.minute = digits_of(choose(mut vm, code, c[13], "minute", digits)?)
+        f.second = digits_of(choose(mut vm, code, c[14], "second", digits)?)
+        f.fraction = choose_count(mut vm, code, c[15], "fractionalSecondDigits", 1, 3)? ?? 0
+        f.zone = match choose(mut vm, code, c[16], "timeZoneName", ["short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"])? {
+            .Some(i) => .Some(i % 4)
+            .None => .None
+        }
+        let has_day = f.weekday is .Some(_) || f.year is .Some(_) || f.month is .Some(_) || f.day is .Some(_)
+        let has_time = f.period is .Some(_) || f.hour is .Some(_) || f.minute is .Some(_) || f.second is .Some(_) || f.fraction > 0
+        if !(has_day && kind != .Time) && !(has_time && kind != .Day) {
+            if kind != .Time {
+                f.year = .Some(.Plain)
+                f.month = .Some(.Digits(.Plain))
+                f.day = .Some(.Plain)
+            }
+            if kind != .Day {
+                f.hour = .Some(.Plain)
+                f.minute = .Some(.Two)
+                f.second = .Some(.Two)
+            }
+        }
+    }
+
+    let when = civil(t + zone.minutes.to_f64() * 60_000.0)
+    let day = day_words(f, when)
+    let clock = clock_words(f, when)
+    let out = day
+    if !clock.is_empty() {
+        if !out.is_empty() { out.push(if f.month == .Some(.Name(.Long)) { " at " } else { ", " }) }
+        out.push(clock)
+    }
+    if f.zone is .Some(i) {
+        out.push(if clock.is_empty() { ", " } else { " " })
+        out.push(zone_words(zone, i))
+    }
+    str_value(mut vm.heap, out)
+}
+
+priv fn date_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    date_to_locale(mut vm, code, a, "toLocaleString", .Both)?
+}
+priv fn date_to_locale_date_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    date_to_locale(mut vm, code, a, "toLocaleDateString", .Day)?
+}
+priv fn date_to_locale_time_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    date_to_locale(mut vm, code, a, "toLocaleTimeString", .Time)?
+}
+
+/// `n` with the digits asked for.
+priv fn counted(n: i64, d: Digits) -> str { if d == .Two { pad(n % 100, 2) } else { "$n" } }
+
+priv fn day_words(f: DateForm, c: Civil) -> str {
+    let weekday: str = match f.weekday {
+        .None => ""
+        .Some(.Long) => LONG_DAYS[c.weekday.to_u64()]
+        .Some(.Short) => DAYS[c.weekday.to_u64()]
+        .Some(.Narrow) => DAYS[c.weekday.to_u64()][0..1]
+    }
+    let year = ""
+    if f.year is .Some(d) { year = counted(if c.year > 0 { c.year } else { 1 - c.year }, d) } else if f.era is .Some(_) { year = counted(if c.year > 0 { c.year } else { 1 - c.year }, .Plain) }
+
+    // Britain writes both digits of the day and month beside a number for the other.
+    let two = f.british && !(f.month is .Some(.Name(_))) && f.month is .Some(_) && f.day is .Some(_)
+    let day = if f.day is .Some(d) { counted(c.day, if two { .Two } else { d }) } else { "" }
+    let named = false
+    let month = ""
+    match f.month {
+        .None => {}
+        .Some(.Digits(d)) => { month = counted(c.month + 1, if two { .Two } else { d }) }
+        .Some(.Name(w)) => {
+            let m = c.month.to_u64()
+            named = true
+            month = (match w { .Long => LONG_MONTHS[m], .Short => MONTHS[m], .Narrow => MONTHS[m][0..1] }).clone()
+        }
+    }
+
+    let out = ""
+    if named {
+        if f.british {
+            out = if day.is_empty() { month.clone() } else { "$day $month" }
+            if !year.is_empty() { out = "$out $year" }
+        } else {
+            out = if day.is_empty() { month.clone() } else { "$month $day" }
+            if !year.is_empty() { out = if day.is_empty() { "$out $year" } else { "$out, $year" } }
+        }
+    } else if month.is_empty() && !day.is_empty() && !year.is_empty() { out = "$year (day: $day)" } else {
+        for part in if f.british { [day.clone(), month.clone(), year.clone()] } else { [month.clone(), day.clone(), year.clone()] } {
+            if part.is_empty() { continue }
+            if !out.is_empty() { out.push("/") }
+            out.push(part)
+        }
+    }
+    if f.era is .Some(w) {
+        let after = c.year > 0
+        let full = !named && !month.is_empty() && !day.is_empty()
+        out.push(" ")
+        out.push(if w == .Long { if after { "Anno Domini" } else { "Before Christ" } } else if w == .Narrow || full { if after { "A" } else { "B" } } else if after { "AD" } else { "BC" })
+    }
+    if weekday.is_empty() { return out }
+    if out.is_empty() { return weekday.clone() }
+    if month.is_empty() && year.is_empty() { return "$out $weekday" }
+    if day.is_empty() && named && year.is_empty() { return "$out $weekday" }
+    if f.british && f.weekday == .Some(.Long) { "$weekday $out" } else { "$weekday, $out" }
+}
+
+priv fn clock_words(f: DateForm, c: Civil) -> str {
+    let part = pad(c.ms, 3)[0..f.fraction].clone()
+    let half = if f.period is .Some(_) { day_period(f, c) } else if f.british { if c.hour < 12 { "am" } else { "pm" } } else if c.hour < 12 { "AM" } else { "PM" }
+    let .Some(h) = f.hour else {
+        let out = if f.minute is .Some(m) {
+            if f.second is .Some(_) { "${pad(c.minute, 2)}:${pad(c.second, 2)}" } else { counted(c.minute, if m == .Two && f.period is .None { .Plain } else { m }) }
+        } else if f.second is .Some(_) { "${c.second}" } else { "" }
+        if !part.is_empty() { out = if f.second is .Some(_) { "$out.$part" } else { part.clone() } }
+        if f.period is .Some(_) { out = if out.is_empty() { half.clone() } else { "$out $half" } }
+        return out
+    }
+    let twelve = f.cycle == .H11 || f.cycle == .H12
+    let hour = match f.cycle {
+        .H11 => c.hour % 12
+        .H12 => if c.hour % 12 == 0 { 12 } else { c.hour % 12 }
+        .H23 => c.hour
+        .H24 => if c.hour == 0 { 24 } else { c.hour }
+    }
+    let out = counted(hour, if twelve { h } else { .Two })
+    let small = f.second is .Some(_) || !part.is_empty()
+    if f.minute is .Some(_) || small { out = "$out:${pad(c.minute, 2)}" }
+    if small { out = "$out:${pad(c.second, 2)}" }
+    if !part.is_empty() { out = "$out.$part" }
+    if twelve { "$out $half" } else { out }
+}
+
+/// The part of the day in words.
+priv fn day_period(f: DateForm, c: Civil) -> str {
+    if c.hour == 12 && c.minute == 0 && c.second == 0 { return if f.period == .Some(.Narrow) { "n" } else { "noon" } }
+    if c.hour >= 6 && c.hour < 12 { "in the morning" } else if c.hour >= 12 && c.hour < 18 { "in the afternoon" } else if c.hour >= 18 && c.hour < 21 { "in the evening" } else { "at night" }
+}
+
+/// Reads the name of a time zone: UTC under any of its names, or an offset.
+priv fn read_zone(s: str) -> Option<Zone> {
+    let low = std.text.lower(s)
+    let bare = if low.starts_with("etc/") { low[4..].clone() } else { low.clone() }
+    if lists(["utc", "uct", "zulu", "universal"], bare) { return .Some(Zone { minutes: 0, name: "UTC", long: "Coordinated Universal Time" }) }
+    if lists(["gmt", "gmt0", "gmt+0", "gmt-0", "greenwich"], bare) { return .Some(Zone { minutes: 0, name: "GMT", long: "Greenwich Mean Time" }) }
+    let minutes: i64 = 0
+    if low.starts_with("etc/gmt") && bare.len() > 4 && is_digits(bare[4..]) && bare.len() < 7 && bare.byte(4) != '0' {
+        // These count hours behind Greenwich.
+        let h = std.num.parse_i64(bare[4..]) ?? return .None
+        minutes = if bare.byte(3) == '+' { 0 - h * 60 } else { h * 60 }
+        if minutes < -12 * 60 || minutes > 14 * 60 { return .None }
+    } else {
+        let n = low.len()
+        if n < 3 || !(low.byte(0) == '+' || low.byte(0) == '-') || !is_digits(low[1..3]) { return .None }
+        let rest: str = if n > 3 && low.byte(3) == ':' { low[4..] } else { low[3..] }
+        if n != 3 && (rest.len() != 2 || !is_digits(rest)) { return .None }
+        let h = std.num.parse_i64(low[1..3]) ?? return .None
+        let m = if n == 3 { 0 } else { std.num.parse_i64(rest) ?? return .None }
+        if h > 23 || m > 59 { return .None }
+        minutes = h * 60 + m
+        if low.byte(0) == '-' { minutes = 0 - minutes }
+    }
+    .Some(Zone { minutes, name: "", long: "" })
+}
+
+/// The name of `z`: short, long, short offset or long offset.
+priv fn zone_words(z: Zone, how: u64) -> str {
+    if how < 2 && !z.name.is_empty() { return if how == 0 { z.name.clone() } else { z.long.clone() } }
+    if z.minutes == 0 { return "GMT" }
+    let sign = if z.minutes < 0 { "-" } else { "+" }
+    let h = z.minutes.abs() / 60
+    let m = z.minutes.abs() % 60
+    if how % 2 == 1 { return "GMT$sign${pad(h, 2)}:${pad(m, 2)}" }
+    if m == 0 { "GMT$sign$h" } else { "GMT$sign$h:${pad(m, 2)}" }
+}

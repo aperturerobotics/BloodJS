@@ -111,56 +111,6 @@ priv fn number_to_precision(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     str_value(mut vm.heap, num_to_precision(n, d))
 }
 
-/// Groups the digits of `s` before its point in threes.
-priv fn grouped(s: str) -> str {
-    let b: [u8] = s
-    let from: u64 = if b.len() > 0 && b[0] == '-' { 1 } else { 0 }
-    let end = from
-    while end < b.len() && b[end] >= '0' && b[end] <= '9' { end += 1 }
-    let out = s[0..from].clone()
-    for i in from..end {
-        if i > from && (end - i) % 3 == 0 { out.push(",") }
-        out.push(s[i..i + 1])
-    }
-    out.push(s[end..])
-    out
-}
-
-/// English grouping with the fraction digits the options ask for, by default at most three.
-priv fn number_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let n = this_num(mut vm, code, a, "toLocaleString")?
-    if n.is_nan() { return word(K_NAN) }
-    if n.is_infinite() { return str_value(mut vm.heap, if n > 0.0 { "∞" } else { "-∞" }) }
-    let lo: f64 = 0.0
-    let hi: f64 = 3.0
-    if arg(vm, a, 1) is .Object(o) {
-        let k = name(mut vm.heap, "minimumFractionDigits")
-        let x = hold(mut vm, get(mut vm, code, .Object(o), o, k)?)
-        let k2 = name(mut vm.heap, "maximumFractionDigits")
-        let y = hold(mut vm, get(mut vm, code, .Object(o), o, k2)?)
-        if !(x is .Undefined) {
-            lo = to_int(mut vm, code, x)?
-            hi = std.f64.max(hi, lo)
-        }
-        if !(y is .Undefined) {
-            hi = to_int(mut vm, code, y)?
-            if x is .Undefined { lo = std.f64.min(lo, hi) }
-        }
-        if lo < 0.0 || hi > 100.0 || lo > hi { fail range_error(mut vm, code, "maximumFractionDigits value is out of range.") }
-    }
-    let s = num_to_fixed(n, hi.to_u64())
-    if hi > lo {
-        let b: [u8] = s
-        let end = b.len()
-        let keep = b.len() - (hi - lo).to_u64()
-        while end > keep && b[end - 1] == '0' { end -= 1 }
-        if b[end - 1] == '.' { end -= 1 }
-        s = s[0..end].clone()
-    }
-    if s == "-0" { s = "-0" }
-    str_value(mut vm.heap, grouped(s))
-}
-
 priv fn number_is_finite(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Num(n) && !n.is_nan() && !n.is_infinite()) }
 priv fn number_is_nan(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Num(n) && n.is_nan()) }
 priv fn number_is_integer(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Num(n) && n.trunc() == n && !n.is_infinite()) }
@@ -303,12 +253,6 @@ priv fn big_int_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
         spend_digits(mut vm.heap, b)
         vm.heap.bigs.get(b).to_str_radix(r.to_u32())
     }
-    str_value(mut vm.heap, s)
-}
-
-priv fn big_int_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let b = this_big(mut vm, code, a)?
-    let s = grouped(big_text(mut vm, b))
     str_value(mut vm.heap, s)
 }
 

@@ -696,7 +696,7 @@ priv fn array_last_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
 // Text.
 
 /// Joins the elements of `o` with `sep`. An array inside itself gives nothing.
-priv fn join_items(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) -> Value needs { Host } fails { Fault } {
+priv fn join_items(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: Option<Args>) -> Value needs { Host } fails { Fault } {
     if vm.visiting.contains(o) { return word(K_EMPTY) }
     let floor = vm.roots.len()
     descend(mut vm, code)?
@@ -706,7 +706,7 @@ priv fn join_items(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) ->
     ascend(mut vm, floor, r?)
 }
 
-priv fn join_inner(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) -> Value needs { Host } fails { Fault } {
+priv fn join_inner(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: Option<Args>) -> Value needs { Host } fails { Fault } {
     let n = walked_length(mut vm, code, o)?.to_f64()
     if n * (sep.len().to_f64()) > MAX_STRING.to_f64() { fail range_error(mut vm, code, "Invalid string length") }
     let out = TextBuilder.new()
@@ -716,11 +716,11 @@ priv fn join_inner(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) ->
         let v = get_index(mut vm, code, o, i)?
         if is_nullish(v) { continue }
         let floor = vm.roots.len()
-        if locale {
+        if locale is .Some(a) {
             let _ = hold(mut vm, v)
             let k = name(mut vm.heap, "toLocaleString")
             let f = get_value(mut vm, code, v, k)?
-            v = call(mut vm, code, f, v, [])?
+            v = call(mut vm, code, f, v, [arg(vm, a, 0), arg(vm, a, 1)])?
         }
         let s = to_str(mut vm, code, v)?
         vm.roots.truncate(floor)
@@ -734,7 +734,7 @@ priv fn array_join(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let o = this_object(mut vm, code, a, "join")?
     let sep: Text = .Ascii(",")
     if !(arg(vm, a, 0) is .Undefined) { sep = to_text(mut vm, code, arg(vm, a, 0))? }
-    join_items(mut vm, code, o, sep, false)?
+    join_items(mut vm, code, o, sep, .None)?
 }
 
 priv fn array_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -746,7 +746,7 @@ priv fn array_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
 
 priv fn array_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_object(mut vm, code, a, "toLocaleString")?
-    join_items(mut vm, code, o, .Ascii(","), true)?
+    join_items(mut vm, code, o, .Ascii(","), .Some(a))?
 }
 
 // Sorting.

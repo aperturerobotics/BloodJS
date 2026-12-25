@@ -112,6 +112,7 @@ test "text and binary encodings" {
 }
 
 test "a run stops at its limits" {
+    assert eval("try { String.raw({ raw: { length: 1e9 } }) } catch (e) { return e.name }", Limits { steps: .None }) == "\"RangeError\""
     assert eval("new ArrayBuffer(2_000_000)", Limits { memory: 1_000_000 }) == "halted HaltKind.Memory"
     assert eval("while (true) {}", Limits { steps: .Some(1000) }) == "halted HaltKind.Steps"
     assert eval("let a = []; while (true) a.push([1, 2, 3])", Limits { memory: 1_000_000 }) == "halted HaltKind.Memory"
@@ -121,6 +122,15 @@ test "a run stops at its limits" {
 test "a body's bindings are apart from its parameters' expressions" {
     check(r#"var x = 1; function f(a = x, g = () => a) { var x = 2; var a; const b = a; a = 5; return [a, b, g(), x] } return f()"#, r#"[5,1,1,2]"#)
     check(r#"function f(a = 1) { var a; return a } function g(a, b = () => a) { a = 2; return b() } return [f(), f(3), g(1)]"#, r#"[1,3,2]"#)
+}
+
+test "a class element is named by its key" {
+    check(r#"const k = 'f'; class A { [k] = () => 1; static [k + 1] = class {}; static [k + 2] = class { static name = 'own' }; [Symbol.iterator] = function () {} } const a = new A(); return [a.f.name, A.f1.name, A.f2.name, a[Symbol.iterator].name]"#, r#"["f","f1","own","[Symbol.iterator]"]"#)
+    check(r#"class A { static  m() { return 1 } static get g() { return 2 } } return [String(A.m), Object.getOwnPropertyDescriptor(A, 'g').get.toString()]"#, r#"["m() { return 1 }","get g() { return 2 }"]"#)
+}
+
+test "a rest pattern after another pattern" {
+    check(r#"function f([a], { b }, ...[c, ...d]) { return () => [a, b, c, d] } return f([1], { b: 2 }, 3, 4, 5)()"#, r#"[1,2,3,[4,5]]"#)
 }
 
 test "an operation reads its operands once" {

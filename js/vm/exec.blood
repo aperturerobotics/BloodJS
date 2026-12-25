@@ -1205,7 +1205,7 @@ priv fn static_field(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
         let v: Value = .Undefined
         if !(init is .Undefined) {
             set_home(mut vm, init, o)
-            v = call(mut vm, code, init, c, [])?
+            v = call(mut vm, code, init, c, [k])?
         }
         set_top(mut vm, v)
         let key = to_key(mut vm, code, k)?

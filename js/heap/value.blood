@@ -76,7 +76,8 @@ priv fn add_str(mut h: Heap, move t: Text) -> StrId {
 /// The length of a string in units, without flattening it.
 @inline
 priv fn str_len(h: Heap, s: StrId) -> u64 {
-    match h.strs.get(s).body {
+    let at = h.strs.index(s)
+    match h.strs.slots[at].value.body {
         .Flat(t) => t.len()
         .Rope { len, .. } => len.to_u64()
     }
@@ -95,7 +96,8 @@ priv fn text_of(h: Heap, s: StrId) -> view Text from { h } {
 /// Makes the text of `s` readable by [[text_of]].
 @inline
 priv fn flatten(mut h: Heap, s: StrId) {
-    if h.strs.get(s).body is .Rope { .. } { flatten_rope(mut h, s) }
+    let at = h.strs.index(s)
+    if h.strs.slots[at].value.body is .Rope { .. } { flatten_rope(mut h, s) }
 }
 
 @inline(never)
@@ -104,7 +106,8 @@ priv fn flatten_rope(mut h: Heap, s: StrId) {
     let out = TextBuilder.new()
     let todo: Vec<StrId> = [s]
     while todo.try_pop() is .Some(id) {
-        match h.strs.get(id).body {
+        let from = h.strs.index(id)
+        match h.strs.slots[from].value.body {
             .Flat(t) => out.push_text(t)
             .Rope { left, right, .. } => {
                 todo.push(right)

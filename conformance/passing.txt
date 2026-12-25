@@ -80,6 +80,7 @@ pass bytes_fast_paths
 pass call_this_undef
 pass callback_args_inline
 pass callback_frames_nested
+pass captured_pattern_params
 pass char_units_short
 pass class_accessors
 pass class_call_without_new
@@ -89,6 +90,8 @@ pass class_derived_return
 pass class_error_subclass
 pass class_expr_anonymous_names
 pass class_extends_error
+pass class_field_computed_anonymous_names
+pass class_field_computed_number_key_name
 pass class_field_order
 pass class_field_redefine_01
 pass class_field_return_override_01
@@ -103,6 +106,9 @@ pass class_new_instanceof
 pass class_shown_names
 pass class_spread_super
 pass class_static_inherit
+pass class_static_method_text_k
+pass class_static_method_text_n
+pass class_static_method_text_o
 pass class_static_super
 pass class_super_arrow
 pass class_super_method

@@ -341,7 +341,7 @@ priv fn init_fields(mut vm: Vm, code: Code, o: ObjId, f: ObjId) needs { Host } f
         let init = item(vm.heap, f, i + 1)
         i += 2
         let v: Value = .Undefined
-        if !(init is .Undefined) { v = call(mut vm, code, init, .Object(o), [])? }
+        if !(init is .Undefined) { v = call(mut vm, code, init, .Object(o), [k])? }
         let floor = vm.roots.len()
         let _ = hold(mut vm, v)
         let key = to_key(mut vm, code, k)?
@@ -400,8 +400,10 @@ priv fn name_function(mut vm: Vm, code: Code, f: Value, k: Value) {
     let at = vm.heap.objs.index(o)
     let shape = vm.heap.objs.slots[at].value.shape
     if shape_find(vm.heap.shapes[shape], K_NAME) is .Some(i) {
-        // A static member called `name` is not there yet when a class is named, so this is ours.
-        vm.heap.objs.slots[at].value.slots[i] = v
+        // A class may have a static member called `name` by now, which stays.
+        if vm.heap.objs.slots[at].value.slots[i] is .Str(old) {
+            if name_key(old) == code.names[p.name] { vm.heap.objs.slots[at].value.slots[i] = v }
+        }
     }
 }
 

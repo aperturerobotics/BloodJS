@@ -73,7 +73,7 @@ priv fn number_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault 
 priv fn radix(mut vm: Vm, code: Code, a: Args) -> u64 needs { Host } fails { Fault } {
     if arg(vm, a, 0) is .Undefined { return 10 }
     let r = arg_int(mut vm, code, a, 0)?
-    if r < 2.0 || r > 36.0 { fail range_error(mut vm, code, "toString() radix must be between 2 and 36") }
+    if r < 2.0 || r > 36.0 { fail range_error(mut vm, code, "toString() radix must be between 2 and 36.") }
     r.to_u64()
 }
 
@@ -262,7 +262,7 @@ priv fn big_int_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     let v = to_primitive(mut vm, code, arg(vm, a, 0), .Number)?
     match v {
         .Num(n) => {
-            if n.trunc() != n || n.is_nan() || n.is_infinite() { fail range_error(mut vm, code, "The number ${num_to_str(n)} cannot be converted to a BigInt because it is not an integer") }
+            if n.trunc() != n || n.is_nan() || n.is_infinite() { fail range_error(mut vm, code, "The number ${num_to_str(n)} cannot be converted to a BigInt because it is not an integer.") }
             big_value(mut vm, num_to_bigint(n))
         }
         _ => to_big(mut vm, code, v)?
@@ -276,7 +276,7 @@ priv fn to_big(mut vm: Vm, code: Code, v: Value) -> Value needs { Host } fails {
         .Bool(b) => big_value(mut vm, std.bigint.BigInt.from_u64(if b { 1 } else { 0 }))
         .Str(s) => {
             let t = flat_text(mut vm, s).clone()
-            let .Some(b) = text_to_bigint(t) else { fail throw_error(mut vm, code, .SyntaxError, "Cannot convert ${t.to_utf8()} to a BigInt") }
+            let .Some(b) = text_to_bigint(t) else { fail throw_error(mut vm, code, .SyntaxError, "Cannot convert \"${t.to_utf8()}\" to a BigInt.") }
             big_value(mut vm, move b)
         }
         other => {
@@ -311,7 +311,7 @@ priv fn big_int_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value fails
 
 priv fn big_int_wrap(mut vm: Vm, code: Code, a: Args, signed: bool) -> Value needs { Host } fails { Fault } {
     let bits = arg_int(mut vm, code, a, 0)?
-    if bits < 0.0 || bits > MAX_SAFE_INTEGER { fail range_error(mut vm, code, "Invalid value: not (convertible to) a safe integer") }
+    if bits < 0.0 || bits > MAX_SAFE_INTEGER { fail range_error(mut vm, code, "Invalid value: not (convertible to) a safe integer.") }
     let .BigInt(id) = to_big(mut vm, code, arg(vm, a, 1))? else { return .Undefined }
     let x = vm.heap.bigs.get(id).clone()
     if bits == 0.0 { return big_value(mut vm, std.bigint.BigInt.zero()) }

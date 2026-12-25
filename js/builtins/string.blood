@@ -82,6 +82,8 @@ priv fn string_raw(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     for i in 0..n.to_u64() {
         let x = get_index(mut vm, code, r, i)?
         out.push_text(to_text(mut vm, code, x)?)
+        if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+        tick(mut vm, code)?
         if (i + 1).to_f64() < n && i + 1 < a.count.to_u64() { out.push_text(to_text(mut vm, code, arg(vm, a, i.to_u32() + 1))?) }
     }
     text_value(mut vm, out.finish())

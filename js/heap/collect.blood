@@ -59,7 +59,7 @@ priv fn mark_shape(mut h: Heap, mut m: Marker, s: u32) {
 priv fn mark_drain(mut h: Heap, mut m: Marker) {
     while true {
         if m.ropes.try_pop() is .Some(s) {
-            if h.strs.get(s).body is .Rope { left, right, .. } {
+            if h.strs.slots[h.strs.index(s)].value.body is .Rope { left, right, .. } {
                 let (l, r) = (left, right)
                 mark_str(mut h, mut m, l)
                 mark_str(mut h, mut m, r)

@@ -1432,6 +1432,8 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
             }
         }
         if is_static && p.tok.kind == .LBrace { fail error_at(at, "Class static blocks are not supported") }
+        // A method's text starts after `static`.
+        let from = p.tok.start
         let m = parse_modifiers(mut p)?
         let key = parse_key(mut p)?
         if m.kind != .Init || p.tok.kind == .LParen {
@@ -1444,7 +1446,7 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
                 continue
             }
             if is_static && key is .Name(n) && n == N_PROTOTYPE { fail error_at(at, "Classes may not have a static property named 'prototype'") }
-            let f = parse_method(mut p, key, kind, m, .Method, at)?
+            let f = parse_method(mut p, key, kind, m, .Method, from)?
             members.push(ClassMember { is_static, kind, key, func: .Some(f), pos: at })
             continue
         }

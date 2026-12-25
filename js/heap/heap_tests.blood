@@ -1,0 +1,18 @@
+namespace js
+
+/// Reads a string and an array in place. A copy here would make every read cost the length of the text.
+@budget(max_buffer_copies: 0, max_heap_allocs: 0)
+priv fn read_in_place(mut h: Heap, s: StrId, o: ObjId) -> u64 {
+    flatten(mut h, s)
+    str_len(h, s) + text_of(h, s).unit(3).to_u64() + h.objs.get(o).items.len() + (if item(h, o, 1) is .Num(_) { 1 } else { 0 })
+}
+
+test "reading text and elements copies nothing" {
+    let h = Heap.new()
+    let left = add_str(mut h, Text.of("x".repeat(5000)))
+    let s = concat(mut h, left, left)
+    flatten(mut h, s)
+    let o = add_obj(mut h, .None, .Array)
+    set_items(mut h, o, Vec.filled(5000, .Num(1.0)))
+    assert read_in_place(mut h, s, o) == 10_000 + 120 + 5000 + 1
+}

@@ -290,6 +290,10 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
         params += 1
         if counting { length += 1 }
     }
+
+    // A field with a computed key is told the key, to name a function by.
+    let bound = params
+    if f.kind == .FieldInit && hint is .None { params = 1 }
     g.body.next = params
     g.body.most = params
     for sym in info.captures {
@@ -303,7 +307,7 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
     for sym in scope.syms {
         let b = res.syms[sym.at]
         let slot: u32 = 0
-        if info.simple_params && index < params {
+        if info.simple_params && index < bound {
             // Simple parameters are the scope's first bindings, in order.
             slot = index
             index += 1
@@ -330,13 +334,13 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
     }
 
     if !info.simple_params {
+        // The machine fills this before any pattern runs, so no pattern may borrow the slot.
+        if f.params.len() > 0 && ast.expr(f.params[f.params.len() - 1]) is .Spread(_) { rest = .Some(new_slot(mut g)) }
         for i in 0..f.params.len() {
             let p = f.params[i]
             g.body.pos = ast.pos(p)
             if ast.expr(p) is .Spread(inner) {
-                let slot = new_slot(mut g)
-                rest = .Some(slot)
-                emit(mut g, .Get(slot))
+                emit(mut g, .Get(rest ?? 0))
                 bind(mut g, ast, res, inner, true)
             } else {
                 emit(mut g, .Get(i.to_u32()))
@@ -362,7 +366,10 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
     if f.is_generator { emit(mut g, .GeneratorStart) }
     for s in f.body { gen_stmt(mut g, ast, res, s) }
     if f.result is .Some(e) {
+        let by_key = f.kind == .FieldInit && hint is .None && is_anonymous(ast, e)
+        if by_key { emit(mut g, .Get(0)) }
         gen_named(mut g, ast, res, e, hint)
+        if by_key { emit(mut g, .NameFunction) }
         emit(mut g, .Return)
     } else {
         g.body.pos = if f.end > f.pos { f.end - 1 } else { f.end }

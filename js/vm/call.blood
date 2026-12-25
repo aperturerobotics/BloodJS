@@ -106,7 +106,7 @@ priv fn enter_other(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host }
         .Proxy { callable, .. } if callable => {
             let args = vm.stack.view_of()[at + 2..].to_vec()
             let this = vm.stack[at + 1]
-            let r = ascend(mut vm, proxy_apply(mut vm, code, f, this, move args)?)
+            let r = ascend(mut vm, vm.roots.len(), proxy_apply(mut vm, code, f, this, move args)?)
             vm.stack.truncate(at)
             push(mut vm, r)
             .Value
@@ -219,8 +219,10 @@ priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Va
     append(mut vm.stack, args)
     let floor = vm.frames.len()
     let depth = vm.depth
+    let roots = vm.roots.len()
     let r = try finish_call(mut vm, code, floor, args.len())
     vm.depth = depth
+    release(mut vm, roots)
     vm.stack.truncate(at)
     r?
 }
@@ -305,7 +307,7 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
         }
         _ => {
             let args = vm.stack.view_of()[at + 2..].to_vec()
-            let r = ascend(mut vm, proxy_construct(mut vm, code, f, move args, target)?)
+            let r = ascend(mut vm, vm.roots.len(), proxy_construct(mut vm, code, f, move args, target)?)
             vm.stack.truncate(at)
             push(mut vm, r)
             .Value
@@ -327,8 +329,10 @@ priv fn construct(mut vm: Vm, code: Code, f: Value, args: [Value], target: Value
     append(mut vm.stack, args)
     let floor = vm.frames.len()
     let depth = vm.depth
+    let roots = vm.roots.len()
     let r = try finish_new(mut vm, code, floor, args.len(), target)
     vm.depth = depth
+    release(mut vm, roots)
     vm.stack.truncate(at)
     r?
 }

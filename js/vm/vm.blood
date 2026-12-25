@@ -113,7 +113,8 @@ pub struct Vm {
     /// The running frame's next instruction.
     priv pc: u32
     priv ics: Vec<Ic>
-    /// Values built-ins hold across calls back into the program.
+    /// Values built-ins and instructions hold across calls back into the program. A built-in's go when
+    /// it returns, and an instruction's by the time the loop next enters a frame or jumps back.
     priv roots: Vec<Value>
     priv jobs: std.VecDeque<Job>
     priv realm: Realm
@@ -210,7 +211,7 @@ priv fn set_top(mut vm: Vm, v: Value) {
 @inline
 priv fn drop_values(mut vm: Vm, n: u64) { vm.stack.truncate(vm.stack.len() - n) }
 
-/// Keeps `v` alive until the running built-in returns.
+/// Keeps `v` alive until the running built-in returns, or the running instruction is over.
 @inline
 priv fn hold(mut vm: Vm, v: Value) -> Value {
     if v is .Object(_) | .Str(_) | .BigInt(_) { vm.roots.push(v) }
@@ -221,6 +222,19 @@ priv fn hold(mut vm: Vm, v: Value) -> Value {
 priv fn hold_obj(mut vm: Vm, o: ObjId) -> ObjId {
     vm.roots.push(.Object(o))
     o
+}
+
+/// As [[hold]], for the string of a name key. An index needs none, and symbols are never freed.
+@inline
+priv fn hold_key(mut vm: Vm, k: Key) -> Key {
+    if is_name(k) { vm.roots.push(.Str(key_str(k))) }
+    k
+}
+
+/// Lets go of what has been held since `vm.roots` had `floor` values.
+@inline
+priv fn release(mut vm: Vm, floor: u64) {
+    if vm.roots.len() > floor { vm.roots.truncate(floor) }
 }
 
 // Making values.
@@ -398,10 +412,12 @@ priv fn descend(mut vm: Vm, code: Code) fails { Fault } {
     vm.depth += 1
 }
 
-/// Takes off the level a proxy operation went down, and passes on its result.
+/// Takes off the level a proxy operation or other recursion went down, lets go of what it held since
+/// `vm.roots` had `floor` values, and passes on its result, which nothing holds any more.
 @inline
-priv fn ascend<T>(mut vm: Vm, move result: T) -> T {
+priv fn ascend<T>(mut vm: Vm, floor: u64, move result: T) -> T {
     vm.depth -= 1
+    release(mut vm, floor)
     move result
 }
 

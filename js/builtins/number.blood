@@ -135,9 +135,9 @@ priv fn number_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs 
     let hi: f64 = 3.0
     if arg(vm, a, 1) is .Object(o) {
         let k = name(mut vm.heap, "minimumFractionDigits")
-        let x = get(mut vm, code, .Object(o), o, k)?
+        let x = hold(mut vm, get(mut vm, code, .Object(o), o, k)?)
         let k2 = name(mut vm.heap, "maximumFractionDigits")
-        let y = get(mut vm, code, .Object(o), o, k2)?
+        let y = hold(mut vm, get(mut vm, code, .Object(o), o, k2)?)
         if !(x is .Undefined) {
             lo = to_int(mut vm, code, x)?
             hi = std.f64.max(hi, lo)

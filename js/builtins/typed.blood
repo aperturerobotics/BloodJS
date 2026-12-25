@@ -276,7 +276,7 @@ priv fn typed_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     let class = "${elem_name(e)}Array"
     if a.target is .Undefined { fail type_error(mut vm, code, "Constructor $class requires 'new'.") }
     let usual = vm.realm.typed_protos[elem_index(e)]
-    let proto = target_proto(mut vm, code, a.target, usual)?
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
     let .Object(src) = arg(vm, a, 0) else {
         let n = to_index(mut vm, code, arg(vm, a, 0), "Invalid typed array length: ${key_text(mut vm, arg(vm, a, 0))}")?
         return .Object(new_typed(mut vm, code, e, n, proto)?.0)

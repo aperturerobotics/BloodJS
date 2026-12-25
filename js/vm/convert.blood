@@ -115,12 +115,15 @@ priv fn kind_tag(k: Kind) -> str {
 /// ToPrimitive.
 priv fn to_primitive(mut vm: Vm, code: Code, v: Value, hint: Hint) -> Value needs { Host } fails { Fault } {
     let .Object(o) = v else { return v }
+    let floor = vm.roots.len()
+    let _ = hold(mut vm, v)
     let ex = get(mut vm, code, v, o, S_TO_PRIMITIVE)?
     if !is_nullish(ex) {
         if !is_callable(vm, ex) { fail type_error(mut vm, code, "Symbol.toPrimitive is not a function.") }
         let h = word(match hint { .Default => K_DEFAULT, .Number => K_NUMBER, .String => K_STRING })
         let r = call(mut vm, code, ex, v, [h])?
         if r is .Object(_) { fail type_error(mut vm, code, "Cannot convert object to primitive value.") }
+        vm.roots.truncate(floor)
         return r
     }
     let as_string = hint == .String || (hint == .Default && kind_of(vm.heap, o) is .Date(_))
@@ -129,7 +132,10 @@ priv fn to_primitive(mut vm: Vm, code: Code, v: Value, hint: Hint) -> Value need
         let f = get(mut vm, code, v, o, key)?
         if is_callable(vm, f) {
             let r = call(mut vm, code, f, v, [])?
-            if !(r is .Object(_)) { return r }
+            if !(r is .Object(_)) {
+                vm.roots.truncate(floor)
+                return r
+            }
         }
     }
     fail type_error(mut vm, code, "Cannot convert object to primitive value.")
@@ -598,10 +604,10 @@ priv fn ordinary_instance(mut vm: Vm, code: Code, v: Value, f: ObjId) -> bool ne
     let .Object(p) = get(mut vm, code, .Object(f), f, K_PROTOTYPE)? else {
         fail type_error(mut vm, code, "The right-hand side of 'instanceof' has no 'prototype' object.")
     }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, p)
     let at = get_proto(mut vm, code, o)?
-    while at is .Some(x) {
-        if x == p { return true }
-        at = get_proto(mut vm, code, x)?
-    }
-    false
+    while at is .Some(x) && x != p { at = get_proto(mut vm, code, x)? }
+    vm.roots.truncate(floor)
+    at is .Some(_)
 }

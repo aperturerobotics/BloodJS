@@ -212,7 +212,7 @@ priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outc
     vm.tries.append_move(std.mem.take(mut vm.heap.coroutines.rows[row].tries))
     vm.frames.push(Frame { base: base.to_u32(), tries: tries.to_u32(), entry: true, ..f })
     vm.pc = f.pc
-    if fresh { return ascend(mut vm, run(mut vm, code, floor, .None)?) }
+    if fresh { return ascend(mut vm, vm.roots.len(), run(mut vm, code, floor, .None)?) }
 
     match code.protos[f.proto].ops[f.pc - 1] {
         .DelegateYield(slot) => {
@@ -224,11 +224,11 @@ priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outc
             push(mut vm, v)
         }
         _ => {
-            if how == .Throw { return ascend(mut vm, run(mut vm, code, floor, .Some(v))?) }
+            if how == .Throw { return ascend(mut vm, vm.roots.len(), run(mut vm, code, floor, .Some(v))?) }
             push(mut vm, v)
         }
     }
-    ascend(mut vm, run(mut vm, code, floor, .None)?)
+    ascend(mut vm, vm.roots.len(), run(mut vm, code, floor, .None)?)
 }
 
 /// Suspends the running function until the value on top of the stack settles; whether that left an

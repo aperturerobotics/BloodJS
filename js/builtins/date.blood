@@ -265,7 +265,7 @@ priv fn date_to_json(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     if to_primitive(mut vm, code, v, .Number)? is .Num(n) {
         if n.is_nan() || n.is_infinite() { return .Null }
     }
-    let k = name(mut vm.heap, "toISOString")
+    let k = hold_key(mut vm, name(mut vm.heap, "toISOString"))
     let f = get_method(mut vm, code, v, k)?
     call(mut vm, code, f, v, [])?
 }

@@ -122,7 +122,8 @@ priv fn decode_uri_component(mut vm: Vm, code: Code, a: Args) -> Value needs { H
 
 // structuredClone.
 
-/// The copies made so far, so that shared and circular references stay shared.
+/// The copies made so far, so that shared and circular references stay shared. Each is held, with its
+/// original, until the whole is done.
 priv struct Cloner { seen: Map<u64, ObjId> }
 
 priv fn structured_clone(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -136,6 +137,7 @@ priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value) -> Value ne
         if v is .Symbol(_) { fail type_error(mut vm, code, "DataCloneError: a symbol could not be cloned.") }
         return v
     }
+    let _ = hold(mut vm, v)
     let id = o.gen.to_u64() << 32 | o.slot.to_u64()
     if c.seen.get_cloned(id) is .Some(x) { return .Object(x) }
     descend(mut vm, code)?
@@ -175,6 +177,12 @@ priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value) -> Value ne
             let is_map = kind_of(vm.heap, o) is .Map(_)
             let list: Vec<(Value, Value)> = []
             for e in vm.heap.maps.rows[row].entries { if e.live { list.push((e.key, e.value)) } }
+
+            // A getter that cloning runs may take an entry out of the original before its turn.
+            for e in list {
+                let _ = hold(mut vm, e.0)
+                let _ = hold(mut vm, e.1)
+            }
             for e in list {
                 let k = clone_value(mut vm, code, mut c, e.0)?
                 let x: Value = if is_map { clone_value(mut vm, code, mut c, e.1)? } else { k }

@@ -47,7 +47,10 @@ generators are one mechanism, the `Coroutine`: its frame, operands and handlers 
 
 **The collector is mark and sweep, at known points.** It runs only when the machine spends fuel, at a
 call or a backward jump, or before it makes an `ArrayBuffer`. At those points every live value is on
-the stack, in a root list or in a global. A built-in that keeps a value across one calls `hold`. With
+the stack, in a root list or in a global. A built-in or instruction that keeps a value across one
+calls `hold`, or `hold_key` for a key. What a built-in held goes when it returns, what an instruction
+held when the loop next enters a frame or jumps back, and what a proxy operation held when it
+ends. With
 `Limits.stress` the collector runs at each of them, and the engine tests run their programs that way too.
 
 **Failures are typed.** `fails { Fault }` marks what can throw. A `Fault` is a `Throw` the program can catch

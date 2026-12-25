@@ -200,8 +200,9 @@ priv fn json_string(mut vm: Vm, code: Code, mut r: Reader) -> Text fails { Fault
 
 /// Passes each value through `f`, innermost first.
 priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value) -> Value needs { Host } fails { Fault } {
-    descend(mut vm, code)?
     let floor = vm.roots.len()
+    descend(mut vm, code)?
+    let _ = hold_key(mut vm, key)
     let v = hold(mut vm, get(mut vm, code, .Object(holder), holder, key)?)
     if v is .Object(o) {
         let keys: Vec<Key> = []
@@ -220,9 +221,7 @@ priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value) -> Val
         }
     }
     let k = key_value(mut vm.heap, key)
-    let r = call(mut vm, code, f, .Object(holder), [k, v])?
-    vm.roots.truncate(floor)
-    ascend(mut vm, r)
+    ascend(mut vm, floor, call(mut vm, code, f, .Object(holder), [k, v])?)
 }
 
 // Writing.
@@ -242,13 +241,14 @@ priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     let r = arg(vm, a, 1)
     if is_callable(vm, r) { w.replacer = r } else if is_array(vm, r) && r is .Object(list) {
         let keys: Vec<Key> = []
+        let seen: Set<u64> = Set.new()
         for i in 0..length_of(mut vm, code, list)?.to_u64() {
             let x = get_index(mut vm, code, list, i)?
             let ok = x is .Str(_) | .Num(_) || x is .Object(o) && kind_of(vm.heap, o) is .String(_) | .Number(_)
             if !ok { continue }
             let s = to_str(mut vm, code, x)?
-            let k = str_key(mut vm.heap, s)
-            if !keys.contains(k) { keys.push(k) }
+            let k = hold_key(mut vm, str_key(mut vm.heap, s))
+            if seen.insert(k.bits) { keys.push(k) }
         }
         w.allow = .Some(move keys)
     }
@@ -276,25 +276,25 @@ priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
 }
 
 /// What JSON writes for `v0`, the value of `holder[key]`: the result of its `toJSON` and the replacer, or
-/// undefined when JSON leaves it out.
+/// undefined when JSON leaves it out. The result is held, with all it took to make.
 priv fn json_value(mut vm: Vm, code: Code, w: Writer, holder: ObjId, key: Key, v0: Value) -> Value needs { Host } fails { Fault } {
-    let v = v0
+    let _ = hold_key(mut vm, key)
+    let v = hold(mut vm, v0)
     if v is .Object(_) | .BigInt(_) {
         let f = get_value(mut vm, code, v, K_TO_JSON)?
         if is_callable(vm, f) {
             let k = key_value(mut vm.heap, key)
-            v = call(mut vm, code, f, v, [k])?
+            v = hold(mut vm, call(mut vm, code, f, v, [k])?)
         }
     }
     if !(w.replacer is .Undefined) {
         let k = key_value(mut vm.heap, key)
-        let _ = hold(mut vm, v)
-        v = call(mut vm, code, w.replacer, .Object(holder), [k, v])?
+        v = hold(mut vm, call(mut vm, code, w.replacer, .Object(holder), [k, v])?)
     }
     if v is .Object(o) {
         match kind_of(vm.heap, o) {
             .Number(_) => { v = .Num(to_number(mut vm, code, v)?) }
-            .String(_) => { v = .Str(to_str(mut vm, code, v)?) }
+            .String(_) => { v = hold(mut vm, .Str(to_str(mut vm, code, v)?)) }
             .Boolean(b) => { v = .Bool(b) }
             .BigInt(b) => { v = .BigInt(b) }
             _ => {}
@@ -303,7 +303,7 @@ priv fn json_value(mut vm: Vm, code: Code, w: Writer, holder: ObjId, key: Key, v
     if v is .Symbol(_) | .Hole || is_callable(vm, v) { .Undefined } else { v }
 }
 
-/// Writes a value [[json_value]] gave.
+/// Writes a value [[json_value]] gave, which is still held.
 priv fn write_json(mut vm: Vm, code: Code, mut w: Writer, v: Value) needs { Host } fails { Fault } {
     match v {
         .Undefined | .Null | .Symbol(_) | .Hole | .Cell(_) => w.out.push_str("null")
@@ -311,12 +311,7 @@ priv fn write_json(mut vm: Vm, code: Code, mut w: Writer, v: Value) needs { Host
         .Num(n) => w.out.push_str(if n.is_nan() || n.is_infinite() { "null" } else { num_to_str(n) })
         .Str(s) => push_quoted(mut w.out, flat_text(mut vm, s))
         .BigInt(_) => fail type_error(mut vm, code, "Do not know how to serialize a BigInt; convert it first, e.g. `String(n)`.")
-        .Object(o) => {
-            let floor = vm.roots.len()
-            let _ = hold(mut vm, v)
-            write_object(mut vm, code, mut w, o)?
-            vm.roots.truncate(floor)
-        }
+        .Object(o) => write_object(mut vm, code, mut w, o)?
     }
     if w.out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
 }
@@ -336,6 +331,7 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
     if is_array(vm, .Object(o)) {
         let n = length_of(mut vm, code, o)?.to_u64()
         w.out.push_str("[")
+        let floor = vm.roots.len()
         for i in 0..n {
             if i > 0 { w.out.push_str(",") }
             new_line(mut w)
@@ -343,6 +339,7 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
             let k = pos_key(mut vm, i)
             let x = json_value(mut vm, code, w, o, k, v)?
             write_json(mut vm, code, mut w, x)?
+            vm.roots.truncate(floor)
         }
         w.indent -= 1
         if n > 0 { new_line(mut w) }
@@ -351,7 +348,9 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
         let keys = match w.allow { .Some(list) => list.clone(), .None => enumerable_keys(mut vm, code, o)? }
         let any = false
         w.out.push_str("{")
+        let floor = vm.roots.len()
         for k in keys {
+            vm.roots.truncate(floor)
             let v = get(mut vm, code, .Object(o), o, k)?
             let x = json_value(mut vm, code, w, o, k, v)?
             if x is .Undefined { continue }

@@ -407,6 +407,8 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
 }
 
 priv fn flatten_into(mut vm: Vm, code: Code, out: ObjId, o: ObjId, depth: f64) needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
     tick(mut vm, code)?
     let n = length_of(mut vm, code, o)?
     for i in 0..n.to_u64() {
@@ -421,6 +423,7 @@ priv fn flatten_into(mut vm: Vm, code: Code, out: ObjId, o: ObjId, depth: f64) n
             push_item(mut vm.heap, out, v)
         }
     }
+    vm.roots.truncate(floor)
 }
 
 priv fn array_flat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -631,11 +634,12 @@ priv fn array_last_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
 /// Joins the elements of `o` with `sep`. An array inside itself gives nothing.
 priv fn join_items(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) -> Value needs { Host } fails { Fault } {
     if vm.visiting.contains(o) { return word(K_EMPTY) }
+    let floor = vm.roots.len()
     descend(mut vm, code)?
     vm.visiting.push(o)
     let r = try join_inner(mut vm, code, o, sep, locale)
     let _ = vm.visiting.try_pop()
-    ascend(mut vm, r?)
+    ascend(mut vm, floor, r?)
 }
 
 priv fn join_inner(mut vm: Vm, code: Code, o: ObjId, sep: Text, locale: bool) -> Value needs { Host } fails { Fault } {

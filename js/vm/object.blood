@@ -157,7 +157,7 @@ priv fn get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key) -> Value ne
                 if g is .Undefined { return g }
                 return call(mut vm, code, g, recv, [])?
             }
-            .Proxy => return ascend(mut vm, proxy_get(mut vm, code, at, key, recv)?)
+            .Proxy => return ascend(mut vm, vm.roots.len(), proxy_get(mut vm, code, at, key, recv)?)
             _ => return own_data(mut vm, at, p)
         }
         at = proto_of(vm.heap, at) ?? return .Undefined
@@ -212,7 +212,7 @@ priv fn get_method(mut vm: Vm, code: Code, v: Value, key: Key) -> Value needs { 
 }
 
 priv fn get_proto(mut vm: Vm, code: Code, o: ObjId) -> Option<ObjId> needs { Host } fails { Fault } {
-    if kind_of(vm.heap, o) is .Proxy { .. } { return ascend(mut vm, proxy_get_proto(mut vm, code, o)?) }
+    if kind_of(vm.heap, o) is .Proxy { .. } { return ascend(mut vm, vm.roots.len(), proxy_get_proto(mut vm, code, o)?) }
     proto_of(vm.heap, o)
 }
 
@@ -221,7 +221,7 @@ priv fn has_prop(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Hos
     while true {
         match own(mut vm, code, at, key) {
             .Missing => {}
-            .Proxy => return ascend(mut vm, proxy_has(mut vm, code, at, key)?)
+            .Proxy => return ascend(mut vm, vm.roots.len(), proxy_has(mut vm, code, at, key)?)
             .NoElem => return false
             _ => return true
         }
@@ -235,7 +235,7 @@ priv fn get_own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<PropView> 
     let p = own(mut vm, code, o, key)
     match p {
         .Missing | .NoElem => .None
-        .Proxy => ascend(mut vm, proxy_get_own(mut vm, code, o, key)?)
+        .Proxy => ascend(mut vm, vm.roots.len(), proxy_get_own(mut vm, code, o, key)?)
         .Slot { at, flags } => {
             let v = slot_value(vm, o, at)
             if has(flags, ACCESSOR) {
@@ -304,7 +304,7 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
         let p = own(mut vm, code, at, key)
         match p {
             .Missing => {}
-            .Proxy => return ascend(mut vm, proxy_set(mut vm, code, at, key, v, recv)?)
+            .Proxy => return ascend(mut vm, vm.roots.len(), proxy_set(mut vm, code, at, key, v, recv)?)
             .Slot { at: slot, flags } => {
                 if has(flags, ACCESSOR) {
                     let .Object(pair) = slot_value(vm, at, slot) else { return .NoSetter }
@@ -354,12 +354,20 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
     let .Object(r) = recv else { return .Refused }
     if r != o || kind_of(vm.heap, r) is .Proxy { .. } {
         // The property is found on one object and written on another, which may define it differently.
-        if get_own(mut vm, code, r, key)? is .Some(have) {
-            if has(have.flags, ACCESSOR) || !has(have.flags, WRITABLE) { return .ReadOnly }
-            return if define(mut vm, code, r, key, Desc { value: .Some(v) })? { .Done } else { .Refused }
+        let floor = vm.roots.len()
+        let _ = hold_key(mut vm, key)
+        let _ = hold(mut vm, v)
+        let _ = hold(mut vm, recv)
+        let have = get_own(mut vm, code, r, key)?
+        let out: SetResult = .ReadOnly
+        if have is .None {
+            let d = Desc { value: .Some(v), writable: .Some(true), enumerable: .Some(true), configurable: .Some(true) }
+            out = if define(mut vm, code, r, key, d)? { .Done } else { .NotExtensible }
+        } else if have is .Some(x) && !has(x.flags, ACCESSOR) && has(x.flags, WRITABLE) {
+            out = if define(mut vm, code, r, key, Desc { value: .Some(v) })? { .Done } else { .Refused }
         }
-        let d = Desc { value: .Some(v), writable: .Some(true), enumerable: .Some(true), configurable: .Some(true) }
-        return if define(mut vm, code, r, key, d)? { .Done } else { .NotExtensible }
+        vm.roots.truncate(floor)
+        return out
     }
     if !obj_has(vm.heap, r, O_EXTENSIBLE) { return if obj_has(vm.heap, r, O_FROZEN) && key_index(key) is .Some(_) { .ReadOnly } else { .NotExtensible } }
     if !add_own(mut vm, code, r, key, v)? { return .NotExtensible }
@@ -459,7 +467,7 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
     let p = own(mut vm, code, o, key)
     let accessor = d.getter is .Some(_) || d.setter is .Some(_)
     match p {
-        .Proxy => return ascend(mut vm, proxy_define(mut vm, code, o, key, d)?)
+        .Proxy => return ascend(mut vm, vm.roots.len(), proxy_define(mut vm, code, o, key, d)?)
         .NoElem => return false
         .Typed(i) => {
             if accessor || merged(F_ALL, d) != F_ALL { return false }
@@ -595,7 +603,7 @@ priv fn define_method(mut vm: Vm, code: Code, o: ObjId, key: Key, f: Value, kind
 priv fn delete(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Host } fails { Fault } {
     match own(mut vm, code, o, key) {
         .Missing => true
-        .Proxy => ascend(mut vm, proxy_delete(mut vm, code, o, key)?)
+        .Proxy => ascend(mut vm, vm.roots.len(), proxy_delete(mut vm, code, o, key)?)
         .Slot { at, flags } => {
             if !has(flags, CONFIGURABLE) { return false }
             remove_prop(mut vm.heap, o, at)
@@ -611,10 +619,12 @@ priv fn delete(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Host 
     }
 }
 
-/// [[OwnPropertyKeys]]: indices in order, then names, then symbols.
+/// [[OwnPropertyKeys]]: indices in order, then names, then symbols. The names are held, because what is
+/// done with one key may delete the next.
 priv fn own_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Host } fails { Fault } {
-    if kind_of(vm.heap, o) is .Proxy { .. } { return ascend(mut vm, proxy_keys(mut vm, code, o)?) }
-    plain_keys(mut vm, code, o)
+    let keys = if kind_of(vm.heap, o) is .Proxy { .. } { ascend(mut vm, vm.roots.len(), proxy_keys(mut vm, code, o)?) } else { plain_keys(mut vm, code, o) }
+    for k in keys { let _ = hold_key(mut vm, k) }
+    keys
 }
 
 /// The own keys of an object that is not a proxy.
@@ -663,7 +673,7 @@ priv fn plain_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> {
     out
 }
 
-/// The own enumerable string keys of `o`, as `Object.keys` lists them.
+/// The own enumerable string keys of `o`, as `Object.keys` lists them. The names are held.
 priv fn enumerable_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Host } fails { Fault } {
     let keys = own_keys(mut vm, code, o)?
     let out: Vec<Key> = []
@@ -716,11 +726,9 @@ priv fn restrict(mut vm: Vm, code: Code, o: ObjId, seal: bool, freeze: bool) {
     renumber_shape(mut vm.heap, row)
 }
 
-/// Whether `o` is sealed, or frozen when `frozen` is set.
+/// Whether `o`, which is not extensible, is sealed, or frozen when `frozen` is set.
 priv fn is_restricted(mut vm: Vm, code: Code, o: ObjId, frozen: bool) -> bool needs { Host } fails { Fault } {
-    if obj_has(vm.heap, o, O_EXTENSIBLE) { return false }
-    let keys = own_keys(mut vm, code, o)?
-    for k in keys {
+    for k in own_keys(mut vm, code, o)? {
         if get_own(mut vm, code, o, k)? is .Some(p) {
             if has(p.flags, CONFIGURABLE) || (frozen && !has(p.flags, ACCESSOR) && has(p.flags, WRITABLE)) { return false }
         }

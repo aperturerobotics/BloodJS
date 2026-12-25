@@ -42,6 +42,7 @@ priv fn run_to_json(mut vm: Vm, code: Code) -> str needs { Host } fails { Fault 
 
 priv fn threw(mut vm: Vm, code: Code, v: Value) -> Ending needs { Host } {
     let name = ""
+    let _ = hold(mut vm, v)
     if v is .Object(o) {
         if (try get(mut vm, code, v, o, K_NAME)) is .Ok(n) {
             if n is .Str(s) { name = flat_text(mut vm, s).to_utf8() }
@@ -65,6 +66,7 @@ priv fn invalid_data(mut vm: Vm, code: Code, message: str) -> Fault {
 /// What crosses to the host for `v0`, found under `key`: what a promise settles to, then the result of
 /// `toJSON`. Undefined when JSON leaves it out. The result is held.
 priv fn crossing(mut vm: Vm, code: Code, v0: Value, key: Key, root: bool) -> Value needs { Host } fails { Fault } {
+    let _ = hold_key(mut vm, key)
     let v = hold(mut vm, v0)
     if promise_row(vm, v) is .Some(_) || root && is_thenable(mut vm, code, v)? {
         let p = hold_obj(mut vm, promise_of(mut vm, code, v)?)
@@ -122,6 +124,7 @@ priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, ins
         cross_items(mut vm, code, mut out, o, inside)?
         return
     }
+    let start = vm.roots.len()
     let keys: Vec<Key> = if kind is .Error { [K_NAME, K_MESSAGE] } else { [] }
     let fixed = keys.len()
     for k in enumerable_keys(mut vm, code, o)? {
@@ -130,8 +133,9 @@ priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, ins
     }
     let first = true
     out.push_str("{")
+    let floor = vm.roots.len()
     for k in keys {
-        let floor = vm.roots.len()
+        vm.roots.truncate(floor)
         let v = get(mut vm, code, .Object(o), o, k)?
         let x = crossing(mut vm, code, v, k, false)?
         if x is .Undefined | .Hole { continue }
@@ -140,8 +144,8 @@ priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, ins
         out.push_str(":")
         first = false
         cross(mut vm, code, mut out, x, inside)?
-        vm.roots.truncate(floor)
     }
+    vm.roots.truncate(start)
     out.push_str("}")
 }
 

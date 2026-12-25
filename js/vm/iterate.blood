@@ -104,12 +104,14 @@ priv fn iter_step(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host
     let v = vm.stack[at]
     let .Object(it) = v else { return .None }
     let next = vm.stack[at + 1]
+    let floor = vm.roots.len()
 
     // An iterator that throws is done, and is not closed. It stays reachable as an operand meanwhile.
     vm.stack[at] = .Undefined
     push(mut vm, v)
     let r: Option<Value> = if next is .Bool(_) { step_builtin(mut vm, code, it)? } else { step_object(mut vm, code, v, next)? }
     let _ = pop(mut vm)
+    vm.roots.truncate(floor)
     if r is .Some(_) { vm.stack[at] = v }
     r
 }
@@ -154,6 +156,9 @@ priv fn step_builtin(mut vm: Vm, code: Code, it: ObjId) -> Option<Value> needs {
 
 priv fn step_array(mut vm: Vm, code: Code, it: ObjId, at: u32, mode: IterMode) -> Option<Value> needs { Host } fails { Fault } {
     let .Object(o) = item(vm.heap, it, 0) else { return .None }
+
+    // Reading the length may run a program's getter that ends this very iterator.
+    let _ = hold_obj(mut vm, o)
     let n = length_of(mut vm, code, o)?
     if at.to_f64() >= n {
         set_items(mut vm.heap, it, [])
@@ -374,7 +379,9 @@ priv fn for_in_init(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Faul
         push_item(mut vm.heap, list, .Object(o))
         let from: Option<ObjId> = .Some(o)
         let seen: Set<u64> = Set.new()
+        let floor = vm.roots.len()
         while from is .Some(x) {
+            let _ = hold_obj(mut vm, x)
             let keys = own_keys(mut vm, code, x)?
             for k in keys {
                 if is_symbol(k) || seen.contains(k.bits) { continue }
@@ -387,6 +394,7 @@ priv fn for_in_init(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Faul
                 }
             }
             from = get_proto(mut vm, code, x)?
+            vm.roots.truncate(floor)
         }
     }
     let _ = pop(mut vm)

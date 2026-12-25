@@ -31,7 +31,7 @@ priv fn install_errors(mut vm: Vm) {
 priv fn build_error(mut vm: Vm, code: Code, a: Args, message: u32) -> ObjId needs { Host } fails { Fault } {
     let i: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { 0 }
     let usual = vm.realm.errors[i]
-    let proto = target_proto(mut vm, code, a.target, usual)?
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
     let m: Option<Value> = if arg(vm, a, message) is .Undefined { .None } else { .Some(.Str(arg_str(mut vm, code, a, message)?)) }
     let e = hold_obj(mut vm, make_error(mut vm, code, proto, m))
     let options = arg(vm, a, message + 1)

@@ -71,7 +71,7 @@ priv fn reg_exp_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
         }
     }
     let usual = vm.realm.regexp
-    let proto = target_proto(mut vm, code, a.target, usual)?
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
     make_regexp(mut vm, code, proto, pattern, flags)?
 }
 
@@ -255,6 +255,7 @@ priv fn exec_found(mut vm: Vm, code: Code, r: ObjId, s: StrId) -> Option<Found> 
         let b = exec_bounds(mut vm, code, r, row, s)?
         return match b { .Some(x) => .Some(found_of(vm, row, s, x)), .None => .None }
     }
+    let floor = vm.roots.len()
     let v = exec_value(mut vm, code, r, s)?
     let .Object(o) = v else { return .None }
     let whole = to_text(mut vm, code, get(mut vm, code, v, o, index_key(0))?)?
@@ -266,13 +267,14 @@ priv fn exec_found(mut vm: Vm, code: Code, r: ObjId, s: StrId) -> Option<Found> 
         let g = get(mut vm, code, v, o, index_key(i))?
         f.groups.push(if g is .Undefined { .None } else { .Some(to_text(mut vm, code, g)?) })
     }
-    let named = get(mut vm, code, v, o, K_GROUPS)?
+    let named = hold(mut vm, get(mut vm, code, v, o, K_GROUPS)?)
     if named is .Object(x) {
         for k in own_keys(mut vm, code, x)? {
             let g = get(mut vm, code, named, x, k)?
             f.names.push((Text.of(key_show(vm.heap, k)), if g is .Undefined { .None } else { .Some(to_text(mut vm, code, g)?) }))
         }
     }
+    vm.roots.truncate(floor)
     .Some(f)
 }
 
@@ -334,7 +336,7 @@ priv fn reg_exp_match_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     let o = this_searcher(mut vm, code, a, "[Symbol.matchAll]")?
     let s = arg_str(mut vm, code, a, 0)?
     let flags = flags_of(mut vm, code, o)?
-    let last = get(mut vm, code, .Object(o), o, K_LAST_INDEX)?
+    let last = hold(mut vm, get(mut vm, code, .Object(o), o, K_LAST_INDEX)?)
     let source = hold(mut vm, get(mut vm, code, .Object(o), o, K_SOURCE)?)
     let fl = hold(mut vm, str_value(mut vm.heap, flags))
     let usual = vm.realm.regexp
@@ -349,6 +351,10 @@ priv fn reg_exp_match_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
 priv fn step_regexp(mut vm: Vm, code: Code, it: ObjId) -> Option<Value> needs { Host } fails { Fault } {
     let .Object(r) = item(vm.heap, it, 0) else { return .None }
     let .Str(s) = item(vm.heap, it, 1) else { return .None }
+
+    // The match may run a program's `exec` that ends this very iterator, which then holds neither.
+    let _ = hold_obj(mut vm, r)
+    let _ = hold(mut vm, .Str(s))
     let v = exec_value(mut vm, code, r, s)?
     let flags = if v is .Null { "" } else { flags_of(mut vm, code, r)? }
     let .Object(m) = v else {
@@ -424,7 +430,7 @@ priv fn reg_exp_replace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
 priv fn reg_exp_search(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_searcher(mut vm, code, a, "[Symbol.search]")?
     let s = arg_str(mut vm, code, a, 0)?
-    let last = get(mut vm, code, .Object(o), o, K_LAST_INDEX)?
+    let last = hold(mut vm, get(mut vm, code, .Object(o), o, K_LAST_INDEX)?)
     set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))?
     let f = exec_found(mut vm, code, o, s)?
     set(mut vm, code, o, K_LAST_INDEX, last)?

@@ -9,6 +9,7 @@ priv enum Outcome { Return, Yield, Await }
 /// Runs until frame `floor` leaves the stack, first throwing `thrown` into it if given.
 priv fn run(mut vm: Vm, code: Code, floor: u64, thrown: Option<Value>) -> Outcome needs { Host } fails { Fault } {
     let depth = vm.depth
+    let roots = vm.roots.len()
     let pending = thrown
     while true {
         if pending is .Some(v) {
@@ -19,9 +20,14 @@ priv fn run(mut vm: Vm, code: Code, floor: u64, thrown: Option<Value>) -> Outcom
                 .Uncaught => fail .Throw(v)
             }
         }
-        try { return exec(mut vm, code)? } catch {
+        try {
+            let out = exec(mut vm, code, roots)?
+            release(mut vm, roots)
+            return out
+        } catch {
             Fault.Throw(v) => {
                 vm.depth = depth
+                release(mut vm, roots)
                 pending = .Some(v)
             }
             Fault.Halt(k) => fail .Halt(k)
@@ -88,10 +94,20 @@ priv fn catch_throw(mut vm: Vm, code: Code, floor: u64, v: Value) -> Caught {
     .Uncaught
 }
 
-/// Runs instructions from the top frame until an entry frame leaves the stack.
+/// Takes a jump back, so a loop spends a step and lets go of what its instructions held since
+/// `vm.roots` had `roots` values.
+@inline(always)
+priv fn go_round(mut vm: Vm, code: Code, roots: u64) needs { Host } fails { Fault } {
+    release(mut vm, roots)
+    tick(mut vm, code)?
+}
+
+/// Runs instructions from the top frame until an entry frame leaves the stack. No instruction is under
+/// way when a frame is entered or left, so whatever they held above `roots` values goes then.
 @overflow(wrap)
-priv fn exec(mut vm: Vm, code: Code) -> Outcome needs { Host } fails { Fault } {
+priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails { Fault } {
     while true {
+        release(mut vm, roots)
         let f = vm.frames[vm.frames.len() - 1]
         let ops: [Op] = code.protos[f.proto].ops
         let base = f.base
@@ -365,7 +381,7 @@ priv fn exec(mut vm: Vm, code: Code) -> Outcome needs { Host } fails { Fault } {
                 }
 
                 .Jump(to) => {
-                    if to < pc { tick(mut vm, code)? }
+                    if to < pc { go_round(mut vm, code, roots)? }
                     pc = to
                 }
                 .JumpIfFalse(to) => {
@@ -377,7 +393,7 @@ priv fn exec(mut vm: Vm, code: Code) -> Outcome needs { Host } fails { Fault } {
                     let v = pop(mut vm)
                     let yes = if v is .Bool(b) { b } else { truthy(vm, v) }
                     if yes {
-                        if to < pc { tick(mut vm, code)? }
+                        if to < pc { go_round(mut vm, code, roots)? }
                         pc = to
                     }
                 }
@@ -409,13 +425,13 @@ priv fn exec(mut vm: Vm, code: Code) -> Outcome needs { Host } fails { Fault } {
                 }
                 .JumpIfLess(to) => {
                     if less(mut vm, code)? {
-                        if to < pc { tick(mut vm, code)? }
+                        if to < pc { go_round(mut vm, code, roots)? }
                         pc = to
                     }
                 }
                 .JumpUnlessLess(to) => {
                     if !less(mut vm, code)? {
-                        if to < pc { tick(mut vm, code)? }
+                        if to < pc { go_round(mut vm, code, roots)? }
                         pc = to
                     }
                 }
@@ -423,7 +439,7 @@ priv fn exec(mut vm: Vm, code: Code) -> Outcome needs { Host } fails { Fault } {
                     let b = pop(mut vm)
                     let a = pop(mut vm)
                     if same_fast(mut vm, a, b) {
-                        if to < pc { tick(mut vm, code)? }
+                        if to < pc { go_round(mut vm, code, roots)? }
                         pc = to
                     }
                 }
@@ -431,7 +447,7 @@ priv fn exec(mut vm: Vm, code: Code) -> Outcome needs { Host } fails { Fault } {
                     let b = pop(mut vm)
                     let a = pop(mut vm)
                     if !same_fast(mut vm, a, b) {
-                        if to < pc { tick(mut vm, code)? }
+                        if to < pc { go_round(mut vm, code, roots)? }
                         pc = to
                     }
                 }
@@ -1129,7 +1145,8 @@ priv fn object_rest(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     if peek(vm, 0) is .Object(list) {
         for i in 0..vm.heap.objs.get(list).items.len() {
             let v = item(vm.heap, list, i)
-            skip.push(to_key(mut vm, code, v)?)
+            let k = to_key(mut vm, code, v)?
+            skip.push(hold_key(mut vm, k))
         }
     }
     let o = new_object(mut vm)

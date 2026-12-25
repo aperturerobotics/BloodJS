@@ -74,6 +74,7 @@ pass bigint_typeof
 pass bigint_unsigned_shift
 pass bitwise_fused_operands
 pass branch_logic
+pass builtin_iterable_args
 pass builtin_proto_program_accessors
 pass builtin_read_ahead_redefined
 pass bytes_fast_paths
@@ -126,8 +127,10 @@ pass cold_bigint_wide
 pass cold_instanceof_proto
 pass cold_local_elem
 pass collection_key_missing_arg
+pass collection_receiver
 pass collections_compact_iterate
 pass collections_compact_repeat
+pass collections_fast_paths
 pass comma_sequence
 pass compare_outside_loops
 pass compiler_anon_class
@@ -192,6 +195,7 @@ pass copy_native_getters
 pass cov_array_len_limits
 pass cov_async_gen_edges
 pass cov_json_nested_shapes
+pass cov_promise_edges
 pass cov_tofixed_exact
 pass cross_flat_root_five
 pass cross_flat_root_hidden
@@ -561,6 +565,7 @@ pass logical_assignment
 pass logical_results_everywhere
 pass loop_fused_compare
 pass map_ctor_iterable
+pass map_cursor_clear_compact
 pass map_get_native_callers
 pass map_key_kinds
 pass map_live_iteration
@@ -569,10 +574,12 @@ pass map_object_keys
 pass map_own_keys
 pass map_parse_int
 pass map_set_compact_01
+pass map_set_negative_zero
 pass map_set_sparse_compact_01
 pass math_max_negative_zero
 pass math_misc
 pass math_round_negative
+pass math_transcendental
 pass method_load
 pass mod_negative_zero
 pass named_fn_expr_binding
@@ -585,6 +592,7 @@ pass nesting_scan_stray_close
 pass never_settles_returned
 pass num_text_block
 pass number_epsilon
+pass number_format_ties
 pass number_of_array
 pass number_parse_spaces
 pass number_shortest_tie_01
@@ -594,6 +602,7 @@ pass number_to_fixed_range_error
 pass number_to_string_large
 pass number_to_string_radix
 pass numeric_literals
+pass numfmt_fast_paths
 pass object_entries_data
 pass object_from_entries
 pass object_get_own_property_descriptor
@@ -670,6 +679,7 @@ pass promise_adopt_order_then_return
 pass promise_adopt_order_thenable
 pass promise_all
 pass promise_combinator_late_01
+pass promise_executor_callable
 pass promise_finally_branches_01
 pass promise_global
 pass promise_own_key_update
@@ -680,6 +690,7 @@ pass promise_result_reaction_order_03
 pass promise_result_reaction_order_04
 pass promise_then_chain
 pass promise_thenable_late_throw_01
+pass promise_try_delegated_next_01
 pass promise_with_resolvers
 pass props_define_delete_shapes_01
 pass protector_field_define
@@ -687,6 +698,7 @@ pass protector_ic_next_write
 pass protector_ic_symiter_write
 pass protector_redefine
 pass protector_symiter_define
+pass radix_int_paths
 pass recursion_native_frame_cap
 pass regex_ascii_subject
 pass regex_backreference
@@ -734,7 +746,9 @@ pass return_nested_deep
 pass set_elem_rhs_kinds
 pass set_has_no_argument
 pass set_live_iteration
+pass set_methods_iterator_getters_01
 pass set_methods_tombstones
+pass set_methods_unusual_callers_01
 pass set_prop_cached
 pass set_union
 pass shared_shapes
@@ -934,6 +948,7 @@ pass vm_stack_overflow_native
 pass vm_string_concat_many
 pass vm_string_len_err
 pass vm_update_ops
+pass weakmap_reads_while_marking_01
 pass yield_star_frame_edges
 pass yield_star_nested
 place class_js_private_call_member

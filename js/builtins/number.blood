@@ -398,10 +398,12 @@ priv fn install_math(mut vm: Vm) {
         ("abs", 1, .MathAbs), ("acos", 1, .MathAcos), ("acosh", 1, .MathAcosh), ("asin", 1, .MathAsin), ("asinh", 1, .MathAsinh)
         ("atan", 1, .MathAtan), ("atan2", 2, .MathAtan2), ("atanh", 1, .MathAtanh), ("cbrt", 1, .MathCbrt), ("ceil", 1, .MathCeil)
         ("clz32", 1, .MathClz32), ("cos", 1, .MathCos), ("cosh", 1, .MathCosh), ("exp", 1, .MathExp), ("expm1", 1, .MathExpm1)
-        ("floor", 1, .MathFloor), ("fround", 1, .MathFround), ("hypot", 2, .MathHypot), ("imul", 2, .MathImul), ("log", 1, .MathLog)
+        ("f16round", 1, .MathF16round), ("floor", 1, .MathFloor), ("fround", 1, .MathFround), ("hypot", 2, .MathHypot)
+        ("imul", 2, .MathImul), ("log", 1, .MathLog)
         ("log10", 1, .MathLog10), ("log1p", 1, .MathLog1p), ("log2", 1, .MathLog2), ("max", 2, .MathMax), ("min", 2, .MathMin)
         ("pow", 2, .MathPow), ("random", 0, .MathRandom), ("round", 1, .MathRound), ("sign", 1, .MathSign), ("sin", 1, .MathSin)
-        ("sinh", 1, .MathSinh), ("sqrt", 1, .MathSqrt), ("tan", 1, .MathTan), ("tanh", 1, .MathTanh), ("trunc", 1, .MathTrunc)
+        ("sinh", 1, .MathSinh), ("sqrt", 1, .MathSqrt), ("sumPrecise", 1, .MathSumPrecise)
+        ("tan", 1, .MathTan), ("tanh", 1, .MathTanh), ("trunc", 1, .MathTrunc)
     ])
     constants(mut vm, m, [
         ("E", 2.718281828459045), ("LN10", 2.302585092994046), ("LN2", 0.6931471805599453), ("LOG10E", 0.4342944819032518)
@@ -484,6 +486,11 @@ priv fn math_floor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
 priv fn math_fround(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let n = arg_num(mut vm, code, a, 0)?
     .Num(n.to_f32().to_f64())
+}
+
+priv fn math_f16round(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(bits_to_num(.Float16, num_to_bits(.Float16, n)))
 }
 
 priv fn math_log(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -625,6 +632,21 @@ priv fn math_hypot(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
         sum = t
     }
     .Num(std.f64.sqrt(sum) * top)
+}
+
+priv fn math_sum_precise(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let at = iter_operands(mut vm, code, arg(vm, a, 0))?
+    let sum = ExactSum.new()
+    while iter_next(mut vm, code, at)? is .Some(v) {
+        let .Num(n) = v else {
+            match type_error(mut vm, code, "Math.sumPrecise expects an iterable of numbers.") {
+                .Throw(e) => fail close_with(mut vm, code, at, e)?
+                .Halt(h) => fail .Halt(h)
+            }
+        }
+        sum.add(n)
+    }
+    .Num(sum.value())
 }
 
 priv fn math_random(_vm: Vm, _code: Code, _a: Args) -> Value needs { Host } { .Num(Host.random()) }

@@ -101,6 +101,7 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `super.x` works in every method, arrow and destructuring target.
 - `await` is always a keyword at the top level.
 - `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.
+- `Math.sumPrecise` rounds negative sums correctly. IsoJS copies its reference host's error of one last place.
 - Functions convert to text in arithmetic. IsoJS throws.
 
 BloodJS also counts steps and live bytes its own way. A limit stops the same runaway programs, but

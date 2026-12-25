@@ -205,53 +205,174 @@ pub fn num_to_precision(x: f64, count: u64) -> str {
 /// Number::toString(x) in `radix`, with the fewest fraction digits that tell `x` from its neighbors.
 pub fn num_to_radix(x: f64, radix: u64) -> str {
     if radix == 10 || x.is_nan() || x.is_infinite() { return num_to_str(x) }
-    let r = radix.to_f64()
     let v = x.abs()
     let whole = v.floor()
-    let frac = v - whole
-    let next = std.f64.from_bits(v.to_bits() + 1)
-    let delta = std.f64.max(0.5 * (next - v), 5e-324)
-
-    // Peel fraction digits until what is left is below the rounding error, then round up when the
-    // rest is past half, carrying into the digits before it.
     let tail: Vec<u8> = []
-    if frac >= delta {
-        while true {
-            frac *= r
-            delta *= r
-            let d = frac.floor()
-            tail.push(d.to_u8())
-            frac -= d
-            if frac > 0.5 || (frac == 0.5 && d.to_u64() % 2 == 1) {
-                if frac + delta > 1.0 {
-                    while true {
-                        let last = tail.pop() catch { NotFound {} => { whole += 1.0; break } }
-                        if last.to_u64() + 1 < radix {
-                            tail.push(last + 1)
-                            break
-                        }
-                    }
-                    break
-                }
-            }
-            if frac < delta { break }
-        }
-    }
-    let head: Vec<u8> = []
-    while whole >= 1.0 {
-        let q = (whole / r).floor()
-        head.push(DIGITS[(whole % r).to_u64()])
-        whole = q
-    }
-    if head.is_empty() { head.push('0') }
-    head.reverse()
+    if v != whole && radix_fraction(mut tail, v, radix) { whole += 1.0 }
+
     let out = if x < 0.0 { "-" } else { "" }
-    for c in head { out.push_byte(c & 127) }
+    out.push(num_to_bigint(whole).to_str_radix(radix.to_u32()))
     if !tail.is_empty() {
         out.push(".")
         for d in tail { out.push_byte(DIGITS[d] & 127) }
     }
     out
+}
+
+/// Appends the digits of `v`'s fraction, which is not zero, and tells whether they rounded up to one.
+/// The arithmetic is exact: rounded steps would print wrong last digits in an odd radix.
+priv fn radix_fraction(mut out: Vec<u8>, v: f64, radix: u64) -> bool {
+    // Count in quarters of the gap above `v`, which holds half of either gap: the one below is
+    // half as wide when `v` is a power of two.
+    let bits = v.to_bits()
+    let raw = bits >> 52
+    let mant = bits & 0xf_ffff_ffff_ffff | (if raw == 0 { 0 } else { 0x10_0000_0000_0000 })
+    let point = 1077 - std.num.max(raw, 1)
+    let one = std.bigint.BigInt.one().shl(point)
+    let half = std.bigint.BigInt.one().shl(point - 1)
+    let mask = one.sub(std.bigint.BigInt.one())
+    let rest = std.bigint.BigInt.from_u64(mant).shl(2).bit_and(mask)
+    let above = std.bigint.BigInt.from_u64(2)
+    let below = std.bigint.BigInt.from_u64(if raw > 1 && mant == 0x10_0000_0000_0000 { 1 } else { 2 })
+    let base = std.bigint.BigInt.from_u64(radix)
+
+    // Peel digits until the rest no longer tells `v` from a neighbor. A tie goes to the even digit,
+    // or in an odd radix to the even value, whose parity is that of its digit sum.
+    let last = if v < 9007199254740992.0 { v.to_u64() % 2 } else { 0 }
+    let sum = last
+    while true {
+        let odd = (if radix % 2 == 1 { sum } else { last }) % 2 == 1
+        let side = rest.cmp(half)
+        if side == .Greater || (side == .Equal && odd) {
+            if rest.add(above).cmp(one) == .Greater { break }
+        } else if rest.cmp(below) == .Less {
+            let n = out.len()
+            while n > 0 && out[n - 1] == 0 { n -= 1 }
+            out.truncate(n)
+            return false
+        }
+        rest = rest.mul(base)
+        above = above.mul(base)
+        below = below.mul(base)
+        last = rest.shr(point).to_u64_wrapping()
+        sum += last
+        rest = rest.bit_and(mask)
+        out.push(last.to_u8())
+    }
+
+    // Round up, carrying past the largest digits.
+    let n = out.len()
+    while n > 0 && out[n - 1].to_u64() + 1 == radix { n -= 1 }
+    out.truncate(n)
+    if n > 0 { out[n - 1] += 1 }
+    n == 0
+}
+
+/// How many 32-bit digits hold any sum of doubles, with room for carries.
+priv const SUM_DIGITS: u64 = 70
+
+/// A sum of doubles without rounding: a fixed-point number in units of the least double, in base
+/// 2^32. Digits carry signs and extra bits until [[ExactSum.carry]] settles them.
+pub struct ExactSum {
+    priv digits: Vec<i64>
+    /// Terms added since the digits last carried.
+    priv loose: u64
+    /// The sum of the terms that are not finite, or zero.
+    priv special: f64
+    /// Whether every term so far was negative zero.
+    priv minus_zero: bool
+}
+
+pub fn ExactSum.new() -> ExactSum { ExactSum { digits: Vec.filled(SUM_DIGITS, 0), loose: 0, special: 0.0, minus_zero: true } }
+
+pub fn ExactSum.add(mut s: ExactSum, x: f64) {
+    if x.is_nan() || x.is_infinite() { s.special += x }
+    if x != 0.0 || x.to_bits() == 0 { s.minus_zero = false }
+    if x == 0.0 || x.is_nan() || x.is_infinite() { return }
+
+    let bits = x.abs().to_bits()
+    let raw = bits >> 52
+    let mant = bits & 0xf_ffff_ffff_ffff | (if raw == 0 { 0 } else { 0x10_0000_0000_0000 })
+    let at = std.num.max(raw, 1) - 1
+    let d = at / 32
+    let shift = at % 32
+    let low = (mant & 0xffff_ffff) << shift
+    let high = (mant >> 32) << shift
+    let sign: i64 = if x < 0.0 { -1 } else { 1 }
+    s.digits[d] += sign * (low & 0xffff_ffff).to_i64()
+    s.digits[d + 1] += sign * ((low >> 32) + (high & 0xffff_ffff)).to_i64()
+    s.digits[d + 2] += sign * (high >> 32).to_i64()
+
+    // Each term adds less than 2^33 to a digit, so 2^29 of them fit in 63 bits.
+    s.loose += 1
+    if s.loose == 0x2000_0000 { s.carry() }
+}
+
+/// Brings every digit but the top one into 0..2^32, which leaves the sign to the top one.
+priv fn ExactSum.carry(mut s: ExactSum) {
+    for i in 0..SUM_DIGITS - 1 {
+        let c = s.digits[i] >> 32
+        s.digits[i] -= c << 32
+        s.digits[i + 1] += c
+    }
+    s.loose = 0
+}
+
+/// The sum rounded once, to the nearest double and to even on a tie. The sum of nothing is -0.
+pub fn ExactSum.value(mut s: ExactSum) -> f64 {
+    if s.special != 0.0 { return s.special }
+    if s.minus_zero { return -0.0 }
+    s.carry()
+    let negative = s.digits[SUM_DIGITS - 1] < 0
+    if negative {
+        for i in 0..SUM_DIGITS { s.digits[i] = 0 - s.digits[i] }
+        s.carry()
+    }
+    let top = SUM_DIGITS
+    while top > 0 && s.digits[top - 1] == 0 { top -= 1 }
+    if top == 0 { return 0.0 }
+
+    // Up to 53 bits are the double's own bit pattern. Otherwise drop the bits below those 53; adding
+    // the exponent and any rounding to the pattern carries into the right one, infinity included.
+    let head = s.digits[top - 1].to_u64()
+    let len = (top - 1) * 32
+    while head > 0 {
+        head = head >> 1
+        len += 1
+    }
+    let size: u64 = 0
+    if len <= 53 { size = s.window(0) } else {
+        let drop = len - 53
+        if drop > 2045 { size = std.f64.INFINITY.to_bits() } else {
+            let mant = s.window(drop)
+            let half = s.window(drop - 1) & 1 == 1
+            size = (drop << 52) + mant
+            if half && (mant & 1 == 1 || s.any_below(drop - 1)) { size += 1 }
+        }
+    }
+    let r = std.f64.from_bits(size)
+    if negative { -r } else { r }
+}
+
+/// The 53 bits from bit `at` up, once the digits have carried.
+priv fn ExactSum.window(s: ExactSum, at: u64) -> u64 {
+    let d = at / 32
+    let shift = at % 32
+    let out: u64 = 0
+    for i in 0..3 {
+        if d + i >= SUM_DIGITS || i * 32 >= shift + 53 { break }
+        let v = s.digits[d + i].to_u64()
+        out = out | (if i == 0 { v >> shift } else { v << (i * 32 - shift) })
+    }
+    out & 0x1f_ffff_ffff_ffff
+}
+
+/// Whether any bit below bit `at` is set.
+priv fn ExactSum.any_below(s: ExactSum, at: u64) -> bool {
+    for i in 0..at / 32 {
+        if s.digits[i] != 0 { return true }
+    }
+    s.digits[at / 32].to_u64() & ((1 << (at % 32)) - 1) != 0
 }
 
 /// Whether `b` is a StrDecimalLiteral other than Infinity, unsigned.

@@ -17,7 +17,7 @@ priv fn install_promise(mut vm: Vm) {
 priv fn promise_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     if a.target is .Undefined { fail type_error(mut vm, code, "Promise constructor cannot be invoked without 'new'") }
     let f = arg(vm, a, 0)
-    if !is_callable(vm, f) { fail type_error(mut vm, code, "Promise resolver ${describe(vm, f)} is not a function") }
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "new Promise(...) expects an executor function (e.g. new Promise((resolve, reject) => { ... })).") }
     let usual = vm.realm.promise
     let proto = target_proto(mut vm, code, a.target, usual)?
     let p = hold_obj(mut vm, new_promise(mut vm))
@@ -64,7 +64,7 @@ priv fn promise_then(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     .Object(then(mut vm, p, arg(vm, a, 0), arg(vm, a, 1)))
 }
 
-priv fn invoke_then(mut vm: Vm, code: Code, v: Value, ok: Value, err: Value) -> Value needs { Host } fails { Fault } {
+priv fn invoke_then(mut vm: Vm, code: Code, v: Value, ok: Value, err: Value, name: str) -> Value needs { Host } fails { Fault } {
     if v is .Object(o) {
         if kind_of(vm.heap, o) is .Promise(_) {
             let f = get(mut vm, code, v, o, K_THEN)?
@@ -75,21 +75,22 @@ priv fn invoke_then(mut vm: Vm, code: Code, v: Value, ok: Value, err: Value) -> 
         }
     }
     let f = get_method(mut vm, code, v, K_THEN)?
+    if f is .Undefined { fail type_error(mut vm, code, "Promise.prototype.$name called on incompatible receiver ${describe(vm, v)}.") }
     call(mut vm, code, f, v, [ok, err])?
 }
 
 priv fn promise_catch(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    invoke_then(mut vm, code, this_of(vm, a), .Undefined, arg(vm, a, 0))?
+    invoke_then(mut vm, code, this_of(vm, a), .Undefined, arg(vm, a, 0), "catch")?
 }
 
 priv fn promise_finally(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let v = this_of(vm, a)
     if !(v is .Object(_)) { fail type_error(mut vm, code, "Promise.prototype.finally called on incompatible receiver ${describe(vm, v)}.") }
     let f = arg(vm, a, 0)
-    if !is_callable(vm, f) { return invoke_then(mut vm, code, v, f, f)? }
+    if !is_callable(vm, f) { return invoke_then(mut vm, code, v, f, f, "finally")? }
     let ok = hold(mut vm, .Object(native_fn(mut vm, "", 1, .FinallyDone, [f, .Bool(true)])))
     let err = hold(mut vm, .Object(native_fn(mut vm, "", 1, .FinallyDone, [f, .Bool(false)])))
-    invoke_then(mut vm, code, v, ok, err)?
+    invoke_then(mut vm, code, v, ok, err, "finally")?
 }
 
 /// Runs a `finally` callback, then passes the outcome it was called with along.
@@ -125,8 +126,14 @@ priv fn promise_with_resolvers(mut vm: Vm, _code: Code, _a: Args) -> Value {
 
 priv fn promise_try(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let f = arg(vm, a, 0)
-    if !is_callable(vm, f) { fail type_error(mut vm, code, "Promise.try expects a function, received ${describe(vm, f)}.") }
     let p = hold_obj(mut vm, new_promise(mut vm))
+    if !is_callable(vm, f) {
+        match type_error(mut vm, code, "Promise.try expects a function, received ${describe(vm, f)}.") {
+            .Throw(e) => reject_promise(mut vm, p, e)
+            .Halt(h) => fail .Halt(h)
+        }
+        return .Object(p)
+    }
     let r = call(mut vm, code, f, .Undefined, args_from(vm, a, 1)) catch {
         Fault.Throw(e) => {
             reject_promise(mut vm, p, e)
@@ -187,7 +194,7 @@ priv fn combine_all(mut vm: Vm, code: Code, out: ObjId, list: Value, how: Combin
             }
             let _ = hold(mut vm, ok)
             let _ = hold(mut vm, err)
-            let _ = invoke_then(mut vm, code, .Object(p), ok, err)?
+            let _ = invoke_then(mut vm, code, .Object(p), ok, err, "then")?
         } catch {
             Fault.Throw(e) => fail close_with(mut vm, code, at, e)?
             Fault.Halt(k) => fail .Halt(k)

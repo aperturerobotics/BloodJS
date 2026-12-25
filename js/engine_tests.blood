@@ -95,6 +95,9 @@ test "JSON, dates and collections" {
     check(r#"const d = new Date(Date.UTC(2024, 1, 29, 12)); d.setUTCFullYear(2025); return [d.toISOString(), Date.parse('2026-12-24T08:00:00+01:00'), new Date('x').getTime()]"#, r#"["2025-03-01T12:00:00.000Z",1798095600000,null]"#)
     check(r#"const m = new Map(); for (let i = 0; i < 50; i++) m.set('k' + i, { i }); for (let i = 0; i < 45; i++) m.delete('k' + i); return [m.size, [...m.keys()], m.get('k47').i]"#, r#"[5,["k45","k46","k47","k48","k49"],47]"#)
     check(r#"const c = structuredClone({ s: new Set([1]), self: [new Map([[1, 2]])] }); return [c.s.has(1), c.self[0].get(1)]"#, r#"[true,2]"#)
+    check(r#"const m = new Map([['a', 1]]); const w = new WeakMap(); const k = {}; return [m.getOrInsert('a', 9), m.getOrInsert('b', 2), m.getOrInsertComputed(-0, x => Object.is(x, 0)), w.getOrInsertComputed(k, x => x === k), w.getOrInsert(k, 5), [...m.keys()]]"#, r#"[1,2,true,true,true,["a","b",0]]"#)
+    check(r#"const seen = []; const s = new Set(['a']); s.forEach((v, k) => { seen.push(v + k); if (v === 'a') s.add('b') }); let closed = 0; const endless = { size: 0, has() {}, keys: () => ({ next: () => ({ value: 'a' }), return() { closed++; return {} } }) }; return [seen, s.isDisjointFrom(endless), closed]"#, r#"[["aa","bb"],false,1]"#)
+    check(r#"const t = f => { try { return f() } catch (e) { return e.message } }; return [Math.sumPrecise([1e20, 0.1, -1e20]), Math.sumPrecise(new Set([0.5, 2])), t(() => Math.sumPrecise([1, '2'])), Math.f16round(1.1), (1e21).toString(3), t(() => Promise.prototype.finally.call({}))]"#, r#"[0.1,2.5,"Math.sumPrecise expects an iterable of numbers.",1.099609375,"100010202110111202020110202012022202010121001","Promise.prototype.finally called on incompatible receiver a data object."]"#)
 }
 
 test "typed arrays and views share bytes" {

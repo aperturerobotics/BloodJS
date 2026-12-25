@@ -101,6 +101,7 @@ priv fn install_collections(mut vm: Vm) {
     methods(mut vm, m, [
         ("get", 1, .MapGet), ("set", 2, .MapSet), ("has", 1, .MapHas), ("delete", 1, .MapDelete), ("clear", 0, .MapClearAll)
         ("forEach", 1, .MapForEach), ("keys", 0, .MapKeys), ("values", 0, .MapValues), ("entries", 0, .MapEntries)
+        ("getOrInsert", 2, .MapGetOrInsert), ("getOrInsertComputed", 2, .MapGetOrInsertComputed)
     ])
     let k = name(mut vm.heap, "entries")
     add_prop(mut vm.heap, m, S_ITERATOR, find_data(vm, m, k) ?? .Undefined, F_HIDDEN)
@@ -127,7 +128,10 @@ priv fn install_collections(mut vm: Vm) {
 
     let wm = proto_object(mut vm, vm.realm.object)
     vm.realm.weak_map = wm
-    methods(mut vm, wm, [("get", 1, .WeakMapGet), ("set", 2, .WeakMapSet), ("has", 1, .WeakMapHas), ("delete", 1, .WeakMapDelete)])
+    methods(mut vm, wm, [
+        ("get", 1, .WeakMapGet), ("set", 2, .WeakMapSet), ("has", 1, .WeakMapHas), ("delete", 1, .WeakMapDelete)
+        ("getOrInsert", 2, .WeakMapGetOrInsert), ("getOrInsertComputed", 2, .WeakMapGetOrInsertComputed)
+    ])
     tag(mut vm, wm, "WeakMap")
     let _ = constructor(mut vm, "WeakMap", 0, .WeakMapConstructor, wm)
     let ws = proto_object(mut vm, vm.realm.object)
@@ -154,13 +158,13 @@ priv fn this_table(mut vm: Vm, code: Code, a: Args, t: Table, method: str) -> u3
             _ => {}
         }
     }
-    fail type_error(mut vm, code, "Method ${table_name(t)}.prototype.$method called on incompatible receiver ${describe(vm, v)}")
+    fail type_error(mut vm, code, "${table_name(t)}.prototype.$method called on incompatible receiver ${describe(vm, v)}.")
 }
 
 /// Makes a collection and fills it from argument 0 through its `set` or `add` method.
 priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { Host } fails { Fault } {
     let name = table_name(t)
-    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor $name requires 'new'") }
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor $name requires 'new'${if t is .WeakMap | .WeakSet { "." } else { "" }}") }
     let other = match t { .Map => vm.realm.map, .Set => vm.realm.set, .WeakMap => vm.realm.weak_map, .WeakSet => vm.realm.weak_set }
     let proto = target_proto(mut vm, code, a.target, other)?
     let row = vm.heap.maps.add(std.Default.default())
@@ -184,7 +188,7 @@ priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { H
                 let (k, x) = entry_pair(mut vm, code, v)?
                 if direct { table_put(mut vm, row, k, x) } else { let _ = call(mut vm, code, adder, .Object(o), [k, x])? }
             } else if direct {
-                table_put(mut vm, row, v, v)
+                table_put(mut vm, row, v, .Undefined)
             } else {
                 let _ = call(mut vm, code, adder, .Object(o), [v])?
             }
@@ -230,6 +234,37 @@ priv fn map_set(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     this_of(vm, a)
 }
 
+/// The value under argument 0, or argument 1 stored there first.
+priv fn get_or_insert(mut vm: Vm, row: u32, a: Args) -> Value {
+    let k = arg(vm, a, 0)
+    if table_get(mut vm, row, k) is .Some(v) { return v }
+    let v = arg(vm, a, 1)
+    table_put(mut vm, row, k, v)
+    v
+}
+
+/// The value under argument 0, or what `f` makes of that key, stored there afterwards.
+priv fn get_or_compute(mut vm: Vm, code: Code, row: u32, a: Args, f: Value) -> Value needs { Host } fails { Fault } {
+    // The callback gets the key as the table would hold it, so never -0.
+    let given = arg(vm, a, 0)
+    let k: Value = if given is .Num(n) && n == 0.0 { .Num(0.0) } else { given }
+    if table_get(mut vm, row, k) is .Some(v) { return v }
+    let v = call(mut vm, code, f, .Undefined, [k])?
+    table_put(mut vm, row, k, v)
+    v
+}
+
+priv fn map_get_or_insert(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "getOrInsert")?
+    get_or_insert(mut vm, row, a)
+}
+
+priv fn map_get_or_insert_computed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "getOrInsertComputed")?
+    let f = arg_fn(mut vm, code, a, 1, "Map.getOrInsertComputed")?
+    get_or_compute(mut vm, code, row, a, f)?
+}
+
 priv fn map_has(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let row = this_table(mut vm, code, a, .Map, "has")?
     .Bool(table_get(mut vm, row, arg(vm, a, 0)) is .Some(_))
@@ -251,21 +286,21 @@ priv fn map_size(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     .Num(vm.heap.maps.rows[row].live.to_f64())
 }
 
-priv fn table_each(mut vm: Vm, code: Code, a: Args, row: u32, name: str) -> Value needs { Host } fails { Fault } {
-    let f = arg_fn(mut vm, code, a, 0, "$name.forEach")?
+priv fn table_each(mut vm: Vm, code: Code, a: Args, row: u32, t: Table) -> Value needs { Host } fails { Fault } {
+    let f = arg_fn(mut vm, code, a, 0, "${table_name(t)}.forEach")?
     vm.heap.maps.rows[row].open += 1
-    let r = try each_entry(mut vm, code, a, row, f)
+    let r = try each_entry(mut vm, code, a, row, t, f)
     if vm.heap.maps.rows[row].open > 0 { vm.heap.maps.rows[row].open -= 1 }
     r?
     .Undefined
 }
 
-priv fn each_entry(mut vm: Vm, code: Code, a: Args, row: u32, f: Value) needs { Host } fails { Fault } {
+priv fn each_entry(mut vm: Vm, code: Code, a: Args, row: u32, t: Table, f: Value) needs { Host } fails { Fault } {
     let i: u64 = 0
     while i < vm.heap.maps.rows[row].entries.len() {
         if vm.heap.maps.rows[row].entries[i].live {
             let k = vm.heap.maps.rows[row].entries[i].key
-            let v = vm.heap.maps.rows[row].entries[i].value
+            let v = if t == .Set { k } else { vm.heap.maps.rows[row].entries[i].value }
             let _ = call(mut vm, code, f, arg(vm, a, 1), [v, k, this_of(vm, a)])?
         }
         i += 1
@@ -274,12 +309,12 @@ priv fn each_entry(mut vm: Vm, code: Code, a: Args, row: u32, f: Value) needs { 
 
 priv fn map_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let row = this_table(mut vm, code, a, .Map, "forEach")?
-    table_each(mut vm, code, a, row, "Map")?
+    table_each(mut vm, code, a, row, .Map)?
 }
 
 priv fn set_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let row = this_table(mut vm, code, a, .Set, "forEach")?
-    table_each(mut vm, code, a, row, "Set")?
+    table_each(mut vm, code, a, row, .Set)?
 }
 
 priv fn table_iterator(mut vm: Vm, a: Args, row: u32, mode: IterMode, is_map: bool) -> Value {
@@ -376,12 +411,31 @@ priv fn set_like(mut vm: Vm, code: Code, v: Value, name: str) -> SetLike needs {
     SetLike { value: v, size: to_integer(n), has: h, keys: k }
 }
 
-/// The keys of `s` in a new held array.
-priv fn like_keys(mut vm: Vm, code: Code, s: SetLike, name: str) -> ObjId needs { Host } fails { Fault } {
+/// Whether `s` has a key that is in table `row`, or that is not when `member` is false. It reads no
+/// key past the first such one, so an endless iterator may still have an answer.
+priv fn like_finds(mut vm: Vm, code: Code, s: SetLike, name: str, row: u32, member: bool) -> bool needs { Host } fails { Fault } {
+    let (it, next) = like_iterator(mut vm, code, s, name)?
+    while step_object(mut vm, code, it, next)? is .Some(v) {
+        if table_get(mut vm, row, v) is .Some(_) == member {
+            close_source(mut vm, code, it)?
+            return true
+        }
+    }
+    false
+}
+
+/// The iterator over the keys of `s` and its `next` method, both held.
+priv fn like_iterator(mut vm: Vm, code: Code, s: SetLike, name: str) -> (Value, Value) needs { Host } fails { Fault } {
     let it = call(mut vm, code, s.keys, s.value, [])?
     let .Object(o) = it else { fail type_error(mut vm, code, "Set.$name expects 'keys' to return an iterator object.") }
     let _ = hold(mut vm, it)
     let next = hold(mut vm, get(mut vm, code, it, o, K_NEXT)?)
+    (it, next)
+}
+
+/// The keys of `s` in a new held array.
+priv fn like_keys(mut vm: Vm, code: Code, s: SetLike, name: str) -> ObjId needs { Host } fails { Fault } {
+    let (it, next) = like_iterator(mut vm, code, s, name)?
     let out = hold_obj(mut vm, new_array(mut vm, []))
     while step_object(mut vm, code, it, next)? is .Some(v) {
         charge(mut vm.heap, 1)
@@ -472,9 +526,7 @@ priv fn set_is_superset_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
     let row = this_table(mut vm, code, a, .Set, "isSupersetOf")?
     let s = set_like(mut vm, code, arg(vm, a, 0), "isSupersetOf")?
     if vm.heap.maps.rows[row].live.to_f64() < s.size { return .Bool(false) }
-    let keys = like_keys(mut vm, code, s, "isSupersetOf")?
-    for v in vm.heap.objs.get(keys).items.clone() { if table_get(mut vm, row, v) is .None { return .Bool(false) } }
-    .Bool(true)
+    .Bool(!like_finds(mut vm, code, s, "isSupersetOf", row, false)?)
 }
 
 priv fn set_is_disjoint_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -484,16 +536,14 @@ priv fn set_is_disjoint_from(mut vm: Vm, code: Code, a: Args) -> Value needs { H
         for v in members(mut vm, row) { if like_has(mut vm, code, s, v)? { return .Bool(false) } }
         return .Bool(true)
     }
-    let keys = like_keys(mut vm, code, s, "isDisjointFrom")?
-    for v in vm.heap.objs.get(keys).items.clone() { if table_get(mut vm, row, v) is .Some(_) { return .Bool(false) } }
-    .Bool(true)
+    .Bool(!like_finds(mut vm, code, s, "isDisjointFrom", row, true)?)
 }
 
 // Weak collections hold their keys: nothing a program can do tells, except that memory stays in use.
 
 priv fn weak_key(mut vm: Vm, code: Code, v: Value, t: Table) fails { Fault } {
     let ok = v is .Object(_) || v is .Symbol(s) && !vm.heap.symbols[s.at].registered
-    if !ok { fail type_error(mut vm, code, if t == .WeakMap { "Invalid value used as weak map key" } else { "Invalid value used in weak set" }) }
+    if !ok { fail type_error(mut vm, code, "Invalid value used ${if t == .WeakMap { "as weak map key" } else { "in weak set" }}: ${describe(vm, v)} cannot be held weakly.") }
 }
 
 priv fn weak_map_get(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
@@ -505,6 +555,17 @@ priv fn weak_map_set(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     weak_key(mut vm, code, arg(vm, a, 0), .WeakMap)?
     table_put(mut vm, row, arg(vm, a, 0), arg(vm, a, 1))
     this_of(vm, a)
+}
+priv fn weak_map_get_or_insert(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .WeakMap, "getOrInsert")?
+    weak_key(mut vm, code, arg(vm, a, 0), .WeakMap)?
+    get_or_insert(mut vm, row, a)
+}
+priv fn weak_map_get_or_insert_computed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .WeakMap, "getOrInsertComputed")?
+    weak_key(mut vm, code, arg(vm, a, 0), .WeakMap)?
+    let f = arg_fn(mut vm, code, a, 1, "WeakMap.getOrInsertComputed")?
+    get_or_compute(mut vm, code, row, a, f)?
 }
 priv fn weak_map_has(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let row = this_table(mut vm, code, a, .WeakMap, "has")?

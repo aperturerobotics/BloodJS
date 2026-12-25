@@ -69,7 +69,8 @@ priv fn add_resource(mut vm: Vm, code: Code, waits: bool) needs { Host } fails {
             fail type_error(mut vm, code, "A `using` declaration requires an object with a [Symbol.${if waits { "asyncDispose" } else { "dispose" }}] method, received ${describe(vm, v)}.")
         }
     }
-    let _ = hold(mut vm, f)
+
+    // Nothing collects before the list, which is on the stack, has all three.
     push_item(mut vm.heap, list, v)
     push_item(mut vm.heap, list, f)
     push_item(mut vm.heap, list, .Bool(awaited))

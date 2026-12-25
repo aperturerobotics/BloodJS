@@ -49,7 +49,7 @@ priv fn load_module(mut vm: Vm, code: Code, specifier: str) -> ObjId needs { Hos
         let o = hold_obj(mut vm, new_object(mut vm))
         for part in MODULE_PARTS {
             if part.0 != short { continue }
-            let k = name(mut vm.heap, part.1)
+            let k = hold_key(mut vm, name(mut vm.heap, part.1))
             if module_global(mut vm, code, k)? is .Some(v) {
                 add_prop(mut vm.heap, o, k, v, F_ALL)
                 found = .Some(.Object(o))
@@ -88,7 +88,7 @@ priv fn module_namespace(mut vm: Vm, code: Code, specifier: str) -> ObjId needs 
 priv fn import_module(mut vm: Vm, code: Code, kind: ImportKind) -> Value needs { Host } fails { Fault } {
     let floor = vm.roots.len()
     let named: Option<Key> = .None
-    if kind == .Named { named = .Some(to_key(mut vm, code, pop(mut vm))?) }
+    if kind == .Named { named = .Some(hold_key(mut vm, to_key(mut vm, code, pop(mut vm))?)) }
     let v = hold(mut vm, pop(mut vm))
     if kind == .Dynamic {
         let p = hold_obj(mut vm, new_promise(mut vm))

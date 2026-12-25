@@ -278,7 +278,7 @@ priv fn buffer_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
             }
             if is_array(vm, v) { list = .Some(o) } else {
                 let k = name(mut vm.heap, "type")
-                let kind = get(mut vm, code, v, o, k)?
+                let kind = hold(mut vm, get(mut vm, code, v, o, k)?)
                 let k2 = name(mut vm.heap, "data")
                 let data = hold(mut vm, get(mut vm, code, v, o, k2)?)
                 if kind is .Str(s) && flat_text(mut vm, s).to_utf8() == "Buffer" && data is .Object(d) && is_array(vm, data) {

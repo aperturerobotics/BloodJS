@@ -467,7 +467,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .RequireObject => {
                     let v = peek(vm, 0)
-                    if is_nullish(v) { fail type_error(mut vm, code, "Cannot destructure ${describe(vm, v)}.") }
+                    if is_nullish(v) { fail type_error(mut vm, code, "Cannot destructure ${describe(vm, v)} as it is ${describe(vm, v)}.") }
                 }
 
                 .NewObject => {
@@ -716,8 +716,9 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .StaticField => static_field(mut vm, code)?
 
-                .IterInit(slot) => iter_init(mut vm, code, base + slot, false)?
-                .DelegateInit(slot) => iter_init(mut vm, code, base + slot, true)?
+                .IterInit(slot) => iter_init(mut vm, code, base + slot, .Loop)?
+                .PatternInit(slot) => iter_init(mut vm, code, base + slot, .Pattern)?
+                .DelegateInit(slot) => iter_init(mut vm, code, base + slot, .Delegate)?
                 .IterNext { slot, to } => {
                     if iter_next(mut vm, code, base + slot)? is .Some(v) { push(mut vm, v) } else { pc = to }
                 }
@@ -728,7 +729,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .IterRest(slot) => iter_rest(mut vm, code, base + slot)?
                 .IterClose(slot) => iter_close(mut vm, code, base + slot)?
                 .IterCloseQuiet(slot) => iter_close_quiet(mut vm, code, base + slot)?
-                .AsyncIterInit(slot) => async_iter_init(mut vm, code, base + slot)?
+                .AsyncIterInit { slot, delegate } => async_iter_init(mut vm, code, base + slot, if delegate { .Delegate } else { .AwaitLoop })?
                 .AsyncIterNext(slot) => async_iter_next(mut vm, code, base + slot)?
                 .IterResult { slot, to } => {
                     if iter_result_value(mut vm, code, base + slot)? is .Some(v) { push(mut vm, v) } else { pc = to }
@@ -762,9 +763,12 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .DelegateCall { slot, to } => {
                     if delegate_call(mut vm, code, base + slot)? { pc = to }
                 }
-                .DelegateResult(to) => {
+                .DelegateResult { slot, to } => {
                     let r = peek(vm, 0)
-                    let .Object(o) = r else { fail type_error(mut vm, code, "Iterator next() result must be an object.") }
+                    let .Object(o) = r else {
+                        let asked: str = if vm.stack[base + slot + 2] is .Num(n) && n != 0.0 { if n == 1.0 { "throw" } else { "return" } } else { "next" }
+                        fail type_error(mut vm, code, "Iterator $asked() result must be an object.")
+                    }
                     let d = get(mut vm, code, r, o, K_DONE)?
                     let done = truthy(vm, d)
                     let v = get(mut vm, code, r, o, K_VALUE)?

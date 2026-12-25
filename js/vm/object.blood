@@ -207,7 +207,15 @@ priv fn primitive_proto(vm: Vm, v: Value) -> Option<ObjId> {
 priv fn get_method(mut vm: Vm, code: Code, v: Value, key: Key) -> Value needs { Host } fails { Fault } {
     let f = get_value(mut vm, code, v, key)?
     if is_nullish(f) { return .Undefined }
-    if !is_callable(vm, f) { fail type_error(mut vm, code, "${key_show(vm.heap, key)} is not a function.") }
+    if !is_callable(vm, f) {
+        fail type_error(mut vm, code, if key == S_ITERATOR || key == S_ASYNC_ITERATOR {
+            "Iterator method must be a function."
+        } else if key == K_RETURN || key == K_THROW {
+            "Iterator ${key_show(vm.heap, key)} must be a function."
+        } else {
+            "${key_show(vm.heap, key)} is not a function."
+        })
+    }
     f
 }
 
@@ -769,7 +777,7 @@ priv fn to_desc(mut vm: Vm, code: Code, v: Value) -> Desc needs { Host } fails {
         d.setter = .Some(hold(mut vm, x))
     }
     if (d.getter is .Some(_) || d.setter is .Some(_)) && (d.value is .Some(_) || d.writable is .Some(_)) {
-        fail type_error(mut vm, code, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+        fail type_error(mut vm, code, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute.")
     }
     d
 }

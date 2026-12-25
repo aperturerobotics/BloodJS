@@ -220,6 +220,8 @@ pub enum Op {
 
     /// `iterable ->`, opening an iterator in the slot and the one after it.
     IterInit(u32)
+    /// As `IterInit`, for an array pattern.
+    PatternInit(u32)
     /// As `IterInit`, always calling the iterable's method, for a delegate that is passed values.
     DelegateInit(u32)
     /// `-> value`, or jumps when the iterator is done.
@@ -232,8 +234,8 @@ pub enum Op {
     IterClose(u32)
     /// As `IterClose`, ignoring what closing throws.
     IterCloseQuiet(u32)
-    /// `iterable ->`, opening an async iterator.
-    AsyncIterInit(u32)
+    /// `iterable ->`, opening an async iterator, for `yield*` or `for await`.
+    AsyncIterInit { slot: u32, delegate: bool }
     /// `-> the promise of the next result`
     AsyncIterNext(u32)
     /// `result -> value`, or `result ->` and a jump when it is done.
@@ -255,8 +257,8 @@ pub enum Op {
     /// `received -> result`, passing `received` to the delegate in the slot by its mode slot, or
     /// jumping with `received` when a `return()` finds no method to forward to.
     DelegateCall { slot: u32, to: u32 }
-    /// `result -> value`, jumping when the delegate is done.
-    DelegateResult(u32)
+    /// `result -> value`, jumping when the delegate in the slot is done.
+    DelegateResult { slot: u32, to: u32 }
     /// `value -> received`, suspending without wrapping, and noting how it was resumed in the slot.
     DelegateYield(u32)
 }

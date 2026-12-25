@@ -73,7 +73,7 @@ priv fn number_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault 
 priv fn radix(mut vm: Vm, code: Code, a: Args) -> u64 needs { Host } fails { Fault } {
     if arg(vm, a, 0) is .Undefined { return 10 }
     let r = arg_int(mut vm, code, a, 0)?
-    if r < 2.0 || r > 36.0 { fail range_error(mut vm, code, "toString() radix must be between 2 and 36.") }
+    if r < 2.0 || r > 36.0 { fail range_error(mut vm, code, "toString() radix argument must be between 2 and 36") }
     r.to_u64()
 }
 
@@ -372,24 +372,24 @@ priv fn symbol_key_for(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault }
     text_value(mut vm, move t)
 }
 
-priv fn this_symbol(mut vm: Vm, code: Code, a: Args) -> SymbolId fails { Fault } {
+priv fn this_symbol(mut vm: Vm, code: Code, a: Args, name: str) -> SymbolId fails { Fault } {
     let v = this_of(vm, a)
     if v is .Symbol(s) { return s }
     if v is .Object(o) {
         if kind_of(vm.heap, o) is .Symbol(s) { return s }
     }
-    fail type_error(mut vm, code, "Symbol.prototype method requires that 'this' be a Symbol")
+    fail type_error(mut vm, code, "Symbol.prototype.$name requires that 'this' be a Symbol.")
 }
 
 priv fn symbol_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let s = this_symbol(mut vm, code, a)?
+    let s = this_symbol(mut vm, code, a, "toString")?
     made_text(mut vm, code, Text.of(symbol_show(vm.heap, s)))?
 }
 
-priv fn symbol_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Symbol(this_symbol(mut vm, code, a)?) }
+priv fn symbol_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Symbol(this_symbol(mut vm, code, a, "valueOf")?) }
 
 priv fn symbol_description(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let s = this_symbol(mut vm, code, a)?
+    let s = this_symbol(mut vm, code, a, "description")?
     let .Some(t) = vm.heap.symbols[s.at].text.clone() else { return .Undefined }
     text_value(mut vm, move t)
 }

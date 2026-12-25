@@ -182,7 +182,7 @@ priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { H
         let _ = hold(mut vm, v)
         try {
             if pairs {
-                let (k, x) = entry_pair(mut vm, code, v)?
+                let (k, x) = entry_pair(mut vm, code, v, "new $name(...) expects [key, value] pairs as")?
                 if direct { table_put(mut vm, row, k, x) } else { let _ = call(mut vm, code, adder, .Object(o), [k, x])? }
             } else if direct {
                 table_put(mut vm, row, v, .Undefined)
@@ -336,6 +336,7 @@ priv fn map_entries(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
 
 priv fn map_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let f = arg_fn(mut vm, code, a, 1, "Map.groupBy")?
+    if is_nullish(arg(vm, a, 0)) { fail type_error(mut vm, code, "Map.groupBy expects an iterable collection.") }
     let row = vm.heap.maps.add(std.Default.default())
     let out = hold_obj(mut vm, add_obj(mut vm.heap, .Some(vm.realm.map), .Map(row)))
     let at = iter_operands(mut vm, code, arg(vm, a, 0))?

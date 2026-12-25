@@ -62,7 +62,9 @@ priv fn iter_proto(mut vm: Vm, name: str) -> ObjId {
 priv fn return_this(vm: Vm, _code: Code, a: Args) -> Value { this_of(vm, a) }
 
 priv fn iterator_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    if is_same_obj(a.target, vm.stack[a.base - 2]) || a.target is .Undefined { fail type_error(mut vm, code, "Iterator is an abstract class and cannot be constructed directly") }
+    if is_same_obj(a.target, vm.stack[a.base - 2]) || a.target is .Undefined {
+        fail type_error(mut vm, code, if a.target is .Undefined { "Constructor Iterator requires 'new'." } else { "Iterator is abstract; use Iterator.from(...) or a built-in iterator." })
+    }
     let usual = vm.realm.iterator
     let p = target_proto(mut vm, code, a.target, usual)?
     .Object(add_obj(mut vm.heap, .Some(p), .Plain))
@@ -76,7 +78,7 @@ priv fn iterator_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
             return iter_result(mut vm, r ?? .Undefined, r is .None)
         }
     }
-    fail type_error(mut vm, code, "next method called on incompatible receiver")
+    fail type_error(mut vm, code, "Iterator.prototype.next called on incompatible receiver ${describe(vm, this_of(vm, a))}.")
 }
 
 // Generators.
@@ -103,7 +105,7 @@ priv fn async_generator_step(mut vm: Vm, code: Code, a: Args, how: Resume) -> Va
         if kind_of(vm.heap, g) is .AsyncGenerator(_) { return .Object(async_gen_request(mut vm, code, g, how, arg(vm, a, 0))?) }
     }
     let p = new_promise(mut vm)
-    if type_error(mut vm, code, "AsyncGenerator method called on incompatible receiver") is .Throw(e) { reject_promise(mut vm, p, e) }
+    if type_error(mut vm, code, "AsyncGenerator.prototype.${match how { .Next => "next", .Return => "return", .Throw => "throw" }} called on incompatible receiver.") is .Throw(e) { reject_promise(mut vm, p, e) }
     .Object(p)
 }
 
@@ -177,7 +179,7 @@ priv fn make_helper(mut vm: Vm, code: Code, a: Args, op: HelperOp, name: str) ->
     if !(v is .Object(_)) { fail type_error(mut vm, code, "Iterator.prototype.$name called on ${describe(vm, v)}.") }
     if op is .Take | .Drop {
         let n = arg_num(mut vm, code, a, 0)?
-        if n.is_nan() || to_integer(n) < 0.0 { fail range_error(mut vm, code, "${num_to_str(n)} must be positive") }
+        if n.is_nan() || to_integer(n) < 0.0 { fail range_error(mut vm, code, "Iterator.prototype.$name expects a non-negative count, received ${num_to_str(n)}.") }
         count = std.f64.min(to_integer(n), 4294967295.0).to_u32()
     } else {
         let _ = arg_fn(mut vm, code, a, 0, "Iterator.prototype.$name")?
@@ -269,7 +271,7 @@ priv fn close_source(mut vm: Vm, code: Code, it: Value) needs { Host } fails { F
     let f = get_method(mut vm, code, it, K_RETURN)?
     if f is .Undefined { return }
     let r = call(mut vm, code, f, it, [])?
-    if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator return() must return an object.") }
+    if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator return() result must be an object.") }
 }
 
 priv fn quiet_close(mut vm: Vm, code: Code, it: Value) needs { Host } fails { Fault } {
@@ -349,7 +351,7 @@ priv fn iterator_reduce(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     let acc = arg(vm, a, 1)
     let i: f64 = 0.0
     if a.count < 2 {
-        let .Some(v) = iter_next(mut vm, code, at)? else { fail type_error(mut vm, code, "Reduce of empty iterator with no initial value") }
+        let .Some(v) = iter_next(mut vm, code, at)? else { fail type_error(mut vm, code, "Iterator.prototype.reduce of an empty iterator with no initial value.") }
         acc = v
         i = 1.0
     }

@@ -114,7 +114,7 @@ priv fn patch_to(mut g: Gen, at: u64, to: u32) {
         .ForInNext { slot, .. } => .ForInNext { slot, to }
         .Yield(_) => .Yield(to)
         .DelegateCall { slot, .. } => .DelegateCall { slot, to }
-        .DelegateResult(_) => .DelegateResult(to)
+        .DelegateResult { slot, .. } => .DelegateResult { slot, to }
         other => other
     }
     g.body.ops[at] = op
@@ -831,7 +831,7 @@ priv fn gen_for_of(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, target: Ex
     if scope is .Some(s) { enter_scope(mut g, ast, res, s) }
     gen_expr(mut g, ast, res, object)
     g.body.pos = ast.pos(object)
-    emit(mut g, if is_await { .AsyncIterInit(slot) } else { .IterInit(slot) })
+    emit(mut g, if is_await { .AsyncIterInit { slot, delegate: false } } else { .IterInit(slot) })
     let guard = jump(mut g, .PushTry(0))
     push_control(mut g, .Iter { slot, is_async: is_await }, [])
     push_control(mut g, .Loop, move labels)
@@ -924,7 +924,7 @@ priv fn bind_array(mut g: Gen, ast: Ast, res: Resolution, list: [ExprId], init: 
     let mark = g.body.next
     let slot = new_slot(mut g)
     let _ = new_slot(mut g)
-    emit(mut g, .IterInit(slot))
+    emit(mut g, .PatternInit(slot))
     let guard = jump(mut g, .PushTry(0))
     push_control(mut g, .Iter { slot, is_async: false }, [])
     for x in list {
@@ -1738,14 +1738,14 @@ priv fn gen_yield(mut g: Gen, ast: Ast, res: Resolution, arg: Option<ExprId>, de
     let slot = new_slot(mut g)
     let _ = new_slot(mut g)
     let mode = new_slot(mut g)
-    emit(mut g, if is_async { .AsyncIterInit(slot) } else { .DelegateInit(slot) })
+    emit(mut g, if is_async { .AsyncIterInit { slot, delegate: true } } else { .DelegateInit(slot) })
     emit(mut g, .Num(0.0))
     emit(mut g, .Set(mode))
     emit(mut g, .Undefined)
     let top = here(g)
     let missing = jump(mut g, .DelegateCall { slot, to: 0 })
     if is_async { emit(mut g, .Await) }
-    let done = jump(mut g, .DelegateResult(0))
+    let done = jump(mut g, .DelegateResult { slot, to: 0 })
     emit(mut g, .DelegateYield(slot))
     emit(mut g, .Jump(top))
     patch(mut g, done)

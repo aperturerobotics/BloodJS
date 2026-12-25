@@ -286,8 +286,8 @@ priv fn object_get_own_property_descriptors(mut vm: Vm, code: Code, a: Args) -> 
 }
 
 /// The key and value of an entry object, for `fromEntries` and the collection constructors.
-priv fn entry_pair(mut vm: Vm, code: Code, v: Value) -> (Value, Value) needs { Host } fails { Fault } {
-    let .Object(o) = v else { fail type_error(mut vm, code, "Iterator value ${describe(vm, v)} is not an entry object") }
+priv fn entry_pair(mut vm: Vm, code: Code, v: Value, wanted: str) -> (Value, Value) needs { Host } fails { Fault } {
+    let .Object(o) = v else { fail type_error(mut vm, code, "$wanted entry objects.") }
     let k = hold(mut vm, get_index(mut vm, code, o, 0)?)
     let x = hold(mut vm, get_index(mut vm, code, o, 1)?)
     (k, x)
@@ -300,7 +300,7 @@ priv fn object_from_entries(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     while iter_next(mut vm, code, at)? is .Some(e) {
         let _ = hold(mut vm, e)
         try {
-            let (k, v) = entry_pair(mut vm, code, e)?
+            let (k, v) = entry_pair(mut vm, code, e, "Object.fromEntries expects [key, value]")?
             let key = to_key(mut vm, code, k)?
             define_field(mut vm, code, out, key, v)?
         } catch {
@@ -319,6 +319,7 @@ priv fn object_is(mut vm: Vm, _code: Code, a: Args) -> Value {
 
 priv fn object_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let f = arg_fn(mut vm, code, a, 1, "Object.groupBy")?
+    if is_nullish(arg(vm, a, 0)) { fail type_error(mut vm, code, "Object.groupBy expects an iterable collection.") }
     let out = hold_obj(mut vm, add_obj(mut vm.heap, .None, .Plain))
     let at = iter_operands(mut vm, code, arg(vm, a, 0))?
     let i: f64 = 0.0

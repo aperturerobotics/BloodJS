@@ -41,9 +41,14 @@ priv fn plain_array(mut vm: Vm, v: Value) -> Option<ObjId> {
     if arrays_pristine(mut vm) { .Some(o) } else { .None }
 }
 
+/// What a value is iterated for, which is what a mistake is described by.
+@derive(Copy, Eq)
+priv enum Wants { Loop, AwaitLoop, Spread, Pattern, Delegate }
+
 /// Opens an iterator over the top of the stack in slots `at` and `at + 1`.
-priv fn iter_init(mut vm: Vm, code: Code, at: u32, delegate: bool, spread: bool = false) needs { Host } fails { Fault } {
+priv fn iter_init(mut vm: Vm, code: Code, at: u32, wants: Wants) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
+    let delegate = wants == .Delegate
     if !delegate && plain_array(mut vm, v) is .Some(_) {
         vm.stack[at] = v
         vm.stack[at + 1] = .Num(0.0)
@@ -51,7 +56,7 @@ priv fn iter_init(mut vm: Vm, code: Code, at: u32, delegate: bool, spread: bool 
         return
     }
     vm.stack[at] = .Undefined
-    let it = open_iterator(mut vm, code, v, spread)?
+    let it = open_iterator(mut vm, code, v, wants)?
     vm.stack[at] = .Object(it)
     let next = get(mut vm, code, .Object(it), it, K_NEXT)?
     if !is_callable(vm, next) { fail type_error(mut vm, code, "Iterator next must be a function.") }
@@ -59,11 +64,17 @@ priv fn iter_init(mut vm: Vm, code: Code, at: u32, delegate: bool, spread: bool 
     let _ = pop(mut vm)
 }
 
-/// Calls the iterator method of `v`, for a spread or a loop.
-priv fn open_iterator(mut vm: Vm, code: Code, v: Value, spread: bool = false) -> ObjId needs { Host } fails { Fault } {
+/// Calls the iterator method of `v`.
+priv fn open_iterator(mut vm: Vm, code: Code, v: Value, wants: Wants = .Loop) -> ObjId needs { Host } fails { Fault } {
     let f: Value = if is_nullish(v) { .Undefined } else { get_value(mut vm, code, v, S_ITERATOR)? }
     if is_nullish(f) {
-        fail type_error(mut vm, code, if spread { "Spread requires a synchronous iterable." } else { "for...of requires an iterable value, received ${describe(vm, v)}." })
+        fail type_error(mut vm, code, match wants {
+            .Loop => "for...of requires an iterable value, received ${describe(vm, v)}."
+            .AwaitLoop => "for await...of requires an iterable value, received ${describe(vm, v)}."
+            .Spread => "Spread requires a synchronous iterable."
+            .Pattern => "Array destructuring requires a supported iterable value."
+            .Delegate => "yield* requires a compatible iterable value."
+        })
     }
     if !is_callable(vm, f) { fail type_error(mut vm, code, "Iterator method must be a function.") }
     let it = call(mut vm, code, f, v, [])?
@@ -216,7 +227,7 @@ priv fn array_spread(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     push(mut vm, .Undefined)
     push(mut vm, .Undefined)
     push(mut vm, v)
-    iter_init(mut vm, code, at, false, true)?
+    iter_init(mut vm, code, at, .Spread)?
     while iter_next(mut vm, code, at)? is .Some(x) { append_item(mut vm, code, a, x)? }
     drop_values(mut vm, 3)
 }
@@ -227,7 +238,7 @@ priv fn iter_operands(mut vm: Vm, code: Code, v: Value) -> u32 needs { Host } fa
     push(mut vm, .Undefined)
     push(mut vm, .Undefined)
     push(mut vm, v)
-    iter_init(mut vm, code, at, false)?
+    iter_init(mut vm, code, at, .Loop)?
     at
 }
 
@@ -276,13 +287,13 @@ priv fn close_with(mut vm: Vm, code: Code, at: u32, e: Value) -> Fault needs { H
 
 // Asynchronous iteration.
 
-priv fn async_iter_init(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
+priv fn async_iter_init(mut vm: Vm, code: Code, at: u32, wants: Wants) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
     vm.stack[at] = .Undefined
     let f: Value = if is_nullish(v) { .Undefined } else { get_method(mut vm, code, v, S_ASYNC_ITERATOR)? }
     let it: ObjId = vm.realm.object
     if f is .Undefined {
-        let inner = open_iterator(mut vm, code, v)?
+        let inner = open_iterator(mut vm, code, v, wants)?
         set_top(mut vm, .Object(inner))
         let next = get(mut vm, code, .Object(inner), inner, K_NEXT)?
         it = add_obj(mut vm.heap, .Some(vm.realm.async_from_sync), .AsyncFromSync)
@@ -293,7 +304,9 @@ priv fn async_iter_init(mut vm: Vm, code: Code, at: u32) needs { Host } fails { 
         it = o
     }
     vm.stack[at] = .Object(it)
-    vm.stack[at + 1] = get(mut vm, code, .Object(it), it, K_NEXT)?
+    let next = get(mut vm, code, .Object(it), it, K_NEXT)?
+    if !is_callable(vm, next) { fail type_error(mut vm, code, "Iterator next must be a function.") }
+    vm.stack[at + 1] = next
     let _ = pop(mut vm)
 }
 

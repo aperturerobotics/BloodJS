@@ -71,7 +71,7 @@ priv fn string_from_code_point(mut vm: Vm, code: Code, a: Args) -> Value needs {
     let out = TextBuilder.new()
     for i in 0..a.count {
         let n = arg_num(mut vm, code, a, i)?
-        if n.trunc() != n || n < 0.0 || n > 1114111.0 || n.is_nan() { fail range_error(mut vm, code, "Invalid code point ${num_to_str(n)}") }
+        if n.trunc() != n || n < 0.0 || n > 1114111.0 || n.is_nan() { fail range_error(mut vm, code, "Arguments contain a value that is out of range of code points") }
         out.push_scalar(n.to_u32())
     }
     text_value(mut vm, out.finish())
@@ -334,7 +334,7 @@ priv fn string_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
 priv fn string_repeat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = this_str(mut vm, code, a, "repeat")?
     let n = arg_int(mut vm, code, a, 0)?
-    if n < 0.0 || n.is_infinite() { fail range_error(mut vm, code, "Invalid count value: ${num_to_str(n)}") }
+    if n < 0.0 || n.is_infinite() { fail range_error(mut vm, code, "String.repeat expects a finite non-negative count.") }
     let len = str_len(vm.heap, s)
     if len == 0 || n == 0.0 { return word(K_EMPTY) }
     if len.to_f64() * n > MAX_STRING.to_f64() { fail range_error(mut vm, code, "Invalid string length") }
@@ -395,12 +395,13 @@ priv fn string_normalize(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     let s = this_str(mut vm, code, a, "normalize")?
     let form: NormalForm = .Nfc
     if !(arg(vm, a, 0) is .Undefined) {
-        match to_text(mut vm, code, arg(vm, a, 0))?.to_utf8() {
+        let given = to_text(mut vm, code, arg(vm, a, 0))?
+        match given.to_utf8() {
             "NFC" => {}
             "NFD" => { form = .Nfd }
             "NFKC" => { form = .Nfkc }
             "NFKD" => { form = .Nfkd }
-            _ => { fail range_error(mut vm, code, "The normalization form should be one of NFC, NFD, NFKC, NFKD.") }
+            _ => { fail range_error(mut vm, code, "String.normalize expects the form \"NFC\", \"NFD\", \"NFKC\", or \"NFKD\" (got ${quoted(given)}).") }
         }
     }
     if text_of(vm.heap, s) is .Ascii(_) { return .Str(s) }

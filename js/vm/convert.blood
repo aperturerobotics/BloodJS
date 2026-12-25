@@ -119,7 +119,7 @@ priv fn to_primitive(mut vm: Vm, code: Code, v: Value, hint: Hint) -> Value need
     let _ = hold(mut vm, v)
     let ex = get(mut vm, code, v, o, S_TO_PRIMITIVE)?
     if !is_nullish(ex) {
-        if !is_callable(vm, ex) { fail type_error(mut vm, code, "Symbol.toPrimitive is not a function.") }
+        if !is_callable(vm, ex) { fail type_error(mut vm, code, "Symbol.toPrimitive must be a function.") }
         let h = word(match hint { .Default => K_DEFAULT, .Number => K_NUMBER, .String => K_STRING })
         let r = call(mut vm, code, ex, v, [h])?
         if r is .Object(_) { fail type_error(mut vm, code, "Cannot convert object to primitive value.") }

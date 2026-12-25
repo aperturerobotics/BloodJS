@@ -72,3 +72,14 @@ test "properties and case" {
     assert at_start("k", "iu", "\u{212a}") == "0-1"
     assert at_start("[^\u{df}]", "iu", "\u{1e9e}") == "no"
 }
+
+test "a back reference spends fuel for what it compares" {
+    let long = "a".repeat(1000)
+    let ahead = "(?=\\1)".repeat(200)
+    assert at_start("(a{1000})$ahead", "", "$long$long") == "exhausted"
+    assert at_start("(a{1000})$ahead", "i", "$long${"A".repeat(1000)}") == "exhausted"
+    assert at_start("(a{1000})(?=\\1)", "", "$long$long") == "0-1000 0-1000"
+
+    // It stops at the first unit that differs.
+    assert at_start("(a{1000})${"(?!\\1)".repeat(200)}", "", "$long${"b".repeat(1000)}") == "0-1000 0-1000"
+}

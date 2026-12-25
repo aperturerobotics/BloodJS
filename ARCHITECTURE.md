@@ -68,8 +68,8 @@ which also checks the array limit. It makes a string of the program's with `made
 **Live bytes are measured, and measured in time.** At each collection `heap_bytes` and `vm_bytes` add
 up estimates of what every live thing holds, and a program over `Limits.memory` halts. Between
 collections `charge` and `grow` count what is allocated. `pace` lets a program allocate up to what the
-limit leaves, but never less than `MEMORY_SLACK`, 4 MiB, so it can pass its limit by about that much
-before the collector looks. Whatever can grow with use belongs in both the measure and the count.
+limit leaves, but never less than `MEMORY_SLACK`, 4 MiB, or half a smaller limit, so it can pass its
+limit by about that much before the collector looks. `final_check` looks once more when the program ends. Whatever can grow with use belongs in both the measure and the count.
 
 ## Modules
 

@@ -6,7 +6,7 @@ namespace js
 priv fn unstopped(setup: str, exprs: [str]) -> str {
     let out = ""
     for x in exprs {
-        let got = eval("$setup; return void ($x)", Limits { steps: .Some(50_000), array: 1 << 40 })
+        let got = eval("$setup; return void ($x)", Limits { steps: .Some(50_000), array: 1 << 40, memory: 1 << 50 })
         if got != "halted HaltKind.Steps" { out.push("$x gave $got\n") }
     }
     out
@@ -216,4 +216,22 @@ test "everything a program keeps counts towards memory" {
 
     // What it lets go of does not.
     assert eval("let x; for (let i = 0; i < 300000; i++) { x = { i, s: 'abc' + i, f: () => x, m: new Map([[i, 1]]), b: 3n ** 100n } } return x.i", Limits { memory: 1 << 24 }) == "299999"
+}
+
+test "a small memory limit is kept closely" {
+    let small = "halted HaltKind.Memory"
+    assert eval("const k = []; for (let i = 0; i < 20000; i++) k.push({}); return 1", Limits { memory: 1_000_000 }) == small
+    assert eval("new Array(100000); return 1", Limits { memory: 1_000_000 }) == small
+    assert eval("const a = []; a.length = 100000; return 1", Limits { memory: 1_000_000 }) == small
+    assert eval("const a = []; a[1e9] = 1; a.slice(0, 100000); return 1", Limits { memory: 1_000_000 }) == small
+    assert eval("let s = 0; for (let i = 0; i < 20000; i++) s += { i }.i; return s", Limits { memory: 1_000_000 }) == "199990000"
+}
+
+test "a run keeps only so many objects unless told otherwise" {
+    assert eval("const k = []; for (;;) k.push({})", Limits {}) == "halted HaltKind.Objects"
+}
+
+test "a power as large as a bigint may be is not refused" {
+    assert eval("return (2n ** 1048511n * 1n).toString(16).length", Limits {}) == "262128"
+    assert eval("try { 2n ** 1048512n } catch (e) { return e.message }", Limits {}) == "\"Maximum BigInt size exceeded\""
 }

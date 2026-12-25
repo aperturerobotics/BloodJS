@@ -449,7 +449,7 @@ priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { H
         vm.heap.objs.slots[row].value.items.truncate(to)
         return true
     }
-    if to > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
+    check_length(mut vm, code, to)?
     if far is .Sparse { .. } {
         vm.heap.objs.slots[row].value.kind = .Sparse { length: to.to_u32() }
         return true

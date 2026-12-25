@@ -37,8 +37,8 @@ pub struct Limits {
     pub steps: Option<u64> = .None
     /// Live heap bytes, estimated.
     pub memory: u64 = 1_073_741_824
-    pub objects: Option<u64> = .None
-    pub strings: Option<u64> = .None
+    pub objects: Option<u64> = .Some(2_000_000)
+    pub strings: Option<u64> = .Some(4_000_000)
     /// Array elements.
     pub array: u64 = 10_000_000
     /// Host milliseconds.
@@ -135,6 +135,8 @@ pub struct Vm {
     /// The functions `JSON.stringify` and `join` are inside, to find cycles.
     priv visiting: Vec<ObjId>
     priv iter_guard: IterGuard
+    /// What the last collection left, in bytes.
+    priv live: u64
     priv far: FarKeys
     /// The heap's epoch when arrays' prototypes were last seen to have nothing to say about writing an index.
     priv append_epoch: u32
@@ -164,7 +166,7 @@ pub fn Vm.new(move limits: Limits) -> Vm {
         max_depth: levels.to_u32()
         heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new()
         realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None }
+        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
     }
     install(mut vm)
@@ -465,10 +467,12 @@ priv fn append_item(mut vm: Vm, code: Code, a: ObjId, v: Value) needs { Host } f
     tick(mut vm, code)?
 }
 
-/// Refuses to make an array of `n` elements when that is more than one may have.
+/// Refuses to make an array of `n` elements when that is more than one may have. One that would not fit in
+/// memory by itself ends the run before it takes the room.
 @inline
 priv fn check_length(mut vm: Vm, code: Code, n: u64) fails { Fault } {
     if n > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
+    if n * 16 > vm.limits.memory { fail .Halt(.Memory) }
 }
 
 /// Spends a step, checking the limits when the fuel is gone. A built-in does so for each element it
@@ -494,6 +498,13 @@ priv fn refuel(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
         if Host.now_ms() > t { fail .Halt(.Timeout) }
     }
     if vm.limits.stress || vm.heap.debt > vm.threshold { collect(mut vm, code) }
+    check_heap(mut vm, code)?
+}
+
+/// Measures what a program that has ended still holds, if that could be more than it may. A short one may
+/// never have spent enough for the collector to look.
+priv fn final_check(mut vm: Vm, code: Code) fails { Fault } {
+    if vm.live + vm.heap.debt * 16 > vm.base + vm.limits.memory { collect(mut vm, code) }
     check_heap(mut vm, code)?
 }
 
@@ -552,15 +563,17 @@ priv fn vm_bytes(vm: Vm) -> u64 {
 
 priv const JOB_BYTES: u64 = 64
 
-/// The most a machine may allocate past its memory limit before the collector looks.
+/// The most a machine may allocate past its memory limit before the collector looks, unless half the limit
+/// is less.
 priv const MEMORY_SLACK: u64 = 1 << 22
 
 /// Sets how much a machine that holds `bytes` may allocate before the next collection: as much again, but
 /// no more than what the limit leaves and [[MEMORY_SLACK]], or a program near it could go far beyond.
 priv fn pace(mut vm: Vm, bytes: u64) {
+    vm.live = bytes
     let most = vm.base + vm.limits.memory
     let room = if most > bytes { most - bytes } else { 0 }
-    vm.threshold = std.num.max(MEMORY_SLACK, std.num.min(bytes, room)) / 16
+    vm.threshold = std.num.max(std.num.min(MEMORY_SLACK, vm.limits.memory / 2), std.num.min(bytes, room)) / 16
 }
 
 /// Queues `j` to run once the current job ends.

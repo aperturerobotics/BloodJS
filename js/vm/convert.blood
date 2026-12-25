@@ -576,7 +576,7 @@ priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Valu
         .Pow => {
             if y.is_neg() { fail range_error(mut vm, code, "Exponent must be non-negative") }
             let e = big_small(y)
-            if x.bit_len() > 1 && e > MAX_BIG_BITS / x.bit_len() { fail too_big(mut vm, code) }
+            if x.bit_len() > 1 && e > MAX_BIG_BITS / (x.bit_len() - 1) { fail too_big(mut vm, code) }
             if x.bit_len() <= 1 {
                 // 0, 1 and -1 to any power.
                 if e == 0 || x.is_neg() && big_even(y) { std.bigint.BigInt.one() } else { x.clone() }

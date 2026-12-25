@@ -99,6 +99,7 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `new String`, `new Number` and `new Boolean` make wrapper objects.
 - Typed arrays inherit their methods from `%TypedArray%`, and `Uint8Array` converts arguments as the others do.
 - `super.x` works in every method, arrow and destructuring target.
+- Every program is strict code, so octal literals, `with` and names such as `yield` are refused.
 - `await` is always a keyword at the top level.
 - `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.
 - `Math.sumPrecise` rounds negative sums correctly. IsoJS copies its reference host's error of one last place.
@@ -110,6 +111,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 ## Known gaps
 
 - No `import`, `export`, private members, static blocks, `using` or TypeScript.
+- No `Array.fromAsync`, and a `JSON.parse` reviver does not get the source text.
 - No `URL`, `Headers`, `Buffer` or `crypto`. An `ArrayBuffer` cannot be resized or transferred.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - Weak collections hold their keys strongly.

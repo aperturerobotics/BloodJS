@@ -300,6 +300,10 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
     let split = false
     for x in f.params { if has_expression(ast, x) { split = true } }
     if !split { declare_body(mut r, ast, own, f.body)? }
+
+    // Every return from a derived constructor checks that super() made `this`, mentioned or not. It
+    // comes after the parameters, which take the first slots.
+    if f.kind == .DerivedConstructor { let _ = use_internal(mut r, ast, N_THIS) }
     if f.binds_name && f.name is .Some(name) {
         if find_in(r, own, name) is .None { let _ = add_sym(mut r, own, name, .SelfName) }
     }

@@ -16,6 +16,12 @@ priv fn install_string(mut vm: Vm) {
         ("trimEnd", 0, .StringTrimEnd), ("trimStart", 0, .StringTrimStart), ("valueOf", 0, .StringValueOf)
     ])
     let _ = symbol_method(mut vm, p, S_ITERATOR, "[Symbol.iterator]", 0, .StringIterator)
+    for x in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        let k = name(mut vm.heap, x.1)
+        let f = find_data(vm, p, k) ?? .Undefined
+        k = name(mut vm.heap, x.0)
+        add_prop(mut vm.heap, p, k, f, F_HIDDEN)
+    }
     let f = constructor(mut vm, "String", 1, .StringConstructor, p)
     methods(mut vm, f, [("fromCharCode", 1, .StringFromCharCode), ("fromCodePoint", 1, .StringFromCodePoint), ("raw", 1, .StringRaw)])
 }

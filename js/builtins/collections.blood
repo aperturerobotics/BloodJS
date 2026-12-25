@@ -404,7 +404,8 @@ priv fn set_like(mut vm: Vm, code: Code, v: Value, name: str) -> SetLike needs {
     let .Object(o) = v else { fail type_error(mut vm, code, "Set.$name expects a Set-like object.") }
     let s = get(mut vm, code, v, o, K_SIZE)?
     let n = to_number(mut vm, code, s)?
-    if n.is_nan() || to_integer(n) < 0.0 { fail type_error(mut vm, code, "Set.$name received a Set-like object with an invalid size.") }
+    if n.is_nan() { fail type_error(mut vm, code, "Set.$name received a Set-like object with an invalid size.") }
+    if to_integer(n) < 0.0 { fail range_error(mut vm, code, "Set.$name received a Set-like object with a negative size.") }
     let h = hold(mut vm, get(mut vm, code, v, o, K_HAS)?)
     let k = hold(mut vm, get(mut vm, code, v, o, K_KEYS)?)
     if !is_callable(vm, h) || !is_callable(vm, k) { fail type_error(mut vm, code, "Set.$name expects callable 'has' and 'keys' methods.") }

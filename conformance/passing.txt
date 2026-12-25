@@ -75,6 +75,7 @@ pass bigint_unsigned_shift
 pass bitwise_fused_operands
 pass branch_logic
 pass builtin_iterable_args
+pass builtin_props_mutate_01
 pass builtin_proto_program_accessors
 pass builtin_read_ahead_redefined
 pass bytes_fast_paths
@@ -103,6 +104,7 @@ pass class_instanceof_chain
 pass class_method_names
 pass class_methods
 pass class_name_binding
+pass class_new_inline
 pass class_new_instanceof
 pass class_shown_names
 pass class_spread_super
@@ -112,6 +114,7 @@ pass class_static_method_text_n
 pass class_static_method_text_o
 pass class_static_super
 pass class_super_arrow
+pass class_super_inline
 pass class_super_method
 pass class_super_prop_arrow
 pass class_super_setter

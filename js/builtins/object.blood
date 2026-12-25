@@ -348,6 +348,8 @@ priv fn object_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
 
 priv fn install_function(mut vm: Vm) {
     let p = vm.realm.function
+    let at = vm.heap.objs.index(p)
+    vm.heap.objs.slots[at].value.flags |= O_LAZY
     methods(mut vm, p, [("call", 1, .FunctionCall), ("apply", 2, .FunctionApply), ("bind", 1, .FunctionBind), ("toString", 0, .FunctionToString)])
     let h = native_fn(mut vm, "[Symbol.hasInstance]", 1, .FunctionHasInstance, [])
     add_prop(mut vm.heap, p, S_HAS_INSTANCE, .Object(h), F_NONE)

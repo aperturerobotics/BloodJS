@@ -1,0 +1,122 @@
+# BloodJS architecture
+
+BloodJS runs untrusted JavaScript in a process that gives the program nothing. It is a rewrite of
+IsoJS (Go, revision `29a4af59`) in Blood. This file says how the engine works, where each IsoJS
+package went, what differs on purpose and what comes next.
+
+## From source to result
+
+    source ─ lexer, parser ─▶ Ast ─ resolve ─▶ Resolution ─ codegen ─▶ Module ─ link ─▶ Code
+                                                                                          │
+    Ending ◀─ crossing to JSON ◀───────────── Vm: stack, frames, heap, job queue ◀────────┘
+
+A program is the body of an async function. It may `await` and `return` at its top level, and a
+program that ends in an expression statement returns that value. `js.run_source(source, limits)` is
+the whole API. It answers with an `Ending`: returned JSON, a thrown value, a rejected source with its
+line and column, or the limit that stopped the run.
+
+## Decisions
+
+**The package has no capabilities.** `js/package.blood` declares `caps: []`, so the Blood compiler
+refuses any file, socket, clock or random source in the engine. A program sees the outside only
+through the `js.Host` service: `log`, `now_ms` and `random`. The embedder provides a layer for it, and
+functions that can reach the host say so with `needs { Host }`.
+
+**Heap values are ids, not references.** An `ObjId` or `StrId` is a slot and a generation. Blood frees
+memory by ownership, and a JavaScript heap has cycles, so an arena owns every object and the
+interpreter copies ids freely while it changes the heap. When the collector frees a slot it moves the
+slot's generation on. A value the machine forgot to hold then traps at its next use instead of
+quietly naming another object.
+
+**A value is 16 bytes and `Copy`.** `Value` is an enum, so a `match` that forgets a kind does not compile.
+A property key is one word: an interned string, a symbol or an array index.
+
+**Objects share shapes.** A shape maps keys to slots and names the prototype. Adding a property
+follows a transition, so objects built the same way share a shape and an inline cache can check one
+number. An object with more than 64 keys, or one that loses or redefines a key, gets a shape of its own. Array elements live in a dense vector beside the slots.
+
+**One stack, no native recursion for program calls.** A call lays the callee's frame over its
+arguments. Program functions calling program functions stay inside one `exec` loop. Only a built-in
+that calls back into the program nests another. `Limits.stack` gives the native stack a run may use.
+The parser, the resolver and built-ins count their depth against it and fail with an error, so deep
+input cannot crash the process.
+
+**Functions that wait keep their frame on the heap.** Generators, async functions and async
+generators are one mechanism, the `Coroutine`: its frame, operands and handlers move off the stack at a
+`yield` or `await` and back on resumption.
+
+**The collector is mark and sweep, at known points.** It runs only when the machine spends fuel, at a
+call or a backward jump, when every live value is on the stack, in a root list or in a global. A
+built-in that holds a value across a call into the program calls `hold`. With `Limits.stress` the
+collector runs at each of those points, and the engine tests run their programs that way too.
+
+**Failures are typed.** `fails { Fault }` marks what can throw. A `Fault` is a `Throw` the program can catch
+or a `Halt` it cannot. Limits cover steps, live bytes, objects, strings, array length, wall time and
+native stack.
+
+## Modules
+
+| BloodJS | What it does | IsoJS packages |
+| --- | --- | --- |
+| `js/syntax` | text, numbers, lexer, parser, AST | `syntax`, `strings`, parts of `compiler` |
+| `js/compile` | scopes and captures, bytecode | `compiler`, `bytecode` |
+| `js/regexp` | pattern compiler, backtracking matcher | `regex` |
+| `js/heap` | arenas, values, shapes, tables, collector | `value`, `collector`, `internal/table` |
+| `js/vm` | interpreter, calls, properties, conversion, iteration, coroutines, jobs | `vm`, `exec`, `runtime` |
+| `js/builtins` | the standard library | `builtins/*` |
+| `js/engine.blood` | public API, results as JSON | `core`, `engine`, `isojs.go` |
+| `cmd/bloodjs` | the command | `cmd/isojs` |
+| `conformance` | IsoJS's recorded cases, as a ratchet | `conformance` |
+
+IsoJS's `sessions`, `snapshot`, `hostfunc`, `foundation` and `std` have no counterpart yet. Its `gpu`,
+`mobile`, `mobilegpu` and `live` packages are outside this rewrite.
+
+## Tests
+
+`blood test js` runs the unit tests and the engine tests, which are JavaScript programs with their
+expected results.
+
+`conformance/run.sh BLOODJS CASES_DIR` runs IsoJS's own recorded cases. `conformance/passing.txt` lists
+the cases that agree, and the default mode fails if one stops agreeing. Each case lands in one group:
+
+- **pass**: the output is the recording, byte for byte.
+- **place**: both engines reject the source at the same line and column. The wording differs.
+- **reject**: both reject the source at different places. A source can also land here because it uses
+  syntax BloodJS does not have.
+- **skip**: the case needs TypeScript, IsoJS's host fixture, a fixed clock or added globals.
+- **fail**: everything else.
+
+## Differences from IsoJS on purpose
+
+IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
+
+- `sort()` with no comparator compares text. IsoJS sorts numbers by value.
+- `Reflect`, `Proxy`, `Symbol()` and `Symbol.for` exist, and classes can extend built-ins.
+- `new String`, `new Number` and `new Boolean` make wrapper objects.
+- `super.x` works in every method, arrow and destructuring target.
+- `await` is always a keyword at the top level.
+- Functions convert to text in arithmetic. IsoJS throws.
+
+BloodJS also counts steps and live bytes its own way. A limit stops the same runaway programs, but
+not at the same instruction, so IsoJS's exact step cases do not apply.
+
+## Known gaps
+
+- No `import`, `export`, private members, static blocks, `using` or TypeScript.
+- No typed arrays, `TextEncoder`, `URL`, `Headers`, `Buffer` or `crypto`.
+- `String.prototype.normalize` returns its receiver unchanged.
+- `\p{…}` in a pattern knows the common properties only, some of them by approximate ranges.
+- Weak collections hold their keys strongly.
+- An array stores every index up to its length, and all its elements share one set of attributes.
+- Local time is UTC, and locale options cover `en-US` only.
+
+## Milestones
+
+1. **Core** (done): syntax, bytecode, machine, collector, objects, built-ins, promises, the ratchet.
+2. **ECMAScript parity**: typed arrays, the rest of regular expressions, private members, static
+   blocks, sparse arrays, full Unicode tables.
+3. **Embedding**: host functions, sessions that keep bindings, modules.
+4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
+   data, so a snapshot is a write of the arenas and not a graph walk.
+5. **Web and Node library**: `URL`, `Headers`, `Buffer`, text codecs, `Intl` data.
+6. **Speed**: IsoJS's fast paths, measured against its `conformance/bench` programs.

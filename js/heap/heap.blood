@@ -30,12 +30,38 @@ priv struct Shape {
     next: Vec<Transition>
     /// Whether other objects may have this shape, which makes it immutable.
     shared: bool
+    /// For an empty shape, which objects may start from it, and the next one with the same prototype.
+    reads: Reads
+    sibling: u32
     marked: bool
     live: bool
 }
 
 impl std.Default for Shape {
-    fn default() -> Self { Shape { proto: .None, props: [], index: [], next: [], shared: false, marked: false, live: false } }
+    fn default() -> Self { Shape { proto: .None, props: [], index: [], next: [], shared: false, reads: .Plain, sibling: 0, marked: false, live: false } }
+}
+
+/// How an object finds a name, beyond its slots. An inline cache knows only the shape, so objects that
+/// differ in this never share one, whatever prototype a program gives them.
+@derive(Copy, Eq)
+priv enum Reads {
+    /// In its slots alone.
+    Plain
+    /// Among its elements, and `length`, first.
+    Elements
+    /// Every name that prints a number is an element or nothing.
+    Numbers
+    /// Some properties may not have been made yet: see [[O_LAZY]].
+    Function
+}
+
+priv fn reads_of(k: Kind) -> Reads {
+    match k {
+        .Array | .Arguments | .String(_) => .Elements
+        .TypedArray(_) => .Numbers
+        .Function(_) | .Native(_) => .Function
+        _ => .Plain
+    }
 }
 
 /// The longest key list that is scanned rather than hashed.
@@ -125,7 +151,7 @@ priv const O_FIXED_LENGTH: u8 = 32
 
 pub struct Obj {
     priv shape: u32
-    /// The empty shape of objects whose prototype this is, or zero.
+    /// The first of the empty shapes of objects whose prototype this is, or zero.
     priv root: u32
     priv flags: u8
     priv kind: Kind
@@ -276,15 +302,20 @@ priv fn shape_reindex(mut s: Shape) {
     }
 }
 
-/// The empty shape of objects whose prototype is `proto`.
-priv fn root_shape(mut h: Heap, proto: Option<ObjId>) -> u32 {
+/// The empty shape of objects of `kind` whose prototype is `proto`.
+priv fn root_shape(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> u32 {
+    let reads = reads_of(kind)
     let .Some(p) = proto else {
-        return add_shape(mut h, Shape { shared: true, live: true, ..std.Default.default() })
+        return add_shape(mut h, Shape { shared: true, live: true, reads, ..std.Default.default() })
     }
     let at = h.objs.index(p)
-    let have = h.objs.slots[at].value.root
-    if have != 0 { return have }
-    let s = add_shape(mut h, Shape { proto, shared: true, live: true, ..std.Default.default() })
+    let first = h.objs.slots[at].value.root
+    let have = first
+    while have != 0 {
+        if h.shapes[have].reads == reads { return have }
+        have = h.shapes[have].sibling
+    }
+    let s = add_shape(mut h, Shape { proto, shared: true, live: true, reads, sibling: first, ..std.Default.default() })
     h.objs.slots[at].value.root = s
     h.objs.slots[at].value.flags |= O_PROTO
     s
@@ -295,7 +326,7 @@ priv fn shape_add(mut h: Heap, from: u32, key: Key, flags: Flags) -> u32 {
     for t in h.shapes[from].next {
         if t.key == key && t.flags == flags { return t.to }
     }
-    let s = Shape { proto: h.shapes[from].proto, props: h.shapes[from].props.clone(), index: h.shapes[from].index.clone(), next: [], shared: true, marked: false, live: true }
+    let s = Shape { proto: h.shapes[from].proto, props: h.shapes[from].props.clone(), index: h.shapes[from].index.clone(), shared: true, live: true, ..std.Default.default() }
     shape_push(mut s, key, flags)
     let to = add_shape(mut h, move s)
     h.shapes[from].next.push(Transition { key, flags, to })
@@ -306,7 +337,7 @@ priv fn shape_add(mut h: Heap, from: u32, key: Key, flags: Flags) -> u32 {
 priv fn own_shape(mut h: Heap, at: u32) {
     let s = h.objs.slots[at].value.shape
     if !h.shapes[s].shared { return }
-    let c = Shape { proto: h.shapes[s].proto, props: h.shapes[s].props.clone(), index: h.shapes[s].index.clone(), next: [], shared: false, marked: false, live: true }
+    let c = Shape { proto: h.shapes[s].proto, props: h.shapes[s].props.clone(), index: h.shapes[s].index.clone(), live: true, ..std.Default.default() }
     let to = add_shape(mut h, move c)
     h.objs.slots[at].value.shape = to
 }
@@ -331,7 +362,7 @@ priv fn touch_proto(mut h: Heap, at: u32) {
 // Objects.
 
 priv fn add_obj(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> ObjId {
-    let shape = root_shape(mut h, proto)
+    let shape = root_shape(mut h, proto, kind)
     add_shaped(mut h, shape, kind)
 }
 
@@ -385,7 +416,8 @@ priv fn set_proto(mut h: Heap, id: ObjId, proto: Option<ObjId>) {
     touch_proto(mut h, at)
     let s = h.objs.slots[at].value.shape
     if h.shapes[s].props.is_empty() && h.shapes[s].shared {
-        h.objs.slots[at].value.shape = root_shape(mut h, proto)
+        let kind = h.objs.slots[at].value.kind
+        h.objs.slots[at].value.shape = root_shape(mut h, proto, kind)
         return
     }
     own_shape(mut h, at)

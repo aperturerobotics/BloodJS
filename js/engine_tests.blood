@@ -167,3 +167,19 @@ test "a match may claim to reach past the end" {
 test "a decoder that its own options use" {
     check(r#"const d = new TextDecoder(), bytes = (...b) => new Uint8Array(b); const src = bytes(0x82, 0xac); const got = d.decode(src, { get stream() { d.decode(bytes(0xe2), { stream: true }); return false } }); const late = bytes(65, 66); const seen = new TextDecoder().decode(late, { get stream() { late[1] = 67; return false } }); d.decode(bytes(0xe2, 0x82), { stream: true }); const twice = d.decode(bytes(0x41), { get stream() { d.decode(); return true } }); return [got, seen, twice]"#, r#"["€","AC","A"]"#)
 }
+
+test "a cached property access never answers for another kind of object" {
+    check(r#"const g = x => x.name; const o = Object.create(Function.prototype), p = Object.create(Function.prototype); const q = {}; Object.setPrototypeOf(q, p); function foo() {} function bar() {} Object.setPrototypeOf(bar, p); return [g(o), g(o), g(foo), g(q), g(q), g(bar), foo.name, bar.name]"#, r#"["","","foo","","","bar","foo","bar"]"#)
+    check(r#"const s = (x, v) => { x.length = v }; const P = {}; s(Object.create(P), 1); s(Object.create(P), 1); const a = [1, 2, 3]; Object.setPrototypeOf(a, P); s(a, 1); const g = x => x.length; const o = Object.create(P); o.length = 9; g(o); g(o); const b = [4, 5]; Object.setPrototypeOf(b, P); return [Object.keys(a), a.length, g(b)]"#, r#"[["0"],1,2]"#)
+    check(r#"const s = (x, v) => { x.NaN = v }; const P = {}; s(Object.create(P), 1); s(Object.create(P), 1); const list = [1]; Object.setPrototypeOf(list, P); s(list, 1); const a = new Uint8Array(2); Object.setPrototypeOf(a, P); s(a, 1); const g = x => x.NaN; P.NaN = 'up'; g(Object.create(P)); g(Object.create(P)); return [a.NaN === undefined, g(a) === undefined, Object.keys(a), Object.keys(list)]"#, r#"[true,true,["0","1"],["0","NaN"]]"#)
+    check(r#"const s = x => { x.k = 1 }; const F = function () {}; const P = F.prototype; for (let i = 0; i < 3; i++) s(Object.create(P)); const a = Reflect.construct(Array, [1, 2, 3], F); s(a); const f = () => 1; Object.setPrototypeOf(f, P); s(f); const t = Reflect.construct(String, ['ab'], F); s(t); return [Object.keys(a), a.length, Object.getOwnPropertyNames(f).sort(), f.name, Object.keys(t), t.length]"#, r#"[["0","1","2","k"],3,["k","length","name"],"f",["0","1","k"],2]"#)
+}
+
+test "a cached write that adds to a prototype is seen below it" {
+    check(r#"const g = x => x.v; const s = x => { x.v = 2 }; const base = { v: 1 }; const mid = Object.create(base), leaf = Object.create(mid); const was = [g(leaf), g(leaf)]; s(Object.create(base)); s(Object.create(base)); s(mid); return [was, g(leaf), leaf.v]"#, r#"[[1,1],2,2]"#)
+    check(r#"class A { constructor() { this.x = 1 } } const get = o => o.y; const add = o => { o.y = 'own' }; const p = new A(), kid = Object.create(p); Object.prototype.y = 'top'; get(kid); get(kid); add(new A()); add(new A()); add(p); const r = get(kid); delete Object.prototype.y; return [r, get(kid)]"#, r#"["own","own"]"#)
+}
+
+test "a setter that defines what it was asked to set runs each time" {
+    check(r#"let n = 0; const P = { set k(v) { n++; Object.defineProperty(this, 'k', { value: v * 2, writable: true, enumerable: true, configurable: true }) } }; const s = x => { x.k = 1; return x.k }; const got = []; for (let i = 0; i < 4; i++) got.push(s(Object.create(P))); return [n, got]"#, r#"[4,[2,2,2,2]]"#)
+}

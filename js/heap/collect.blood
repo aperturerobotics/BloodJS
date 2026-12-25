@@ -74,7 +74,11 @@ priv fn mark_drain(mut h: Heap, mut m: Marker) {
 priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
     let at = id.slot
     mark_shape(mut h, mut m, h.objs.slots[at].value.shape)
-    mark_shape(mut h, mut m, h.objs.slots[at].value.root)
+    let root = h.objs.slots[at].value.root
+    while root != 0 {
+        mark_shape(mut h, mut m, root)
+        root = h.shapes[root].sibling
+    }
     for i in 0..h.objs.slots[at].value.slots.len() { mark(mut h, mut m, h.objs.slots[at].value.slots[i]) }
     for i in 0..h.objs.slots[at].value.items.len() { mark(mut h, mut m, h.objs.slots[at].value.items[i]) }
     match h.objs.slots[at].value.kind {

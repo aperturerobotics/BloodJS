@@ -905,6 +905,7 @@ priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
     if c.to != 0 {
         if c.epoch != vm.heap.epoch { return false }
         vm.heap.objs.slots[row].value.shape = c.to
+        touch_proto(mut vm.heap, row)
         charge(mut vm.heap, 1)
         vm.heap.objs.slots[row].value.slots.push(v)
         return true
@@ -916,7 +917,7 @@ priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
 /// Finds data property `key` from `o`, remembering where in cache `ic`.
 priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: u32) -> Value needs { Host } fails { Fault } {
     let row = vm.heap.objs.index(o)
-    if vm.heap.objs.slots[row].value.flags & O_LAZY == 0 && !(vm.heap.objs.slots[row].value.kind is .Proxy { .. }) && !(is_exotic(vm.heap.objs.slots[row].value.kind) && (key == K_LENGTH || key_index(key) is .Some(_))) {
+    if in_slots(vm, o, key) {
         let shape = vm.heap.objs.slots[row].value.shape
         if shape_find(vm.heap.shapes[shape], key) is .Some(i) {
             if !has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) {
@@ -933,8 +934,16 @@ priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: 
     get(mut vm, code, recv, o, key)?
 }
 
-@inline
-priv fn is_exotic(k: Kind) -> bool { k is .Array | .Arguments | .String(_) | .TypedArray(_) }
+/// Whether `o` keeps `key` in a slot if it has it at all, so that its shape tells the whole answer.
+priv fn in_slots(vm: Vm, o: ObjId, key: Key) -> bool {
+    if obj_has(vm.heap, o, O_LAZY) { return false }
+    match kind_of(vm.heap, o) {
+        .Proxy { .. } => false
+        .Array | .Arguments | .String(_) => key != K_LENGTH && key_index(key) is .None
+        .TypedArray(_) => key_index(key) is .None && !is_number_name(vm.heap, key)
+        _ => true
+    }
+}
 
 /// The prototype of `o` that holds data property `key` in a slot, if every one before it is ordinary.
 priv fn find_holder(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<(ObjId, u32)> {
@@ -997,7 +1006,7 @@ priv fn set_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
     }
     let row = vm.heap.objs.index(o)
     let from = vm.heap.objs.slots[row].value.shape
-    let plain = vm.heap.objs.slots[row].value.flags & O_LAZY == 0 && !(vm.heap.objs.slots[row].value.kind is .Proxy { .. }) && !(is_exotic(vm.heap.objs.slots[row].value.kind) && (key == K_LENGTH || key_index(key) is .Some(_)))
+    let plain = in_slots(vm, o, key)
     set(mut vm, code, o, key, v)?
     if !plain { return }
     remember_write(mut vm, code, o, from, key, ic)
@@ -1015,13 +1024,20 @@ priv fn remember_write(mut vm: Vm, code: Code, o: ObjId, from: u32, key: Key, ic
         return
     }
 
+    // A setter may have done anything to the object, so the write must be known to be one step.
+    let step = false
+    for t in vm.heap.shapes[from].next { step = step || t.to == now && t.key == key }
+    if !step { return }
+
     // An addition is safe to repeat while no prototype gains the key, which the epoch tells.
-    if !vm.heap.shapes[from].shared || !vm.heap.shapes[now].shared || i.to_u64() + 1 != vm.heap.shapes[now].props.len() { return }
-    if vm.heap.shapes[now].props.len() != vm.heap.shapes[from].props.len() + 1 { return }
     if vm.heap.objs.slots[row].value.flags & O_PROTO != 0 { return }
     let at = vm.heap.shapes[now].proto
     while at is .Some(p) {
-        if own(mut vm, code, p, key) is .Missing | .Slot { .. } {} else { return }
+        match own(mut vm, code, p, key) {
+            .Missing => {}
+            .Slot { flags: f, .. } if !has(f, ACCESSOR) && has(f, WRITABLE) => {}
+            _ => return
+        }
         at = proto_of(vm.heap, p)
     }
     vm.ics[ic] = Ic { shape: from, to: now, slot: i, epoch: vm.heap.epoch, holder: .None }

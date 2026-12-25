@@ -33,7 +33,9 @@ A property key is one word: an interned string, a symbol or an array index.
 
 **Objects share shapes.** A shape maps keys to slots and names the prototype. Adding a property
 follows a transition, so objects built the same way share a shape and an inline cache can check one
-number. An object with more than 64 keys, or one that loses or redefines a key, gets a shape of its own. Array elements live in a dense vector beside the slots.
+number. An object with more than 64 keys, or one that loses or redefines a key, gets a shape of its own.
+Arrays, typed arrays and functions find some names outside their slots, so each of these starts from an
+empty shape of its own even when a program gives them all one prototype. Array elements live in a dense vector beside the slots.
 
 **One stack, no native recursion for program calls.** A call lays the callee's frame over its
 arguments. Program functions calling program functions stay inside one `exec` loop. Only a built-in

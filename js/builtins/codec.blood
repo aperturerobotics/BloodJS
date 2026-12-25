@@ -194,7 +194,7 @@ priv fn text_decoder_decode(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     let d = decode_utf8(input, stream, bits & (D_STARTED | D_KEEP_BOM) == 0)
     let next = bits & ~D_STARTED
     let keep: u32 = 0
-    if d.text.len() > MAX_STRING { fail too_long(mut vm, code) }
+    if d.text.len() > MAX_STRING { fail text_refused(mut vm, code, d.text.len()) }
     if stream {
         if bits & D_STARTED != 0 || d.any { next |= D_STARTED }
         for i in d.rest..input.len() { keep = keep << 8 | input[i].to_u32() }

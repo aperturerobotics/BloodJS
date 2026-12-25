@@ -48,7 +48,7 @@ priv fn encode(mut vm: Vm, code: Code, a: Args, name: str, also: str) -> Value n
     let out = ""
     let i: u64 = 0
     while i < t.len() {
-        if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+        if out.len() > MAX_STRING { fail text_refused(mut vm, code, out.len()) }
         let u = t.unit(i)
         if uri_keeps(u, also) {
             out.push_byte(u.to_u8() & 127)

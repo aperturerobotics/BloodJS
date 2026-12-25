@@ -686,7 +686,7 @@ priv fn headers_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
     for i in at..end {
         if i > at && (i - at) % 2 == 0 { b.push_str(", ") }
         if (i - at) % 2 == 1 { if item(vm.heap, o, i) is .Str(s) { b.push_text(flat_text(mut vm, s)) } }
-        if b.len() > MAX_STRING { fail too_long(mut vm, code) }
+        if b.len() > MAX_STRING { fail text_refused(mut vm, code, b.len()) }
     }
     spend(mut vm.heap, b.len() / 16 + end - at)
     made_text(mut vm, code, b.finish())?

@@ -290,8 +290,16 @@ priv fn text_value(mut vm: Vm, move t: Text) -> Value {
 
 /// The string `t`, which a built-in put together, refused when it is longer than a string may be.
 priv fn made_text(mut vm: Vm, code: Code, move t: Text) -> Value fails { Fault } {
-    if t.len() > MAX_STRING { fail too_long(mut vm, code) }
+    if t.len() > MAX_STRING { fail text_refused(mut vm, code, t.len()) }
     text_value(mut vm, move t)
+}
+
+/// The error for text that became too long once `n` characters of it were put together, which it spends: a
+/// program can catch it and ask again.
+@cold
+priv fn text_refused(mut vm: Vm, code: Code, n: u64) -> Fault {
+    spend(mut vm.heap, n / 16)
+    too_long(mut vm, code)
 }
 
 @cold

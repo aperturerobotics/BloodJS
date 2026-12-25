@@ -288,3 +288,17 @@ test "calls in a row stop for the limits" {
     // A result the program lets go of at once is not held against it.
     assert eval("return ['abcdefghij'.repeat(400000).length, 'abcdefghij'.repeat(400000).length]", Limits { memory: 3_000_000 }) == "[4000000,4000000]"
 }
+
+test "text that is refused spends what it took" {
+    let s = "const s = 'k'.repeat(1 << 22), a = [s, s, s, s, s];"
+    let out = ""
+    for (setup, x) in [
+        ("const h = new Headers(a.map(v => ['set-cookie', v]));", "h.get('set-cookie')"), ("const h = new Headers({ a: 'k'.repeat(16777210) });", "h.append('a', '0123456789')"), ("", "a.join('')")
+        ("const p = new URLSearchParams({ [s]: s, a: s, b: s, c: s });", "String(p)"), ("", "'abcde'.replaceAll(/./g, s)"), ("", "'aaaaa'.replaceAll('a', s)"), ("", "JSON.stringify(a)"), ("", "String.raw({ raw: a })")
+        ("const w = 'é'.repeat(3e6);", "encodeURIComponent(w)")
+    ] {
+        let got = eval("$s $setup for (let i = 0; i < 6; i++) try { $x; return 0 } catch {} return 1", Limits { steps: .Some(5_000_000) })
+        if got != "halted HaltKind.Steps" { out.push("$x gave $got\n") }
+    }
+    assert out == ""
+}

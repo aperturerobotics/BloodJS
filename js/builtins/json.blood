@@ -347,7 +347,7 @@ priv fn write_json(mut vm: Vm, code: Code, mut w: Writer, v: Value) needs { Host
         .BigInt(_) => fail type_error(mut vm, code, "Do not know how to serialize a BigInt; convert it first, e.g. `String(n)`.")
         .Object(o) => write_object(mut vm, code, mut w, o)?
     }
-    if w.out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+    if w.out.len() > MAX_STRING { fail text_refused(mut vm, code, w.out.len()) }
 }
 
 priv fn new_line(mut w: Writer) {

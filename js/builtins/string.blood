@@ -88,7 +88,7 @@ priv fn string_raw(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     for i in 0..n.to_u64() {
         let x = get_index(mut vm, code, r, i)?
         out.push_text(to_text(mut vm, code, x)?)
-        if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+        if out.len() > MAX_STRING { fail text_refused(mut vm, code, out.len()) }
         tick(mut vm, code)?
         if (i + 1).to_f64() < n && i + 1 < a.count.to_u64() { out.push_text(to_text(mut vm, code, arg(vm, a, i.to_u32() + 1))?) }
     }
@@ -470,7 +470,7 @@ priv fn replace_text(mut vm: Vm, code: Code, a: Args, all: bool) -> Value needs 
         } else {
             expand(mut out, template, text_of(vm.heap, s), i, i + k, [], [])
         }
-        if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+        if out.len() > MAX_STRING { fail text_refused(mut vm, code, out.len()) }
         from = i + k
         if !all { break }
         at = i + std.num.max(k, 1)

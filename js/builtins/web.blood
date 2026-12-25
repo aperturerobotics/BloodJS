@@ -1,0 +1,727 @@
+/// `URL`, `URLSearchParams`, `Headers` and `crypto`.
+///
+/// Each object keeps its state in its items, as strings. A list of pairs starts at item 1, names and
+/// values in turn, after the URL that `searchParams` belongs to.
+namespace js
+
+/// The items of a `URL`. An absent part is undefined.
+priv const URL_PARAMS: u64 = 0
+priv const URL_SCHEME: u64 = 1
+priv const URL_USERNAME: u64 = 2
+priv const URL_PASSWORD: u64 = 3
+priv const URL_HOST: u64 = 4
+priv const URL_PORT: u64 = 5
+priv const URL_PATH: u64 = 6
+priv const URL_QUERY: u64 = 7
+priv const URL_FRAGMENT: u64 = 8
+priv const URL_OPAQUE: u64 = 9
+
+/// The parts a program can read, and whether it can set them. A part's position is captured by its
+/// getter and setter.
+priv const URL_FIELDS: [(str, bool); 12] = [
+    ("href", true), ("origin", false), ("protocol", true), ("username", true), ("password", true), ("host", true)
+    ("hostname", true), ("port", true), ("pathname", true), ("search", true), ("hash", true), ("searchParams", false)
+]
+
+priv fn install_web(mut vm: Vm) {
+    let object = vm.realm.object
+    let u = proto_object(mut vm, object)
+    vm.realm.url = u
+    let f = constructor(mut vm, "URL", 1, .UrlConstructor, u)
+    methods(mut vm, f, [("canParse", 1, .UrlCanParse), ("parse", 1, .UrlParse)])
+    for i in 0..URL_FIELDS.len() {
+        let (s, writable) = URL_FIELDS[i]
+        let get = native_fn(mut vm, "get $s", 0, .UrlGet, [.Num(i.to_f64())])
+        let set: Value = if writable { .Object(native_fn(mut vm, "set $s", 1, .UrlSet, [.Num(i.to_f64())])) } else { .Undefined }
+        let pair = accessor_pair(mut vm, .Object(get), set)
+        add_prop(mut vm.heap, u, name(mut vm.heap, s), pair, Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+    }
+    methods(mut vm, u, [("toString", 0, .UrlToString), ("toJSON", 0, .UrlToString)])
+    tag(mut vm, u, "URL")
+
+    let p = proto_object(mut vm, object)
+    vm.realm.params = p
+    let _ = constructor(mut vm, "URLSearchParams", 0, .ParamsConstructor, p)
+    getter(mut vm, p, K_SIZE, "size", .ParamsSize)
+    methods(mut vm, p, [
+        ("append", 2, .ParamsAppend), ("delete", 1, .ParamsDelete), ("get", 1, .ParamsGet), ("getAll", 1, .ParamsGetAll)
+        ("has", 1, .ParamsHas), ("set", 2, .ParamsSet), ("sort", 0, .ParamsSort), ("keys", 0, .ParamsKeys)
+        ("values", 0, .ParamsValues), ("entries", 0, .ParamsEntries), ("toString", 0, .ParamsToString), ("forEach", 1, .ParamsForEach)
+    ])
+    alias_entries(mut vm, p)
+    tag(mut vm, p, "URLSearchParams")
+    vm.realm.params_iter = iter_proto(mut vm, "URLSearchParams Iterator")
+
+    let h = proto_object(mut vm, object)
+    vm.realm.headers = h
+    let _ = constructor(mut vm, "Headers", 0, .HeadersConstructor, h)
+    methods(mut vm, h, [
+        ("append", 2, .HeadersAppend), ("delete", 1, .HeadersDelete), ("get", 1, .HeadersGet), ("getSetCookie", 0, .HeadersGetSetCookie)
+        ("has", 1, .HeadersHas), ("set", 2, .HeadersSet), ("keys", 0, .HeadersKeys), ("values", 0, .HeadersValues)
+        ("entries", 0, .HeadersEntries), ("forEach", 1, .HeadersForEach)
+    ])
+    alias_entries(mut vm, h)
+    tag(mut vm, h, "Headers")
+    vm.realm.headers_iter = iter_proto(mut vm, "Headers Iterator")
+
+    let c = new_object(mut vm)
+    methods(mut vm, c, [("randomUUID", 0, .CryptoRandomUuid), ("getRandomValues", 1, .CryptoGetRandomValues)])
+    tag(mut vm, c, "Crypto")
+    global(mut vm, "crypto", .Object(c))
+}
+
+/// Makes `entries` what iterates an object that inherits from `o`.
+priv fn alias_entries(mut vm: Vm, o: ObjId) {
+    let k = name(mut vm.heap, "entries")
+    add_prop(mut vm.heap, o, S_ITERATOR, find_data(vm, o, k) ?? .Undefined, F_HIDDEN)
+}
+
+/// Refuses a call of `method` with fewer than `n` arguments.
+priv fn need_args(mut vm: Vm, code: Code, a: Args, method: str, n: u32) fails { Fault } {
+    if a.count < n { fail type_error(mut vm, code, "$method requires $n argument${if n == 1 { "" } else { "s" }}.") }
+}
+
+/// Text `v` converts to, held, with each lone surrogate replaced.
+priv fn scalar_text(mut vm: Vm, code: Code, v: Value) -> StrId needs { Host } fails { Fault } {
+    let s = to_str(mut vm, code, v)?
+    let t = flat_text(mut vm, s)
+    let clean: Option<Text> = if t is .Wide(_) { .Some(Text.of(t.to_utf8())) } else { .None }
+    if clean is .Some(c) { if hold(mut vm, text_value(mut vm, c)) is .Str(x) { return x } }
+    let _ = hold(mut vm, .Str(s))
+    s
+}
+
+// URL.
+
+priv fn part(vm: Vm, o: ObjId, i: u64) -> Option<str> { if item(vm.heap, o, i) is .Str(s) { .Some(text_of(vm.heap, s).to_utf8()) } else { .None } }
+
+priv fn read_url(vm: Vm, o: ObjId) -> Url {
+    Url {
+        scheme: part(vm, o, URL_SCHEME) ?? "", username: part(vm, o, URL_USERNAME) ?? "", password: part(vm, o, URL_PASSWORD) ?? ""
+        host: part(vm, o, URL_HOST), port: part(vm, o, URL_PORT) ?? "", path: part(vm, o, URL_PATH) ?? ""
+        opaque: item(vm.heap, o, URL_OPAQUE) is .Bool(true), query: part(vm, o, URL_QUERY), fragment: part(vm, o, URL_FRAGMENT)
+    }
+}
+
+priv fn write_url(mut vm: Vm, o: ObjId, u: Url) {
+    let items: Vec<Value> = [item(vm.heap, o, URL_PARAMS)]
+    let parts: Vec<Option<str>> = [.Some(u.scheme.clone()), .Some(u.username.clone()), .Some(u.password.clone()), u.host.clone(), .Some(u.port.clone()), .Some(u.path.clone()), u.query.clone(), u.fragment.clone()]
+    for s in parts {
+        items.push(if s is .Some(x) { str_value(mut vm.heap, x) } else { .Undefined })
+    }
+    items.push(.Bool(u.opaque))
+    set_items(mut vm.heap, o, move items)
+}
+
+/// Makes the list of params object `p` the pairs of query `q`.
+priv fn read_query(mut vm: Vm, code: Code, p: ObjId, q: Option<str>) fails { Fault } {
+    let items: Vec<Value> = [item(vm.heap, p, 0)]
+    if q is .Some(s) {
+        spend(mut vm.heap, s.len() / 8)
+        let list = parse_form(s)
+        check_length(mut vm, code, list.len() + 1)?
+        for x in list { items.push(str_value(mut vm.heap, x)) }
+    }
+    set_items(mut vm.heap, p, move items)
+}
+
+/// Parses the arguments of `URL`, where a second is the base.
+priv fn url_args(mut vm: Vm, code: Code, a: Args) -> Option<Url> needs { Host } fails { Fault } {
+    let s = scalar_text(mut vm, code, arg(vm, a, 0))?
+    let base: Option<Url> = .None
+    if !(arg(vm, a, 1) is .Undefined) {
+        let b = scalar_text(mut vm, code, arg(vm, a, 1))?
+        spend(mut vm.heap, str_len(vm.heap, b) / 8)
+        base = parse_url(text_of(vm.heap, b).to_utf8(), .None, mut vm.tables)
+        if base is .None { return .None }
+    }
+    spend(mut vm.heap, str_len(vm.heap, s) / 8)
+    parse_url(text_of(vm.heap, s).to_utf8(), base, mut vm.tables)
+}
+
+priv fn new_url(mut vm: Vm, code: Code, proto: ObjId, u: Url) -> Value fails { Fault } {
+    let o = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), .Url))
+    let p = add_obj(mut vm.heap, .Some(vm.realm.params), .Params)
+    set_items(mut vm.heap, p, [.Object(o)])
+    set_items(mut vm.heap, o, [.Object(p)])
+    write_url(mut vm, o, u)
+    read_query(mut vm, code, p, u.query)?
+    .Object(o)
+}
+
+priv fn url_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor URL requires 'new'.") }
+    if a.count == 0 { fail type_error(mut vm, code, "new URL(...) requires a URL string and an optional base URL.") }
+    let .Some(u) = url_args(mut vm, code, a)? else {
+        fail type_error(mut vm, code, if arg(vm, a, 1) is .Undefined { "new URL(...) received an invalid URL." } else { "new URL(...) received an invalid URL or base URL." })
+    }
+    let usual = vm.realm.url
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    new_url(mut vm, code, proto, u)?
+}
+
+priv fn url_can_parse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.count == 0 { fail type_error(mut vm, code, "URL.canParse requires a URL argument.") }
+    .Bool(url_args(mut vm, code, a)? is .Some(_))
+}
+
+priv fn url_parse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.count == 0 { fail type_error(mut vm, code, "URL.parse requires a URL argument.") }
+    let .Some(u) = url_args(mut vm, code, a)? else { return .Null }
+    let proto = vm.realm.url
+    new_url(mut vm, code, proto, u)?
+}
+
+priv fn this_url(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .Url { return o } }
+    fail type_error(mut vm, code, "URL.prototype.$method called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn url_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_url(mut vm, code, a, "toString")?
+    made_text(mut vm, code, Text.of(url_href(read_url(vm, o))))?
+}
+
+/// The name of the part whose position an accessor captured.
+priv fn url_field(vm: Vm, a: Args) -> str { if captured(vm, a, 0) is .Num(n) { URL_FIELDS[n.to_u64()].0 } else { "" } }
+
+priv fn url_get(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let field = url_field(vm, a)
+    let o = this_url(mut vm, code, a, field)?
+    let s = match field {
+        "searchParams" => return item(vm.heap, o, URL_PARAMS)
+        "username" => return item(vm.heap, o, URL_USERNAME)
+        "password" => return item(vm.heap, o, URL_PASSWORD)
+        "port" => return item(vm.heap, o, URL_PORT)
+        "pathname" => return item(vm.heap, o, URL_PATH)
+        "href" => url_href(read_url(vm, o))
+        "origin" => url_origin(read_url(vm, o), mut vm.tables)
+        "protocol" => "${part(vm, o, URL_SCHEME) ?? ""}:"
+        "host" => url_host(read_url(vm, o))
+        "hostname" => part(vm, o, URL_HOST) ?? ""
+        "search" => after_mark("?", part(vm, o, URL_QUERY))
+        _ => after_mark("#", part(vm, o, URL_FRAGMENT))
+    }
+    made_text(mut vm, code, Text.of(s))?
+}
+
+/// `s` after `mark`, or nothing when it is empty or absent.
+priv fn after_mark(mark: str, s: Option<str>) -> str { if s is .Some(x) && x != "" { "$mark$x" } else { "" } }
+
+priv fn url_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let field = url_field(vm, a)
+    let o = this_url(mut vm, code, a, field)?
+    let given = scalar_text(mut vm, code, arg(vm, a, 0))?
+    spend(mut vm.heap, str_len(vm.heap, given) / 8)
+    let s = text_of(vm.heap, given).to_utf8()
+    let u = read_url(vm, o)
+    match field {
+        "href" => { u = parse_url(s, .None, mut vm.tables) ?? fail type_error(mut vm, code, "URL.href received an invalid value.") }
+        "protocol" => set_url_scheme(mut u, s)
+        "username" => { if has_authority(u) { u.username = percent_encode(s, .Userinfo) } }
+        "password" => { if has_authority(u) { u.password = percent_encode(s, .Userinfo) } }
+        "host" => set_url_host(mut u, s, false, mut vm.tables)
+        "hostname" => set_url_host(mut u, s, true, mut vm.tables)
+        "port" => set_url_port(mut u, s)
+        "pathname" => set_url_path(mut u, s)
+        "search" => set_url_query(mut u, s)
+        _ => set_url_fragment(mut u, s)
+    }
+    write_url(mut vm, o, u)
+    if field is "href" | "search" { if item(vm.heap, o, URL_PARAMS) is .Object(p) { read_query(mut vm, code, p, u.query)? } }
+    .Undefined
+}
+
+// Lists of pairs.
+
+/// Appends pairs to list `o` from `v`: the pairs an iterable gives, or an object's own properties.
+priv fn read_pairs(mut vm: Vm, code: Code, o: ObjId, v: Value, class: str, refusal: str) needs { Host } fails { Fault } {
+    let .Object(from) = v else { fail type_error(mut vm, code, refusal) }
+    if is_nullish(get(mut vm, code, v, from, S_ITERATOR)?) {
+        // A built-in object that gives no pairs is a mistake rather than a record.
+        if !(kind_of(vm.heap, from) is .Plain | .Array | .Error | .Arguments | .Proxy { .. }) { fail type_error(mut vm, code, refusal) }
+        let keys = enumerable_keys(mut vm, code, from)?
+        for k in keys { let _ = hold_key(mut vm, k) }
+        for k in keys {
+            let x = hold(mut vm, get(mut vm, code, v, from, k)?)
+            let s = scalar_text(mut vm, code, key_value(mut vm.heap, k))?
+            let t = scalar_text(mut vm, code, x)?
+            add_pair(mut vm, code, o, s, t)?
+        }
+        return
+    }
+    let at = iter_operands(mut vm, code, v)?
+    let floor = vm.roots.len()
+    while iter_next(mut vm, code, at)? is .Some(pair) {
+        let wrong = "new $class(...) expects iterable [name, value] pairs."
+        let .Object(p) = hold(mut vm, pair) else { fail type_error(mut vm, code, wrong) }
+        if is_nullish(get(mut vm, code, pair, p, S_ITERATOR)?) { fail type_error(mut vm, code, wrong) }
+        let inner = iter_operands(mut vm, code, pair)?
+        let two: Vec<StrId> = []
+        while iter_next(mut vm, code, inner)? is .Some(x) {
+            if two.len() == 2 { fail type_error(mut vm, code, wrong) }
+            two.push(scalar_text(mut vm, code, hold(mut vm, x))?)
+        }
+        drop_values(mut vm, 2)
+        if two.len() != 2 { fail type_error(mut vm, code, wrong) }
+        add_pair(mut vm, code, o, two[0], two[1])?
+        release(mut vm, floor)
+    }
+    drop_values(mut vm, 2)
+}
+
+/// Adds a pair to list `o`, as its class adds one. The name and value are held.
+priv fn add_pair(mut vm: Vm, code: Code, o: ObjId, k: StrId, v: StrId) needs { Host } fails { Fault } {
+    if kind_of(vm.heap, o) is .Headers {
+        let name = header_name(mut vm, code, k)?
+        let value = header_value(mut vm, code, k, v)?
+        return add_header(mut vm, code, o, name, value)?
+    }
+    append_item(mut vm, code, o, .Str(k))?
+    append_item(mut vm, code, o, .Str(v))?
+}
+
+/// The next pair of the list an iterator goes through, which may have changed since the last.
+priv fn step_pairs(mut vm: Vm, it: ObjId, at: u32, mode: IterMode) -> Option<Value> {
+    let .Object(o) = item(vm.heap, it, 0) else { return .None }
+    let i = at.to_u64()
+    if i + 1 >= vm.heap.objs.get(o).items.len() {
+        set_items(mut vm.heap, it, [])
+        return .None
+    }
+    set_kind(mut vm.heap, it, .PairIter { at: at + 2, mode })
+    let k = item(vm.heap, o, i)
+    let v = item(vm.heap, o, i + 1)
+    .Some(match mode {
+        .Keys => k
+        .Values => v
+        .Entries => .Object(new_array(mut vm, [k, v]))
+    })
+}
+
+priv fn pair_iterator(mut vm: Vm, o: ObjId, mode: IterMode) -> Value {
+    let proto = if kind_of(vm.heap, o) is .Headers { vm.realm.headers_iter } else { vm.realm.params_iter }
+    let it = add_obj(mut vm.heap, .Some(proto), .PairIter { at: 1, mode })
+    set_items(mut vm.heap, it, [.Object(o)])
+    .Object(it)
+}
+
+/// Calls argument 0 with each value and name of list `o`, which it may change.
+priv fn each_pair(mut vm: Vm, code: Code, a: Args, o: ObjId, method: str) -> Value needs { Host } fails { Fault } {
+    let f = arg_fn(mut vm, code, a, 0, method)?
+    let i: u64 = 1
+    while i + 1 < vm.heap.objs.get(o).items.len() {
+        let k = item(vm.heap, o, i)
+        let v = item(vm.heap, o, i + 1)
+        let _ = call(mut vm, code, f, arg(vm, a, 1), [v, k, .Object(o)])?
+        i += 2
+    }
+    .Undefined
+}
+
+/// Whether item `i` of list `o` is the string `s`.
+priv fn item_is(mut vm: Vm, o: ObjId, i: u64, s: StrId) -> bool { item(vm.heap, o, i) is .Str(x) && strs_equal(mut vm.heap, x, s) }
+
+/// Takes the pairs named `k` out of list `o`, or only those with value `v` when one is given. With
+/// `first`, the first of them stays, with that value. Gives whether there was one.
+priv fn drop_pairs(mut vm: Vm, o: ObjId, k: StrId, v: Option<StrId>, first: Option<StrId>) -> bool {
+    let n = vm.heap.objs.get(o).items.len()
+    spend(mut vm.heap, n / 2)
+    let kept: Vec<Value> = [item(vm.heap, o, 0)]
+    let found = false
+    let i: u64 = 1
+    while i + 1 < n {
+        if item_is(mut vm, o, i, k) && (v is .None || v is .Some(x) && item_is(mut vm, o, i + 1, x)) {
+            if first is .Some(x) && !found {
+                kept.push(item(vm.heap, o, i))
+                kept.push(.Str(x))
+            }
+            found = true
+        } else {
+            kept.push(item(vm.heap, o, i))
+            kept.push(item(vm.heap, o, i + 1))
+        }
+        i += 2
+    }
+    if found { set_items(mut vm.heap, o, move kept) }
+    found
+}
+
+// URLSearchParams.
+
+priv fn params_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor URLSearchParams requires 'new'.") }
+    let usual = vm.realm.params
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    let o = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), .Params))
+    set_items(mut vm.heap, o, [.Undefined])
+    let v = arg(vm, a, 0)
+    if v is .Object(_) {
+        read_pairs(mut vm, code, o, v, "URLSearchParams", "new URLSearchParams(...) expects a query string, data object, or synchronous iterable pairs.")?
+    } else if !(v is .Undefined) {
+        let s = scalar_text(mut vm, code, v)?
+        let q = text_of(vm.heap, s).to_utf8()
+        read_query(mut vm, code, o, .Some(if q.starts_with("?") { q[1..].clone() } else { q }))?
+    }
+    .Object(o)
+}
+
+priv fn this_params(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .Params { return o } }
+    fail type_error(mut vm, code, "URLSearchParams.prototype.$method called on incompatible receiver ${describe(vm, v)}.")
+}
+
+/// The receiver of a method that takes at least `n` arguments, and the name that is the first.
+priv fn params_named(mut vm: Vm, code: Code, a: Args, method: str, n: u32) -> (ObjId, StrId) needs { Host } fails { Fault } {
+    need_args(mut vm, code, a, "URLSearchParams.$method", n)?
+    let o = this_params(mut vm, code, a, method)?
+    let k = scalar_text(mut vm, code, arg(vm, a, 0))?
+    (o, k)
+}
+
+/// The value that is an optional second argument.
+priv fn params_value(mut vm: Vm, code: Code, a: Args) -> Option<StrId> needs { Host } fails { Fault } { if arg(vm, a, 1) is .Undefined { .None } else { .Some(scalar_text(mut vm, code, arg(vm, a, 1))?) } }
+
+/// The list as a query.
+priv fn params_text(mut vm: Vm, o: ObjId) -> str {
+    let out = ""
+    for i in 1..vm.heap.objs.get(o).items.len() {
+        if i > 1 { out.push(if i % 2 == 1 { "&" } else { "=" }) }
+        if item(vm.heap, o, i) is .Str(s) { push_form(mut out, flat_text(mut vm, s).to_utf8()) }
+    }
+    spend(mut vm.heap, out.len() / 8)
+    out
+}
+
+/// Writes a list that has changed into the query of the URL it belongs to.
+priv fn params_changed(mut vm: Vm, code: Code, o: ObjId) -> Value fails { Fault } {
+    if item(vm.heap, o, 0) is .Object(u) {
+        let s = params_text(mut vm, o)
+        let q: Value = if s == "" { .Undefined } else { made_text(mut vm, code, Text.of(s))? }
+        set_item(mut vm.heap, u, URL_QUERY, q)
+    }
+    .Undefined
+}
+
+priv fn params_size(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_params(mut vm, code, a, "size")?
+    .Num((vm.heap.objs.get(o).items.len() / 2).to_f64())
+}
+
+priv fn params_append(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k) = params_named(mut vm, code, a, "append", 2)?
+    let v = scalar_text(mut vm, code, arg(vm, a, 1))?
+    add_pair(mut vm, code, o, k, v)?
+    params_changed(mut vm, code, o)?
+}
+
+priv fn params_delete(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k) = params_named(mut vm, code, a, "delete", 1)?
+    let v = params_value(mut vm, code, a)?
+    let _ = drop_pairs(mut vm, o, k, v, .None)
+    params_changed(mut vm, code, o)?
+}
+
+priv fn params_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k) = params_named(mut vm, code, a, "get", 1)?
+    let i: u64 = 1
+    while i + 1 < vm.heap.objs.get(o).items.len() {
+        if item_is(mut vm, o, i, k) { return item(vm.heap, o, i + 1) }
+        spend(mut vm.heap, 1)
+        i += 2
+    }
+    .Null
+}
+
+priv fn params_get_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k) = params_named(mut vm, code, a, "getAll", 1)?
+    let out: Vec<Value> = []
+    let n = vm.heap.objs.get(o).items.len()
+    spend(mut vm.heap, n / 2)
+    let i: u64 = 1
+    while i + 1 < n {
+        if item_is(mut vm, o, i, k) { out.push(item(vm.heap, o, i + 1)) }
+        i += 2
+    }
+    .Object(new_array(mut vm, move out))
+}
+
+priv fn params_has(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k) = params_named(mut vm, code, a, "has", 1)?
+    let v = params_value(mut vm, code, a)?
+    let i: u64 = 1
+    while i + 1 < vm.heap.objs.get(o).items.len() {
+        if item_is(mut vm, o, i, k) && (v is .None || v is .Some(x) && item_is(mut vm, o, i + 1, x)) { return .Bool(true) }
+        spend(mut vm.heap, 1)
+        i += 2
+    }
+    .Bool(false)
+}
+
+priv fn params_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k) = params_named(mut vm, code, a, "set", 2)?
+    let v = scalar_text(mut vm, code, arg(vm, a, 1))?
+    if !drop_pairs(mut vm, o, k, .None, .Some(v)) { add_pair(mut vm, code, o, k, v)? }
+    params_changed(mut vm, code, o)?
+}
+
+priv fn params_sort(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_params(mut vm, code, a, "sort")?
+    let list: Vec<(Text, u64)> = []
+    let i: u64 = 1
+    while i + 1 < vm.heap.objs.get(o).items.len() {
+        if item(vm.heap, o, i) is .Str(s) {
+            let t = flat_text(mut vm, s).to_owned()
+            list.push((move t, i))
+        }
+        i += 2
+    }
+    spend(mut vm.heap, list.len() * 8)
+    list.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    let items: Vec<Value> = [item(vm.heap, o, 0)]
+    for e in list {
+        items.push(item(vm.heap, o, e.1))
+        items.push(item(vm.heap, o, e.1 + 1))
+    }
+    set_items(mut vm.heap, o, move items)
+    params_changed(mut vm, code, o)?
+}
+
+priv fn params_keys(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { pair_iterator(mut vm, this_params(mut vm, code, a, "keys")?, .Keys) }
+priv fn params_values(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { pair_iterator(mut vm, this_params(mut vm, code, a, "values")?, .Values) }
+priv fn params_entries(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { pair_iterator(mut vm, this_params(mut vm, code, a, "entries")?, .Entries) }
+
+priv fn params_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_params(mut vm, code, a, "toString")?
+    made_text(mut vm, code, Text.of(params_text(mut vm, o)))?
+}
+
+priv fn params_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    need_args(mut vm, code, a, "URLSearchParams.forEach", 1)?
+    let o = this_params(mut vm, code, a, "forEach")?
+    each_pair(mut vm, code, a, o, "URLSearchParams.forEach")?
+}
+
+// Headers. The list is kept as iterating gives it: names in order, each once with its values joined,
+// but one pair for each `set-cookie`.
+
+priv fn headers_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Headers requires 'new'.") }
+    let usual = vm.realm.headers
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    let o = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), .Headers))
+    set_items(mut vm.heap, o, [.Undefined])
+    let v = arg(vm, a, 0)
+    if !(v is .Undefined) { read_pairs(mut vm, code, o, v, "Headers", "new Headers(...) expects a record of names to values, iterable [name, value] pairs, or Headers.")? }
+    .Object(o)
+}
+
+priv fn this_headers(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .Headers { return o } }
+    fail type_error(mut vm, code, "Headers.prototype.$method called on incompatible receiver ${describe(vm, v)}.")
+}
+
+/// Name `k` in lowercase. It must be a token as HTTP defines one.
+priv fn header_name(mut vm: Vm, code: Code, k: StrId) -> str fails { Fault } {
+    let s = flat_text(mut vm, k).to_utf8()
+    let ok = s != ""
+    let bytes: [u8] = s
+    for b in bytes {
+        if !is_alpha(b) && !is_digit(b) && !(b is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~') { ok = false }
+    }
+    spend(mut vm.heap, s.len() / 8)
+    if !ok { fail type_error(mut vm, code, "Invalid header name: '$s'") }
+    std.text.ascii_lower_str(s)
+}
+
+/// Value `v` of the header named `k` without the white space around it.
+priv fn header_value(mut vm: Vm, code: Code, k: StrId, v: StrId) -> Text fails { Fault } {
+    let t = flat_text(mut vm, v).to_owned()
+    spend(mut vm.heap, t.len() / 8)
+    let from: u64 = 0
+    let to = t.len()
+    while from < to && t.unit(from) is 9 | 10 | 13 | 32 { from += 1 }
+    while to > from && t.unit(to - 1) is 9 | 10 | 13 | 32 { to -= 1 }
+    for i in from..to {
+        let u = t.unit(i)
+        if u is 0 | 10 | 13 || u > 255 { fail type_error(mut vm, code, "Header '${flat_text(mut vm, k).to_utf8()}' has invalid value") }
+    }
+    t.slice(from, to)
+}
+
+/// Where the first pair named `k` is in list `o`, or belongs, and whether there is one.
+priv fn header_at(vm: Vm, o: ObjId, k: str) -> (u64, bool) {
+    let t = Text.of(k)
+    let low: u64 = 0
+    let high = vm.heap.objs.get(o).items.len() / 2
+    while low < high {
+        let mid = (low + high) / 2
+        if item(vm.heap, o, mid * 2 + 1) is .Str(s) && text_of(vm.heap, s).cmp(t) == .Less { low = mid + 1 } else { high = mid }
+    }
+    let at = low * 2 + 1
+    (at, item(vm.heap, o, at) is .Str(s) && text_of(vm.heap, s) == t)
+}
+
+/// Where the pairs named `k` from `at` end.
+priv fn header_end(vm: Vm, o: ObjId, at: u64, k: str) -> u64 {
+    let t = Text.of(k)
+    let i = at
+    while i < vm.heap.objs.get(o).items.len() && item(vm.heap, o, i) is .Str(s) && text_of(vm.heap, s) == t { i += 2 }
+    i
+}
+
+/// Replaces items `from` up to `to` of list `o`.
+priv fn splice_list(mut vm: Vm, o: ObjId, from: u64, to: u64, with: [Value]) {
+    let items = spliced(vm.heap.objs.get(o).items, from, to - from, with)
+    spend(mut vm.heap, items.len() / 16)
+    set_items(mut vm.heap, o, move items)
+}
+
+priv fn add_header(mut vm: Vm, code: Code, o: ObjId, k: str, v: Text) needs { Host } fails { Fault } {
+    let (at, found) = header_at(vm, o, k)
+    if found && k != "set-cookie" {
+        if item(vm.heap, o, at + 1) is .Str(old) {
+            let b = TextBuilder.new()
+            b.push_text(flat_text(mut vm, old))
+            b.push_str(", ")
+            b.push_text(v)
+            let joined = made_text(mut vm, code, b.finish())?
+            set_item(mut vm.heap, o, at + 1, joined)
+        }
+    } else {
+        check_length(mut vm, code, vm.heap.objs.get(o).items.len() + 2)?
+        let end = header_end(vm, o, at, k)
+        let name = str_value(mut vm.heap, k)
+        let value = text_value(mut vm, v.clone())
+        splice_list(mut vm, o, end, end, [name, value])
+    }
+    tick(mut vm, code)?
+}
+
+/// The receiver of a method whose only argument is a name, and that name.
+priv fn headers_named(mut vm: Vm, code: Code, a: Args, method: str) -> (ObjId, str) needs { Host } fails { Fault } {
+    need_args(mut vm, code, a, "Headers.$method", 1)?
+    let o = this_headers(mut vm, code, a, method)?
+    let k = arg_str(mut vm, code, a, 0)?
+    (o, header_name(mut vm, code, k)?)
+}
+
+/// The receiver, name and value of a method that takes both.
+priv fn headers_pair(mut vm: Vm, code: Code, a: Args, method: str) -> (ObjId, str, Text) needs { Host } fails { Fault } {
+    need_args(mut vm, code, a, "Headers.$method", 2)?
+    let o = this_headers(mut vm, code, a, method)?
+    let k = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(k))
+    let v = arg_str(mut vm, code, a, 1)?
+    let name = header_name(mut vm, code, k)?
+    let value = header_value(mut vm, code, k, v)?
+    (o, name, value)
+}
+
+priv fn headers_append(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k, v) = headers_pair(mut vm, code, a, "append")?
+    add_header(mut vm, code, o, k, v)?
+    .Undefined
+}
+
+priv fn headers_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k, v) = headers_pair(mut vm, code, a, "set")?
+    let (at, _) = header_at(vm, o, k)
+    splice_list(mut vm, o, at, header_end(vm, o, at, k), [])
+    add_header(mut vm, code, o, k, v)?
+    .Undefined
+}
+
+priv fn headers_delete(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k) = headers_named(mut vm, code, a, "delete")?
+    let (at, found) = header_at(vm, o, k)
+    if found { splice_list(mut vm, o, at, header_end(vm, o, at, k), []) }
+    .Undefined
+}
+
+priv fn headers_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k) = headers_named(mut vm, code, a, "get")?
+    let (at, found) = header_at(vm, o, k)
+    if !found { return .Null }
+    let end = header_end(vm, o, at, k)
+    if end == at + 2 { return item(vm.heap, o, at + 1) }
+    let b = TextBuilder.new()
+    for i in at..end {
+        if i > at && (i - at) % 2 == 0 { b.push_str(", ") }
+        if (i - at) % 2 == 1 { if item(vm.heap, o, i) is .Str(s) { b.push_text(flat_text(mut vm, s)) } }
+    }
+    made_text(mut vm, code, b.finish())?
+}
+
+priv fn headers_get_set_cookie(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_headers(mut vm, code, a, "getSetCookie")?
+    let (at, _) = header_at(vm, o, "set-cookie")
+    let out: Vec<Value> = []
+    for i in at..header_end(vm, o, at, "set-cookie") { if (i - at) % 2 == 1 { out.push(item(vm.heap, o, i)) } }
+    .Object(new_array(mut vm, move out))
+}
+
+priv fn headers_has(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, k) = headers_named(mut vm, code, a, "has")?
+    .Bool(header_at(vm, o, k).1)
+}
+
+priv fn headers_keys(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { pair_iterator(mut vm, this_headers(mut vm, code, a, "keys")?, .Keys) }
+priv fn headers_values(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { pair_iterator(mut vm, this_headers(mut vm, code, a, "values")?, .Values) }
+priv fn headers_entries(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { pair_iterator(mut vm, this_headers(mut vm, code, a, "entries")?, .Entries) }
+
+priv fn headers_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    need_args(mut vm, code, a, "Headers.forEach", 1)?
+    let o = this_headers(mut vm, code, a, "forEach")?
+    each_pair(mut vm, code, a, o, "Headers.forEach")?
+}
+
+/// The names and values of a `Headers`, as the console shows them.
+priv fn shown_headers(mut vm: Vm, o: ObjId) -> str {
+    let out = "Headers {"
+    for i in 1..vm.heap.objs.get(o).items.len() {
+        if i > 1 { out.push(if i % 2 == 1 { "," } else { ":" }) }
+        if item(vm.heap, o, i) is .Str(s) { out.push(quoted(flat_text(mut vm, s))) }
+        if out.len() > SHOW_MAX { break }
+    }
+    out.push("}")
+    out
+}
+
+// crypto.
+
+priv fn random_bytes(mut vm: Vm, code: Code, n: u64) -> Vec<u8> needs { Host } fails { Fault } {
+    spend(mut vm.heap, n / 8)
+    Host.random_bytes(n) ?? fail throw_error(mut vm, code, .Error, "This host has no source of random bytes.")
+}
+
+priv fn crypto_random_uuid(mut vm: Vm, code: Code, _a: Args) -> Value needs { Host } fails { Fault } {
+    let b = random_bytes(mut vm, code, 16)?
+    let out = ""
+    for i in 0..16u64 {
+        if i is 4 | 6 | 8 | 10 { out.push("-") }
+        let x = if i == 6 { b[i] & 15 | 0x40 } else if i == 8 { b[i] & 0x3f | 0x80 } else { b[i] }
+        out.push(num_to_radix((x >> 4).to_f64(), 16))
+        out.push(num_to_radix((x & 15).to_f64(), 16))
+    }
+    str_value(mut vm.heap, out)
+}
+
+priv fn crypto_get_random_values(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    let wanted = "a Uint8Array"
+    if v is .Object(o) {
+        if typed_view(vm.heap, o) is .Some(w) {
+            if !(elem_name(w.elem) is "Float16" | "Float32" | "Float64") {
+                let bytes = random_bytes(mut vm, code, w.len * elem_size(w.elem))?
+                write_bytes(mut vm.heap, w, bytes)
+                return v
+            }
+            wanted = "an integer typed array"
+        }
+    }
+    fail type_error(mut vm, code, "crypto.getRandomValues expects $wanted, received ${describe(vm, v)}.")
+}

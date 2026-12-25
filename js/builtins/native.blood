@@ -78,6 +78,7 @@ pub enum Native {
     WeakMapGetOrInsert, WeakMapGetOrInsertComputed
     WeakMapHas, WeakMapSet, WeakSetAdd, WeakSetConstructor, WeakSetDelete, WeakSetHas, WrapResult
     WrapperNext, WrapperReturn
+    UrlConstructor, UrlCanParse, UrlParse, UrlGet, UrlSet, UrlToString, ParamsConstructor, ParamsSize, ParamsAppend, ParamsDelete, ParamsGet, ParamsGetAll, ParamsHas, ParamsSet, ParamsSort, ParamsKeys, ParamsValues, ParamsEntries, ParamsToString, ParamsForEach, HeadersConstructor, HeadersAppend, HeadersDelete, HeadersGet, HeadersGetSetCookie, HeadersHas, HeadersSet, HeadersKeys, HeadersValues, HeadersEntries, HeadersForEach, CryptoRandomUuid, CryptoGetRandomValues
 }
 
 /// Runs built-in `n` on the arguments `a` names.
@@ -474,6 +475,39 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .SymbolKeyFor => symbol_key_for(mut vm, code, a)?
         .SymbolToString => symbol_to_string(mut vm, code, a)?
         .SymbolValueOf => symbol_value_of(mut vm, code, a)?
+        .UrlConstructor => url_constructor(mut vm, code, a)?
+        .UrlCanParse => url_can_parse(mut vm, code, a)?
+        .UrlParse => url_parse(mut vm, code, a)?
+        .UrlGet => url_get(mut vm, code, a)?
+        .UrlSet => url_set(mut vm, code, a)?
+        .UrlToString => url_to_string(mut vm, code, a)?
+        .ParamsConstructor => params_constructor(mut vm, code, a)?
+        .ParamsSize => params_size(mut vm, code, a)?
+        .ParamsAppend => params_append(mut vm, code, a)?
+        .ParamsDelete => params_delete(mut vm, code, a)?
+        .ParamsGet => params_get(mut vm, code, a)?
+        .ParamsGetAll => params_get_all(mut vm, code, a)?
+        .ParamsHas => params_has(mut vm, code, a)?
+        .ParamsSet => params_set(mut vm, code, a)?
+        .ParamsSort => params_sort(mut vm, code, a)?
+        .ParamsKeys => params_keys(mut vm, code, a)?
+        .ParamsValues => params_values(mut vm, code, a)?
+        .ParamsEntries => params_entries(mut vm, code, a)?
+        .ParamsToString => params_to_string(mut vm, code, a)?
+        .ParamsForEach => params_for_each(mut vm, code, a)?
+        .HeadersConstructor => headers_constructor(mut vm, code, a)?
+        .HeadersAppend => headers_append(mut vm, code, a)?
+        .HeadersDelete => headers_delete(mut vm, code, a)?
+        .HeadersGet => headers_get(mut vm, code, a)?
+        .HeadersGetSetCookie => headers_get_set_cookie(mut vm, code, a)?
+        .HeadersHas => headers_has(mut vm, code, a)?
+        .HeadersSet => headers_set(mut vm, code, a)?
+        .HeadersKeys => headers_keys(mut vm, code, a)?
+        .HeadersValues => headers_values(mut vm, code, a)?
+        .HeadersEntries => headers_entries(mut vm, code, a)?
+        .HeadersForEach => headers_for_each(mut vm, code, a)?
+        .CryptoRandomUuid => crypto_random_uuid(mut vm, code, a)?
+        .CryptoGetRandomValues => crypto_get_random_values(mut vm, code, a)?
         .TextDecoderConstructor => text_decoder_constructor(mut vm, code, a)?
         .TextDecoderDecode => text_decoder_decode(mut vm, code, a)?
         .TextDecoderEncoding => text_decoder_encoding(mut vm, code, a)?
@@ -524,5 +558,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
 }

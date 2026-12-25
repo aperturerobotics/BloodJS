@@ -20,12 +20,15 @@ pub service Host default Host.Null {
     fn now_ms() -> f64
     /// A number from 0 up to 1.
     fn random() -> f64
+    /// `n` bytes nobody can guess, or nothing when the host has none.
+    fn random_bytes(n: u64) -> Option<Vec<u8>>
 }
 
 pub layer Host.Null: Host {
     fn log(_line: str) {}
     fn now_ms() -> f64 { 0.0 }
     fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
 }
 
 /// What a run may use. An absent limit is no limit.
@@ -158,7 +161,7 @@ pub fn Vm.new(move limits: Limits) -> Vm {
         max_depth: levels.to_u32()
         heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new()
         realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, base: 0, over: false, tables: TextTables { case: .None, normal: .None }
+        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
     }
     install(mut vm)

@@ -79,6 +79,7 @@ before the collector looks. Whatever can grow with use belongs in both the measu
 | `js/unicode` | character sets, case, normalization, and the tables behind them | `strings`, `regex` |
 | `js/heap` | arenas, values, shapes, tables, buffers, collector | `value`, `collector`, `internal/table` |
 | `js/vm` | interpreter, calls, properties, conversion, iteration, coroutines, jobs | `vm`, `exec`, `runtime` |
+| `js/web` | the URL parser, host names, form encoding | `builtins/web` |
 | `js/builtins` | the standard library | `builtins/*` |
 | `js/engine.blood` | public API, results as JSON | `core`, `engine`, `isojs.go` |
 | `cmd/bloodjs` | the command | `cmd/isojs` |
@@ -121,6 +122,8 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.
 - `Math.sumPrecise` rounds negative sums correctly. IsoJS copies its reference host's error of one last place.
 - Functions convert to text in arithmetic. IsoJS throws.
+- URLs follow WHATWG where the `url` crate differs: a drive letter written `C|` becomes `C:`. `Headers` gives
+  `set-cookie` in its place among the names, and arguments convert with the program's `toString`.
 
 BloodJS also counts steps and live bytes its own way. A limit stops the same runaway programs, but
 not at the same instruction, so IsoJS's exact step cases do not apply.
@@ -130,7 +133,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 - No `export`, private members, static blocks, `using` or TypeScript. An `import` finds only what the host already
   provides: a global by its module name, or `url`, `util` and `buffer`.
 - No `Array.fromAsync`.
-- No `URL`, `Headers`, `Buffer` or `crypto`. An `ArrayBuffer` cannot be resized or transferred.
+- No `Buffer`. An `ArrayBuffer` cannot be resized or transferred.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - Weak collections hold their keys strongly.
 - An array stores every index up to its length, and all its elements share one set of attributes.
@@ -143,5 +146,5 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 3. **Embedding**: host functions, sessions that keep bindings, modules a host supplies.
 4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
    data, so a snapshot is a write of the arenas and not a graph walk.
-5. **Web and Node library**: `URL`, `Headers`, `Buffer`, `Intl` data.
+5. **Web and Node library**: `Buffer`, `Intl` data.
 6. **Speed**: IsoJS's fast paths, measured against its `conformance/bench` programs.

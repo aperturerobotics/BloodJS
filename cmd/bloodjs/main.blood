@@ -6,6 +6,10 @@ namespace bloodjs
 priv layer HostStd: js.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     fn log(line: str) { print(line) }
     fn now_ms() -> f64 { std.time.wall_ns().to_f64() / 1_000_000.0 }
+    fn random_bytes(n: u64) -> Option<Vec<u8>> {
+        let bytes = std.sys.Random.bytes(n) ?? return .None
+        .Some(bytes)
+    }
     fn random() -> f64 {
         let bytes = std.sys.Random.bytes(7) ?? return 0.0
         let x: u64 = 0

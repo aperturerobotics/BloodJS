@@ -128,6 +128,14 @@ pub enum Kind {
     TextEncoder
     /// Flags, and the bytes of a character its stream has not finished, under their count.
     TextDecoder { bits: u8, held: u32 }
+    /// `items` holds the parts of the URL as strings: see [[URL_SCHEME]].
+    Url
+    /// `items` holds the URL the list belongs to, if any, then names and values in turn.
+    Params
+    /// The same, in the order of the names.
+    Headers
+    /// Goes through a list of pairs. `items` holds the list, or nothing once it is done.
+    PairIter { at: u32, mode: IterMode }
     /// `items` holds the getter and the setter.
     Accessor
     /// `items` holds the target and the handler, or nothing once it is revoked.

@@ -86,8 +86,8 @@ priv fn crossing(mut vm: Vm, code: Code, v0: Value, key: Key, root: bool) -> Val
     if is_callable(vm, v) { .Undefined } else { v }
 }
 
-/// Writes a value [[crossing]] gave as JSON for the host. A Set crosses as its values, and an error with
-/// its name and message first.
+/// Writes a value [[crossing]] gave as JSON for the host. A Set crosses as its values, an error with
+/// its name and message first, search parameters as their text, and headers as an object.
 priv fn cross(mut vm: Vm, code: Code, mut out: TextBuilder, v: Value, inside: Vec<ObjId>) needs { Host } fails { Fault } {
     if inside.len() > CROSS_DEPTH { fail range_error(mut vm, code, "Value exceeds the maximum depth of $CROSS_DEPTH.") }
     match v {
@@ -128,6 +128,14 @@ priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, ins
         cross_items(mut vm, code, mut out, o, inside)?
         return
     }
+    if kind is .Params {
+        push_quoted(mut out, Text.of(params_text(mut vm, o)))
+        return
+    }
+    if kind is .Headers {
+        cross_headers(mut vm, mut out, o)
+        return
+    }
     let start = vm.roots.len()
     let keys: Vec<Key> = if kind is .Error { [K_NAME, K_MESSAGE] } else { [] }
     let fixed = keys.len()
@@ -150,6 +158,24 @@ priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, ins
         cross(mut vm, code, mut out, x, inside)?
     }
     vm.roots.truncate(start)
+    out.push_str("}")
+}
+
+/// Writes headers as an object, with the values of a repeated name joined.
+priv fn cross_headers(mut vm: Vm, mut out: TextBuilder, o: ObjId) {
+    out.push_str("{")
+    let i: u64 = 1
+    while part(vm, o, i) is .Some(k) && part(vm, o, i + 1) is .Some(v) {
+        if i > 1 { out.push_str(",") }
+        i += 2
+        while part(vm, o, i) is .Some(next) && next == k {
+            v.push(", ${part(vm, o, i + 1) ?? ""}")
+            i += 2
+        }
+        push_quoted(mut out, Text.of(k))
+        out.push_str(":")
+        push_quoted(mut out, Text.of(v))
+    }
     out.push_str("}")
 }
 

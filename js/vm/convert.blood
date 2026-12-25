@@ -56,7 +56,7 @@ priv fn describe(vm: Vm, v: Value) -> str {
             .Function(_) | .Native(_) | .Bound => "a function"
             .Promise(_) => "an un-awaited Promise"
             .Generator(_) => "a generator"
-            .MapIter { .. } | .SetIter { .. } | .ArrayIter { .. } | .StringIter { .. } => "an iterator"
+            .MapIter { .. } | .SetIter { .. } | .ArrayIter { .. } | .StringIter { .. } | .PairIter { .. } => "an iterator"
             .ArrayBuffer(_) => "an ArrayBuffer"
             .TypedArray(at) => {
                 let e = vm.heap.views.rows[at].elem
@@ -106,9 +106,12 @@ priv fn kind_tag(k: Kind) -> str {
         .ArrayBuffer(_) => "ArrayBuffer"
         .TypedArray(_) => "TypedArray"
         .DataView(_) => "DataView"
+        .Url => "URL"
+        .Params => "URLSearchParams"
+        .Headers => "Headers"
         .TextEncoder => "TextEncoder"
         .TextDecoder { .. } => "TextDecoder"
-        .Plain | .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .IterHelper { .. } | .IterWrapper | .AsyncFromSync | .RegExpIter | .Coroutine(_) | .Accessor | .Proxy { .. } => "Object"
+        .Plain | .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .IterHelper { .. } | .IterWrapper | .AsyncFromSync | .RegExpIter | .Coroutine(_) | .Accessor | .PairIter { .. } | .Proxy { .. } => "Object"
     }
 }
 

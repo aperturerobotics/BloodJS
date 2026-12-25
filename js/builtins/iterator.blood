@@ -73,7 +73,7 @@ priv fn iterator_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { H
 /// `next` of every built-in iterator but a generator.
 priv fn iterator_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     if this_of(vm, a) is .Object(it) {
-        if kind_of(vm.heap, it) is .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .RegExpIter | .IterHelper { .. } {
+        if kind_of(vm.heap, it) is .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .RegExpIter | .PairIter { .. } | .IterHelper { .. } {
             let r = step_builtin(mut vm, code, it)?
             return iter_result(mut vm, r ?? .Undefined, r is .None)
         }

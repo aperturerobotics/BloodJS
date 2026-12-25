@@ -79,6 +79,7 @@ pub enum Native {
     WeakMapHas, WeakMapSet, WeakSetAdd, WeakSetConstructor, WeakSetDelete, WeakSetHas, WrapResult
     WrapperNext, WrapperReturn
     UrlConstructor, UrlCanParse, UrlParse, UrlGet, UrlSet, UrlToString, ParamsConstructor, ParamsSize, ParamsAppend, ParamsDelete, ParamsGet, ParamsGetAll, ParamsHas, ParamsSet, ParamsSort, ParamsKeys, ParamsValues, ParamsEntries, ParamsToString, ParamsForEach, HeadersConstructor, HeadersAppend, HeadersDelete, HeadersGet, HeadersGetSetCookie, HeadersHas, HeadersSet, HeadersKeys, HeadersValues, HeadersEntries, HeadersForEach, CryptoRandomUuid, CryptoGetRandomValues
+    BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
 }
 
 /// Runs built-in `n` on the arguments `a` names.
@@ -475,6 +476,32 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .SymbolKeyFor => symbol_key_for(mut vm, code, a)?
         .SymbolToString => symbol_to_string(mut vm, code, a)?
         .SymbolValueOf => symbol_value_of(mut vm, code, a)?
+        .BufferFrom => buffer_from(mut vm, code, a)?
+        .BufferOf => buffer_of(mut vm, code, a)?
+        .BufferCopyBytesFrom => buffer_copy_bytes_from(mut vm, code, a)?
+        .BufferAlloc => buffer_alloc(mut vm, code, a)?
+        .BufferAllocUnsafe => buffer_alloc_unsafe(mut vm, code, a)?
+        .BufferByteLength => buffer_byte_length(mut vm, code, a)?
+        .BufferConcat => buffer_concat(mut vm, code, a)?
+        .BufferIsBuffer => buffer_is_buffer(vm, code, a)
+        .BufferIsEncoding => buffer_is_encoding(mut vm, code, a)
+        .BufferCompareTwo => buffer_compare_two(mut vm, code, a)?
+        .BufferToString => buffer_to_string(mut vm, code, a)?
+        .BufferToJson => buffer_to_json(mut vm, code, a)?
+        .BufferSlice => buffer_slice(mut vm, code, a)?
+        .BufferEquals => buffer_equals(mut vm, code, a)?
+        .BufferCompare => buffer_compare(mut vm, code, a)?
+        .BufferIndexOf => buffer_index_of(mut vm, code, a)?
+        .BufferLastIndexOf => buffer_last_index_of(mut vm, code, a)?
+        .BufferIncludes => buffer_includes(mut vm, code, a)?
+        .BufferWrite => buffer_write(mut vm, code, a)?
+        .BufferFill => buffer_fill(mut vm, code, a)?
+        .BufferCopy => buffer_copy(mut vm, code, a)?
+        .BufferRead => buffer_read(mut vm, code, a)?
+        .BufferPut => buffer_put(mut vm, code, a)?
+        .BufferSwap16 => buffer_swap16(mut vm, code, a)?
+        .BufferSwap32 => buffer_swap32(mut vm, code, a)?
+        .BufferSwap64 => buffer_swap64(mut vm, code, a)?
         .UrlConstructor => url_constructor(mut vm, code, a)?
         .UrlCanParse => url_can_parse(mut vm, code, a)?
         .UrlParse => url_parse(mut vm, code, a)?
@@ -558,5 +585,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
 }

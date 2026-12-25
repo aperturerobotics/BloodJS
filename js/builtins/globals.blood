@@ -502,6 +502,10 @@ priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<Ob
         .ArrayBuffer(row) => out.push("ArrayBuffer { byteLength: ${vm.heap.buffers.rows[row].bytes.len()} }")
         .TypedArray(at) => {
             let w = vm.heap.views.rows[at]
+            if is_buffer(vm, o) {
+                out.push(shown_buffer(vm.heap.buffers.rows[w.row].bytes[w.from..w.from + w.len]))
+                return
+            }
             out.push("${elem_name(w.elem)}Array(${w.len}) [")
             for i in 0..w.len {
                 if out.len() > SHOW_MAX { return }

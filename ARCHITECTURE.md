@@ -133,7 +133,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 - No `export`, private members, static blocks, `using` or TypeScript. An `import` finds only what the host already
   provides: a global by its module name, or `url`, `util` and `buffer`.
 - No `Array.fromAsync`.
-- No `Buffer`. An `ArrayBuffer` cannot be resized or transferred.
+- An `ArrayBuffer` cannot be resized or transferred.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - Weak collections hold their keys strongly.
 - An array stores every index up to its length, and all its elements share one set of attributes.
@@ -146,5 +146,5 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 3. **Embedding**: host functions, sessions that keep bindings, modules a host supplies.
 4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
    data, so a snapshot is a write of the arenas and not a graph walk.
-5. **Web and Node library**: `Buffer`, `Intl` data.
+5. **Web and Node library**: `Intl` data.
 6. **Speed**: IsoJS's fast paths, measured against its `conformance/bench` programs.

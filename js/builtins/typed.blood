@@ -490,6 +490,12 @@ priv fn typed_reverse(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } 
     .Object(o)
 }
 
+/// The same for `map` and `filter`, which make a Buffer from a Buffer `o`.
+priv fn new_mapped(mut vm: Vm, code: Code, o: ObjId, w: View, n: f64) -> (ObjId, View) fails { Fault } {
+    let proto = if is_buffer(vm, o) { vm.realm.buffer } else { vm.realm.typed_protos[elem_index(w.elem)] }
+    new_typed(mut vm, code, w.elem, n, proto)?
+}
+
 /// A new held copy of `w`.
 priv fn copy_view(mut vm: Vm, code: Code, w: View) -> (ObjId, View) fails { Fault } {
     let (o, x) = new_like(mut vm, code, w, w.len.to_f64())?
@@ -572,7 +578,7 @@ priv fn typed_to_sorted(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
 priv fn typed_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let (o, w) = this_typed(mut vm, code, a, "map")?
     let f = arg_fn(mut vm, code, a, 0, "${typed_name(w)}.map")?
-    let (out, to) = new_like(mut vm, code, w, w.len.to_f64())?
+    let (out, to) = new_mapped(mut vm, code, o, w, w.len.to_f64())?
     for i in 0..w.len {
         tick(mut vm, code)?
         let v = read_elem(mut vm, w, i)
@@ -594,7 +600,7 @@ priv fn typed_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
         let r = call(mut vm, code, f, arg(vm, a, 1), [v, .Num(i.to_f64()), .Object(o)])?
         if truthy(vm, r) { kept.push(bits) }
     }
-    let (out, to) = new_like(mut vm, code, w, kept.len().to_f64())?
+    let (out, to) = new_mapped(mut vm, code, o, w, kept.len().to_f64())?
     for i in 0..kept.len() { set_view_bits(mut vm.heap, to, i, kept[i]) }
     .Object(out)
 }

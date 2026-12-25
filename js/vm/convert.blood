@@ -59,6 +59,7 @@ priv fn describe(vm: Vm, v: Value) -> str {
             .MapIter { .. } | .SetIter { .. } | .ArrayIter { .. } | .StringIter { .. } | .PairIter { .. } => "an iterator"
             .ArrayBuffer(_) => "an ArrayBuffer"
             .TypedArray(at) => {
+                if is_buffer(vm, o) { return "a Buffer" }
                 let e = vm.heap.views.rows[at].elem
                 "${if e is .Int8 | .Int16 | .Int32 { "an" } else { "a" }} ${elem_name(e)}Array"
             }

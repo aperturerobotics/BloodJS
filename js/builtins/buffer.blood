@@ -1,0 +1,723 @@
+/// Node's `Buffer`: a Uint8Array whose text conversions default to UTF-8.
+namespace js
+
+/// How a number accessor reads its bytes.
+@derive(Copy, Eq) priv enum NumKind { Unsigned, Signed, Float, BigUnsigned, BigSigned }
+
+/// What follows `read` and `write` in the names of the number accessors, with the width in bytes. A width
+/// of zero is given by an argument. Those that end in `BE` put the highest byte first.
+priv const ACCESSORS: [(str, NumKind, u64); 31] = [
+    ("UInt8", .Unsigned, 1), ("Uint8", .Unsigned, 1), ("Int8", .Signed, 1), ("UInt16LE", .Unsigned, 2), ("Uint16LE", .Unsigned, 2)
+    ("UInt16BE", .Unsigned, 2), ("Uint16BE", .Unsigned, 2), ("Int16LE", .Signed, 2), ("Int16BE", .Signed, 2), ("UInt32LE", .Unsigned, 4)
+    ("Uint32LE", .Unsigned, 4), ("UInt32BE", .Unsigned, 4), ("Uint32BE", .Unsigned, 4), ("Int32LE", .Signed, 4), ("Int32BE", .Signed, 4)
+    ("FloatLE", .Float, 4), ("FloatBE", .Float, 4), ("DoubleLE", .Float, 8), ("DoubleBE", .Float, 8), ("UIntLE", .Unsigned, 0)
+    ("UintLE", .Unsigned, 0), ("UIntBE", .Unsigned, 0), ("UintBE", .Unsigned, 0), ("IntLE", .Signed, 0), ("IntBE", .Signed, 0)
+    ("BigInt64LE", .BigSigned, 8), ("BigInt64BE", .BigSigned, 8), ("BigUInt64LE", .BigUnsigned, 8), ("BigUint64LE", .BigUnsigned, 8)
+    ("BigUInt64BE", .BigUnsigned, 8), ("BigUint64BE", .BigUnsigned, 8)
+]
+
+priv fn install_buffer(mut vm: Vm) {
+    let bytes = vm.realm.typed_protos[1]
+    let p = proto_object(mut vm, bytes)
+    vm.realm.buffer = p
+    let f = constructor(mut vm, "Buffer", 2, .BufferFrom, p)
+    if find_data(vm, bytes, K_CONSTRUCTOR) is .Some(.Object(c)) { set_proto(mut vm.heap, f, .Some(c)) }
+    methods(mut vm, f, [
+        ("of", 0, .BufferOf), ("copyBytesFrom", 3, .BufferCopyBytesFrom), ("from", 3, .BufferFrom), ("alloc", 3, .BufferAlloc)
+        ("allocUnsafe", 1, .BufferAllocUnsafe), ("allocUnsafeSlow", 1, .BufferAllocUnsafe), ("byteLength", 2, .BufferByteLength)
+        ("concat", 2, .BufferConcat), ("isBuffer", 1, .BufferIsBuffer), ("isEncoding", 1, .BufferIsEncoding), ("compare", 2, .BufferCompareTwo)
+    ])
+    add_prop(mut vm.heap, f, name(mut vm.heap, "poolSize"), .Num(8192.0), F_HIDDEN)
+    methods(mut vm, p, [
+        ("toString", 3, .BufferToString), ("toJSON", 0, .BufferToJson), ("slice", 2, .BufferSlice), ("subarray", 2, .BufferSlice)
+        ("equals", 1, .BufferEquals), ("compare", 5, .BufferCompare), ("indexOf", 3, .BufferIndexOf), ("lastIndexOf", 3, .BufferLastIndexOf)
+        ("includes", 3, .BufferIncludes), ("write", 4, .BufferWrite), ("fill", 4, .BufferFill), ("copy", 4, .BufferCopy)
+    ])
+    for verb in [("read", Native.BufferRead), ("write", Native.BufferPut)] {
+        for i in 0..ACCESSORS.len() {
+            let s = "${verb.0}${ACCESSORS[i].0}"
+            let x = native_fn(mut vm, s, 2, verb.1, [.Num(i.to_f64())])
+            add_prop(mut vm.heap, p, name(mut vm.heap, s), .Object(x), F_HIDDEN)
+        }
+    }
+    methods(mut vm, p, [("swap16", 0, .BufferSwap16), ("swap32", 0, .BufferSwap32), ("swap64", 0, .BufferSwap64)])
+}
+
+// Encodings.
+
+@derive(Copy, Eq) priv enum Encoding { Utf8, Hex, Base64, Base64Url, Latin1, Ascii, Utf16 }
+
+priv fn encoding_named(s: str) -> Option<Encoding> {
+    match std.text.ascii_lower_str(s) {
+        "utf8" | "utf-8" => .Some(.Utf8)
+        "hex" => .Some(.Hex)
+        "base64" => .Some(.Base64)
+        "base64url" => .Some(.Base64Url)
+        "latin1" | "binary" => .Some(.Latin1)
+        "ascii" => .Some(.Ascii)
+        "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => .Some(.Utf16)
+        _ => .None
+    }
+}
+
+/// The encoding `v` names, UTF-8 when it is undefined.
+priv fn encoding_of(mut vm: Vm, code: Code, v: Value) -> Encoding needs { Host } fails { Fault } {
+    if v is .Undefined { return .Utf8 }
+    let s = to_text(mut vm, code, v)?.to_utf8()
+    encoding_named(s) ?? fail node_error(mut vm, code, .TypeError, "Unknown encoding: $s", "ERR_UNKNOWN_ENCODING")
+}
+
+/// The bytes of `t`. Hex stops at the first pair that is none, and base64 skips what is no digit.
+priv fn encode_text(t: Text, e: Encoding) -> Vec<u8> {
+    match e {
+        .Utf8 => {
+            let s = t.to_utf8()
+            let b: [u8] = s
+            b.to_vec()
+        }
+        .Hex => decode_hex(t.slice(0, t.len() & ~1), t.len()).bytes
+        .Base64 | .Base64Url => decode_any_base64(t)
+        .Latin1 | .Ascii => [(t.unit(i) & 255).to_u8() for i in 0..t.len()]
+        .Utf16 => {
+            let out: Vec<u8> = []
+            for i in 0..t.len() {
+                out.push((t.unit(i) & 255).to_u8())
+                out.push((t.unit(i) >> 8).to_u8())
+            }
+            out
+        }
+    }
+}
+
+/// Decodes base64 in either alphabet up to any padding.
+priv fn decode_any_base64(t: Text) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let group: u32 = 0
+    let have: u64 = 0
+    for i in 0..t.len() {
+        let c = t.unit(i)
+        if c == '=' { break }
+        let .Some(x) = base64_digit(if c == '-' { '+' } else if c == '_' { '/' } else { c }, false) else { continue }
+        group = group << 6 | x
+        have += 1
+        if have < 4 { continue }
+        for s in [16u32, 8, 0] { out.push((group >> s & 255).to_u8()) }
+        group = 0
+        have = 0
+    }
+    if have > 1 { push_partial(mut out, group, have) }
+    out
+}
+
+/// The text `b` holds.
+priv fn decode_text(mut vm: Vm, code: Code, b: [u8], e: Encoding) -> Value fails { Fault } {
+    // No encoding makes more than three units of a byte, or fewer than one of three.
+    if b.len() / 3 > MAX_STRING { fail too_long(mut vm, code) }
+    spend(mut vm.heap, b.len() / 16)
+    let t: Text = match e {
+        .Utf8 => decode_utf8(b, false, false).text
+        .Hex => {
+            if b.len() > MAX_STRING / 2 { fail too_long(mut vm, code) }
+            .Ascii(hex_text(b))
+        }
+        .Base64 => return base64_value(mut vm, code, b, false, true)?
+        .Base64Url => return base64_value(mut vm, code, b, true, false)?
+        .Latin1 => Text.from_units([x.to_u16() for x in b])
+        .Ascii => Text.from_units([(x & 127).to_u16() for x in b])
+        .Utf16 => Text.from_units([b[i * 2].to_u16() | b[i * 2 + 1].to_u16() << 8 for i in 0..b.len() / 2])
+    }
+    made_text(mut vm, code, move t)?
+}
+
+// Arguments, and the errors Node gives for them.
+
+/// An error with Node's `code` property.
+priv fn node_error(mut vm: Vm, code: Code, kind: ErrorKind, message: str, id: str) -> Fault {
+    let f = throw_error(mut vm, code, kind, message)
+    if f is .Throw(.Object(e)) {
+        let s = str_value(mut vm.heap, id)
+        add_prop(mut vm.heap, e, name(mut vm.heap, "code"), s, F_ALL)
+    }
+    f
+}
+
+priv fn bad_type(mut vm: Vm, code: Code, message: str) -> Fault { node_error(mut vm, code, .TypeError, message, "ERR_INVALID_ARG_TYPE") }
+
+priv fn out_of_range(mut vm: Vm, code: Code, name: str, range: str, shown: str) -> Fault { node_error(mut vm, code, .RangeError, "The value of \"$name\" is out of range. It must be $range. Received $shown", "ERR_OUT_OF_RANGE") }
+
+/// `v` as Node's messages show the argument they received.
+priv fn received(mut vm: Vm, code: Code, v: Value) -> str {
+    match v {
+        .Undefined | .Hole | .Cell(_) => "undefined"
+        .Null => "null"
+        .Bool(b) => "type boolean ($b)"
+        .Num(n) => "type number (${num_to_str(n)})"
+        .BigInt(b) => "type bigint (${big_text(mut vm, b)}n)"
+        .Symbol(s) => "type symbol (${symbol_show(vm.heap, s)})"
+        .Str(s) => {
+            let t = flat_text(mut vm, s)
+            if t.len() > 28 { "type string ('${t.slice(0, 25).to_utf8()}...')" } else { "type string ('${t.to_utf8()}')" }
+        }
+        .Object(o) => {
+            if is_callable(vm, v) { return "function ${own_name(mut vm, code, o)}" }
+            if proto_of(vm.heap, o) is .Some(p) {
+                if find_data(vm, p, K_CONSTRUCTOR) is .Some(.Object(c)) {
+                    let class = own_name(mut vm, code, c)
+                    if class != "" { return "an instance of $class" }
+                }
+            }
+            "[Object: null prototype]"
+        }
+    }
+}
+
+/// `digits` in threes from the right, after any sign.
+priv fn group_digits(digits: str) -> str {
+    let out = ""
+    let b: [u8] = digits
+    for i in 0..b.len() {
+        if i > 0 && (b.len() - i) % 3 == 0 && b[i - 1] != '-' { out.push("_") }
+        out.push_byte(b[i] & 127)
+    }
+    out
+}
+
+/// Optional integer argument `name`, from 0 to `most`.
+priv fn range_arg(mut vm: Vm, code: Code, v: Value, name: str, other: u64, most: u64) -> u64 fails { Fault } {
+    if v is .Undefined { return other }
+    let .Num(n) = v else { fail bad_type(mut vm, code, "The \"$name\" argument must be of type number. Received ${received(mut vm, code, v)}") }
+    if !(n >= 0.0 && n <= most.to_f64() && n.trunc() == n) { fail out_of_range(mut vm, code, name, ">= 0 and <= $most", num_to_str(n)) }
+    n.to_u64()
+}
+
+/// Optional integer argument `name` of any size, as Node checks one it only clamps.
+priv fn whole_arg(mut vm: Vm, code: Code, v: Value, name: str, other: f64) -> f64 fails { Fault } {
+    if v is .Undefined { return other }
+    let .Num(n) = v else { fail bad_type(mut vm, code, "The \"$name\" argument must be of type number. Received ${received(mut vm, code, v)}") }
+    if n.trunc() != n || n.is_infinite() { fail out_of_range(mut vm, code, name, "an integer", num_to_str(n)) }
+    if n < 0.0 || n > MAX_SAFE_INTEGER {
+        let s = num_to_str(n)
+        fail out_of_range(mut vm, code, name, ">= 0 && <= 9007199254740991", if n.abs() > 4294967296.0 { group_digits(s) } else { s })
+    }
+    n
+}
+
+/// The size of a new buffer.
+priv fn size_arg(mut vm: Vm, code: Code, v: Value) -> f64 needs { Host } fails { Fault } {
+    let n = to_number(mut vm, code, v)?
+    if n >= 0.0 && n <= vm.limits.array.to_f64() && n.trunc() == n { return n }
+    let s = to_text(mut vm, code, v)?.to_utf8()
+    fail node_error(mut vm, code, .RangeError, "The argument 'size' is invalid. Received $s", "ERR_OUT_OF_RANGE")
+}
+
+/// The view of a Uint8Array.
+priv fn bytes_view(vm: Vm, v: Value) -> Option<View> {
+    if v is .Object(o) { if typed_view(vm.heap, o) is .Some(w) { if w.elem == .Uint8 { return .Some(w) } } }
+    .None
+}
+
+/// Orders the bytes of two views.
+priv fn compare_views(h: Heap, x: View, y: View) -> Ordering { std.bytes.cmp(h.buffers.rows[x.row].bytes[x.from..x.from + x.len], h.buffers.rows[y.row].bytes[y.from..y.from + y.len]) }
+
+/// Whether `o` inherits from `Buffer.prototype`.
+priv fn is_buffer(vm: Vm, o: ObjId) -> bool {
+    let at = proto_of(vm.heap, o)
+    while at is .Some(p) {
+        if p == vm.realm.buffer { return typed_view(vm.heap, o) is .Some(_) }
+        at = proto_of(vm.heap, p)
+    }
+    false
+}
+
+priv fn this_buf(mut vm: Vm, code: Code, a: Args, method: str) -> (ObjId, View) fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if bytes_view(vm, v) is .Some(w) { return (o, w) } }
+    fail type_error(mut vm, code, "Buffer.prototype.$method called on incompatible receiver ${describe(vm, v)}.")
+}
+
+// Making buffers.
+
+/// A new held Buffer of `n` zeros.
+priv fn blank_buffer(mut vm: Vm, code: Code, n: f64) -> (ObjId, View) fails { Fault } {
+    if n > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
+    let proto = vm.realm.buffer
+    new_typed(mut vm, code, .Uint8, n, proto)?
+}
+
+priv fn buffer_holding(mut vm: Vm, code: Code, bytes: [u8]) -> Value fails { Fault } {
+    let (o, w) = blank_buffer(mut vm, code, bytes.len().to_f64())?
+    write_bytes(mut vm.heap, w, bytes)
+    .Object(o)
+}
+
+/// The string argument `s` in the encoding `e`, which may be a long one.
+priv fn encoded(mut vm: Vm, s: StrId, e: Encoding) -> Vec<u8> {
+    charge(mut vm.heap, str_len(vm.heap, s) / 16)
+    encode_text(flat_text(mut vm, s), e)
+}
+
+/// `Buffer` itself, called or constructed, and `Buffer.from`.
+priv fn buffer_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    let list: Option<ObjId> = .None
+    match v {
+        .Str(s) => {
+            let e = encoding_of(mut vm, code, arg(vm, a, 1))?
+            return buffer_holding(mut vm, code, encoded(mut vm, s, e))?
+        }
+        .Object(o) => {
+            if kind_of(vm.heap, o) is .ArrayBuffer(row) { return buffer_over(mut vm, code, a, o, vm.heap.buffers.rows[row].bytes.len())? }
+            if kind_of(vm.heap, o) is .String(s) {
+                let e = encoding_of(mut vm, code, arg(vm, a, 1))?
+                return buffer_holding(mut vm, code, encoded(mut vm, s, e))?
+            }
+            if typed_view(vm.heap, o) is .Some(w) {
+                let (to, x) = blank_buffer(mut vm, code, w.len.to_f64())?
+                copy_elems(mut vm, code, w, x, 0)?
+                return .Object(to)
+            }
+            if is_array(vm, v) { list = .Some(o) } else {
+                let k = name(mut vm.heap, "type")
+                let kind = get(mut vm, code, v, o, k)?
+                let k2 = name(mut vm.heap, "data")
+                let data = hold(mut vm, get(mut vm, code, v, o, k2)?)
+                if kind is .Str(s) && flat_text(mut vm, s).to_utf8() == "Buffer" && data is .Object(d) && is_array(vm, data) {
+                    list = .Some(d)
+                } else if get(mut vm, code, v, o, K_LENGTH)? is .Num(_) {
+                    list = .Some(o)
+                }
+            }
+        }
+        _ => {}
+    }
+    let .Some(o) = list else {
+        fail bad_type(mut vm, code, "The first argument must be of type string or an instance of Buffer, Uint8Array, or Array or an Array-like Object. Received ${describe(vm, v)}")
+    }
+    let n = length_of(mut vm, code, o)?
+    let (to, w) = blank_buffer(mut vm, code, n)?
+    fill_from(mut vm, code, o, w, 0, w.len)?
+    .Object(to)
+}
+
+/// A Buffer that shares the `size` bytes of `buffer`, from argument 1 on and as many as argument 2 says.
+priv fn buffer_over(mut vm: Vm, code: Code, a: Args, buffer: ObjId, size: u64) -> Value needs { Host } fails { Fault } {
+    let from = if arg(vm, a, 1) is .Undefined { 0.0 } else { to_int(mut vm, code, arg(vm, a, 1))? }
+    let room = size.to_f64() - from
+    if from < 0.0 || room < 0.0 { fail node_error(mut vm, code, .RangeError, "\"offset\" is outside of buffer bounds", "ERR_BUFFER_OUT_OF_BOUNDS") }
+    let n = if arg(vm, a, 2) is .Undefined { room } else { std.f64.max(to_int(mut vm, code, arg(vm, a, 2))?, 0.0) }
+    if n > room { fail node_error(mut vm, code, .RangeError, "\"length\" is outside of buffer bounds", "ERR_BUFFER_OUT_OF_BOUNDS") }
+    let proto = vm.realm.buffer
+    .Object(new_view(mut vm, buffer, .Uint8, from.to_u64(), n.to_u64(), proto, false))
+}
+
+priv fn buffer_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, w) = blank_buffer(mut vm, code, a.count.to_f64())?
+    for i in 0..a.count {
+        let bits = to_elem(mut vm, code, .Uint8, arg(vm, a, i))?
+        set_view_bits(mut vm.heap, w, i.to_u64(), bits)
+    }
+    .Object(o)
+}
+
+/// Copies the bytes of a typed array's elements from an offset on.
+priv fn buffer_copy_bytes_from(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let v = arg(vm, a, 0)
+    let found: Option<View> = if v is .Object(o) { typed_view(vm.heap, o) } else { .None }
+    let .Some(w) = found else { fail bad_type(mut vm, code, "The \"view\" argument must be an instance of TypedArray. Received ${describe(vm, v)}") }
+    if w.len == 0 { return buffer_holding(mut vm, code, [])? }
+    let n = w.len.to_f64()
+    let from = std.f64.min(whole_arg(mut vm, code, arg(vm, a, 1), "offset", 0.0)?, n)
+    let count = std.f64.min(whole_arg(mut vm, code, arg(vm, a, 2), "length", n)?, n - from)
+    let size = elem_size(w.elem)
+    let (o, x) = blank_buffer(mut vm, code, count * size.to_f64())?
+    copy_bytes(mut vm.heap, w.row, w.from + from.to_u64() * size, x.row, 0, x.len)
+    .Object(o)
+}
+
+/// Repeats what fill value `v` stands for over `w`.
+priv fn fill_with(mut vm: Vm, code: Code, w: View, v: Value, e: Encoding) needs { Host } fails { Fault } {
+    let pattern: Vec<u8> = []
+    if v is .Str(s) {
+        pattern = encoded(mut vm, s, e)
+        if pattern.is_empty() { pattern = [0] }
+    } else if bytes_view(vm, v) is .Some(x) {
+        pattern = view_bytes(vm.heap, x)
+    } else {
+        pattern = [to_elem(mut vm, code, .Uint8, v)?.to_u8()]
+    }
+    if pattern.is_empty() { return }
+    spend(mut vm.heap, w.len / 16)
+    let k: u64 = 0
+    for i in 0..w.len {
+        vm.heap.buffers.rows[w.row].bytes[w.from + i] = pattern[k]
+        k = if k + 1 == pattern.len() { 0 } else { k + 1 }
+    }
+}
+
+priv fn buffer_alloc(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = size_arg(mut vm, code, arg(vm, a, 0))?
+    let v = arg(vm, a, 1)
+    let e: Encoding = if v is .Str(_) { encoding_of(mut vm, code, arg(vm, a, 2))? } else { .Utf8 }
+    let (o, w) = blank_buffer(mut vm, code, n)?
+    if !(v is .Undefined) { fill_with(mut vm, code, w, v, e)? }
+    .Object(o)
+}
+
+priv fn buffer_alloc_unsafe(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = size_arg(mut vm, code, arg(vm, a, 0))?
+    .Object(blank_buffer(mut vm, code, n)?.0)
+}
+
+priv fn buffer_byte_length(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    if v is .Object(o) {
+        if typed_view(vm.heap, o) is .Some(w) { return .Num((w.len * elem_size(w.elem)).to_f64()) }
+        if kind_of(vm.heap, o) is .ArrayBuffer(row) { return .Num(vm.heap.buffers.rows[row].bytes.len().to_f64()) }
+    }
+    let t = to_text(mut vm, code, v)?
+    let e: Option<Encoding> = if arg(vm, a, 1) is .Str(s) { encoding_named(flat_text(mut vm, s).to_utf8()) } else { .None }
+    spend(mut vm.heap, t.len() / 16)
+    let n = t.len()
+    .Num((match e ?? .Utf8 {
+        .Utf8 => t.to_utf8().len()
+        .Hex => n / 2
+        .Latin1 | .Ascii => n
+        .Utf16 => n * 2
+        .Base64 | .Base64Url => {
+            for _ in 0..2u64 { if n > 0 && t.unit(n - 1) == '=' { n -= 1 } }
+            n * 3 / 4
+        }
+    }).to_f64())
+}
+
+priv fn buffer_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    let .Object(list) = v else { fail type_error(mut vm, code, "Buffer.concat expects an array of Buffers, received ${describe(vm, v)}.") }
+    if !is_array(vm, v) { fail type_error(mut vm, code, "Buffer.concat expects an array of Buffers, received ${describe(vm, v)}.") }
+
+    // Each part stays reachable, and its bytes in place, whatever a getter does to the list.
+    let parts: Vec<View> = []
+    let total = 0.0
+    for i in 0..length_of(mut vm, code, list)?.to_u64() {
+        tick(mut vm, code)?
+        let x = hold(mut vm, get_index(mut vm, code, list, i)?)
+        let .Some(w) = bytes_view(vm, x) else { fail type_error(mut vm, code, "Buffer.concat expects an array of Buffers, received ${describe(vm, x)} in it.") }
+        parts.push(w)
+        total += w.len.to_f64()
+    }
+    if !(arg(vm, a, 1) is .Undefined) { total = size_arg(mut vm, code, arg(vm, a, 1))? }
+    let (o, to) = blank_buffer(mut vm, code, total)?
+    let at: u64 = 0
+    for w in parts {
+        let n = std.num.min(w.len, to.len - at)
+        copy_bytes(mut vm.heap, w.row, w.from, to.row, at, n)
+        at += n
+    }
+    .Object(o)
+}
+
+priv fn buffer_is_buffer(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Object(o) && is_buffer(vm, o)) }
+
+priv fn buffer_is_encoding(mut vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Str(s) && encoding_named(flat_text(mut vm, s).to_utf8()) is .Some(_)) }
+
+priv fn order_value(o: Ordering) -> Value { .Num(match o { .Less => -1.0, .Equal => 0.0, .Greater => 1.0 }) }
+
+priv fn buffer_compare_two(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    if bytes_view(vm, arg(vm, a, 0)) is .Some(x) && bytes_view(vm, arg(vm, a, 1)) is .Some(y) {
+        spend(mut vm.heap, std.num.min(x.len, y.len) / 64)
+        return order_value(compare_views(vm.heap, x, y))
+    }
+    fail type_error(mut vm, code, "Buffer.compare expects two Buffers or Uint8Arrays.")
+}
+
+// Methods.
+
+priv fn buffer_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, w) = this_buf(mut vm, code, a, "toString")?
+    let e = encoding_of(mut vm, code, arg(vm, a, 0))?
+    let n = w.len.to_f64()
+    let from = std.f64.max(arg_int(mut vm, code, a, 1)?, 0.0)
+    let to = if arg(vm, a, 2) is .Undefined { n } else { std.f64.min(arg_int(mut vm, code, a, 2)?, n) }
+    if !(from < to) { return word(K_EMPTY) }
+    let b = view_bytes(vm.heap, View { elem: .Uint8, row: w.row, from: w.from + from.to_u64(), len: (to - from).to_u64() })
+    decode_text(mut vm, code, b, e)?
+}
+
+priv fn buffer_to_json(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, w) = this_buf(mut vm, code, a, "toJSON")?
+    check_length(mut vm, code, w.len)?
+    let o = new_object(mut vm)
+    let s = str_value(mut vm.heap, "Buffer")
+    add_prop(mut vm.heap, o, name(mut vm.heap, "type"), s, F_ALL)
+    let items: Vec<Value> = [.Num(x.to_f64()) for x in view_bytes(vm.heap, w)]
+    let list = new_array(mut vm, move items)
+    add_prop(mut vm.heap, o, name(mut vm.heap, "data"), .Object(list), F_ALL)
+    .Object(o)
+}
+
+/// `slice` and `subarray`, which both share the receiver's bytes.
+priv fn buffer_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, w) = this_buf(mut vm, code, a, "slice")?
+    let n = w.len.to_f64()
+    let from = relative(mut vm, code, a, 0, n, 0.0)?
+    let to = std.f64.max(relative(mut vm, code, a, 1, n, n)?, from)
+    let .Object(b) = item(vm.heap, o, 0) else { return .Undefined }
+    let proto = vm.realm.buffer
+    .Object(new_view(mut vm, b, .Uint8, w.from + from.to_u64(), (to - from).to_u64(), proto, false))
+}
+
+priv fn buffer_equals(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, w) = this_buf(mut vm, code, a, "equals")?
+    let .Some(x) = bytes_view(vm, arg(vm, a, 0)) else {
+        fail bad_type(mut vm, code, "The \"otherBuffer\" argument must be an instance of Buffer or Uint8Array. Received ${describe(vm, arg(vm, a, 0))}")
+    }
+    spend(mut vm.heap, std.num.min(w.len, x.len) / 64)
+    .Bool(w.len == x.len && compare_views(vm.heap, w, x) == .Equal)
+}
+
+/// The bytes of `w` from `from` to `to`, none when they cross.
+priv fn window(w: View, from: u64, to: u64) -> View { View { elem: .Uint8, row: w.row, from: w.from + std.num.min(from, to), len: to - std.num.min(from, to) } }
+
+priv fn buffer_compare(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, w) = this_buf(mut vm, code, a, "compare")?
+    let .Some(x) = bytes_view(vm, arg(vm, a, 0)) else {
+        fail bad_type(mut vm, code, "The \"target\" argument must be an instance of Buffer or Uint8Array. Received ${describe(vm, arg(vm, a, 0))}")
+    }
+    let from = range_arg(mut vm, code, arg(vm, a, 1), "targetStart", 0, x.len)?
+    let to = range_arg(mut vm, code, arg(vm, a, 2), "targetEnd", x.len, x.len)?
+    let own_from = range_arg(mut vm, code, arg(vm, a, 3), "sourceStart", 0, w.len)?
+    let own_to = range_arg(mut vm, code, arg(vm, a, 4), "sourceEnd", w.len, w.len)?
+    spend(mut vm.heap, std.num.min(w.len, x.len) / 64)
+    order_value(compare_views(vm.heap, window(w, own_from, own_to), window(x, from, to)))
+}
+
+/// Where `pattern` first is in `b`, in time linear in both. With `back`, both are read from their ends.
+priv fn find_bytes(b: [u8], pattern: [u8], back: bool) -> Option<u64> {
+    let n = b.len()
+    let m = pattern.len()
+    if m > n { return .None }
+
+    // How much of the pattern still matches after a mismatch, as Knuth, Morris and Pratt count it.
+    let next: Vec<u64> = [0]
+    let k: u64 = 0
+    for i in 1..m {
+        let c = pattern[if back { m - 1 - i } else { i }]
+        while k > 0 && c != pattern[if back { m - 1 - k } else { k }] { k = next[k - 1] }
+        if c == pattern[if back { m - 1 - k } else { k }] { k += 1 }
+        next.push(k)
+    }
+    k = 0
+    for i in 0..n {
+        let c = b[if back { n - 1 - i } else { i }]
+        while k > 0 && c != pattern[if back { m - 1 - k } else { k }] { k = next[k - 1] }
+        if c == pattern[if back { m - 1 - k } else { k }] { k += 1 }
+        if k == m { return .Some(if back { n - 1 - i } else { i + 1 - m }) }
+    }
+    .None
+}
+
+/// Where the first or last match of argument 0 is, from the offset in argument 1.
+priv fn find_in_buffer(mut vm: Vm, code: Code, a: Args, method: str, last: bool) -> f64 needs { Host } fails { Fault } {
+    let (_, w) = this_buf(mut vm, code, a, method)?
+    let v = arg(vm, a, 0)
+    let (offset, name) = if arg(vm, a, 1) is .Str(_) { (Value.Undefined, arg(vm, a, 1)) } else { (arg(vm, a, 1), arg(vm, a, 2)) }
+    let pattern: Vec<u8> = []
+    if v is .Str(s) {
+        let e = encoding_of(mut vm, code, name)?
+        pattern = encoded(mut vm, s, e)
+    } else if v is .Num(n) {
+        pattern = [num_to_bits(.Uint8, n).to_u8()]
+    } else if bytes_view(vm, v) is .Some(x) {
+        pattern = view_bytes(vm.heap, x)
+    } else {
+        fail bad_type(mut vm, code, "The \"value\" argument must be one of type number or string or an instance of Buffer or Uint8Array. Received ${describe(vm, v)}")
+    }
+    let n = w.len.to_f64()
+    let from = if last { n } else { 0.0 }
+    let x = if offset is .Undefined { std.f64.NAN } else { to_number(mut vm, code, offset)? }
+    if !x.is_nan() { from = if x.trunc() >= 0.0 { x.trunc() } else { std.f64.max(n + x.trunc(), if last { -1.0 } else { 0.0 }) } }
+    if pattern.is_empty() { return std.f64.min(from, n) }
+    let m = pattern.len()
+    if from < 0.0 || m > w.len || !last && from > (w.len - m).to_f64() { return -1.0 }
+    let start: u64 = if last { 0 } else { from.to_u64() }
+    let end = if last { std.num.min(std.f64.min(from, n).to_u64() + m, w.len) } else { w.len }
+    let at = find_bytes(vm.heap.buffers.rows[w.row].bytes[w.from + start..w.from + end], pattern, last)
+    spend(mut vm.heap, (if at is .Some(i) && !last { i } else { end - start }) / 8)
+    if at is .Some(i) { (start + i).to_f64() } else { -1.0 }
+}
+
+priv fn buffer_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { .Num(find_in_buffer(mut vm, code, a, "indexOf", false)?) }
+priv fn buffer_last_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { .Num(find_in_buffer(mut vm, code, a, "lastIndexOf", true)?) }
+priv fn buffer_includes(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { .Bool(find_in_buffer(mut vm, code, a, "includes", false)? >= 0.0) }
+
+/// The range and encoding that follow the value of `write` and `fill`, where a string is the encoding.
+priv fn range_and_encoding(vm: Vm, a: Args) -> (Value, Value, Value) {
+    let x = arg(vm, a, 1)
+    let y = arg(vm, a, 2)
+    if x is .Str(_) { (.Undefined, .Undefined, x) } else if y is .Str(_) { (x, .Undefined, y) } else { (x, y, arg(vm, a, 3)) }
+}
+
+priv fn buffer_write(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, w) = this_buf(mut vm, code, a, "write")?
+    let .Str(s) = arg(vm, a, 0) else { fail bad_type(mut vm, code, "The \"string\" argument must be of type string. Received ${describe(vm, arg(vm, a, 0))}") }
+    let (x, y, z) = range_and_encoding(vm, a)
+    let at = range_arg(mut vm, code, x, "offset", 0, w.len)?
+    let most = std.num.min(range_arg(mut vm, code, y, "length", w.len - at, w.len)?, w.len - at)
+    let e = encoding_of(mut vm, code, z)?
+    let b = encoded(mut vm, s, e)
+    let n = b.len()
+    if n > most {
+        // No character is written in part.
+        n = most
+        while e == .Utf8 && n > 0 && b[n] & 0xc0 == 0x80 { n -= 1 }
+    }
+    write_bytes(mut vm.heap, View { elem: .Uint8, row: w.row, from: w.from + at, len: n }, b[0..n])
+    .Num(n.to_f64())
+}
+
+priv fn buffer_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, w) = this_buf(mut vm, code, a, "fill")?
+    let v = arg(vm, a, 0)
+    let (x, y, z) = range_and_encoding(vm, a)
+    let from = range_arg(mut vm, code, x, "offset", 0, w.len)?
+    let to = range_arg(mut vm, code, y, "end", w.len, w.len)?
+    let e: Encoding = if v is .Str(_) { encoding_of(mut vm, code, z)? } else { .Utf8 }
+    if from < to { fill_with(mut vm, code, window(w, from, to), v, e)? }
+    .Object(o)
+}
+
+/// The largest position `copy` takes, which may be past the end.
+priv const MAX_COPY: u64 = 4503599627370495
+
+priv fn buffer_copy(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, w) = this_buf(mut vm, code, a, "copy")?
+    let v = arg(vm, a, 0)
+    let .Some(x) = bytes_view(vm, v) else {
+        fail bad_type(mut vm, code, "The \"target\" argument must be an instance of Buffer or Uint8Array.${if v is .Object(_) { " Received ${describe(vm, v)}" } else { "" }}")
+    }
+    let at = range_arg(mut vm, code, arg(vm, a, 1), "targetStart", 0, MAX_COPY)?
+    let from = range_arg(mut vm, code, arg(vm, a, 2), "sourceStart", 0, w.len)?
+    let to = std.num.min(range_arg(mut vm, code, arg(vm, a, 3), "sourceEnd", w.len, MAX_COPY)?, w.len)
+    if at >= x.len || from >= to { return .Num(0.0) }
+    let n = std.num.min(to - from, x.len - at)
+    copy_bytes(mut vm.heap, w.row, w.from + from, x.row, x.from + at, n)
+    .Num(n.to_f64())
+}
+
+/// Reverses each group of `width` bytes.
+priv fn swap_groups(mut vm: Vm, code: Code, a: Args, width: u64) -> Value fails { Fault } {
+    let (o, w) = this_buf(mut vm, code, a, "swap${width * 8}")?
+    if w.len % width != 0 { fail node_error(mut vm, code, .RangeError, "Buffer size must be a multiple of ${width * 8}-bits", "ERR_INVALID_BUFFER_SIZE") }
+    spend(mut vm.heap, w.len / 16)
+    let at = w.from
+    while at < w.from + w.len {
+        let bits = load_bits(vm.heap.buffers.rows[w.row].bytes, at, width)
+        store_bits(mut vm.heap, w.row, at, width, swap_bytes(bits, width))
+        at += width
+    }
+    .Object(o)
+}
+
+priv fn buffer_swap16(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { swap_groups(mut vm, code, a, 2)? }
+priv fn buffer_swap32(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { swap_groups(mut vm, code, a, 4)? }
+priv fn buffer_swap64(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { swap_groups(mut vm, code, a, 8)? }
+
+// Number accessors.
+
+/// The width in bytes of the accessor at `i`, which argument `v` may give.
+priv fn width_arg(mut vm: Vm, code: Code, i: u64, v: Value) -> u64 fails { Fault } {
+    if ACCESSORS[i].2 > 0 { return ACCESSORS[i].2 }
+    if v is .Num(n) && n >= 1.0 && n <= 6.0 && n.trunc() == n { return n.to_u64() }
+    fail out_of_range(mut vm, code, "byteLength", ">= 1 and <= 6", if v is .Num(n) { num_to_str(n) } else { describe(vm, v) })
+}
+
+/// Where in the buffer of `w` argument `v` puts `width` bytes.
+priv fn offset_arg(mut vm: Vm, code: Code, v: Value, w: View, width: u64) -> u64 fails { Fault } {
+    let x = 0.0
+    if v is .Num(n) { x = n } else if !(v is .Undefined) {
+        fail bad_type(mut vm, code, "The \"offset\" argument must be of type number. Received ${received(mut vm, code, v)}")
+    }
+    if x >= 0.0 && x.trunc() == x && x + width.to_f64() <= w.len.to_f64() { return w.from + x.to_u64() }
+    if x.trunc() != x || x.is_infinite() { fail out_of_range(mut vm, code, "offset", "an integer", num_to_str(x)) }
+    if w.len < width { fail node_error(mut vm, code, .RangeError, "Attempt to access memory outside buffer bounds", "ERR_BUFFER_OUT_OF_BOUNDS") }
+    fail out_of_range(mut vm, code, "offset", ">= 0 and <= ${w.len - width}", num_to_str(x))
+}
+
+priv fn buffer_read(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let i: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { 0 }
+    let .Some(w) = bytes_view(vm, this_of(vm, a)) else {
+        let _ = this_buf(mut vm, code, a, "read${ACCESSORS[i].0}")?
+        return .Undefined
+    }
+    let width = width_arg(mut vm, code, i, arg(vm, a, 1))?
+    let at = offset_arg(mut vm, code, arg(vm, a, 0), w, width)?
+    let bits = load_bits(vm.heap.buffers.rows[w.row].bytes, at, width)
+    if ACCESSORS[i].0.ends_with("BE") { bits = swap_bytes(bits, width) }
+    match ACCESSORS[i].1 {
+        .Unsigned => .Num(bits.to_f64())
+        .Signed => {
+            // The top bit counts for minus what it would.
+            let top: u64 = 1 << (width * 8 - 1)
+            .Num(if bits & top == 0 { bits.to_f64() } else { bits.to_f64() - 2.0 * top.to_f64() })
+        }
+        .Float => .Num(bits_to_num(if width == 4 { .Float32 } else { .Float64 }, bits))
+        .BigUnsigned => elem_value(mut vm, .BigUint64, bits)
+        .BigSigned => elem_value(mut vm, .BigInt64, bits)
+    }
+}
+
+priv fn buffer_put(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let i: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { 0 }
+    let (_, w) = this_buf(mut vm, code, a, "write${ACCESSORS[i].0}")?
+    let v = arg(vm, a, 0)
+    let kind = ACCESSORS[i].1
+    let width = width_arg(mut vm, code, i, arg(vm, a, 2))?
+    let bits: u64 = 0
+    if kind is .BigUnsigned | .BigSigned { bits = big_bits(mut vm, code, v, kind == .BigSigned)? }
+    let at = offset_arg(mut vm, code, arg(vm, a, 1), w, width)?
+    if v is .BigInt(_) {
+        if !(kind is .BigUnsigned | .BigSigned) { fail type_error(mut vm, code, "Conversion from 'BigInt' to 'number' is not allowed.") }
+    } else {
+        bits = number_bits(mut vm, code, to_number(mut vm, code, v)?, width, kind)?
+    }
+    store_bits(mut vm.heap, w.row, at, width, if ACCESSORS[i].0.ends_with("BE") { swap_bytes(bits, width) } else { bits })
+    .Num((at - w.from + width).to_f64())
+}
+
+/// The bits of BigInt `v`, which must fit 64.
+priv fn big_bits(mut vm: Vm, code: Code, v: Value, signed: bool) -> u64 fails { Fault } {
+    let .BigInt(b) = v else { fail bad_type(mut vm, code, "The \"value\" argument must be of type bigint. Received ${received(mut vm, code, v)}") }
+    let bits = vm.heap.bigs.get(b).to_u64_wrapping()
+    let back = if signed { std.bigint.BigInt.from_i64(bits.to_i64()) } else { std.bigint.BigInt.from_u64(bits) }
+    if back == vm.heap.bigs.get(b) { return bits }
+    let s = big_text(mut vm, b)
+    let long = big_past_word(vm.heap.bigs.get(b))
+    fail out_of_range(mut vm, code, "value", if signed { ">= -(2n ** 63n) and < 2n ** 63n" } else { ">= 0n and < 2n ** 64n" }, "${if long { group_digits(s) } else { s }}n")
+}
+
+/// Whether `b` is further from zero than 2^32.
+priv fn big_past_word(b: std.bigint.BigInt) -> bool {
+    let limit = std.bigint.BigInt.from_i64(1 << 32)
+    b > limit || b < limit.neg()
+}
+
+/// The bits an accessor of `width` bytes writes for `x`, which must be in range.
+priv fn number_bits(mut vm: Vm, code: Code, x: f64, width: u64, kind: NumKind) -> u64 fails { Fault } {
+    if kind == .Float { return num_to_bits(if width == 4 { .Float32 } else { .Float64 }, x) }
+    let bits = width * 8
+    let span = (1u64 << bits).to_f64()
+    let low = if kind == .Signed { -span / 2.0 } else { 0.0 }
+    let high = low + span - 1.0
+    if x >= low && x <= high { return (if x < 0.0 { x.trunc() + span } else { x }).to_u64() }
+    let range = if width <= 4 { ">= ${num_to_str(low)} and <= ${num_to_str(high)}" } else if kind == .Signed { ">= -(2 ** ${bits - 1}) and < 2 ** ${bits - 1}" } else { ">= 0 and < 2 ** $bits" }
+    fail out_of_range(mut vm, code, "value", range, num_to_str(x))
+}
+
+/// A Buffer as the console shows it: its first 50 bytes.
+priv fn shown_buffer(b: [u8]) -> str {
+    let out = "<Buffer"
+    for i in 0..std.num.min(b.len(), 50) { out.push(" ${hex_text(b[i..i + 1])}") }
+    if b.len() > 50 { out.push(" ... ${b.len() - 50} more bytes") }
+    out.push(">")
+    out
+}

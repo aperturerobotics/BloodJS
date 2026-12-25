@@ -447,11 +447,15 @@ priv fn bytes_to_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
 priv fn bytes_to_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let w = this_bytes(mut vm, code, a, "toHex")?
     if w.len > MAX_STRING / 2 { fail too_long(mut vm, code) }
+    str_value(mut vm.heap, hex_text(view_bytes(vm.heap, w)))
+}
+
+priv fn hex_text(bytes: [u8]) -> str {
     let out = ""
-    for b in view_bytes(vm.heap, w) {
+    for b in bytes {
         for x in [b >> 4, b & 15] { out.push_byte((if x < 10 { x + '0' } else { x + 87 }) & 127) }
     }
-    str_value(mut vm.heap, out)
+    out
 }
 
 priv fn btoa(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {

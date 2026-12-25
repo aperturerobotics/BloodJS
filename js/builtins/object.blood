@@ -1,0 +1,429 @@
+/// `Object`, `Function` and `Object.prototype`.
+namespace js
+
+priv fn install_object(mut vm: Vm) {
+    let p = vm.realm.object
+    methods(mut vm, p, [
+        ("hasOwnProperty", 1, .ObjectHasOwnProperty), ("isPrototypeOf", 1, .ObjectIsPrototypeOf)
+        ("propertyIsEnumerable", 1, .ObjectPropertyIsEnumerable), ("toString", 0, .ObjectToString)
+        ("toLocaleString", 0, .ObjectToLocaleString), ("valueOf", 0, .ObjectValueOf)
+    ])
+    let f = constructor(mut vm, "Object", 1, .ObjectConstructor, p)
+    methods(mut vm, f, [
+        ("keys", 1, .ObjectKeys), ("values", 1, .ObjectValues), ("entries", 1, .ObjectEntries), ("assign", 2, .ObjectAssign)
+        ("create", 2, .ObjectCreate), ("freeze", 1, .ObjectFreeze), ("isFrozen", 1, .ObjectIsFrozen), ("seal", 1, .ObjectSeal)
+        ("isSealed", 1, .ObjectIsSealed), ("preventExtensions", 1, .ObjectPreventExtensions), ("isExtensible", 1, .ObjectIsExtensible)
+        ("getPrototypeOf", 1, .ObjectGetPrototypeOf), ("setPrototypeOf", 2, .ObjectSetPrototypeOf)
+        ("defineProperty", 3, .ObjectDefineProperty), ("defineProperties", 2, .ObjectDefineProperties)
+        ("getOwnPropertyNames", 1, .ObjectGetOwnPropertyNames), ("getOwnPropertySymbols", 1, .ObjectGetOwnPropertySymbols)
+        ("getOwnPropertyDescriptor", 2, .ObjectGetOwnPropertyDescriptor), ("getOwnPropertyDescriptors", 1, .ObjectGetOwnPropertyDescriptors)
+        ("fromEntries", 1, .ObjectFromEntries), ("is", 2, .ObjectIs), ("hasOwn", 2, .ObjectHasOwn), ("groupBy", 2, .ObjectGroupBy)
+    ])
+}
+
+priv fn object_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    if a.target is .Object(t) && vm.stack[a.base - 2] is .Object(me) && t != me {
+        let usual = vm.realm.object
+        let p = target_proto(mut vm, code, a.target, usual)?
+        return .Object(add_obj(mut vm.heap, .Some(p), .Plain))
+    }
+    if is_nullish(v) { return .Object(new_object(mut vm)) }
+    .Object(to_object(mut vm, code, v)?)
+}
+
+priv fn object_has_own_property(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let k = to_key(mut vm, code, arg(vm, a, 0))?
+    let o = to_object(mut vm, code, this_of(vm, a))?
+    .Bool(get_own(mut vm, code, o, k)? is .Some(_))
+}
+
+priv fn object_has_own(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = hold_obj(mut vm, to_object(mut vm, code, arg(vm, a, 0))?)
+    let k = to_key(mut vm, code, arg(vm, a, 1))?
+    .Bool(get_own(mut vm, code, o, k)? is .Some(_))
+}
+
+priv fn object_is_prototype_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(v) = arg(vm, a, 0) else { return .Bool(false) }
+    let o = to_object(mut vm, code, this_of(vm, a))?
+    let at = get_proto(mut vm, code, v)?
+    while at is .Some(p) {
+        if p == o { return .Bool(true) }
+        at = get_proto(mut vm, code, p)?
+    }
+    .Bool(false)
+}
+
+priv fn object_property_is_enumerable(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let k = to_key(mut vm, code, arg(vm, a, 0))?
+    let o = to_object(mut vm, code, this_of(vm, a))?
+    .Bool(get_own(mut vm, code, o, k)? is .Some(p) && has(p.flags, ENUMERABLE))
+}
+
+priv fn object_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let name = match v { .Undefined | .Hole => "Undefined", .Null => "Null", _ => "" }
+    if name == "" {
+        let o = hold_obj(mut vm, to_object(mut vm, code, v)?)
+        let t = get(mut vm, code, v, o, S_TO_STRING_TAG)?
+        name = if t is .Str(s) { flat_text(mut vm, s).to_utf8() } else {
+            let k = kind_tag(kind_of(vm.heap, o))
+            if k is "Array" | "Arguments" | "Function" | "Error" | "Boolean" | "Number" | "String" | "Date" | "RegExp" { k } else if is_callable(vm, .Object(o)) { "Function" } else { "Object" }
+        }
+    }
+    str_value(mut vm.heap, "[object $name]")
+}
+
+priv fn object_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let f = get_value(mut vm, code, v, K_TO_STRING)?
+    call(mut vm, code, f, v, [])?
+}
+
+priv fn object_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Object(to_object(mut vm, code, this_of(vm, a))?) }
+
+/// The own enumerable properties of argument 0 as an array of what `mode` asks for.
+priv fn list_entries(mut vm: Vm, code: Code, a: Args, mode: IterMode) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    let o = hold_obj(mut vm, to_object(mut vm, code, v)?)
+    let keys = own_keys(mut vm, code, o)?
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    for k in keys {
+        if is_symbol(k) { continue }
+        let .Some(p) = get_own(mut vm, code, o, k)? else { continue }
+        if !has(p.flags, ENUMERABLE) { continue }
+        charge(mut vm.heap, 1)
+        if mode == .Keys {
+            let s = key_value(mut vm.heap, k)
+            push_item(mut vm.heap, out, s)
+            continue
+        }
+        let x = if has(p.flags, ACCESSOR) || kind_of(vm.heap, o) is .Proxy { .. } { get(mut vm, code, .Object(o), o, k)? } else { p.value }
+        if mode == .Entries {
+            let s = key_value(mut vm.heap, k)
+            x = .Object(new_array(mut vm, [s, x]))
+        }
+        push_item(mut vm.heap, out, x)
+    }
+    .Object(out)
+}
+
+priv fn object_keys(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { list_entries(mut vm, code, a, .Keys)? }
+priv fn object_values(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { list_entries(mut vm, code, a, .Values)? }
+priv fn object_entries(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { list_entries(mut vm, code, a, .Entries)? }
+
+priv fn object_assign(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = hold_obj(mut vm, to_object(mut vm, code, arg(vm, a, 0))?)
+    for i in 1..a.count {
+        let v = arg(vm, a, i)
+        if is_nullish(v) { continue }
+        let from = hold_obj(mut vm, to_object(mut vm, code, v)?)
+        let keys = own_keys(mut vm, code, from)?
+        for k in keys {
+            let .Some(p) = get_own(mut vm, code, from, k)? else { continue }
+            if !has(p.flags, ENUMERABLE) { continue }
+            let x = get(mut vm, code, .Object(from), from, k)?
+            set(mut vm, code, o, k, x)?
+        }
+    }
+    .Object(o)
+}
+
+priv fn object_create(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    let p: Option<ObjId> = match v {
+        .Object(x) => .Some(x)
+        .Null => .None
+        _ => fail type_error(mut vm, code, "Object prototype may only be an Object or null.")
+    }
+    let o = hold_obj(mut vm, add_obj(mut vm.heap, p, .Plain))
+    let props = arg(vm, a, 1)
+    if !(props is .Undefined) { define_all(mut vm, code, o, props)? }
+    .Object(o)
+}
+
+priv fn define_all(mut vm: Vm, code: Code, o: ObjId, v: Value) needs { Host } fails { Fault } {
+    let from = hold_obj(mut vm, to_object(mut vm, code, v)?)
+    let keys = own_keys(mut vm, code, from)?
+    let descs: Vec<(Key, Desc)> = []
+    for k in keys {
+        let .Some(p) = get_own(mut vm, code, from, k)? else { continue }
+        if !has(p.flags, ENUMERABLE) { continue }
+        let x = hold(mut vm, get(mut vm, code, .Object(from), from, k)?)
+        descs.push((k, to_desc(mut vm, code, x)?))
+    }
+    for d in descs {
+        if !define(mut vm, code, o, d.0, d.1)? { fail cannot_define(mut vm, code, o, d.0) }
+    }
+}
+
+priv fn object_define_property(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = arg(vm, a, 0) else { fail type_error(mut vm, code, "Object.defineProperty called on non-object") }
+    let k = to_key(mut vm, code, arg(vm, a, 1))?
+    let d = to_desc(mut vm, code, arg(vm, a, 2))?
+    if !define(mut vm, code, o, k, d)? { fail cannot_define(mut vm, code, o, k) }
+    .Object(o)
+}
+
+priv fn object_define_properties(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = arg(vm, a, 0) else { fail type_error(mut vm, code, "Object.defineProperties called on non-object") }
+    define_all(mut vm, code, o, arg(vm, a, 1))?
+    .Object(o)
+}
+
+/// Freezes, seals or stops `o` growing, through a proxy's handler if it is one.
+priv fn restrict_any(mut vm: Vm, code: Code, v: Value, seal: bool, freeze: bool) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = v else { return v }
+    if kind_of(vm.heap, o) is .Proxy { .. } {
+        if !proxy_prevent(mut vm, code, o)? { fail type_error(mut vm, code, "'preventExtensions' on proxy: trap returned falsish") }
+        if seal || freeze {
+            for k in own_keys(mut vm, code, o)? {
+                let d = Desc { configurable: .Some(false) }
+                if freeze {
+                    if get_own(mut vm, code, o, k)? is .Some(p) && !has(p.flags, ACCESSOR) { d.writable = .Some(false) }
+                }
+                if !define(mut vm, code, o, k, d)? { fail cannot_define(mut vm, code, o, k) }
+            }
+        }
+        return v
+    }
+    restrict(mut vm, code, o, seal, freeze)
+    v
+}
+
+priv fn object_freeze(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { restrict_any(mut vm, code, arg(vm, a, 0), true, true)? }
+priv fn object_seal(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { restrict_any(mut vm, code, arg(vm, a, 0), true, false)? }
+priv fn object_prevent_extensions(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { restrict_any(mut vm, code, arg(vm, a, 0), false, false)? }
+
+priv fn extensible(mut vm: Vm, code: Code, o: ObjId) -> bool needs { Host } fails { Fault } {
+    if kind_of(vm.heap, o) is .Proxy { .. } { return proxy_extensible(mut vm, code, o)? }
+    obj_has(vm.heap, o, O_EXTENSIBLE)
+}
+
+priv fn object_is_extensible(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = arg(vm, a, 0) else { return .Bool(false) }
+    .Bool(extensible(mut vm, code, o)?)
+}
+
+priv fn object_is_frozen(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = arg(vm, a, 0) else { return .Bool(true) }
+    .Bool(!extensible(mut vm, code, o)? && is_restricted(mut vm, code, o, true)?)
+}
+
+priv fn object_is_sealed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = arg(vm, a, 0) else { return .Bool(true) }
+    .Bool(!extensible(mut vm, code, o)? && is_restricted(mut vm, code, o, false)?)
+}
+
+priv fn proto_value(p: Option<ObjId>) -> Value { match p { .Some(o) => .Object(o), .None => .Null } }
+
+priv fn object_get_prototype_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    if primitive_proto(vm, v) is .Some(p) { return .Object(p) }
+    let o = to_object(mut vm, code, v)?
+    proto_value(get_proto(mut vm, code, o)?)
+}
+
+/// [[SetPrototypeOf]]: whether `o` took the prototype.
+priv fn change_proto(mut vm: Vm, code: Code, o: ObjId, p: Option<ObjId>) -> bool needs { Host } fails { Fault } {
+    if kind_of(vm.heap, o) is .Proxy { .. } { return proxy_set_proto(mut vm, code, o, p)? }
+    if proto_of(vm.heap, o) == p { return true }
+    if !obj_has(vm.heap, o, O_EXTENSIBLE) || o == vm.realm.object { return false }
+    let at = p
+    while at is .Some(x) {
+        if x == o { return false }
+        if kind_of(vm.heap, x) is .Proxy { .. } { break }
+        at = proto_of(vm.heap, x)
+    }
+    set_proto(mut vm.heap, o, p)
+    true
+}
+
+priv fn object_set_prototype_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    if is_nullish(v) { fail type_error(mut vm, code, "Object.setPrototypeOf called on null or undefined") }
+    let p: Option<ObjId> = match arg(vm, a, 1) {
+        .Object(x) => .Some(x)
+        .Null => .None
+        other => fail type_error(mut vm, code, "Object prototype may only be an Object or null: ${describe(vm, other)}")
+    }
+    let .Object(o) = v else { return v }
+    if !change_proto(mut vm, code, o, p)? { fail type_error(mut vm, code, "Cannot set the prototype of this object") }
+    v
+}
+
+priv fn keys_of(mut vm: Vm, code: Code, a: Args, symbols: bool) -> Value needs { Host } fails { Fault } {
+    let o = to_object(mut vm, code, arg(vm, a, 0))?
+    let out: Vec<Value> = []
+    for k in own_keys(mut vm, code, o)? {
+        if is_symbol(k) == symbols { out.push(key_value(mut vm.heap, k)) }
+    }
+    .Object(new_array(mut vm, move out))
+}
+
+priv fn object_get_own_property_names(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { keys_of(mut vm, code, a, false)? }
+priv fn object_get_own_property_symbols(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { keys_of(mut vm, code, a, true)? }
+
+priv fn object_get_own_property_descriptor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = hold_obj(mut vm, to_object(mut vm, code, arg(vm, a, 0))?)
+    let k = to_key(mut vm, code, arg(vm, a, 1))?
+    if get_own(mut vm, code, o, k)? is .Some(p) { from_prop(mut vm, p) } else { .Undefined }
+}
+
+priv fn object_get_own_property_descriptors(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = hold_obj(mut vm, to_object(mut vm, code, arg(vm, a, 0))?)
+    let out = hold_obj(mut vm, new_object(mut vm))
+    for k in own_keys(mut vm, code, o)? {
+        if get_own(mut vm, code, o, k)? is .Some(p) {
+            let d = from_prop(mut vm, p)
+            define_field(mut vm, code, out, k, d)?
+        }
+    }
+    .Object(out)
+}
+
+/// The key and value of an entry object, for `fromEntries` and the collection constructors.
+priv fn entry_pair(mut vm: Vm, code: Code, v: Value) -> (Value, Value) needs { Host } fails { Fault } {
+    let .Object(o) = v else { fail type_error(mut vm, code, "Iterator value ${describe(vm, v)} is not an entry object") }
+    let k = hold(mut vm, get_index(mut vm, code, o, 0)?)
+    let x = hold(mut vm, get_index(mut vm, code, o, 1)?)
+    (k, x)
+}
+
+priv fn object_from_entries(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let out = hold_obj(mut vm, new_object(mut vm))
+    let at = iter_operands(mut vm, code, arg(vm, a, 0))?
+    let floor = vm.roots.len()
+    while iter_next(mut vm, code, at)? is .Some(e) {
+        let _ = hold(mut vm, e)
+        try {
+            let (k, v) = entry_pair(mut vm, code, e)?
+            let key = to_key(mut vm, code, k)?
+            define_field(mut vm, code, out, key, v)?
+        } catch {
+            Fault.Throw(x) => fail close_with(mut vm, code, at, x)?
+            Fault.Halt(k) => fail .Halt(k)
+        }
+        vm.roots.truncate(floor)
+    }
+    .Object(out)
+}
+
+priv fn object_is(mut vm: Vm, _code: Code, a: Args) -> Value {
+    let (x, y) = (arg(vm, a, 0), arg(vm, a, 1))
+    .Bool(same_value(mut vm, x, y))
+}
+
+priv fn object_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = arg_fn(mut vm, code, a, 1, "Object.groupBy")?
+    let out = hold_obj(mut vm, add_obj(mut vm.heap, .None, .Plain))
+    let at = iter_operands(mut vm, code, arg(vm, a, 0))?
+    let i: f64 = 0.0
+    let floor = vm.roots.len()
+    while iter_next(mut vm, code, at)? is .Some(v) {
+        let _ = hold(mut vm, v)
+        try {
+            let g = call(mut vm, code, f, .Undefined, [v, .Num(i)])?
+            let key = to_key(mut vm, code, g)?
+            if own(mut vm, code, out, key) is .Slot { at: s, .. } {
+                if slot_value(vm, out, s) is .Object(list) { push_item(mut vm.heap, list, v) }
+            } else {
+                let list = new_array(mut vm, [v])
+                define_field(mut vm, code, out, key, .Object(list))?
+            }
+        } catch {
+            Fault.Throw(x) => fail close_with(mut vm, code, at, x)?
+            Fault.Halt(k) => fail .Halt(k)
+        }
+        vm.roots.truncate(floor)
+        i += 1.0
+    }
+    .Object(out)
+}
+
+// Functions.
+
+priv fn install_function(mut vm: Vm) {
+    let p = vm.realm.function
+    methods(mut vm, p, [("call", 1, .FunctionCall), ("apply", 2, .FunctionApply), ("bind", 1, .FunctionBind), ("toString", 0, .FunctionToString)])
+    let h = native_fn(mut vm, "[Symbol.hasInstance]", 1, .FunctionHasInstance, [])
+    add_prop(mut vm.heap, p, S_HAS_INSTANCE, .Object(h), F_NONE)
+    vm.realm.has_instance = h
+    let _ = constructor(mut vm, "Function", 1, .FunctionConstructor, p)
+    vm.realm.async_function = proto_object(mut vm, p)
+    tag(mut vm, vm.realm.async_function, "AsyncFunction")
+}
+
+/// `Function.prototype` itself, which does nothing.
+priv fn nothing(_vm: Vm, _code: Code, _a: Args) -> Value { .Undefined }
+
+priv fn function_constructor(mut vm: Vm, code: Code, _a: Args) -> Value fails { Fault } {
+    fail type_error(mut vm, code, "Creating functions from strings is not supported.")
+}
+
+priv fn function_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    call(mut vm, code, this_of(vm, a), arg(vm, a, 0), args_from(vm, a, 1))?
+}
+
+priv fn function_apply(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let list = list_from(mut vm, code, arg(vm, a, 1))?
+    call(mut vm, code, this_of(vm, a), arg(vm, a, 0), list)?
+}
+
+/// CreateListFromArrayLike, taking nullish for empty. The values are held.
+priv fn list_from(mut vm: Vm, code: Code, v: Value) -> Vec<Value> needs { Host } fails { Fault } {
+    if is_nullish(v) { return [] }
+    let .Object(o) = v else { fail type_error(mut vm, code, "CreateListFromArrayLike called on non-object") }
+    let n = length_of(mut vm, code, o)?
+    if n > MAX_STACK.to_f64() { fail range_error(mut vm, code, "Too many arguments") }
+    let out: Vec<Value> = []
+    for i in 0..n.to_u64() { out.push(hold(mut vm, get_index(mut vm, code, o, i)?)) }
+    out
+}
+
+priv fn function_bind(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = this_of(vm, a)
+    let .Object(target) = f else { fail type_error(mut vm, code, "Bind must be called on a function") }
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "Bind must be called on a function") }
+    let items: Vec<Value> = [f, arg(vm, a, 0)]
+    items.append_copy(args_from(vm, a, 1))
+    let b = hold_obj(mut vm, add_obj(mut vm.heap, proto_of(vm.heap, target), .Bound))
+    let bound = items.len().to_f64() - 2.0
+    set_items(mut vm.heap, b, move items)
+    let len: f64 = 0.0
+    if get_own(mut vm, code, target, K_LENGTH)? is .Some(_) {
+        if get(mut vm, code, f, target, K_LENGTH)? is .Num(n) { len = std.f64.max(to_integer(n) - bound, 0.0) }
+    }
+    add_prop(mut vm.heap, b, K_LENGTH, .Num(len), F_CONFIGURABLE)
+    let n = get(mut vm, code, f, target, K_NAME)?
+    let s = if n is .Str(x) { flat_text(mut vm, x).to_utf8() } else { "" }
+    let v = str_value(mut vm.heap, "bound $s")
+    add_prop(mut vm.heap, b, K_NAME, v, F_CONFIGURABLE)
+    .Object(b)
+}
+
+priv fn function_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let v = this_of(vm, a)
+    let .Object(o) = v else { fail type_error(mut vm, code, "Function.prototype.toString requires that 'this' be a Function") }
+    match kind_of(vm.heap, o) {
+        .Function(row) => {
+            let p = code.protos[vm.heap.closures.rows[row].proto]
+            text_value(mut vm, Text.of(code.source[p.pos.to_u64()..p.end.to_u64()].clone()))
+        }
+        .Native(_) => {
+            let n = if item(vm.heap, o, 0) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+            str_value(mut vm.heap, "function $n() { [native code] }")
+        }
+        .Bound => str_value(mut vm.heap, "function () { [native code] }")
+        _ if is_callable(vm, v) => str_value(mut vm.heap, "function () { [native code] }")
+        _ => fail type_error(mut vm, code, "Function.prototype.toString requires that 'this' be a Function")
+    }
+}
+
+priv fn function_has_instance(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = this_of(vm, a)
+    let .Object(o) = f else { return .Bool(false) }
+    if !is_callable(vm, f) { return .Bool(false) }
+    .Bool(ordinary_instance(mut vm, code, arg(vm, a, 0), o)?)
+}

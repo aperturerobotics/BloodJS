@@ -1,0 +1,139 @@
+/// Storage for everything a program allocates. A heap value is named by a small `Copy` id, never a
+/// borrow, so the interpreter can hold ids freely while it changes the heap.
+namespace js
+
+/// An id that names a slot and the occupant it was made for. A slot's generation moves on when the
+/// collector frees it, so an id the collector should have seen and did not traps at its next use
+/// instead of quietly naming whatever took the slot.
+pub trait HeapId {
+    fn of(at: u32, gen: u32) -> Self from {}
+    fn at(id: Self) -> u32
+    fn gen(id: Self) -> u32
+}
+
+@derive(Copy, Eq) pub struct ObjId { priv slot: u32, priv gen: u32 }
+@derive(Copy, Eq) pub struct StrId { priv slot: u32, priv gen: u32 }
+/// A captured variable.
+@derive(Copy, Eq) pub struct CellId { priv slot: u32, priv gen: u32 }
+@derive(Copy, Eq) pub struct BigId { priv slot: u32, priv gen: u32 }
+/// Symbols are few and live as long as the machine.
+@derive(Copy, Eq) pub struct SymbolId { priv at: u32 }
+
+impl HeapId for ObjId {
+    @inline fn of(at: u32, gen: u32) -> Self { ObjId { slot: at, gen } }
+    @inline fn at(id: Self) -> u32 { id.slot }
+    @inline fn gen(id: Self) -> u32 { id.gen }
+}
+impl HeapId for StrId {
+    @inline fn of(at: u32, gen: u32) -> Self { StrId { slot: at, gen } }
+    @inline fn at(id: Self) -> u32 { id.slot }
+    @inline fn gen(id: Self) -> u32 { id.gen }
+}
+impl HeapId for CellId {
+    @inline fn of(at: u32, gen: u32) -> Self { CellId { slot: at, gen } }
+    @inline fn at(id: Self) -> u32 { id.slot }
+    @inline fn gen(id: Self) -> u32 { id.gen }
+}
+impl HeapId for BigId {
+    @inline fn of(at: u32, gen: u32) -> Self { BigId { slot: at, gen } }
+    @inline fn at(id: Self) -> u32 { id.slot }
+    @inline fn gen(id: Self) -> u32 { id.gen }
+}
+
+/// Generations are odd while a slot is in use. They fit 30 bits so that a property key can hold one.
+priv const GEN_MASK: u32 = 0x3fff_ffff
+
+priv struct Slot<T> {
+    gen: u32
+    marked: bool
+    value: T
+}
+
+/// Slots of `T` named by `I`. Freed slots are reused, lowest first after a sweep.
+pub struct Arena<I, T> {
+    priv slots: Vec<Slot<T>>
+    priv free: Vec<u32>
+}
+
+pub fn Arena.new<I, T>() -> Arena<I, T> { Arena<I, T> { slots: [], free: [] } }
+
+/// Slots in use.
+@inline
+pub fn Arena.live<I, T>(a: Arena<I, T>) -> u64 { a.slots.len() - a.free.len() }
+
+@inline
+pub fn Arena.add<I: HeapId, T>(mut a: Arena<I, T>, move value: T) -> I {
+    if a.free.try_pop() is .Some(at) {
+        let gen = (a.slots[at].gen + 1) & GEN_MASK
+        a.slots[at] = Slot<T> { gen, marked: false, value: move value }
+        return HeapId.of(at, gen)
+    }
+    let at = a.slots.len().to_u32()
+    a.slots.push(Slot<T> { gen: 1, marked: false, value: move value })
+    HeapId.of(at, 1)
+}
+
+/// The slot of `id`, after checking that it still holds what `id` was made for.
+@inline(always)
+pub fn Arena.index<I: HeapId, T>(a: Arena<I, T>, id: I) -> u32 {
+    let at = HeapId.at(id)
+    if a.slots[at].gen != HeapId.gen(id) { stale_id() }
+    at
+}
+
+/// The collector freed something still in use, which is a bug here, never in the program.
+@cold
+priv fn stale_id() { assert false }
+
+@inline
+pub fn Arena.get<I: HeapId, T>(a: Arena<I, T>, id: I) -> view T from { a } {
+    let at = a.index(id)
+    a.slots[at].value
+}
+
+/// Marks `id` for the sweep; whether it was not marked before.
+@inline
+priv fn arena_mark<I: HeapId, T>(mut a: Arena<I, T>, id: I) -> bool {
+    let at = a.index(id)
+    if a.slots[at].marked { return false }
+    a.slots[at].marked = true
+    true
+}
+
+/// Whether the slot at `at` is in use and was not marked, so a sweep would free it.
+@inline
+priv fn arena_is_dead<I, T>(a: Arena<I, T>, at: u64) -> bool { a.slots[at].gen & 1 == 1 && !a.slots[at].marked }
+
+/// Frees every slot not marked since the last sweep and clears the marks.
+priv fn arena_sweep<I, T: std.Default>(mut a: Arena<I, T>) {
+    a.free.clear()
+    let i = a.slots.len()
+    while i > 0 {
+        i -= 1
+        if arena_is_dead(a, i) {
+            a.slots[i].gen = (a.slots[i].gen + 1) & GEN_MASK
+            a.slots[i].value = std.Default.default()
+        }
+        if a.slots[i].gen & 1 == 0 { a.free.push(i.to_u32()) }
+        a.slots[i].marked = false
+    }
+}
+
+/// Rows each owned by one heap object, which frees its row when it is swept.
+pub struct Pool<T> { priv rows: Vec<T>, priv free: Vec<u32> }
+
+pub fn Pool.new<T>() -> Pool<T> { Pool<T> { rows: [], free: [] } }
+
+pub fn Pool.add<T>(mut p: Pool<T>, move row: T) -> u32 {
+    if p.free.try_pop() is .Some(at) {
+        p.rows[at] = move row
+        return at
+    }
+    p.rows.push(move row)
+    (p.rows.len() - 1).to_u32()
+}
+
+pub fn Pool.release<T: std.Default>(mut p: Pool<T>, at: u32) {
+    p.rows[at] = std.Default.default()
+    p.free.push(at)
+}

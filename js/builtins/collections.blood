@@ -1,0 +1,530 @@
+/// `Error` and its kinds, `Map`, `Set`, `WeakMap` and `WeakSet`.
+namespace js
+
+priv const ERROR_NAMES: [str; 8] = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError"]
+
+priv fn install_errors(mut vm: Vm) {
+    let base = vm.realm.object
+    let base_ctor = vm.realm.function
+    for i in 0..ERROR_NAMES.len() {
+        let p = proto_object(mut vm, base)
+        vm.realm.errors[i] = p
+        let n: Native = if i == 7 { .AggregateErrorConstructor } else { .ErrorConstructor }
+        let f = native_fn(mut vm, ERROR_NAMES[i], if i == 7 { 2 } else { 1 }, n, [.Num(i.to_f64())])
+        set_proto(mut vm.heap, f, .Some(base_ctor))
+        add_prop(mut vm.heap, f, K_PROTOTYPE, .Object(p), F_NONE)
+        add_prop(mut vm.heap, p, K_CONSTRUCTOR, .Object(f), F_HIDDEN)
+        let s = str_value(mut vm.heap, ERROR_NAMES[i])
+        add_prop(mut vm.heap, p, K_NAME, s, F_HIDDEN)
+        add_prop(mut vm.heap, p, K_MESSAGE, word(K_EMPTY), F_HIDDEN)
+        global(mut vm, ERROR_NAMES[i], .Object(f))
+        if i == 0 {
+            methods(mut vm, p, [("toString", 0, .ErrorToString)])
+            methods(mut vm, f, [("isError", 1, .ErrorIsError), ("captureStackTrace", 2, .ErrorCaptureStackTrace)])
+            base = p
+            base_ctor = f
+        }
+    }
+}
+
+/// Makes the error a constructor returns, from its message and options arguments.
+priv fn build_error(mut vm: Vm, code: Code, a: Args, message: u32) -> ObjId needs { Host } fails { Fault } {
+    let i: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { 0 }
+    let usual = vm.realm.errors[i]
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    let m: Option<Value> = if arg(vm, a, message) is .Undefined { .None } else { .Some(.Str(arg_str(mut vm, code, a, message)?)) }
+    let e = hold_obj(mut vm, make_error(mut vm, code, proto, m))
+    let options = arg(vm, a, message + 1)
+    if options is .Object(o) {
+        if has_prop(mut vm, code, o, K_CAUSE)? {
+            let c = get(mut vm, code, options, o, K_CAUSE)?
+            add_prop(mut vm.heap, e, K_CAUSE, c, F_HIDDEN)
+        }
+    }
+    e
+}
+
+priv fn error_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { .Object(build_error(mut vm, code, a, 0)?) }
+
+priv fn aggregate_error_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let e = build_error(mut vm, code, a, 1)?
+    let list = collect_values(mut vm, code, arg(vm, a, 0))?
+    add_prop(mut vm.heap, e, K_ERRORS, .Object(list), F_HIDDEN)
+    .Object(e)
+}
+
+/// The values of iterable `v` in a new held array.
+priv fn collect_values(mut vm: Vm, code: Code, v: Value) -> ObjId needs { Host } fails { Fault } {
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let at = iter_operands(mut vm, code, v)?
+    while iter_next(mut vm, code, at)? is .Some(x) {
+        charge(mut vm.heap, 1)
+        push_item(mut vm.heap, out, x)
+    }
+    drop_values(mut vm, 2)
+    out
+}
+
+priv fn error_is_error(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Object(o) && kind_of(vm.heap, o) is .Error) }
+
+priv fn error_capture_stack_trace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    let .Object(o) = v else { fail type_error(mut vm, code, "Invalid object passed to captureStackTrace") }
+    let s = "Error${trace(vm, code)}"
+    let x = str_value(mut vm.heap, s)
+    let d = Desc { value: .Some(x), writable: .Some(true), enumerable: .Some(false), configurable: .Some(true) }
+    let _ = define(mut vm, code, o, K_STACK, d)?
+    .Undefined
+}
+
+priv fn error_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let .Object(o) = v else { fail type_error(mut vm, code, "Error.prototype.toString requires that 'this' be an object.") }
+    let n = get(mut vm, code, v, o, K_NAME)?
+    let name: Text = if n is .Undefined { .Ascii("Error") } else { to_text(mut vm, code, n)? }
+    let m = get(mut vm, code, v, o, K_MESSAGE)?
+    let message: Text = if m is .Undefined { Text.empty() } else { to_text(mut vm, code, m)? }
+    if name.is_empty() { return text_value(mut vm, move message) }
+    if message.is_empty() { return text_value(mut vm, move name) }
+    let out = TextBuilder.new()
+    out.push_text(name)
+    out.push_str(": ")
+    out.push_text(message)
+    text_value(mut vm, out.finish())
+}
+
+// Map and Set.
+
+priv fn install_collections(mut vm: Vm) {
+    let m = proto_object(mut vm, vm.realm.object)
+    vm.realm.map = m
+    methods(mut vm, m, [
+        ("get", 1, .MapGet), ("set", 2, .MapSet), ("has", 1, .MapHas), ("delete", 1, .MapDelete), ("clear", 0, .MapClearAll)
+        ("forEach", 1, .MapForEach), ("keys", 0, .MapKeys), ("values", 0, .MapValues), ("entries", 0, .MapEntries)
+    ])
+    let k = name(mut vm.heap, "entries")
+    add_prop(mut vm.heap, m, S_ITERATOR, find_data(vm, m, k) ?? .Undefined, F_HIDDEN)
+    getter(mut vm, m, K_SIZE, "size", .MapSize)
+    tag(mut vm, m, "Map")
+    let f = constructor(mut vm, "Map", 0, .MapConstructor, m)
+    methods(mut vm, f, [("groupBy", 2, .MapGroupBy)])
+
+    let s = proto_object(mut vm, vm.realm.object)
+    vm.realm.set = s
+    methods(mut vm, s, [
+        ("add", 1, .SetAdd), ("has", 1, .SetHas), ("delete", 1, .SetDelete), ("clear", 0, .SetClear), ("forEach", 1, .SetForEach)
+        ("values", 0, .SetValues), ("entries", 0, .SetEntries), ("union", 1, .SetUnion), ("intersection", 1, .SetIntersection)
+        ("difference", 1, .SetDifference), ("symmetricDifference", 1, .SetSymmetricDifference), ("isSubsetOf", 1, .SetIsSubsetOf)
+        ("isSupersetOf", 1, .SetIsSupersetOf), ("isDisjointFrom", 1, .SetIsDisjointFrom)
+    ])
+    k = name(mut vm.heap, "values")
+    let values = find_data(vm, s, k) ?? .Undefined
+    add_prop(mut vm.heap, s, K_KEYS, values, F_HIDDEN)
+    add_prop(mut vm.heap, s, S_ITERATOR, values, F_HIDDEN)
+    getter(mut vm, s, K_SIZE, "size", .SetSize)
+    tag(mut vm, s, "Set")
+    let _ = constructor(mut vm, "Set", 0, .SetConstructor, s)
+
+    let wm = proto_object(mut vm, vm.realm.object)
+    vm.realm.weak_map = wm
+    methods(mut vm, wm, [("get", 1, .WeakMapGet), ("set", 2, .WeakMapSet), ("has", 1, .WeakMapHas), ("delete", 1, .WeakMapDelete)])
+    tag(mut vm, wm, "WeakMap")
+    let _ = constructor(mut vm, "WeakMap", 0, .WeakMapConstructor, wm)
+    let ws = proto_object(mut vm, vm.realm.object)
+    vm.realm.weak_set = ws
+    methods(mut vm, ws, [("add", 1, .WeakSetAdd), ("has", 1, .WeakSetHas), ("delete", 1, .WeakSetDelete)])
+    tag(mut vm, ws, "WeakSet")
+    let _ = constructor(mut vm, "WeakSet", 0, .WeakSetConstructor, ws)
+}
+
+/// Which collection a method belongs to.
+@derive(Copy, Eq) priv enum Table { Map, Set, WeakMap, WeakSet }
+
+priv fn table_name(t: Table) -> str { match t { .Map => "Map", .Set => "Set", .WeakMap => "WeakMap", .WeakSet => "WeakSet" } }
+
+/// The table of the receiver, which must be a `t`.
+priv fn this_table(mut vm: Vm, code: Code, a: Args, t: Table, method: str) -> u32 fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        match kind_of(vm.heap, o) {
+            .Map(row) if t == .Map => return row
+            .Set(row) if t == .Set => return row
+            .WeakMap(row) if t == .WeakMap => return row
+            .WeakSet(row) if t == .WeakSet => return row
+            _ => {}
+        }
+    }
+    fail type_error(mut vm, code, "Method ${table_name(t)}.prototype.$method called on incompatible receiver ${describe(vm, v)}")
+}
+
+/// Makes a collection and fills it from argument 0 through its `set` or `add` method.
+priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { Host } fails { Fault } {
+    let name = table_name(t)
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor $name requires 'new'") }
+    let other = match t { .Map => vm.realm.map, .Set => vm.realm.set, .WeakMap => vm.realm.weak_map, .WeakSet => vm.realm.weak_set }
+    let proto = target_proto(mut vm, code, a.target, other)?
+    let row = vm.heap.maps.add(std.Default.default())
+    let o = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), match t { .Map => .Map(row), .Set => .Set(row), .WeakMap => .WeakMap(row), .WeakSet => .WeakSet(row) }))
+    let from = arg(vm, a, 0)
+    if is_nullish(from) { return .Object(o) }
+    let pairs = t is .Map | .WeakMap
+    let adder = get(mut vm, code, .Object(o), o, if pairs { K_SET } else { K_ADD })?
+    if !is_callable(vm, adder) { fail type_error(mut vm, code, "'$name' returned for property 'add' of object is not a function") }
+    let direct = false
+    if adder is .Object(f) {
+        if kind_of(vm.heap, f) is .Native(n) { direct = n is .MapSet | .SetAdd }
+    }
+    let _ = hold(mut vm, adder)
+    let at = iter_operands(mut vm, code, from)?
+    let floor = vm.roots.len()
+    while iter_next(mut vm, code, at)? is .Some(v) {
+        let _ = hold(mut vm, v)
+        try {
+            if pairs {
+                let (k, x) = entry_pair(mut vm, code, v)?
+                if direct { table_put(mut vm, row, k, x) } else { let _ = call(mut vm, code, adder, .Object(o), [k, x])? }
+            } else if direct {
+                table_put(mut vm, row, v, v)
+            } else {
+                let _ = call(mut vm, code, adder, .Object(o), [v])?
+            }
+        } catch {
+            Fault.Throw(e) => fail close_with(mut vm, code, at, e)?
+            Fault.Halt(k) => fail .Halt(k)
+        }
+        vm.roots.truncate(floor)
+    }
+    .Object(o)
+}
+
+priv fn table_put(mut vm: Vm, row: u32, k: Value, v: Value) {
+    let key: Value = if k is .Num(n) && n == 0.0 { .Num(0.0) } else { k }
+    let i = ident(mut vm.heap, key)
+    charge(mut vm.heap, 3)
+    map_put(mut vm.heap.maps.rows[row], i, key, v)
+}
+
+priv fn table_get(mut vm: Vm, row: u32, k: Value) -> Option<Value> {
+    let i = ident(mut vm.heap, k)
+    if map_find(vm.heap.maps.rows[row], i) is .Some(at) { .Some(vm.heap.maps.rows[row].entries[at].value) } else { .None }
+}
+
+priv fn table_delete(mut vm: Vm, row: u32, k: Value) -> bool {
+    let i = ident(mut vm.heap, k)
+    map_remove(mut vm.heap.maps.rows[row], i)
+}
+
+priv fn map_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_table(mut vm, code, a, .Map)? }
+priv fn set_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_table(mut vm, code, a, .Set)? }
+priv fn weak_map_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_table(mut vm, code, a, .WeakMap)? }
+priv fn weak_set_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_table(mut vm, code, a, .WeakSet)? }
+
+priv fn map_get(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "get")?
+    table_get(mut vm, row, arg(vm, a, 0)) ?? .Undefined
+}
+
+priv fn map_set(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "set")?
+    table_put(mut vm, row, arg(vm, a, 0), arg(vm, a, 1))
+    this_of(vm, a)
+}
+
+priv fn map_has(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "has")?
+    .Bool(table_get(mut vm, row, arg(vm, a, 0)) is .Some(_))
+}
+
+priv fn map_delete(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "delete")?
+    .Bool(table_delete(mut vm, row, arg(vm, a, 0)))
+}
+
+priv fn map_clear_all(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "clear")?
+    map_clear(mut vm.heap.maps.rows[row])
+    .Undefined
+}
+
+priv fn map_size(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "size")?
+    .Num(vm.heap.maps.rows[row].live.to_f64())
+}
+
+priv fn table_each(mut vm: Vm, code: Code, a: Args, row: u32, name: str) -> Value needs { Host } fails { Fault } {
+    let f = arg_fn(mut vm, code, a, 0, "$name.forEach")?
+    vm.heap.maps.rows[row].open += 1
+    let r = try each_entry(mut vm, code, a, row, f)
+    if vm.heap.maps.rows[row].open > 0 { vm.heap.maps.rows[row].open -= 1 }
+    r?
+    .Undefined
+}
+
+priv fn each_entry(mut vm: Vm, code: Code, a: Args, row: u32, f: Value) needs { Host } fails { Fault } {
+    let i: u64 = 0
+    while i < vm.heap.maps.rows[row].entries.len() {
+        if vm.heap.maps.rows[row].entries[i].live {
+            let k = vm.heap.maps.rows[row].entries[i].key
+            let v = vm.heap.maps.rows[row].entries[i].value
+            let _ = call(mut vm, code, f, arg(vm, a, 1), [v, k, this_of(vm, a)])?
+        }
+        i += 1
+    }
+}
+
+priv fn map_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "forEach")?
+    table_each(mut vm, code, a, row, "Map")?
+}
+
+priv fn set_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "forEach")?
+    table_each(mut vm, code, a, row, "Set")?
+}
+
+priv fn table_iterator(mut vm: Vm, a: Args, row: u32, mode: IterMode, is_map: bool) -> Value {
+    vm.heap.maps.rows[row].open += 1
+    let it = add_obj(mut vm.heap, .Some(if is_map { vm.realm.map_iter } else { vm.realm.set_iter }), if is_map { .MapIter { at: 0, mode } } else { .SetIter { at: 0, mode } })
+    set_items(mut vm.heap, it, [this_of(vm, a)])
+    .Object(it)
+}
+
+priv fn map_keys(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "keys")?
+    table_iterator(mut vm, a, row, .Keys, true)
+}
+priv fn map_values(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "values")?
+    table_iterator(mut vm, a, row, .Values, true)
+}
+priv fn map_entries(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Map, "entries")?
+    table_iterator(mut vm, a, row, .Entries, true)
+}
+
+priv fn map_group_by(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = arg_fn(mut vm, code, a, 1, "Map.groupBy")?
+    let row = vm.heap.maps.add(std.Default.default())
+    let out = hold_obj(mut vm, add_obj(mut vm.heap, .Some(vm.realm.map), .Map(row)))
+    let at = iter_operands(mut vm, code, arg(vm, a, 0))?
+    let i: f64 = 0.0
+    let floor = vm.roots.len()
+    while iter_next(mut vm, code, at)? is .Some(v) {
+        let _ = hold(mut vm, v)
+        let k = call(mut vm, code, f, .Undefined, [v, .Num(i)]) catch {
+            Fault.Throw(e) => fail close_with(mut vm, code, at, e)?
+            Fault.Halt(h) => fail .Halt(h)
+        }
+        if table_get(mut vm, row, k) is .Some(.Object(list)) { push_item(mut vm.heap, list, v) } else {
+            let list = new_array(mut vm, [v])
+            table_put(mut vm, row, k, .Object(list))
+        }
+        vm.roots.truncate(floor)
+        i += 1.0
+    }
+    .Object(out)
+}
+
+priv fn set_add(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "add")?
+    let v = arg(vm, a, 0)
+    if table_get(mut vm, row, v) is .None { table_put(mut vm, row, v, .Undefined) }
+    this_of(vm, a)
+}
+
+priv fn set_has(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "has")?
+    .Bool(table_get(mut vm, row, arg(vm, a, 0)) is .Some(_))
+}
+
+priv fn set_delete(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "delete")?
+    .Bool(table_delete(mut vm, row, arg(vm, a, 0)))
+}
+
+priv fn set_clear(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "clear")?
+    map_clear(mut vm.heap.maps.rows[row])
+    .Undefined
+}
+
+priv fn set_size(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "size")?
+    .Num(vm.heap.maps.rows[row].live.to_f64())
+}
+
+priv fn set_values(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "values")?
+    table_iterator(mut vm, a, row, .Values, false)
+}
+priv fn set_entries(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "entries")?
+    table_iterator(mut vm, a, row, .Entries, false)
+}
+
+/// The other operand of a set method: anything with a size, `has` and `keys`.
+@derive(Copy) priv struct SetLike { value: Value, size: f64, has: Value, keys: Value }
+
+priv fn set_like(mut vm: Vm, code: Code, v: Value, name: str) -> SetLike needs { Host } fails { Fault } {
+    let .Object(o) = v else { fail type_error(mut vm, code, "Set.$name expects a Set-like object.") }
+    let s = get(mut vm, code, v, o, K_SIZE)?
+    let n = to_number(mut vm, code, s)?
+    if n.is_nan() || to_integer(n) < 0.0 { fail type_error(mut vm, code, "Set.$name received a Set-like object with an invalid size.") }
+    let h = hold(mut vm, get(mut vm, code, v, o, K_HAS)?)
+    let k = hold(mut vm, get(mut vm, code, v, o, K_KEYS)?)
+    if !is_callable(vm, h) || !is_callable(vm, k) { fail type_error(mut vm, code, "Set.$name expects callable 'has' and 'keys' methods.") }
+    SetLike { value: v, size: to_integer(n), has: h, keys: k }
+}
+
+/// The keys of `s` in a new held array.
+priv fn like_keys(mut vm: Vm, code: Code, s: SetLike, name: str) -> ObjId needs { Host } fails { Fault } {
+    let it = call(mut vm, code, s.keys, s.value, [])?
+    let .Object(o) = it else { fail type_error(mut vm, code, "Set.$name expects 'keys' to return an iterator object.") }
+    let _ = hold(mut vm, it)
+    let next = hold(mut vm, get(mut vm, code, it, o, K_NEXT)?)
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    while step_object(mut vm, code, it, next)? is .Some(v) {
+        charge(mut vm.heap, 1)
+        push_item(mut vm.heap, out, v)
+    }
+    out
+}
+
+priv fn like_has(mut vm: Vm, code: Code, s: SetLike, v: Value) -> bool needs { Host } fails { Fault } {
+    truthy(vm, call(mut vm, code, s.has, s.value, [v])?)
+}
+
+/// The members of table `row` now, in a new held array.
+priv fn members(mut vm: Vm, row: u32) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for e in vm.heap.maps.rows[row].entries {
+        if e.live { out.push(e.key) }
+    }
+    let _ = hold_obj(mut vm, new_array(mut vm, out.clone()))
+    out
+}
+
+priv fn set_of(mut vm: Vm, list: [Value]) -> (ObjId, u32) {
+    let row = vm.heap.maps.add(std.Default.default())
+    let o = hold_obj(mut vm, add_obj(mut vm.heap, .Some(vm.realm.set), .Set(row)))
+    for v in list { table_put(mut vm, row, v, .Undefined) }
+    (o, row)
+}
+
+priv fn set_union(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "union")?
+    let s = set_like(mut vm, code, arg(vm, a, 0), "union")?
+    let keys = like_keys(mut vm, code, s, "union")?
+    let list = members(mut vm, row)
+    let (o, out) = set_of(mut vm, list)
+    for v in vm.heap.objs.get(keys).items.clone() { if table_get(mut vm, out, v) is .None { table_put(mut vm, out, v, .Undefined) } }
+    .Object(o)
+}
+
+priv fn set_intersection(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "intersection")?
+    let s = set_like(mut vm, code, arg(vm, a, 0), "intersection")?
+    let (o, out) = set_of(mut vm, [])
+    if vm.heap.maps.rows[row].live.to_f64() <= s.size {
+        for v in members(mut vm, row) { if like_has(mut vm, code, s, v)? { table_put(mut vm, out, v, .Undefined) } }
+    } else {
+        let keys = like_keys(mut vm, code, s, "intersection")?
+        for v in vm.heap.objs.get(keys).items.clone() { if table_get(mut vm, row, v) is .Some(_) { table_put(mut vm, out, v, .Undefined) } }
+    }
+    .Object(o)
+}
+
+priv fn set_difference(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "difference")?
+    let s = set_like(mut vm, code, arg(vm, a, 0), "difference")?
+    let list = members(mut vm, row)
+    let (o, out) = set_of(mut vm, list)
+    if list.len().to_f64() <= s.size {
+        for v in list { if like_has(mut vm, code, s, v)? { let _ = table_delete(mut vm, out, v) } }
+    } else {
+        let keys = like_keys(mut vm, code, s, "difference")?
+        for v in vm.heap.objs.get(keys).items.clone() { let _ = table_delete(mut vm, out, v) }
+    }
+    .Object(o)
+}
+
+priv fn set_symmetric_difference(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "symmetricDifference")?
+    let s = set_like(mut vm, code, arg(vm, a, 0), "symmetricDifference")?
+    let keys = like_keys(mut vm, code, s, "symmetricDifference")?
+    let list = members(mut vm, row)
+    let (o, out) = set_of(mut vm, list)
+    for v in vm.heap.objs.get(keys).items.clone() {
+        if table_get(mut vm, row, v) is .Some(_) { let _ = table_delete(mut vm, out, v) } else { table_put(mut vm, out, v, .Undefined) }
+    }
+    .Object(o)
+}
+
+priv fn set_is_subset_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "isSubsetOf")?
+    let s = set_like(mut vm, code, arg(vm, a, 0), "isSubsetOf")?
+    if vm.heap.maps.rows[row].live.to_f64() > s.size { return .Bool(false) }
+    for v in members(mut vm, row) { if !like_has(mut vm, code, s, v)? { return .Bool(false) } }
+    .Bool(true)
+}
+
+priv fn set_is_superset_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "isSupersetOf")?
+    let s = set_like(mut vm, code, arg(vm, a, 0), "isSupersetOf")?
+    if vm.heap.maps.rows[row].live.to_f64() < s.size { return .Bool(false) }
+    let keys = like_keys(mut vm, code, s, "isSupersetOf")?
+    for v in vm.heap.objs.get(keys).items.clone() { if table_get(mut vm, row, v) is .None { return .Bool(false) } }
+    .Bool(true)
+}
+
+priv fn set_is_disjoint_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let row = this_table(mut vm, code, a, .Set, "isDisjointFrom")?
+    let s = set_like(mut vm, code, arg(vm, a, 0), "isDisjointFrom")?
+    if vm.heap.maps.rows[row].live.to_f64() <= s.size {
+        for v in members(mut vm, row) { if like_has(mut vm, code, s, v)? { return .Bool(false) } }
+        return .Bool(true)
+    }
+    let keys = like_keys(mut vm, code, s, "isDisjointFrom")?
+    for v in vm.heap.objs.get(keys).items.clone() { if table_get(mut vm, row, v) is .Some(_) { return .Bool(false) } }
+    .Bool(true)
+}
+
+// Weak collections hold their keys: nothing a program can do tells, except that memory stays in use.
+
+priv fn weak_key(mut vm: Vm, code: Code, v: Value, t: Table) fails { Fault } {
+    let ok = v is .Object(_) || v is .Symbol(s) && !vm.heap.symbols[s.at].registered
+    if !ok { fail type_error(mut vm, code, if t == .WeakMap { "Invalid value used as weak map key" } else { "Invalid value used in weak set" }) }
+}
+
+priv fn weak_map_get(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .WeakMap, "get")?
+    table_get(mut vm, row, arg(vm, a, 0)) ?? .Undefined
+}
+priv fn weak_map_set(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .WeakMap, "set")?
+    weak_key(mut vm, code, arg(vm, a, 0), .WeakMap)?
+    table_put(mut vm, row, arg(vm, a, 0), arg(vm, a, 1))
+    this_of(vm, a)
+}
+priv fn weak_map_has(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .WeakMap, "has")?
+    .Bool(table_get(mut vm, row, arg(vm, a, 0)) is .Some(_))
+}
+priv fn weak_map_delete(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .WeakMap, "delete")?
+    .Bool(table_delete(mut vm, row, arg(vm, a, 0)))
+}
+priv fn weak_set_add(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .WeakSet, "add")?
+    weak_key(mut vm, code, arg(vm, a, 0), .WeakSet)?
+    table_put(mut vm, row, arg(vm, a, 0), .Undefined)
+    this_of(vm, a)
+}
+priv fn weak_set_has(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .WeakSet, "has")?
+    .Bool(table_get(mut vm, row, arg(vm, a, 0)) is .Some(_))
+}
+priv fn weak_set_delete(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_table(mut vm, code, a, .WeakSet, "delete")?
+    .Bool(table_delete(mut vm, row, arg(vm, a, 0)))
+}

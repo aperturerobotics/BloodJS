@@ -1,0 +1,460 @@
+/// The built-in functions by number, which is all a function object holds of one.
+namespace js
+
+@derive(Copy, Eq)
+pub enum Native {
+    AggregateErrorConstructor, ArrayAt, ArrayConcat, ArrayConstructor, ArrayCopyWithin, ArrayEntries
+    ArrayEvery, ArrayFill, ArrayFilter, ArrayFind, ArrayFindIndex, ArrayFindLast, ArrayFindLastIndex
+    ArrayFlat, ArrayFlatMap, ArrayForEach, ArrayFrom, ArrayIncludes, ArrayIndexOf, ArrayIsArray
+    ArrayJoin, ArrayKeys, ArrayLastIndexOf, ArrayMap, ArrayOf, ArrayPop, ArrayPush, ArrayReduce
+    ArrayReduceRight, ArrayReverse, ArrayShift, ArraySlice, ArraySome, ArraySort, ArraySplice
+    ArrayToLocaleString, ArrayToReversed, ArrayToSorted, ArrayToSpliced, ArrayToString, ArrayUnshift
+    ArrayValues, ArrayWith, AsyncFromSyncNext, AsyncFromSyncReturn, AsyncFromSyncThrow
+    AsyncGeneratorFailed, AsyncGeneratorNext, AsyncGeneratorReturn, AsyncGeneratorReturned
+    AsyncGeneratorThrow, BigIntAsIntN, BigIntAsUintN, BigIntConstructor, BigIntToLocaleString
+    BigIntToString, BigIntValueOf, BooleanConstructor, BooleanToString, BooleanValueOf, CombineElement
+    CombineFulfilled, CombineRejected, ConsoleAssert, ConsoleCount, ConsoleCountReset, ConsoleDebug
+    ConsoleDir, ConsoleError, ConsoleGroup, ConsoleGroupEnd, ConsoleLog, ConsoleTable, ConsoleTime
+    ConsoleTimeEnd, ConsoleTimeLog, ConsoleTrace, ConsoleWarn, DateConstructor, DateGetDate
+    DateGetDay, DateGetFullYear, DateGetHours, DateGetMilliseconds, DateGetMinutes, DateGetMonth
+    DateGetSeconds, DateGetTime, DateGetTimezoneOffset, DateGetUtcDate, DateGetUtcDay
+    DateGetUtcFullYear, DateGetUtcHours, DateGetUtcMilliseconds, DateGetUtcMinutes, DateGetUtcMonth
+    DateGetUtcSeconds, DateNow, DateParse, DateSetDate, DateSetFullYear, DateSetHours
+    DateSetMilliseconds, DateSetMinutes, DateSetMonth, DateSetSeconds, DateSetTime, DateSetUtcDate
+    DateSetUtcFullYear, DateSetUtcHours, DateSetUtcMilliseconds, DateSetUtcMinutes, DateSetUtcMonth
+    DateSetUtcSeconds, DateToDateString, DateToIsoString, DateToJson, DateToLocaleDateString
+    DateToLocaleString, DateToLocaleTimeString, DateToPrimitive, DateToString, DateToTimeString
+    DateToUtcString, DateUtc, DateValueOf, DecodeUri, DecodeUriComponent, EncodeUri
+    EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString
+    FinallyDone, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, FunctionHasInstance
+    FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
+    HelperReturn, IteratorConstructor, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
+    IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
+    IteratorSome, IteratorTake, IteratorToArray, JsonParse, JsonStringify, MapClearAll, MapConstructor
+    MapDelete, MapEntries, MapForEach, MapGet, MapGroupBy, MapHas, MapKeys, MapSet, MapSize, MapValues
+    MathAbs, MathAcos, MathAcosh, MathAsin, MathAsinh, MathAtan, MathAtan2, MathAtanh, MathCbrt
+    MathCeil, MathClz32, MathCos, MathCosh, MathExp, MathExpm1, MathFloor, MathFround, MathHypot
+    MathImul, MathLog, MathLog10, MathLog1p, MathLog2, MathMax, MathMin, MathPow, MathRandom
+    MathRound, MathSign, MathSin, MathSinh, MathSqrt, MathTan, MathTanh, MathTrunc, Nothing
+    NumberConstructor, NumberIsFinite, NumberIsInteger, NumberIsNaN, NumberIsSafeInteger
+    NumberToExponential, NumberToFixed, NumberToLocaleString, NumberToPrecision, NumberToString
+    NumberValueOf, ObjectAssign, ObjectConstructor, ObjectCreate, ObjectDefineProperties
+    ObjectDefineProperty, ObjectEntries, ObjectFreeze, ObjectFromEntries
+    ObjectGetOwnPropertyDescriptor, ObjectGetOwnPropertyDescriptors, ObjectGetOwnPropertyNames
+    ObjectGetOwnPropertySymbols, ObjectGetPrototypeOf, ObjectGroupBy, ObjectHasOwn
+    ObjectHasOwnProperty, ObjectIs, ObjectIsExtensible, ObjectIsFrozen, ObjectIsPrototypeOf
+    ObjectIsSealed, ObjectKeys, ObjectPreventExtensions, ObjectPropertyIsEnumerable, ObjectSeal
+    ObjectSetPrototypeOf, ObjectToLocaleString, ObjectToString, ObjectValueOf, ObjectValues
+    ParseFloat, ParseInt, PassOutcome, PromiseAll, PromiseAllSettled, PromiseAny, PromiseCatch
+    PromiseConstructor, PromiseFinally, PromiseRace, PromiseReject, PromiseRejecter, PromiseResolve
+    PromiseResolver, PromiseThen, PromiseTry, PromiseWithResolvers, ProxyConstructor, ProxyRevocable
+    ProxyRevoke, QueueMicrotask, ReflectApply, ReflectConstruct, ReflectDefineProperty
+    ReflectDeleteProperty, ReflectGet, ReflectGetOwnPropertyDescriptor, ReflectGetPrototypeOf
+    ReflectHas, ReflectIsExtensible, ReflectOwnKeys, ReflectPreventExtensions, ReflectSet
+    ReflectSetPrototypeOf, RegExpConstructor, RegExpDotAll, RegExpExec, RegExpFlags, RegExpGlobal
+    RegExpHasIndices, RegExpIgnoreCase, RegExpMatch, RegExpMatchAll, RegExpMultiline, RegExpReplace
+    RegExpSearch, RegExpSource, RegExpSplit, RegExpSticky, RegExpTest, RegExpToString, RegExpUnicode
+    RegExpUnicodeSets, ReturnThis, SetAdd, SetClear, SetConstructor, SetDelete, SetDifference
+    SetEntries, SetForEach, SetHas, SetIntersection, SetIsDisjointFrom, SetIsSubsetOf, SetIsSupersetOf
+    SetSize, SetSymmetricDifference, SetUnion, SetValues, StringAt, StringCharAt, StringCharCodeAt
+    StringCodePointAt, StringConcat, StringConstructor, StringEndsWith, StringFromCharCode
+    StringFromCodePoint, StringIncludes, StringIndexOf, StringIsWellFormed, StringIterator
+    StringLastIndexOf, StringLocaleCompare, StringMatch, StringMatchAll, StringNormalize, StringPadEnd
+    StringPadStart, StringRaw, StringRepeat, StringReplace, StringReplaceAll, StringSearch
+    StringSlice, StringSplit, StringStartsWith, StringSubstr, StringSubstring, StringToLowerCase
+    StringToString, StringToUpperCase, StringToWellFormed, StringTrim, StringTrimEnd, StringTrimStart
+    StringValueOf, StructuredClone, SymbolConstructor, SymbolDescription, SymbolFor, SymbolKeyFor
+    SymbolToString, SymbolValueOf, WeakMapConstructor, WeakMapDelete, WeakMapGet, WeakMapHas
+    WeakMapSet, WeakSetAdd, WeakSetConstructor, WeakSetDelete, WeakSetHas, WrapResult, WrapperNext
+    WrapperReturn
+}
+
+/// Runs built-in `n` on the arguments `a` names.
+priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs { Host } fails { Fault } {
+    match n {
+        .AggregateErrorConstructor => aggregate_error_constructor(mut vm, code, a)?
+        .ArrayAt => array_at(mut vm, code, a)?
+        .ArrayConcat => array_concat(mut vm, code, a)?
+        .ArrayConstructor => array_constructor(mut vm, code, a)?
+        .ArrayCopyWithin => array_copy_within(mut vm, code, a)?
+        .ArrayEntries => array_entries(mut vm, code, a)?
+        .ArrayEvery => array_every(mut vm, code, a)?
+        .ArrayFill => array_fill(mut vm, code, a)?
+        .ArrayFilter => array_filter(mut vm, code, a)?
+        .ArrayFind => array_find(mut vm, code, a)?
+        .ArrayFindIndex => array_find_index(mut vm, code, a)?
+        .ArrayFindLast => array_find_last(mut vm, code, a)?
+        .ArrayFindLastIndex => array_find_last_index(mut vm, code, a)?
+        .ArrayFlat => array_flat(mut vm, code, a)?
+        .ArrayFlatMap => array_flat_map(mut vm, code, a)?
+        .ArrayForEach => array_for_each(mut vm, code, a)?
+        .ArrayFrom => array_from(mut vm, code, a)?
+        .ArrayIncludes => array_includes(mut vm, code, a)?
+        .ArrayIndexOf => array_index_of(mut vm, code, a)?
+        .ArrayIsArray => array_is_array(vm, code, a)
+        .ArrayJoin => array_join(mut vm, code, a)?
+        .ArrayKeys => array_keys(mut vm, code, a)?
+        .ArrayLastIndexOf => array_last_index_of(mut vm, code, a)?
+        .ArrayMap => array_map(mut vm, code, a)?
+        .ArrayOf => array_of(mut vm, code, a)
+        .ArrayPop => array_pop(mut vm, code, a)?
+        .ArrayPush => array_push(mut vm, code, a)?
+        .ArrayReduce => array_reduce(mut vm, code, a)?
+        .ArrayReduceRight => array_reduce_right(mut vm, code, a)?
+        .ArrayReverse => array_reverse(mut vm, code, a)?
+        .ArrayShift => array_shift(mut vm, code, a)?
+        .ArraySlice => array_slice(mut vm, code, a)?
+        .ArraySome => array_some(mut vm, code, a)?
+        .ArraySort => array_sort(mut vm, code, a)?
+        .ArraySplice => array_splice(mut vm, code, a)?
+        .ArrayToLocaleString => array_to_locale_string(mut vm, code, a)?
+        .ArrayToReversed => array_to_reversed(mut vm, code, a)?
+        .ArrayToSorted => array_to_sorted(mut vm, code, a)?
+        .ArrayToSpliced => array_to_spliced(mut vm, code, a)?
+        .ArrayToString => array_to_string(mut vm, code, a)?
+        .ArrayUnshift => array_unshift(mut vm, code, a)?
+        .ArrayValues => array_values(mut vm, code, a)?
+        .ArrayWith => array_with(mut vm, code, a)?
+        .AsyncFromSyncNext => async_from_sync_next(mut vm, code, a)?
+        .AsyncFromSyncReturn => async_from_sync_return(mut vm, code, a)?
+        .AsyncFromSyncThrow => async_from_sync_throw(mut vm, code, a)?
+        .AsyncGeneratorFailed => async_generator_failed(mut vm, code, a)?
+        .AsyncGeneratorNext => async_generator_next(mut vm, code, a)?
+        .AsyncGeneratorReturn => async_generator_return(mut vm, code, a)?
+        .AsyncGeneratorReturned => async_generator_returned(mut vm, code, a)?
+        .AsyncGeneratorThrow => async_generator_throw(mut vm, code, a)?
+        .BigIntAsIntN => big_int_as_int_n(mut vm, code, a)?
+        .BigIntAsUintN => big_int_as_uint_n(mut vm, code, a)?
+        .BigIntConstructor => big_int_constructor(mut vm, code, a)?
+        .BigIntToLocaleString => big_int_to_locale_string(mut vm, code, a)?
+        .BigIntToString => big_int_to_string(mut vm, code, a)?
+        .BigIntValueOf => big_int_value_of(mut vm, code, a)?
+        .BooleanConstructor => boolean_constructor(mut vm, code, a)?
+        .BooleanToString => boolean_to_string(mut vm, code, a)?
+        .BooleanValueOf => boolean_value_of(mut vm, code, a)?
+        .CombineElement => combine_element(mut vm, code, a)?
+        .CombineFulfilled => combine_fulfilled(mut vm, code, a)?
+        .CombineRejected => combine_rejected(mut vm, code, a)?
+        .ConsoleAssert => console_assert(mut vm, code, a)
+        .ConsoleCount => console_count(mut vm, code, a)?
+        .ConsoleCountReset => console_count_reset(mut vm, code, a)?
+        .ConsoleDebug => console_debug(mut vm, code, a)
+        .ConsoleDir => console_dir(mut vm, code, a)
+        .ConsoleError => console_error(mut vm, code, a)
+        .ConsoleGroup => console_group(mut vm, code, a)
+        .ConsoleGroupEnd => console_group_end(mut vm, code, a)
+        .ConsoleLog => console_log(mut vm, code, a)
+        .ConsoleTable => console_table(mut vm, code, a)
+        .ConsoleTime => console_time(mut vm, code, a)?
+        .ConsoleTimeEnd => console_time_end(mut vm, code, a)?
+        .ConsoleTimeLog => console_time_log(mut vm, code, a)?
+        .ConsoleTrace => console_trace(mut vm, code, a)
+        .ConsoleWarn => console_warn(mut vm, code, a)
+        .DateConstructor => date_constructor(mut vm, code, a)?
+        .DateGetDate => date_get_date(mut vm, code, a)?
+        .DateGetDay => date_get_day(mut vm, code, a)?
+        .DateGetFullYear => date_get_full_year(mut vm, code, a)?
+        .DateGetHours => date_get_hours(mut vm, code, a)?
+        .DateGetMilliseconds => date_get_milliseconds(mut vm, code, a)?
+        .DateGetMinutes => date_get_minutes(mut vm, code, a)?
+        .DateGetMonth => date_get_month(mut vm, code, a)?
+        .DateGetSeconds => date_get_seconds(mut vm, code, a)?
+        .DateGetTime => date_get_time(mut vm, code, a)?
+        .DateGetTimezoneOffset => date_get_timezone_offset(mut vm, code, a)?
+        .DateGetUtcDate => date_get_utc_date(mut vm, code, a)?
+        .DateGetUtcDay => date_get_utc_day(mut vm, code, a)?
+        .DateGetUtcFullYear => date_get_utc_full_year(mut vm, code, a)?
+        .DateGetUtcHours => date_get_utc_hours(mut vm, code, a)?
+        .DateGetUtcMilliseconds => date_get_utc_milliseconds(mut vm, code, a)?
+        .DateGetUtcMinutes => date_get_utc_minutes(mut vm, code, a)?
+        .DateGetUtcMonth => date_get_utc_month(mut vm, code, a)?
+        .DateGetUtcSeconds => date_get_utc_seconds(mut vm, code, a)?
+        .DateNow => date_now(vm, code, a)
+        .DateParse => date_parse(mut vm, code, a)?
+        .DateSetDate => date_set_date(mut vm, code, a)?
+        .DateSetFullYear => date_set_full_year(mut vm, code, a)?
+        .DateSetHours => date_set_hours(mut vm, code, a)?
+        .DateSetMilliseconds => date_set_milliseconds(mut vm, code, a)?
+        .DateSetMinutes => date_set_minutes(mut vm, code, a)?
+        .DateSetMonth => date_set_month(mut vm, code, a)?
+        .DateSetSeconds => date_set_seconds(mut vm, code, a)?
+        .DateSetTime => date_set_time(mut vm, code, a)?
+        .DateSetUtcDate => date_set_utc_date(mut vm, code, a)?
+        .DateSetUtcFullYear => date_set_utc_full_year(mut vm, code, a)?
+        .DateSetUtcHours => date_set_utc_hours(mut vm, code, a)?
+        .DateSetUtcMilliseconds => date_set_utc_milliseconds(mut vm, code, a)?
+        .DateSetUtcMinutes => date_set_utc_minutes(mut vm, code, a)?
+        .DateSetUtcMonth => date_set_utc_month(mut vm, code, a)?
+        .DateSetUtcSeconds => date_set_utc_seconds(mut vm, code, a)?
+        .DateToDateString => date_to_date_string(mut vm, code, a)?
+        .DateToIsoString => date_to_iso_string(mut vm, code, a)?
+        .DateToJson => date_to_json(mut vm, code, a)?
+        .DateToLocaleDateString => date_to_locale_date_string(mut vm, code, a)?
+        .DateToLocaleString => date_to_locale_string(mut vm, code, a)?
+        .DateToLocaleTimeString => date_to_locale_time_string(mut vm, code, a)?
+        .DateToPrimitive => date_to_primitive(mut vm, code, a)?
+        .DateToString => date_to_string(mut vm, code, a)?
+        .DateToTimeString => date_to_time_string(mut vm, code, a)?
+        .DateToUtcString => date_to_utc_string(mut vm, code, a)?
+        .DateUtc => date_utc(mut vm, code, a)?
+        .DateValueOf => date_value_of(mut vm, code, a)?
+        .DecodeUri => decode_uri(mut vm, code, a)?
+        .DecodeUriComponent => decode_uri_component(mut vm, code, a)?
+        .EncodeUri => encode_uri(mut vm, code, a)?
+        .EncodeUriComponent => encode_uri_component(mut vm, code, a)?
+        .ErrorCaptureStackTrace => error_capture_stack_trace(mut vm, code, a)?
+        .ErrorConstructor => error_constructor(mut vm, code, a)?
+        .ErrorIsError => error_is_error(vm, code, a)
+        .ErrorToString => error_to_string(mut vm, code, a)?
+        .FinallyDone => finally_done(mut vm, code, a)?
+        .FunctionApply => function_apply(mut vm, code, a)?
+        .FunctionBind => function_bind(mut vm, code, a)?
+        .FunctionCall => function_call(mut vm, code, a)?
+        .FunctionConstructor => function_constructor(mut vm, code, a)?
+        .FunctionHasInstance => function_has_instance(mut vm, code, a)?
+        .FunctionToString => function_to_string(mut vm, code, a)?
+        .GeneratorNext => generator_next(mut vm, code, a)?
+        .GeneratorReturn => generator_return(mut vm, code, a)?
+        .GeneratorThrow => generator_throw(mut vm, code, a)?
+        .GlobalIsFinite => global_is_finite(mut vm, code, a)?
+        .GlobalIsNaN => global_is_nan(mut vm, code, a)?
+        .HelperReturn => helper_return(mut vm, code, a)?
+        .IteratorConstructor => iterator_constructor(mut vm, code, a)?
+        .IteratorDrop => iterator_drop(mut vm, code, a)?
+        .IteratorEvery => iterator_every(mut vm, code, a)?
+        .IteratorFilter => iterator_filter(mut vm, code, a)?
+        .IteratorFind => iterator_find(mut vm, code, a)?
+        .IteratorFlatMap => iterator_flat_map(mut vm, code, a)?
+        .IteratorForEach => iterator_for_each(mut vm, code, a)?
+        .IteratorFrom => iterator_from(mut vm, code, a)?
+        .IteratorMap => iterator_map(mut vm, code, a)?
+        .IteratorNext => iterator_next(mut vm, code, a)?
+        .IteratorReduce => iterator_reduce(mut vm, code, a)?
+        .IteratorSome => iterator_some(mut vm, code, a)?
+        .IteratorTake => iterator_take(mut vm, code, a)?
+        .IteratorToArray => iterator_to_array(mut vm, code, a)?
+        .JsonParse => json_parse(mut vm, code, a)?
+        .JsonStringify => json_stringify(mut vm, code, a)?
+        .MapClearAll => map_clear_all(mut vm, code, a)?
+        .MapConstructor => map_constructor(mut vm, code, a)?
+        .MapDelete => map_delete(mut vm, code, a)?
+        .MapEntries => map_entries(mut vm, code, a)?
+        .MapForEach => map_for_each(mut vm, code, a)?
+        .MapGet => map_get(mut vm, code, a)?
+        .MapGroupBy => map_group_by(mut vm, code, a)?
+        .MapHas => map_has(mut vm, code, a)?
+        .MapKeys => map_keys(mut vm, code, a)?
+        .MapSet => map_set(mut vm, code, a)?
+        .MapSize => map_size(mut vm, code, a)?
+        .MapValues => map_values(mut vm, code, a)?
+        .MathAbs => math_abs(mut vm, code, a)?
+        .MathAcos => math_acos(mut vm, code, a)?
+        .MathAcosh => math_acosh(mut vm, code, a)?
+        .MathAsin => math_asin(mut vm, code, a)?
+        .MathAsinh => math_asinh(mut vm, code, a)?
+        .MathAtan => math_atan(mut vm, code, a)?
+        .MathAtan2 => math_atan2(mut vm, code, a)?
+        .MathAtanh => math_atanh(mut vm, code, a)?
+        .MathCbrt => math_cbrt(mut vm, code, a)?
+        .MathCeil => math_ceil(mut vm, code, a)?
+        .MathClz32 => math_clz32(mut vm, code, a)?
+        .MathCos => math_cos(mut vm, code, a)?
+        .MathCosh => math_cosh(mut vm, code, a)?
+        .MathExp => math_exp(mut vm, code, a)?
+        .MathExpm1 => math_expm1(mut vm, code, a)?
+        .MathFloor => math_floor(mut vm, code, a)?
+        .MathFround => math_fround(mut vm, code, a)?
+        .MathHypot => math_hypot(mut vm, code, a)?
+        .MathImul => math_imul(mut vm, code, a)?
+        .MathLog => math_log(mut vm, code, a)?
+        .MathLog10 => math_log10(mut vm, code, a)?
+        .MathLog1p => math_log1p(mut vm, code, a)?
+        .MathLog2 => math_log2(mut vm, code, a)?
+        .MathMax => math_max(mut vm, code, a)?
+        .MathMin => math_min(mut vm, code, a)?
+        .MathPow => math_pow(mut vm, code, a)?
+        .MathRandom => math_random(vm, code, a)
+        .MathRound => math_round(mut vm, code, a)?
+        .MathSign => math_sign(mut vm, code, a)?
+        .MathSin => math_sin(mut vm, code, a)?
+        .MathSinh => math_sinh(mut vm, code, a)?
+        .MathSqrt => math_sqrt(mut vm, code, a)?
+        .MathTan => math_tan(mut vm, code, a)?
+        .MathTanh => math_tanh(mut vm, code, a)?
+        .MathTrunc => math_trunc(mut vm, code, a)?
+        .Nothing => nothing(vm, code, a)
+        .NumberConstructor => number_constructor(mut vm, code, a)?
+        .NumberIsFinite => number_is_finite(vm, code, a)
+        .NumberIsInteger => number_is_integer(vm, code, a)
+        .NumberIsNaN => number_is_nan(vm, code, a)
+        .NumberIsSafeInteger => number_is_safe_integer(vm, code, a)
+        .NumberToExponential => number_to_exponential(mut vm, code, a)?
+        .NumberToFixed => number_to_fixed(mut vm, code, a)?
+        .NumberToLocaleString => number_to_locale_string(mut vm, code, a)?
+        .NumberToPrecision => number_to_precision(mut vm, code, a)?
+        .NumberToString => number_to_string(mut vm, code, a)?
+        .NumberValueOf => number_value_of(mut vm, code, a)?
+        .ObjectAssign => object_assign(mut vm, code, a)?
+        .ObjectConstructor => object_constructor(mut vm, code, a)?
+        .ObjectCreate => object_create(mut vm, code, a)?
+        .ObjectDefineProperties => object_define_properties(mut vm, code, a)?
+        .ObjectDefineProperty => object_define_property(mut vm, code, a)?
+        .ObjectEntries => object_entries(mut vm, code, a)?
+        .ObjectFreeze => object_freeze(mut vm, code, a)?
+        .ObjectFromEntries => object_from_entries(mut vm, code, a)?
+        .ObjectGetOwnPropertyDescriptor => object_get_own_property_descriptor(mut vm, code, a)?
+        .ObjectGetOwnPropertyDescriptors => object_get_own_property_descriptors(mut vm, code, a)?
+        .ObjectGetOwnPropertyNames => object_get_own_property_names(mut vm, code, a)?
+        .ObjectGetOwnPropertySymbols => object_get_own_property_symbols(mut vm, code, a)?
+        .ObjectGetPrototypeOf => object_get_prototype_of(mut vm, code, a)?
+        .ObjectGroupBy => object_group_by(mut vm, code, a)?
+        .ObjectHasOwn => object_has_own(mut vm, code, a)?
+        .ObjectHasOwnProperty => object_has_own_property(mut vm, code, a)?
+        .ObjectIs => object_is(mut vm, code, a)
+        .ObjectIsExtensible => object_is_extensible(mut vm, code, a)?
+        .ObjectIsFrozen => object_is_frozen(mut vm, code, a)?
+        .ObjectIsPrototypeOf => object_is_prototype_of(mut vm, code, a)?
+        .ObjectIsSealed => object_is_sealed(mut vm, code, a)?
+        .ObjectKeys => object_keys(mut vm, code, a)?
+        .ObjectPreventExtensions => object_prevent_extensions(mut vm, code, a)?
+        .ObjectPropertyIsEnumerable => object_property_is_enumerable(mut vm, code, a)?
+        .ObjectSeal => object_seal(mut vm, code, a)?
+        .ObjectSetPrototypeOf => object_set_prototype_of(mut vm, code, a)?
+        .ObjectToLocaleString => object_to_locale_string(mut vm, code, a)?
+        .ObjectToString => object_to_string(mut vm, code, a)?
+        .ObjectValueOf => object_value_of(mut vm, code, a)?
+        .ObjectValues => object_values(mut vm, code, a)?
+        .ParseFloat => parse_float(mut vm, code, a)?
+        .ParseInt => parse_int(mut vm, code, a)?
+        .PassOutcome => pass_outcome(vm, code, a)?
+        .PromiseAll => promise_all(mut vm, code, a)?
+        .PromiseAllSettled => promise_all_settled(mut vm, code, a)?
+        .PromiseAny => promise_any(mut vm, code, a)?
+        .PromiseCatch => promise_catch(mut vm, code, a)?
+        .PromiseConstructor => promise_constructor(mut vm, code, a)?
+        .PromiseFinally => promise_finally(mut vm, code, a)?
+        .PromiseRace => promise_race(mut vm, code, a)?
+        .PromiseReject => promise_reject(mut vm, code, a)
+        .PromiseRejecter => promise_rejecter(mut vm, code, a)
+        .PromiseResolve => promise_resolve(mut vm, code, a)?
+        .PromiseResolver => promise_resolver(mut vm, code, a)?
+        .PromiseThen => promise_then(mut vm, code, a)?
+        .PromiseTry => promise_try(mut vm, code, a)?
+        .PromiseWithResolvers => promise_with_resolvers(mut vm, code, a)
+        .ProxyConstructor => proxy_constructor(mut vm, code, a)?
+        .ProxyRevocable => proxy_revocable(mut vm, code, a)?
+        .ProxyRevoke => proxy_revoke(mut vm, code, a)
+        .QueueMicrotask => queue_microtask(mut vm, code, a)?
+        .ReflectApply => reflect_apply(mut vm, code, a)?
+        .ReflectConstruct => reflect_construct(mut vm, code, a)?
+        .ReflectDefineProperty => reflect_define_property(mut vm, code, a)?
+        .ReflectDeleteProperty => reflect_delete_property(mut vm, code, a)?
+        .ReflectGet => reflect_get(mut vm, code, a)?
+        .ReflectGetOwnPropertyDescriptor => reflect_get_own_property_descriptor(mut vm, code, a)?
+        .ReflectGetPrototypeOf => reflect_get_prototype_of(mut vm, code, a)?
+        .ReflectHas => reflect_has(mut vm, code, a)?
+        .ReflectIsExtensible => reflect_is_extensible(mut vm, code, a)?
+        .ReflectOwnKeys => reflect_own_keys(mut vm, code, a)?
+        .ReflectPreventExtensions => reflect_prevent_extensions(mut vm, code, a)?
+        .ReflectSet => reflect_set(mut vm, code, a)?
+        .ReflectSetPrototypeOf => reflect_set_prototype_of(mut vm, code, a)?
+        .RegExpConstructor => reg_exp_constructor(mut vm, code, a)?
+        .RegExpDotAll => reg_exp_dot_all(mut vm, code, a)?
+        .RegExpExec => reg_exp_exec(mut vm, code, a)?
+        .RegExpFlags => reg_exp_flags(mut vm, code, a)?
+        .RegExpGlobal => reg_exp_global(mut vm, code, a)?
+        .RegExpHasIndices => reg_exp_has_indices(mut vm, code, a)?
+        .RegExpIgnoreCase => reg_exp_ignore_case(mut vm, code, a)?
+        .RegExpMatch => reg_exp_match(mut vm, code, a)?
+        .RegExpMatchAll => reg_exp_match_all(mut vm, code, a)?
+        .RegExpMultiline => reg_exp_multiline(mut vm, code, a)?
+        .RegExpReplace => reg_exp_replace(mut vm, code, a)?
+        .RegExpSearch => reg_exp_search(mut vm, code, a)?
+        .RegExpSource => reg_exp_source(mut vm, code, a)?
+        .RegExpSplit => reg_exp_split(mut vm, code, a)?
+        .RegExpSticky => reg_exp_sticky(mut vm, code, a)?
+        .RegExpTest => reg_exp_test(mut vm, code, a)?
+        .RegExpToString => reg_exp_to_string(mut vm, code, a)?
+        .RegExpUnicode => reg_exp_unicode(mut vm, code, a)?
+        .RegExpUnicodeSets => reg_exp_unicode_sets(mut vm, code, a)?
+        .ReturnThis => return_this(vm, code, a)
+        .SetAdd => set_add(mut vm, code, a)?
+        .SetClear => set_clear(mut vm, code, a)?
+        .SetConstructor => set_constructor(mut vm, code, a)?
+        .SetDelete => set_delete(mut vm, code, a)?
+        .SetDifference => set_difference(mut vm, code, a)?
+        .SetEntries => set_entries(mut vm, code, a)?
+        .SetForEach => set_for_each(mut vm, code, a)?
+        .SetHas => set_has(mut vm, code, a)?
+        .SetIntersection => set_intersection(mut vm, code, a)?
+        .SetIsDisjointFrom => set_is_disjoint_from(mut vm, code, a)?
+        .SetIsSubsetOf => set_is_subset_of(mut vm, code, a)?
+        .SetIsSupersetOf => set_is_superset_of(mut vm, code, a)?
+        .SetSize => set_size(mut vm, code, a)?
+        .SetSymmetricDifference => set_symmetric_difference(mut vm, code, a)?
+        .SetUnion => set_union(mut vm, code, a)?
+        .SetValues => set_values(mut vm, code, a)?
+        .StringAt => string_at(mut vm, code, a)?
+        .StringCharAt => string_char_at(mut vm, code, a)?
+        .StringCharCodeAt => string_char_code_at(mut vm, code, a)?
+        .StringCodePointAt => string_code_point_at(mut vm, code, a)?
+        .StringConcat => string_concat(mut vm, code, a)?
+        .StringConstructor => string_constructor(mut vm, code, a)?
+        .StringEndsWith => string_ends_with(mut vm, code, a)?
+        .StringFromCharCode => string_from_char_code(mut vm, code, a)?
+        .StringFromCodePoint => string_from_code_point(mut vm, code, a)?
+        .StringIncludes => string_includes(mut vm, code, a)?
+        .StringIndexOf => string_index_of(mut vm, code, a)?
+        .StringIsWellFormed => string_is_well_formed(mut vm, code, a)?
+        .StringIterator => string_iterator(mut vm, code, a)?
+        .StringLastIndexOf => string_last_index_of(mut vm, code, a)?
+        .StringLocaleCompare => string_locale_compare(mut vm, code, a)?
+        .StringMatch => string_match(mut vm, code, a)?
+        .StringMatchAll => string_match_all(mut vm, code, a)?
+        .StringNormalize => string_normalize(mut vm, code, a)?
+        .StringPadEnd => string_pad_end(mut vm, code, a)?
+        .StringPadStart => string_pad_start(mut vm, code, a)?
+        .StringRaw => string_raw(mut vm, code, a)?
+        .StringRepeat => string_repeat(mut vm, code, a)?
+        .StringReplace => string_replace(mut vm, code, a)?
+        .StringReplaceAll => string_replace_all(mut vm, code, a)?
+        .StringSearch => string_search(mut vm, code, a)?
+        .StringSlice => string_slice(mut vm, code, a)?
+        .StringSplit => string_split(mut vm, code, a)?
+        .StringStartsWith => string_starts_with(mut vm, code, a)?
+        .StringSubstr => string_substr(mut vm, code, a)?
+        .StringSubstring => string_substring(mut vm, code, a)?
+        .StringToLowerCase => string_to_lower_case(mut vm, code, a)?
+        .StringToString => string_to_string(mut vm, code, a)?
+        .StringToUpperCase => string_to_upper_case(mut vm, code, a)?
+        .StringToWellFormed => string_to_well_formed(mut vm, code, a)?
+        .StringTrim => string_trim(mut vm, code, a)?
+        .StringTrimEnd => string_trim_end(mut vm, code, a)?
+        .StringTrimStart => string_trim_start(mut vm, code, a)?
+        .StringValueOf => string_value_of(mut vm, code, a)?
+        .StructuredClone => structured_clone(mut vm, code, a)?
+        .SymbolConstructor => symbol_constructor(mut vm, code, a)?
+        .SymbolDescription => symbol_description(mut vm, code, a)?
+        .SymbolFor => symbol_for(mut vm, code, a)?
+        .SymbolKeyFor => symbol_key_for(mut vm, code, a)?
+        .SymbolToString => symbol_to_string(mut vm, code, a)?
+        .SymbolValueOf => symbol_value_of(mut vm, code, a)?
+        .WeakMapConstructor => weak_map_constructor(mut vm, code, a)?
+        .WeakMapDelete => weak_map_delete(mut vm, code, a)?
+        .WeakMapGet => weak_map_get(mut vm, code, a)?
+        .WeakMapHas => weak_map_has(mut vm, code, a)?
+        .WeakMapSet => weak_map_set(mut vm, code, a)?
+        .WeakSetAdd => weak_set_add(mut vm, code, a)?
+        .WeakSetConstructor => weak_set_constructor(mut vm, code, a)?
+        .WeakSetDelete => weak_set_delete(mut vm, code, a)?
+        .WeakSetHas => weak_set_has(mut vm, code, a)?
+        .WrapResult => wrap_result(mut vm, code, a)
+        .WrapperNext => wrapper_next(mut vm, code, a)?
+        .WrapperReturn => wrapper_return(mut vm, code, a)?
+    }
+}
+
+/// Whether `new` applies to `n`.
+priv fn native_constructs(n: Native) -> bool {
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor
+}

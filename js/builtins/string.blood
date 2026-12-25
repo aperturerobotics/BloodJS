@@ -1,0 +1,565 @@
+/// `String` and `String.prototype`.
+namespace js
+
+priv fn install_string(mut vm: Vm) {
+    let p = vm.realm.string
+    methods(mut vm, p, [
+        ("at", 1, .StringAt), ("charAt", 1, .StringCharAt), ("charCodeAt", 1, .StringCharCodeAt), ("codePointAt", 1, .StringCodePointAt)
+        ("concat", 1, .StringConcat), ("endsWith", 1, .StringEndsWith), ("includes", 1, .StringIncludes), ("indexOf", 1, .StringIndexOf)
+        ("isWellFormed", 0, .StringIsWellFormed), ("lastIndexOf", 1, .StringLastIndexOf), ("localeCompare", 1, .StringLocaleCompare)
+        ("match", 1, .StringMatch), ("matchAll", 1, .StringMatchAll), ("normalize", 0, .StringNormalize), ("padEnd", 1, .StringPadEnd)
+        ("padStart", 1, .StringPadStart), ("repeat", 1, .StringRepeat), ("replace", 2, .StringReplace), ("replaceAll", 2, .StringReplaceAll)
+        ("search", 1, .StringSearch), ("slice", 2, .StringSlice), ("split", 2, .StringSplit), ("startsWith", 1, .StringStartsWith)
+        ("substring", 2, .StringSubstring), ("substr", 2, .StringSubstr), ("toLocaleLowerCase", 0, .StringToLowerCase)
+        ("toLocaleUpperCase", 0, .StringToUpperCase), ("toLowerCase", 0, .StringToLowerCase), ("toString", 0, .StringToString)
+        ("toUpperCase", 0, .StringToUpperCase), ("toWellFormed", 0, .StringToWellFormed), ("trim", 0, .StringTrim)
+        ("trimEnd", 0, .StringTrimEnd), ("trimStart", 0, .StringTrimStart), ("valueOf", 0, .StringValueOf)
+    ])
+    let _ = symbol_method(mut vm, p, S_ITERATOR, "[Symbol.iterator]", 0, .StringIterator)
+    let f = constructor(mut vm, "String", 1, .StringConstructor, p)
+    methods(mut vm, f, [("fromCharCode", 1, .StringFromCharCode), ("fromCodePoint", 1, .StringFromCodePoint), ("raw", 1, .StringRaw)])
+}
+
+priv fn string_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = key_str(K_EMPTY)
+    if a.count > 0 {
+        let v = arg(vm, a, 0)
+        if v is .Symbol(y) && a.target is .Undefined { return str_value(mut vm.heap, symbol_show(vm.heap, y)) }
+        s = arg_str(mut vm, code, a, 0)?
+    }
+    if a.target is .Undefined { return .Str(s) }
+    let usual = vm.realm.string
+    let p = target_proto(mut vm, code, a.target, usual)?
+    flatten(mut vm.heap, s)
+    .Object(add_obj(mut vm.heap, .Some(p), .String(s)))
+}
+
+/// The receiver as a flat string, which takes its place on the stack.
+priv fn this_str(mut vm: Vm, code: Code, a: Args, name: str) -> StrId needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    if is_nullish(v) { fail type_error(mut vm, code, "String.prototype.$name called on null or undefined.") }
+    let s = to_str(mut vm, code, v)?
+    flatten(mut vm.heap, s)
+    vm.stack[a.base - 1] = .Str(s)
+    s
+}
+
+priv fn string_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Str(_) { return v }
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .String(s) { return .Str(s) }
+    }
+    fail type_error(mut vm, code, "String.prototype.toString requires that 'this' be a String")
+}
+
+priv fn string_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { string_to_string(mut vm, code, a)? }
+
+priv fn string_from_char_code(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let out = TextBuilder.new()
+    for i in 0..a.count { out.push_unit((to_uint32(arg_num(mut vm, code, a, i)?) & 0xffff).to_u16()) }
+    text_value(mut vm, out.finish())
+}
+
+priv fn string_from_code_point(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let out = TextBuilder.new()
+    for i in 0..a.count {
+        let n = arg_num(mut vm, code, a, i)?
+        if n.trunc() != n || n < 0.0 || n > 1114111.0 || n.is_nan() { fail range_error(mut vm, code, "Invalid code point ${num_to_str(n)}") }
+        out.push_scalar(n.to_u32())
+    }
+    text_value(mut vm, out.finish())
+}
+
+priv fn string_raw(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    if is_nullish(v) { fail type_error(mut vm, code, "String.raw expects a template object with a raw array.") }
+    let raw = get_value(mut vm, code, v, K_RAW)?
+    if is_nullish(raw) { fail type_error(mut vm, code, "String.raw expects a template object with a raw array.") }
+    let r = hold_obj(mut vm, to_object(mut vm, code, raw)?)
+    let n = length_of(mut vm, code, r)?
+    let out = TextBuilder.new()
+    for i in 0..n.to_u64() {
+        let x = get_index(mut vm, code, r, i)?
+        out.push_text(to_text(mut vm, code, x)?)
+        if (i + 1).to_f64() < n && i + 1 < a.count.to_u64() { out.push_text(to_text(mut vm, code, arg(vm, a, i.to_u32() + 1))?) }
+    }
+    text_value(mut vm, out.finish())
+}
+
+// Reading units.
+
+priv fn string_at(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "at")?
+    let n = str_len(vm.heap, s).to_f64()
+    let i = arg_int(mut vm, code, a, 0)?
+    if i < 0.0 { i += n }
+    if i < 0.0 || i >= n { return .Undefined }
+    let u = text_of(vm.heap, s).unit(i.to_u64())
+    .Str(unit_str(mut vm.heap, u))
+}
+
+priv fn string_char_at(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "charAt")?
+    let i = arg_int(mut vm, code, a, 0)?
+    if i < 0.0 || i >= str_len(vm.heap, s).to_f64() { return word(K_EMPTY) }
+    let u = text_of(vm.heap, s).unit(i.to_u64())
+    .Str(unit_str(mut vm.heap, u))
+}
+
+priv fn string_char_code_at(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "charCodeAt")?
+    let i = arg_int(mut vm, code, a, 0)?
+    if i < 0.0 || i >= str_len(vm.heap, s).to_f64() { return .Num(std.f64.NAN) }
+    .Num(text_of(vm.heap, s).unit(i.to_u64()).to_f64())
+}
+
+priv fn string_code_point_at(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "codePointAt")?
+    let i = arg_int(mut vm, code, a, 0)?
+    if i < 0.0 || i >= str_len(vm.heap, s).to_f64() { return .Undefined }
+    .Num(text_of(vm.heap, s).scalar(i.to_u64()).to_f64())
+}
+
+priv fn string_iterator(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "[Symbol.iterator]")?
+    let it = add_obj(mut vm.heap, .Some(vm.realm.string_iter), .StringIter { at: 0 })
+    set_items(mut vm.heap, it, [.Str(s)])
+    .Object(it)
+}
+
+// Searching.
+
+/// The string a search method looks for, which may not be a regular expression.
+priv fn needle(mut vm: Vm, code: Code, a: Args, name: str) -> StrId needs { Host } fails { Fault } {
+    if arg(vm, a, 0) is .Object(o) {
+        if kind_of(vm.heap, o) is .RegExp(_) { fail type_error(mut vm, code, "First argument to String.prototype.$name must not be a regular expression") }
+    }
+    let s = arg_str(mut vm, code, a, 0)?
+    flatten(mut vm.heap, s)
+    s
+}
+
+/// Argument `i` as a position from 0 to `n`, or `other` when it is absent.
+priv fn position(mut vm: Vm, code: Code, a: Args, i: u32, n: u64, other: u64) -> u64 needs { Host } fails { Fault } {
+    if arg(vm, a, i) is .Undefined { return other }
+    std.f64.min(std.f64.max(arg_int(mut vm, code, a, i)?, 0.0), n.to_f64()).to_u64()
+}
+
+priv fn string_includes(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "includes")?
+    let m = needle(mut vm, code, a, "includes")?
+    let from = position(mut vm, code, a, 1, str_len(vm.heap, s), 0)?
+    .Bool(text_of(vm.heap, s).find(text_of(vm.heap, m), from) is .Some(_))
+}
+
+priv fn string_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "indexOf")?
+    let m = arg_str(mut vm, code, a, 0)?
+    flatten(mut vm.heap, m)
+    let from = position(mut vm, code, a, 1, str_len(vm.heap, s), 0)?
+    .Num(if text_of(vm.heap, s).find(text_of(vm.heap, m), from) is .Some(i) { i.to_f64() } else { -1.0 })
+}
+
+priv fn string_last_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "lastIndexOf")?
+    let m = arg_str(mut vm, code, a, 0)?
+    flatten(mut vm.heap, m)
+    let n = str_len(vm.heap, s)
+    let x = arg_num(mut vm, code, a, 1)?
+    let from = if x.is_nan() { n } else { std.f64.min(std.f64.max(to_integer(x), 0.0), n.to_f64()).to_u64() }
+    .Num(if text_of(vm.heap, s).rfind(text_of(vm.heap, m), from) is .Some(i) { i.to_f64() } else { -1.0 })
+}
+
+priv fn string_starts_with(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "startsWith")?
+    let m = needle(mut vm, code, a, "startsWith")?
+    let from = position(mut vm, code, a, 1, str_len(vm.heap, s), 0)?
+    .Bool(text_of(vm.heap, s).matches_at(text_of(vm.heap, m), from))
+}
+
+priv fn string_ends_with(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "endsWith")?
+    let m = needle(mut vm, code, a, "endsWith")?
+    let n = str_len(vm.heap, s)
+    let end = position(mut vm, code, a, 1, n, n)?
+    let k = str_len(vm.heap, m)
+    .Bool(k <= end && text_of(vm.heap, s).matches_at(text_of(vm.heap, m), end - k))
+}
+
+priv fn string_locale_compare(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "localeCompare")?
+    let m = arg_str(mut vm, code, a, 0)?
+    flatten(mut vm.heap, m)
+    .Num(match collate(text_of(vm.heap, s), text_of(vm.heap, m)) { .Less => -1.0, .Equal => 0.0, .Greater => 1.0 })
+}
+
+/// Orders texts as a reader would: by letter first, then by case, lowercase before uppercase.
+priv fn collate(a: Text, b: Text) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let o = collate_key(a.unit(i)).cmp(collate_key(b.unit(i)))
+        if o != .Equal { return o }
+    }
+    let o = a.len().cmp(b.len())
+    if o != .Equal { return o }
+    for i in 0..n {
+        let o = b.unit(i).cmp(a.unit(i))
+        if o != .Equal { return o }
+    }
+    .Equal
+}
+
+/// Spaces, then punctuation, digits and letters without regard to case.
+priv fn collate_key(u: u16) -> u32 {
+    let c = u.to_u32()
+    if c >= 'A' && c <= 'Z' { return 0x300 + c + 32 }
+    if c >= 'a' && c <= 'z' { return 0x300 + c }
+    if c >= '0' && c <= '9' { return 0x200 + c }
+    if c < 128 { return c }
+    0x1000 + c
+}
+
+// Slicing.
+
+priv fn sub_value(mut vm: Vm, s: StrId, from: u64, to: u64) -> Value {
+    if from >= to { return word(K_EMPTY) }
+    if from == 0 && to == str_len(vm.heap, s) { return .Str(s) }
+    let t = text_of(vm.heap, s).slice(from, to)
+    text_value(mut vm, move t)
+}
+
+priv fn string_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "slice")?
+    let n = str_len(vm.heap, s).to_f64()
+    let from = relative(mut vm, code, a, 0, n, 0.0)?.to_u64()
+    let to = relative(mut vm, code, a, 1, n, n)?.to_u64()
+    sub_value(mut vm, s, from, to)
+}
+
+priv fn string_substring(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "substring")?
+    let n = str_len(vm.heap, s)
+    let x = position(mut vm, code, a, 0, n, 0)?
+    let y = position(mut vm, code, a, 1, n, n)?
+    sub_value(mut vm, s, std.num.min(x, y), std.num.max(x, y))
+}
+
+priv fn string_substr(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "substr")?
+    let n = str_len(vm.heap, s).to_f64()
+    let from = relative(mut vm, code, a, 0, n, 0.0)?
+    let count = if arg(vm, a, 1) is .Undefined { n - from } else { std.f64.min(std.f64.max(arg_int(mut vm, code, a, 1)?, 0.0), n - from) }
+    sub_value(mut vm, s, from.to_u64(), (from + count).to_u64())
+}
+
+priv fn trimmed(mut vm: Vm, code: Code, a: Args, start: bool, end: bool, name: str) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, name)?
+    let t = text_of(vm.heap, s)
+    let from = if start { t.skip_space(0) } else { 0 }
+    let to = if end { t.skip_space_back(from) } else { t.len() }
+    sub_value(mut vm, s, from, to)
+}
+
+priv fn string_trim(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { trimmed(mut vm, code, a, true, true, "trim")? }
+priv fn string_trim_start(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { trimmed(mut vm, code, a, true, false, "trimStart")? }
+priv fn string_trim_end(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { trimmed(mut vm, code, a, false, true, "trimEnd")? }
+
+priv fn string_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let sep = arg(vm, a, 0)
+    if sep is .Object(r) {
+        if !is_nullish(this_of(vm, a)) {
+            let f = get_method(mut vm, code, sep, S_SPLIT)?
+            if !(f is .Undefined) { return call(mut vm, code, f, sep, [this_of(vm, a), arg(vm, a, 1)])? }
+        }
+        let _ = r
+    }
+    let s = this_str(mut vm, code, a, "split")?
+    let limit: u64 = if arg(vm, a, 1) is .Undefined { 0xffff_ffff } else { to_uint32(arg_num(mut vm, code, a, 1)?).to_u64() }
+    let m = arg_str(mut vm, code, a, 0)?
+    flatten(mut vm.heap, m)
+    if limit == 0 { return .Object(new_array(mut vm, [])) }
+    if sep is .Undefined { return .Object(new_array(mut vm, [.Str(s)])) }
+    let n = str_len(vm.heap, s)
+    let k = str_len(vm.heap, m)
+    let out: Vec<Value> = []
+    if n == 0 {
+        if k > 0 { out.push(.Str(s)) }
+        return .Object(new_array(mut vm, move out))
+    }
+    if k == 0 {
+        charge(mut vm.heap, n)
+        for i in 0..std.num.min(n, limit) {
+            let u = text_of(vm.heap, s).unit(i)
+            out.push(.Str(unit_str(mut vm.heap, u)))
+        }
+        return .Object(new_array(mut vm, move out))
+    }
+    let from: u64 = 0
+    while out.len() < limit {
+        let .Some(i) = text_of(vm.heap, s).find(text_of(vm.heap, m), from) else { break }
+        out.push(sub_value(mut vm, s, from, i))
+        from = i + k
+    }
+    if out.len() < limit { out.push(sub_value(mut vm, s, from, n)) }
+    .Object(new_array(mut vm, move out))
+}
+
+// Building.
+
+priv fn string_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "concat")?
+    for i in 0..a.count { let _ = arg_str(mut vm, code, a, i)? }
+    let r = s
+    for i in 0..a.count {
+        if arg(vm, a, i) is .Str(x) {
+            if str_len(vm.heap, r) + str_len(vm.heap, x) > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+            r = concat(mut vm.heap, r, x)
+        }
+    }
+    .Str(r)
+}
+
+priv fn string_repeat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "repeat")?
+    let n = arg_int(mut vm, code, a, 0)?
+    if n < 0.0 || n.is_infinite() { fail range_error(mut vm, code, "Invalid count value: ${num_to_str(n)}") }
+    let len = str_len(vm.heap, s)
+    if len == 0 || n == 0.0 { return word(K_EMPTY) }
+    if len.to_f64() * n > MAX_STRING.to_f64() { fail range_error(mut vm, code, "Invalid string length") }
+    let out = TextBuilder.new()
+    let t = text_of(vm.heap, s)
+    for _ in 0..n.to_u64() { out.push_text(t) }
+    text_value(mut vm, out.finish())
+}
+
+priv fn padded(mut vm: Vm, code: Code, a: Args, start: bool, name: str) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, name)?
+    let to = arg_int(mut vm, code, a, 0)?
+    let len = str_len(vm.heap, s)
+    let fill: Text = .Ascii(" ")
+    if !(arg(vm, a, 1) is .Undefined) { fill = to_text(mut vm, code, arg(vm, a, 1))? }
+    if to <= len.to_f64() || fill.is_empty() { return .Str(s) }
+    if to > MAX_STRING.to_f64() { fail range_error(mut vm, code, "Invalid string length") }
+    let need = to.to_u64() - len
+    let out = TextBuilder.new()
+    if !start { out.push_text(text_of(vm.heap, s)) }
+    while need >= fill.len() {
+        out.push_text(fill)
+        need -= fill.len()
+    }
+    if need > 0 { out.push_text(fill.slice(0, need)) }
+    if start { out.push_text(text_of(vm.heap, s)) }
+    text_value(mut vm, out.finish())
+}
+
+priv fn string_pad_start(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { padded(mut vm, code, a, true, "padStart")? }
+priv fn string_pad_end(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { padded(mut vm, code, a, false, "padEnd")? }
+
+/// `t` in upper or lower case.
+priv fn change_case(t: Text, upper: bool) -> Text {
+    match t {
+        .Ascii(s) => .Ascii(if upper { std.text.ascii_upper_str(s) } else { std.text.ascii_lower_str(s) })
+        .Wide(w) => {
+            // A lone surrogate has no case, and would not survive UTF-8, so text around one is done apart.
+            let out = TextBuilder.new()
+            let from: u64 = 0
+            let i: u64 = 0
+            while i < w.len() {
+                let c = t.scalar(i)
+                if c >= 0xd800 && c < 0xe000 {
+                    push_cased(mut out, t.slice(from, i), upper)
+                    out.push_unit(w[i])
+                    from = i + 1
+                }
+                i += scalar_units(c)
+            }
+            push_cased(mut out, t.slice(from, w.len()), upper)
+            out.finish()
+        }
+    }
+}
+
+priv fn push_cased(mut out: TextBuilder, t: Text, upper: bool) {
+    if t.is_empty() { return }
+    let s = t.to_utf8()
+    out.push_str(if upper { std.text.upper(s) } else { std.text.lower(s) })
+}
+
+priv fn string_to_upper_case(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "toUpperCase")?
+    let t = change_case(text_of(vm.heap, s), true)
+    text_value(mut vm, move t)
+}
+
+priv fn string_to_lower_case(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "toLowerCase")?
+    let t = change_case(text_of(vm.heap, s), false)
+    text_value(mut vm, move t)
+}
+
+/// Text outside ASCII comes back unchanged: the standard library has no normalization tables yet.
+priv fn string_normalize(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "normalize")?
+    if !(arg(vm, a, 0) is .Undefined) {
+        let f = to_text(mut vm, code, arg(vm, a, 0))?.to_utf8()
+        if f != "NFC" && f != "NFD" && f != "NFKC" && f != "NFKD" { fail range_error(mut vm, code, "The normalization form should be one of NFC, NFD, NFKC, NFKD.") }
+    }
+    .Str(s)
+}
+
+/// Whether every surrogate in `t` is half of a pair.
+priv fn well_formed(t: Text) -> bool {
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.scalar(i)
+        if c >= 0xd800 && c < 0xe000 { return false }
+        i += scalar_units(c)
+    }
+    true
+}
+
+priv fn string_is_well_formed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "isWellFormed")?
+    .Bool(well_formed(text_of(vm.heap, s)))
+}
+
+priv fn string_to_well_formed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "toWellFormed")?
+    if well_formed(text_of(vm.heap, s)) { return .Str(s) }
+    let t = Text.of(text_of(vm.heap, s).to_utf8())
+    text_value(mut vm, move t)
+}
+
+// Replacing.
+
+priv fn string_replace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { replace_text(mut vm, code, a, false)? }
+priv fn string_replace_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { replace_text(mut vm, code, a, true)? }
+
+priv fn replace_text(mut vm: Vm, code: Code, a: Args, all: bool) -> Value needs { Host } fails { Fault } {
+    let name = if all { "replaceAll" } else { "replace" }
+    let what = arg(vm, a, 0)
+    let this = this_of(vm, a)
+    if is_nullish(this) { fail type_error(mut vm, code, "String.prototype.$name called on null or undefined.") }
+    if what is .Object(r) {
+        if all && kind_of(vm.heap, r) is .RegExp(row) {
+            if !vm.heap.regexps.rows[row].flags.contains("g") { fail type_error(mut vm, code, "String.prototype.replaceAll called with a non-global RegExp argument") }
+        }
+        let f = get_method(mut vm, code, what, S_REPLACE)?
+        if !(f is .Undefined) { return call(mut vm, code, f, what, [this, arg(vm, a, 1)])? }
+    }
+    let s = this_str(mut vm, code, a, name)?
+    let m = arg_str(mut vm, code, a, 0)?
+    flatten(mut vm.heap, m)
+    let with = arg(vm, a, 1)
+    let f = is_callable(vm, with)
+    let template: Text = if f { Text.empty() } else { to_text(mut vm, code, with)? }
+    let k = str_len(vm.heap, m)
+    let n = str_len(vm.heap, s)
+    let out = TextBuilder.new()
+    let from: u64 = 0
+    let at: u64 = 0
+    while text_of(vm.heap, s).find(text_of(vm.heap, m), at) is .Some(i) {
+        out.push_range(text_of(vm.heap, s), from, i)
+        if f {
+            let r = call(mut vm, code, with, .Undefined, [.Str(m), .Num(i.to_f64()), .Str(s)])?
+            out.push_text(to_text(mut vm, code, r)?)
+        } else {
+            expand(mut out, template, text_of(vm.heap, s), i, i + k, [], [])
+        }
+        if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+        from = i + k
+        if !all { break }
+        at = i + std.num.max(k, 1)
+        if at > n { break }
+    }
+    out.push_range(text_of(vm.heap, s), from, n)
+    text_value(mut vm, out.finish())
+}
+
+/// GetSubstitution: appends `template` with its `$` forms filled in for the match from `from` to `to`.
+priv fn expand(mut out: TextBuilder, template: Text, s: Text, from: u64, to: u64, groups: [Option<Text>], names: [(Text, Option<Text>)]) {
+    let n = template.len()
+    let i: u64 = 0
+    while i < n {
+        let u = template.unit(i)
+        if u != '$' || i + 1 >= n {
+            out.push_unit(u)
+            i += 1
+            continue
+        }
+        let c = template.unit(i + 1)
+        if c == '$' {
+            out.push_unit('$')
+            i += 2
+        } else if c == '&' {
+            out.push_range(s, from, to)
+            i += 2
+        } else if c == '`' {
+            out.push_range(s, 0, from)
+            i += 2
+        } else if c == '\'' {
+            out.push_range(s, to, s.len())
+            i += 2
+        } else if c >= '0' && c <= '9' {
+            let g = (c - '0').to_u64()
+            let used: u64 = 2
+            if i + 2 < n {
+                let e = template.unit(i + 2)
+                if e >= '0' && e <= '9' && g * 10 + (e - '0').to_u64() <= groups.len() && g * 10 + (e - '0').to_u64() > 0 {
+                    g = g * 10 + (e - '0').to_u64()
+                    used = 3
+                }
+            }
+            if g >= 1 && g <= groups.len() {
+                if groups[g - 1] is .Some(t) { out.push_text(t) }
+                i += used
+            } else {
+                out.push_unit(u)
+                i += 1
+            }
+        } else if c == '<' && !names.is_empty() {
+            let end = template.find(.Ascii(">"), i + 2)
+            if end is .Some(e) {
+                let want = template.slice(i + 2, e)
+                for g in names {
+                    if g.0 == want { if g.1 is .Some(t) { out.push_text(t) } }
+                }
+                i = e + 1
+            } else {
+                out.push_unit(u)
+                i += 1
+            }
+        } else {
+            out.push_unit(u)
+            i += 1
+        }
+    }
+}
+
+/// Hands the call to the pattern's own method, making a regular expression of anything else.
+priv fn by_pattern(mut vm: Vm, code: Code, a: Args, key: Key, flags: str, name: str) -> Value needs { Host } fails { Fault } {
+    let this = this_of(vm, a)
+    if is_nullish(this) { fail type_error(mut vm, code, "String.prototype.$name called on null or undefined.") }
+    let v = arg(vm, a, 0)
+    if v is .Object(_) {
+        let f = get_method(mut vm, code, v, key)?
+        if !(f is .Undefined) {
+            if key == S_MATCH_ALL && v is .Object(r) {
+                if kind_of(vm.heap, r) is .RegExp(row) && !vm.heap.regexps.rows[row].flags.contains("g") { fail type_error(mut vm, code, "String.prototype.matchAll called with a non-global RegExp argument") }
+            }
+            return call(mut vm, code, f, v, [this])?
+        }
+    }
+    let s = this_str(mut vm, code, a, name)?
+    let p: Value = if v is .Undefined { word(K_EMPTY) } else { .Str(arg_str(mut vm, code, a, 0)?) }
+    let fl = str_value(mut vm.heap, flags)
+    let usual = vm.realm.regexp
+    let r = hold(mut vm, make_regexp(mut vm, code, usual, p, fl)?)
+    let f = get_method(mut vm, code, r, key)?
+    call(mut vm, code, f, r, [.Str(s)])?
+}
+
+priv fn string_match(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { by_pattern(mut vm, code, a, S_MATCH, "", "match")? }
+priv fn string_match_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { by_pattern(mut vm, code, a, S_MATCH_ALL, "g", "matchAll")? }
+priv fn string_search(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { by_pattern(mut vm, code, a, S_SEARCH, "", "search")? }

@@ -1,0 +1,472 @@
+/// The machine: its state, how a program is linked into it, and how it fails.
+///
+/// Every function here takes the machine and the linked `Code` side by side. The code never changes
+/// once linked, so a borrow of a function's instructions stays good while the machine runs them.
+namespace js
+
+/// What ended a run that no `catch` in the program can stop.
+@derive(Copy, Eq, Show)
+pub enum HaltKind { Steps, Memory, Objects, Strings, Timeout }
+
+/// How an operation fails: a value the program may catch, or the end of the run.
+@derive(Copy)
+pub enum Fault { Throw(Value), Halt(HaltKind) }
+
+/// Everything a program can learn from or do to the outside. The null layer shows it nothing.
+pub service Host default Host.Null {
+    /// Takes one entry a program wrote to its console.
+    fn log(line: str)
+    /// Milliseconds since the epoch.
+    fn now_ms() -> f64
+    /// A number from 0 up to 1.
+    fn random() -> f64
+}
+
+pub layer Host.Null: Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+}
+
+/// What a run may use. An absent limit is no limit.
+pub struct Limits {
+    /// Calls and backward jumps.
+    pub steps: Option<u64> = .None
+    /// Live heap bytes, estimated.
+    pub memory: u64 = 1_073_741_824
+    pub objects: Option<u64> = .None
+    pub strings: Option<u64> = .None
+    /// Array elements.
+    pub array: u64 = 16_777_216
+    /// Host milliseconds.
+    pub timeout: Option<f64> = .None
+    /// Whether to collect at every chance, to find a value the machine forgot to hold.
+    pub stress: bool = false
+    /// Whether `new` applies to a plain function, as well as to classes.
+    pub function_constructors: bool = false
+}
+
+/// A linked program.
+priv struct Code {
+    protos: Vec<Proto>
+    names: Vec<Key>
+    consts: Vec<Value>
+    templates: Vec<TemplateSite>
+    entry: u32
+    source: str
+}
+
+/// A call in progress. Its callee and `this` sit just below `base` on the stack.
+@derive(Copy)
+priv struct Frame {
+    proto: u32
+    pc: u32
+    base: u32
+    /// How many handlers were active when it was entered.
+    tries: u32
+    new_target: Value
+    /// The suspended function this frame is the running half of.
+    co: Option<ObjId>
+    /// Whether leaving the frame goes back to a built-in rather than to the frame below.
+    entry: bool
+}
+
+/// An active `try`: where a throw goes, and the operands it keeps.
+@derive(Copy)
+priv struct Handler { at: u32, height: u32 }
+
+/// What an inline cache remembers about the last object its instruction saw.
+@derive(Copy)
+priv struct Ic {
+    /// The shape it applies to, or zero.
+    shape: u32
+    /// The shape after a write that adds the property, or zero.
+    to: u32
+    slot: u32
+    /// The heap epoch a hit on `holder` or an addition is good for.
+    epoch: u32
+    /// The prototype that has the property, when the object does not.
+    holder: Option<ObjId>
+}
+
+priv const NO_IC: Ic = Ic { shape: 0, to: 0, slot: 0, epoch: 0, holder: .None }
+
+/// Work that waits for the current job to end.
+@derive(Copy)
+priv enum Job {
+    React { with: Reaction, state: Settled, value: Value }
+    /// Asks thenable `from` to settle `to` by calling `then`.
+    Adopt { to: ObjId, from: ObjId, then: Value }
+    /// Calls a `queueMicrotask` callback.
+    Run(Value)
+}
+
+/// A JavaScript machine: one heap, one set of globals, one program.
+pub struct Vm {
+    priv heap: Heap
+    priv stack: Vec<Value>
+    priv frames: Vec<Frame>
+    priv tries: Vec<Handler>
+    /// The running frame's next instruction.
+    priv pc: u32
+    priv ics: Vec<Ic>
+    /// Values built-ins hold across calls back into the program.
+    priv roots: Vec<Value>
+    priv jobs: std.VecDeque<Job>
+    priv realm: Realm
+    priv templates: Vec<Option<ObjId>>
+    /// How many built-ins are waiting on calls they made into the program.
+    priv depth: u32
+    priv limits: Limits
+    priv steps: u64
+    /// Fuel handed out at the last check.
+    priv ration: i64
+    priv deadline: Option<f64>
+    /// Slots allocated since the last collection that bring on the next.
+    priv threshold: u64
+    /// The functions `JSON.stringify` and `join` are inside, to find cycles.
+    priv visiting: Vec<ObjId>
+    priv iter_guard: IterGuard
+    priv console: ConsoleState
+    /// What the heap held before the program ran, which its limit leaves out.
+    priv base: u64
+    /// Whether the last collection left more than the memory limit.
+    priv over: bool
+}
+
+/// The most frames at once.
+priv const MAX_FRAMES: u64 = 9000
+/// The most built-ins waiting on the program at once, which keeps the native stack in bounds.
+priv const MAX_DEPTH: u32 = 180
+priv const RATION: i64 = 4096
+
+pub fn Vm.new(move limits: Limits) -> Vm {
+    let heap = Heap.new()
+    let blank = add_obj(mut heap, .None, .Plain)
+    let vm = Vm {
+        heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new()
+        realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
+        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, base: 0, over: false
+        console: ConsoleState { indent: "", counts: [], timers: [] }
+    }
+    install(mut vm)
+    vm
+}
+
+/// Loads `module`'s constants into the heap.
+priv fn link(mut vm: Vm, move module: Module, source: str) -> Code {
+    let names: Vec<Key> = []
+    for n in module.names { names.push(name(mut vm.heap, n)) }
+    let consts: Vec<Value> = []
+    for c in module.consts {
+        let v: Value = match c {
+            .Text(t) => .Str(intern(mut vm.heap, t))
+            .BigInt(b) => .BigInt(vm.heap.bigs.add(b.clone()))
+        }
+        consts.push(v)
+    }
+    vm.ics = Vec.filled(module.ics.to_u64(), NO_IC)
+    vm.templates = Vec.filled(module.templates.len(), .None)
+    vm.base = heap_bytes(vm.heap)
+    vm.heap.debt = 0
+    Code { protos: move module.protos, names: move names, consts: move consts, templates: move module.templates, entry: module.entry, source: source.clone() }
+}
+
+// The stack.
+
+@inline(always)
+priv fn push(mut vm: Vm, v: Value) { vm.stack.push(v) }
+
+/// Adds `more` to the end of `v`.
+@inline
+priv fn append(mut v: Vec<Value>, more: [Value]) {
+    for x in more { v.push(x) }
+}
+
+@inline(always)
+priv fn pop(mut vm: Vm) -> Value { vm.stack.try_pop() ?? .Undefined }
+
+/// The value `n` below the top.
+@inline(always)
+priv fn peek(vm: Vm, n: u64) -> Value { vm.stack[vm.stack.len() - 1 - n] }
+
+@inline(always)
+priv fn set_top(mut vm: Vm, v: Value) {
+    let i = vm.stack.len() - 1
+    vm.stack[i] = v
+}
+
+@inline
+priv fn drop_values(mut vm: Vm, n: u64) { vm.stack.truncate(vm.stack.len() - n) }
+
+/// Keeps `v` alive until the running built-in returns.
+@inline
+priv fn hold(mut vm: Vm, v: Value) -> Value {
+    if v is .Object(_) | .Str(_) | .BigInt(_) { vm.roots.push(v) }
+    v
+}
+
+@inline
+priv fn hold_obj(mut vm: Vm, o: ObjId) -> ObjId {
+    vm.roots.push(.Object(o))
+    o
+}
+
+// Making values.
+
+@inline
+priv fn new_object(mut vm: Vm) -> ObjId { add_obj(mut vm.heap, .Some(vm.realm.object), .Plain) }
+
+@inline
+priv fn new_array(mut vm: Vm, move items: Vec<Value>) -> ObjId {
+    let a = add_obj(mut vm.heap, .Some(vm.realm.array), .Array)
+    set_items(mut vm.heap, a, move items)
+    a
+}
+
+@inline
+priv fn text_value(mut vm: Vm, move t: Text) -> Value {
+    if t.len() == 1 {
+        let u = t.unit(0)
+        if u < 128 { return .Str(vm.heap.units[u]) }
+    }
+    .Str(add_str(mut vm.heap, move t))
+}
+
+/// `{ value, done }`
+priv fn iter_result(mut vm: Vm, v: Value, done: bool) -> Value {
+    let o = new_object(mut vm)
+    add_prop(mut vm.heap, o, K_VALUE, v, F_ALL)
+    add_prop(mut vm.heap, o, K_DONE, .Bool(done), F_ALL)
+    .Object(o)
+}
+
+// Failing.
+
+priv fn type_error(mut vm: Vm, code: Code, message: str) -> Fault { throw_error(mut vm, code, .TypeError, message) }
+priv fn range_error(mut vm: Vm, code: Code, message: str) -> Fault { throw_error(mut vm, code, .RangeError, message) }
+
+@inline(never)
+priv fn throw_error(mut vm: Vm, code: Code, kind: ErrorKind, message: str) -> Fault {
+    let m = text_value(mut vm, Text.of(message))
+    let usual = vm.realm.errors[error_index(kind)]
+    .Throw(.Object(make_error(mut vm, code, usual, .Some(m))))
+}
+
+priv fn error_index(k: ErrorKind) -> u64 {
+    match k {
+        .Error => 0
+        .TypeError => 1
+        .RangeError => 2
+        .ReferenceError => 3
+        .SyntaxError => 4
+        .EvalError => 5
+        .URIError => 6
+        .AggregateError => 7
+    }
+}
+
+/// An error object with prototype `proto` and its stack as of now.
+priv fn make_error(mut vm: Vm, code: Code, proto: ObjId, message: Option<Value>) -> ObjId {
+    let e = add_obj(mut vm.heap, .Some(proto), .Error)
+    let trace = trace(vm, code)
+    let head = error_head(mut vm, proto, message)
+    let s = text_value(mut vm, Text.of("$head$trace"))
+    add_prop(mut vm.heap, e, K_STACK, s, F_HIDDEN)
+    if message is .Some(m) { add_prop(mut vm.heap, e, K_MESSAGE, m, F_HIDDEN) }
+    e
+}
+
+/// `Name: message`, the first line of a stack.
+priv fn error_head(mut vm: Vm, proto: ObjId, message: Option<Value>) -> str {
+    let name = "Error"
+    if find_data(vm, proto, K_NAME) is .Some(v) {
+        if v is .Str(s) {
+            flatten(mut vm.heap, s)
+            name = text_of(vm.heap, s).to_utf8()
+        }
+    }
+    if message is .Some(m) {
+        if m is .Str(s) {
+            flatten(mut vm.heap, s)
+            let t = text_of(vm.heap, s).to_utf8()
+            if t != "" { return "$name: $t" }
+        }
+    }
+    name
+}
+
+/// A plain data property found on `o` or its prototypes, running no program code.
+priv fn find_data(vm: Vm, o: ObjId, key: Key) -> Option<Value> {
+    let at = o
+    while true {
+        let row = vm.heap.objs.index(at)
+        let s = vm.heap.objs.slots[row].value.shape
+        if shape_find(vm.heap.shapes[s], key) is .Some(i) {
+            if has(vm.heap.shapes[s].props[i].flags, ACCESSOR) { return .None }
+            return .Some(vm.heap.objs.slots[row].value.slots[i])
+        }
+        at = vm.heap.shapes[s].proto ?? return .None
+    }
+    .None
+}
+
+/// The most frames a stack lists.
+priv const TRACE_MAX: u64 = 10
+
+/// The program's frames, innermost first, as the lines of a stack.
+priv fn trace(vm: Vm, code: Code) -> str {
+    let out = ""
+    let shown: u64 = 0
+    let i = vm.frames.len()
+    let lines = LineIndex.new(code.source)
+    while i > 0 && shown < TRACE_MAX {
+        i -= 1
+        let f = vm.frames[i]
+        let p = code.protos[f.proto]
+        if p.implicit { continue }
+        let pc = if i + 1 == vm.frames.len() { vm.pc } else { f.pc }
+        let (line, col) = lines.find(code.source, pos_at(p, pc))
+        if p.kind == .Program {
+            out.push("\n    at <program>:$line:$col")
+        } else {
+            let n = text_of(vm.heap, key_str_or_blank(vm.heap, code.names[p.name])).to_utf8()
+            if n == "" { n = "<anonymous>" }
+            out.push("\n    at $n (<program>:$line:$col)")
+        }
+        shown += 1
+    }
+    out
+}
+
+/// The string of a name key; an index key has none.
+priv fn key_str_or_blank(h: Heap, k: Key) -> StrId { if is_name(k) { key_str(k) } else { h.units[0] } }
+
+/// The source offset of the instruction before `pc`.
+priv fn pos_at(p: Proto, pc: u32) -> u32 {
+    let at = if pc > 0 { pc - 1 } else { 0 }
+    let lo: u64 = 0
+    let hi = p.lines.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.lines[mid].at <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { p.pos } else { p.lines[lo - 1].pos }
+}
+
+/// Where each line starts, so one stack scans the source once.
+priv struct LineIndex { starts: Vec<u32> }
+
+priv fn LineIndex.new(src: str) -> LineIndex {
+    let starts: Vec<u32> = [0]
+    let b: [u8] = src
+    for i in 0..b.len() {
+        if b[i] == '\n' { starts.push(i.to_u32() + 1) }
+    }
+    LineIndex { starts: move starts }
+}
+
+priv fn LineIndex.find(l: LineIndex, src: str, pos: u32) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = l.starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.starts[mid] <= pos { lo = mid + 1 } else { hi = mid }
+    }
+    let (_, col) = line_col(src[l.starts[lo - 1].to_u64()..std.num.min(pos.to_u64(), src.len())], pos - l.starts[lo - 1])
+    (lo, col)
+}
+
+// Limits and collection.
+
+/// Spends a step, checking the limits when the fuel is gone.
+@inline(always)
+priv fn tick(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    vm.heap.fuel -= 1
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+}
+
+@inline(never)
+priv fn refuel(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    vm.steps += std.num.max(vm.ration - vm.heap.fuel, 0).to_u64()
+    let next = RATION
+    if vm.limits.steps is .Some(max) {
+        if vm.steps >= max { fail .Halt(.Steps) }
+        next = std.num.min(next, (max - vm.steps).to_i64())
+    }
+    if vm.limits.stress { next = 1 }
+    vm.ration = next
+    vm.heap.fuel = next
+    if vm.deadline is .Some(t) {
+        if Host.now_ms() > t { fail .Halt(.Timeout) }
+    }
+    if vm.limits.stress || vm.heap.debt > vm.threshold { collect(mut vm, code) }
+    check_heap(mut vm, code)?
+}
+
+/// Ends the run when it holds more than its limits allow, after making sure by collecting.
+priv fn check_heap(mut vm: Vm, code: Code) fails { Fault } {
+    if vm.heap.debt * 16 > vm.limits.memory { collect(mut vm, code) }
+    if vm.limits.objects is .Some(max) {
+        if vm.heap.objs.live() > max {
+            collect(mut vm, code)
+            if vm.heap.objs.live() > max { fail .Halt(.Objects) }
+        }
+    }
+    if vm.limits.strings is .Some(max) {
+        if vm.heap.strs.live() > max {
+            collect(mut vm, code)
+            if vm.heap.strs.live() > max { fail .Halt(.Strings) }
+        }
+    }
+    if vm.over { fail .Halt(.Memory) }
+}
+
+/// Frees everything out of reach.
+@inline(never)
+priv fn collect(mut vm: Vm, code: Code) {
+    let m = Marker { gray: [], ropes: [] }
+    mark_all(mut vm.heap, mut m, vm.stack)
+    mark_all(mut vm.heap, mut m, vm.roots)
+    mark_all(mut vm.heap, mut m, code.consts)
+    for k in code.names { mark_key(mut vm.heap, k) }
+    for f in vm.frames {
+        mark(mut vm.heap, mut m, f.new_target)
+        mark_maybe(mut vm.heap, mut m, f.co)
+    }
+    for o in vm.visiting { mark_obj(mut vm.heap, mut m, o) }
+    for t in vm.templates { mark_maybe(mut vm.heap, mut m, t) }
+    for i in 0..vm.jobs.len() {
+        if vm.jobs.get(i) is .Some(j) { mark_job(mut vm.heap, mut m, j) }
+    }
+    mark_realm(mut vm.heap, mut m, vm.realm)
+    mark_drain(mut vm.heap, mut m)
+    sweep(mut vm.heap)
+    for c in mut vm.ics { c = NO_IC }
+    vm.iter_guard = NO_GUARD
+    let bytes = heap_bytes(vm.heap)
+    vm.over = bytes > vm.base + vm.limits.memory
+    vm.threshold = std.num.max(1 << 18, bytes / 32)
+}
+
+priv fn mark_job(mut h: Heap, mut m: Marker, j: Job) {
+    match j {
+        .React { with, value, .. } => {
+            mark(mut h, mut m, value)
+            match with {
+                .Then { ok, err, to } => {
+                    mark(mut h, mut m, ok)
+                    mark(mut h, mut m, err)
+                    mark_obj(mut h, mut m, to)
+                }
+                .Await(c) => mark_obj(mut h, mut m, c)
+            }
+        }
+        .Adopt { to, from, then } => {
+            mark_obj(mut h, mut m, to)
+            mark_obj(mut h, mut m, from)
+            mark(mut h, mut m, then)
+        }
+        .Run(f) => mark(mut h, mut m, f)
+    }
+}

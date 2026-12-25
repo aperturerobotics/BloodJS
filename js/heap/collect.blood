@@ -1,0 +1,217 @@
+/// The collector: mark everything the machine can reach, then sweep every arena. It runs only between
+/// instructions, when each value in use is on the machine's stack or in one of its other roots.
+namespace js
+
+/// What marking still has to scan.
+priv struct Marker { gray: Vec<ObjId>, ropes: Vec<StrId> }
+
+@inline
+priv fn mark(mut h: Heap, mut m: Marker, v: Value) {
+    match v {
+        .Str(s) => mark_str(mut h, mut m, s)
+        .Object(o) => mark_obj(mut h, mut m, o)
+        .Cell(c) => mark_cell(mut h, mut m, c)
+        .BigInt(b) => { let _ = arena_mark(mut h.bigs, b) }
+        .Undefined | .Null | .Bool(_) | .Num(_) | .Symbol(_) | .Hole => {}
+    }
+}
+
+@inline
+priv fn mark_obj(mut h: Heap, mut m: Marker, o: ObjId) {
+    if arena_mark(mut h.objs, o) { m.gray.push(o) }
+}
+
+priv fn mark_maybe(mut h: Heap, mut m: Marker, o: Option<ObjId>) {
+    if o is .Some(x) { mark_obj(mut h, mut m, x) }
+}
+
+priv fn mark_cell(mut h: Heap, mut m: Marker, c: CellId) {
+    if arena_mark(mut h.cells, c) {
+        // A cell never holds a cell, so this goes one deep.
+        let v: Value = h.cells.slots[c.slot].value
+        mark(mut h, mut m, v)
+    }
+}
+
+priv fn mark_str(mut h: Heap, mut m: Marker, s: StrId) {
+    if !arena_mark(mut h.strs, s) { return }
+    let at = s.slot
+    if h.strs.slots[at].value.atom is .Some(a) { let _ = arena_mark(mut h.strs, a) }
+    if h.strs.slots[at].value.body is .Rope { .. } { m.ropes.push(s) }
+}
+
+priv fn mark_key(mut h: Heap, k: Key) {
+    if is_name(k) { let _ = arena_mark(mut h.strs, key_str(k)) }
+}
+
+priv fn mark_all(mut h: Heap, mut m: Marker, list: [Value]) {
+    for v in list { mark(mut h, mut m, v) }
+}
+
+priv fn mark_shape(mut h: Heap, mut m: Marker, s: u32) {
+    if s == 0 || h.shapes[s].marked { return }
+    h.shapes[s].marked = true
+    mark_maybe(mut h, mut m, h.shapes[s].proto)
+    for i in 0..h.shapes[s].props.len() { mark_key(mut h, h.shapes[s].props[i].key) }
+}
+
+/// Scans until nothing is left to.
+priv fn mark_drain(mut h: Heap, mut m: Marker) {
+    while true {
+        if m.ropes.try_pop() is .Some(s) {
+            if h.strs.get(s).body is .Rope { left, right, .. } {
+                let (l, r) = (left, right)
+                mark_str(mut h, mut m, l)
+                mark_str(mut h, mut m, r)
+            }
+            continue
+        }
+        let .Some(o) = m.gray.try_pop() else { return }
+        scan(mut h, mut m, o)
+    }
+}
+
+priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
+    let at = id.slot
+    mark_shape(mut h, mut m, h.objs.slots[at].value.shape)
+    mark_shape(mut h, mut m, h.objs.slots[at].value.root)
+    for i in 0..h.objs.slots[at].value.slots.len() { mark(mut h, mut m, h.objs.slots[at].value.slots[i]) }
+    for i in 0..h.objs.slots[at].value.items.len() { mark(mut h, mut m, h.objs.slots[at].value.items[i]) }
+    match h.objs.slots[at].value.kind {
+        .Function(row) => {
+            mark_maybe(mut h, mut m, h.closures.rows[row].home)
+            for i in 0..h.closures.rows[row].cells.len() { mark_cell(mut h, mut m, h.closures.rows[row].cells[i]) }
+        }
+        .String(s) => mark_str(mut h, mut m, s)
+        .BigInt(b) => { let _ = arena_mark(mut h.bigs, b) }
+        .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => {
+            for i in 0..h.maps.rows[row].entries.len() {
+                if !h.maps.rows[row].entries[i].live { continue }
+                let e = h.maps.rows[row].entries[i]
+                if e.id.kind == 4 || e.id.kind == 6 { mark_key(mut h, Key { bits: e.id.bits }) }
+                mark(mut h, mut m, e.key)
+                mark(mut h, mut m, e.value)
+            }
+        }
+        .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => {
+            mark_maybe(mut h, mut m, h.coroutines.rows[row].promise)
+            for i in 0..h.coroutines.rows[row].stack.len() { mark(mut h, mut m, h.coroutines.rows[row].stack[i]) }
+            if h.coroutines.rows[row].frame is .Some(f) { mark(mut h, mut m, f.new_target) }
+            for i in 0..h.coroutines.rows[row].queue.len() {
+                if request_at(h, row, i) is .Some(r) {
+                    mark(mut h, mut m, r.value)
+                    mark_obj(mut h, mut m, r.to)
+                }
+            }
+        }
+        .Promise(row) => {
+            mark(mut h, mut m, h.promises.rows[row].value)
+            for i in 0..h.promises.rows[row].reactions.len() {
+                match h.promises.rows[row].reactions[i] {
+                    .Then { ok, err, to } => {
+                        mark(mut h, mut m, ok)
+                        mark(mut h, mut m, err)
+                        mark_obj(mut h, mut m, to)
+                    }
+                    .Await(c) => mark_obj(mut h, mut m, c)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Frees what was not marked. The engine's own names and one-unit strings always stay.
+priv fn sweep(mut h: Heap) {
+    for i in 0..h.units.len() { let _ = arena_mark(mut h.strs, h.units[i]) }
+    for i in 0..WORDS.len() { h.strs.slots[128 + i].marked = true }
+
+    for i in 0..h.objs.slots.len() {
+        if arena_is_dead(h.objs, i) { release_row(mut h, i) }
+    }
+
+    // A transition to a shape that is going away must not be followed.
+    for s in 1..h.shapes.len() {
+        if h.shapes[s].live && h.shapes[s].marked { prune_transitions(mut h, s) }
+    }
+    for s in 1..h.shapes.len() {
+        if h.shapes[s].live && !h.shapes[s].marked {
+            h.shapes[s] = std.Default.default()
+            h.free_shapes.push(s.to_u32())
+        }
+        h.shapes[s].marked = false
+    }
+    h.free_shapes.append_copy(h.retired)
+    h.retired.clear()
+
+    arena_sweep(mut h.objs)
+    arena_sweep(mut h.cells)
+    arena_sweep(mut h.bigs)
+
+    // The table still names the strings about to go, so it is rebuilt from the ones that stay.
+    let size = h.atoms.table.len()
+    let old = std.mem.replace(mut h.atoms.table, Vec.filled(size, 0))
+    h.atoms.count = 0
+    for e in old {
+        if e != 0 && h.strs.slots[e - 1].marked { place_atom(mut h, e) }
+    }
+    arena_sweep(mut h.strs)
+    h.debt = 0
+}
+
+priv fn prune_transitions(mut h: Heap, s: u64) {
+    let i: u64 = 0
+    while i < h.shapes[s].next.len() {
+        if h.shapes[h.shapes[s].next[i].to].marked {
+            i += 1
+        } else {
+            let last = h.shapes[s].next.len() - 1
+            h.shapes[s].next[i] = h.shapes[s].next[last]
+            h.shapes[s].next.truncate(last)
+        }
+    }
+}
+
+/// Gives back the row the dead object at `at` owns.
+priv fn release_row(mut h: Heap, at: u64) {
+    match h.objs.slots[at].value.kind {
+        .Function(row) => h.closures.release(row)
+        .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => h.maps.release(row)
+        .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => h.coroutines.release(row)
+        .Promise(row) => h.promises.release(row)
+        .RegExp(row) => h.regexps.release(row)
+        .MapIter { .. } | .SetIter { .. } => {
+            // An iterator dropped part way through no longer needs its table's entries kept in place.
+            if h.objs.slots[at].value.items.len() == 0 { return }
+            if h.objs.slots[at].value.items[0] is .Object(o) {
+                if h.objs.slots[o.slot].marked { iter_closed(mut h, o) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Notes that one fewer iterator is part way through map or set `o`.
+priv fn iter_closed(mut h: Heap, o: ObjId) {
+    if table_row(h, o) is .Some(row) {
+        if h.maps.rows[row].open > 0 { h.maps.rows[row].open -= 1 }
+    }
+}
+
+/// The row of a map or set.
+priv fn table_row(h: Heap, o: ObjId) -> Option<u32> {
+    match kind_of(h, o) {
+        .Map(row) | .Set(row) => .Some(row)
+        _ => .None
+    }
+}
+
+/// About how many bytes the live heap takes.
+priv fn heap_bytes(h: Heap) -> u64 {
+    let n = h.objs.live() * 160 + h.cells.live() * 24 + h.bigs.live() * 48
+    for i in 0..h.objs.slots.len() { n += (h.objs.slots[i].value.slots.len() + h.objs.slots[i].value.items.len()) * 16 }
+    for i in 0..h.strs.slots.len() {
+        if h.strs.slots[i].value.body is .Flat(t) { n += 56 + (match t { .Ascii(s) => s.len(), .Wide(w) => w.len() * 2 }) } else { n += 56 }
+    }
+    n
+}

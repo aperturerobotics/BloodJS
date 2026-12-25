@@ -1,0 +1,584 @@
+/// Conversions between types, equality, and the operators on values that are not both numbers.
+namespace js
+
+@derive(Copy, Eq) priv enum Hint { Default, Number, String }
+
+@inline
+priv fn truthy(vm: Vm, v: Value) -> bool {
+    match v {
+        .Bool(b) => b
+        .Undefined | .Null | .Hole => false
+        .Num(n) => n != 0.0 && !n.is_nan()
+        .Str(s) => str_len(vm.heap, s) != 0
+        .BigInt(b) => !vm.heap.bigs.get(b).is_zero()
+        .Symbol(_) | .Object(_) | .Cell(_) => true
+    }
+}
+
+@inline priv fn is_nullish(v: Value) -> bool { v is .Undefined | .Null | .Hole }
+
+priv fn is_callable(vm: Vm, v: Value) -> bool {
+    let .Object(o) = v else { return false }
+    match kind_of(vm.heap, o) {
+        .Function(_) | .Native(_) | .Bound => true
+        .Proxy { callable, .. } => callable
+        _ => false
+    }
+}
+
+/// The name `typeof` gives.
+priv fn type_name(vm: Vm, v: Value) -> Key {
+    match v {
+        .Undefined | .Hole | .Cell(_) => K_UNDEFINED
+        .Null => K_OBJECT
+        .Bool(_) => K_BOOLEAN
+        .Num(_) => K_NUMBER
+        .Str(_) => K_STRING
+        .Symbol(_) => K_SYMBOL
+        .BigInt(_) => K_BIGINT
+        .Object(_) => if is_callable(vm, v) { K_FUNCTION } else { K_OBJECT }
+    }
+}
+
+/// What `v` is, for an error message: `a number`, `an array`, `a data object`.
+priv fn describe(vm: Vm, v: Value) -> str {
+    match v {
+        .Undefined | .Hole | .Cell(_) => "undefined"
+        .Null => "null"
+        .Bool(_) => "a boolean"
+        .Num(_) => "a number"
+        .Str(_) => "a string"
+        .Symbol(_) => "a symbol"
+        .BigInt(_) => "a bigint"
+        .Object(o) => match kind_of(vm.heap, o) {
+            .Array => "an array"
+            .Arguments => "an Arguments"
+            .Function(_) | .Native(_) | .Bound => "a function"
+            .Promise(_) => "an un-awaited Promise"
+            .Generator(_) => "a generator"
+            .MapIter { .. } | .SetIter { .. } | .ArrayIter { .. } | .StringIter { .. } => "an iterator"
+            other => {
+                let tag = kind_tag(other)
+                if tag == "Object" { "a data object" } else if tag == "Error" || tag == "AsyncGenerator" { "an $tag" } else { "a $tag" }
+            }
+        }
+    }
+}
+
+/// What `Object.prototype.toString` calls an object of this kind.
+priv fn kind_tag(k: Kind) -> str {
+    match k {
+        .Array => "Array"
+        .Arguments => "Arguments"
+        .Function(_) | .Native(_) | .Bound => "Function"
+        .Error => "Error"
+        .Boolean(_) => "Boolean"
+        .Number(_) => "Number"
+        .String(_) => "String"
+        .Symbol(_) => "Symbol"
+        .BigInt(_) => "BigInt"
+        .Date(_) => "Date"
+        .RegExp(_) => "RegExp"
+        .Map(_) => "Map"
+        .Set(_) => "Set"
+        .WeakMap(_) => "WeakMap"
+        .WeakSet(_) => "WeakSet"
+        .Promise(_) => "Promise"
+        .Generator(_) => "Generator"
+        .AsyncGenerator(_) => "AsyncGenerator"
+        .Plain | .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .IterHelper { .. } | .IterWrapper | .AsyncFromSync | .RegExpIter | .Coroutine(_) | .Accessor | .Proxy { .. } => "Object"
+    }
+}
+
+/// ToPrimitive.
+priv fn to_primitive(mut vm: Vm, code: Code, v: Value, hint: Hint) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = v else { return v }
+    let ex = get(mut vm, code, v, o, S_TO_PRIMITIVE)?
+    if !is_nullish(ex) {
+        if !is_callable(vm, ex) { fail type_error(mut vm, code, "Symbol.toPrimitive is not a function.") }
+        let h = word(match hint { .Default => K_DEFAULT, .Number => K_NUMBER, .String => K_STRING })
+        let r = call(mut vm, code, ex, v, [h])?
+        if r is .Object(_) { fail type_error(mut vm, code, "Cannot convert object to primitive value") }
+        return r
+    }
+    let as_string = hint == .String || (hint == .Default && kind_of(vm.heap, o) is .Date(_))
+    for i in 0..2u64 {
+        let key = if (i == 0) == as_string { K_TO_STRING } else { K_VALUE_OF }
+        let f = get(mut vm, code, v, o, key)?
+        if is_callable(vm, f) {
+            let r = call(mut vm, code, f, v, [])?
+            if !(r is .Object(_)) { return r }
+        }
+    }
+    fail type_error(mut vm, code, "Cannot convert object to primitive value")
+}
+
+priv fn to_number(mut vm: Vm, code: Code, v: Value) -> f64 needs { Host } fails { Fault } {
+    match v {
+        .Num(n) => n
+        .Undefined | .Hole | .Cell(_) => std.f64.NAN
+        .Null => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Str(s) => {
+            flatten(mut vm.heap, s)
+            text_to_num(text_of(vm.heap, s))
+        }
+        .Symbol(_) => fail type_error(mut vm, code, "Cannot convert a symbol to a number.")
+        .BigInt(_) => fail type_error(mut vm, code, "Cannot convert a BigInt value to a number.")
+        .Object(_) => {
+            let p = to_primitive(mut vm, code, v, .Number)?
+            to_number(mut vm, code, p)?
+        }
+    }
+}
+
+/// ToNumeric: a number or a bigint.
+priv fn to_numeric(mut vm: Vm, code: Code, v: Value) -> Value needs { Host } fails { Fault } {
+    if v is .Num(_) | .BigInt(_) { return v }
+    let p = to_primitive(mut vm, code, v, .Number)?
+    if p is .BigInt(_) { return p }
+    .Num(to_number(mut vm, code, p)?)
+}
+
+/// ToIntegerOrInfinity.
+priv fn to_int(mut vm: Vm, code: Code, v: Value) -> f64 needs { Host } fails { Fault } {
+    if v is .Num(n) { return to_integer(n) }
+    to_integer(to_number(mut vm, code, v)?)
+}
+
+/// ToString. The string is new or already the program's; a caller that then runs program code holds it.
+priv fn to_str(mut vm: Vm, code: Code, v: Value) -> StrId needs { Host } fails { Fault } {
+    match v {
+        .Str(s) => s
+        .Num(n) => num_str(mut vm, n)
+        .Undefined | .Hole | .Cell(_) => key_str(K_UNDEFINED)
+        .Null => key_str(K_NULL)
+        .Bool(b) => key_str(if b { K_TRUE } else { K_FALSE })
+        .BigInt(b) => add_str(mut vm.heap, Text.of(vm.heap.bigs.get(b).to_str()))
+        .Symbol(_) => fail type_error(mut vm, code, "Cannot convert a symbol to a string")
+        .Object(_) => {
+            let p = to_primitive(mut vm, code, v, .String)?
+            to_str(mut vm, code, p)?
+        }
+    }
+}
+
+priv fn num_str(mut vm: Vm, n: f64) -> StrId {
+    if n >= 0.0 && n < 10.0 && n.trunc() == n { return vm.heap.units[48 + n.to_u64()] }
+    add_str(mut vm.heap, .Ascii(num_to_str(n)))
+}
+
+/// ToString as text of its own.
+priv fn to_text(mut vm: Vm, code: Code, v: Value) -> Text needs { Host } fails { Fault } {
+    let s = to_str(mut vm, code, v)?
+    flatten(mut vm.heap, s)
+    text_of(vm.heap, s).to_owned()
+}
+
+/// The key for array index or integer `n`.
+priv fn num_key(mut h: Heap, n: f64) -> Key {
+    if n >= 0.0 && n < 4294967295.0 && n.trunc() == n { return index_key(n.to_u32()) }
+    text_key(mut h, .Ascii(num_to_str(n)))
+}
+
+/// ToPropertyKey.
+priv fn to_key(mut vm: Vm, code: Code, v: Value) -> Key needs { Host } fails { Fault } {
+    match v {
+        .Str(s) => str_key(mut vm.heap, s)
+        .Num(n) => num_key(mut vm.heap, n)
+        .Symbol(s) => symbol_key(s)
+        .Object(_) => {
+            let p = to_primitive(mut vm, code, v, .String)?
+            to_key(mut vm, code, p)?
+        }
+        _ => {
+            let s = to_str(mut vm, code, v)?
+            str_key(mut vm.heap, s)
+        }
+    }
+}
+
+/// ToObject.
+priv fn to_object(mut vm: Vm, code: Code, v: Value) -> ObjId fails { Fault } {
+    match v {
+        .Object(o) => o
+        .Undefined | .Null | .Hole | .Cell(_) => fail type_error(mut vm, code, "Cannot convert undefined or null to object.")
+        .Bool(b) => add_obj(mut vm.heap, .Some(vm.realm.boolean), .Boolean(b))
+        .Num(n) => add_obj(mut vm.heap, .Some(vm.realm.number), .Number(n))
+        .Str(s) => {
+            flatten(mut vm.heap, s)
+            add_obj(mut vm.heap, .Some(vm.realm.string), .String(s))
+        }
+        .Symbol(s) => add_obj(mut vm.heap, .Some(vm.realm.symbol), .Symbol(s))
+        .BigInt(b) => add_obj(mut vm.heap, .Some(vm.realm.bigint), .BigInt(b))
+    }
+}
+
+// Equality and order.
+
+priv fn strict_equal(mut vm: Vm, a: Value, b: Value) -> bool {
+    match a {
+        .Num(x) => b is .Num(y) && x == y
+        .Str(x) => if b is .Str(y) { strs_equal(mut vm.heap, x, y) } else { false }
+        .Undefined | .Hole | .Cell(_) => b is .Undefined | .Hole
+        .Null => b is .Null
+        .Bool(x) => b is .Bool(y) && x == y
+        .Object(x) => b is .Object(y) && x == y
+        .Symbol(x) => b is .Symbol(y) && x == y
+        .BigInt(x) => if b is .BigInt(y) { vm.heap.bigs.get(x) == vm.heap.bigs.get(y) } else { false }
+    }
+}
+
+/// SameValueZero: `===`, but NaN equals itself.
+priv fn same_zero(mut vm: Vm, a: Value, b: Value) -> bool {
+    if a is .Num(x) {
+        if x.is_nan() { return b is .Num(y) && y.is_nan() }
+    }
+    strict_equal(mut vm, a, b)
+}
+
+/// SameValue: NaN equals itself and 0 is not -0.
+priv fn same_value(mut vm: Vm, a: Value, b: Value) -> bool {
+    if a is .Num(x) {
+        if b is .Num(y) { return (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits() }
+        return false
+    }
+    strict_equal(mut vm, a, b)
+}
+
+priv fn loose_equal(mut vm: Vm, code: Code, a: Value, b: Value) -> bool needs { Host } fails { Fault } {
+    if is_nullish(a) || is_nullish(b) { return is_nullish(a) && is_nullish(b) }
+    match (a, b) {
+        (.Num(x), .Num(y)) => x == y
+        (.Object(x), .Object(y)) => x == y
+        (.Object(_), _) => {
+            let p = to_primitive(mut vm, code, a, .Default)?
+            loose_equal(mut vm, code, p, b)?
+        }
+        (_, .Object(_)) => {
+            let p = to_primitive(mut vm, code, b, .Default)?
+            loose_equal(mut vm, code, a, p)?
+        }
+        (.Bool(x), .Bool(y)) => x == y
+        (.Bool(x), _) => loose_equal(mut vm, code, .Num(if x { 1.0 } else { 0.0 }), b)?
+        (_, .Bool(y)) => loose_equal(mut vm, code, a, .Num(if y { 1.0 } else { 0.0 }))?
+        (.Num(x), .Str(_)) => x == to_number(mut vm, code, b)?
+        (.Str(_), .Num(y)) => to_number(mut vm, code, a)? == y
+        (.BigInt(x), .Num(y)) => big_cmp_num(vm.heap.bigs.get(x), y) is .Some(o) && o == .Equal
+        (.Num(x), .BigInt(y)) => big_cmp_num(vm.heap.bigs.get(y), x) is .Some(o) && o == .Equal
+        (.BigInt(x), .Str(s)) => {
+            flatten(mut vm.heap, s)
+            if text_to_bigint(text_of(vm.heap, s)) is .Some(y) { vm.heap.bigs.get(x) == y } else { false }
+        }
+        (.Str(_), .BigInt(_)) => loose_equal(mut vm, code, b, a)?
+        _ => strict_equal(mut vm, a, b)
+    }
+}
+
+/// How bigint `a` compares with number `b`, or nothing for NaN.
+priv fn big_cmp_num(a: std.bigint.BigInt, b: f64) -> Option<Ordering> {
+    if b.is_nan() { return .None }
+    if b.is_infinite() { return .Some(if b > 0.0 { .Less } else { .Greater }) }
+    let whole = num_to_bigint(b.floor())
+    if a == whole { return .Some(if b.floor() == b { .Equal } else { .Less }) }
+    .Some(a.cmp(whole))
+}
+
+/// The bigint with integer value `x`.
+priv fn num_to_bigint(x: f64) -> std.bigint.BigInt {
+    let bits = x.abs().to_bits()
+    let exp = (bits >> 52).to_i64() - 1075
+    if x == 0.0 { return std.bigint.BigInt.zero() }
+    let mant = std.bigint.BigInt.from_u64(bits & 0xf_ffff_ffff_ffff | 0x10_0000_0000_0000)
+    let m = if exp >= 0 { mant.shl(exp.to_u64()) } else { mant.shr((0 - exp).to_u64()) }
+    if x < 0.0 { m.neg() } else { m }
+}
+
+/// StringToBigInt, or nothing when `t` is not an integer.
+priv fn text_to_bigint(t: Text) -> Option<std.bigint.BigInt> {
+    let start = t.skip_space(0)
+    let end = t.skip_space_back(start)
+    if start >= end { return .Some(std.bigint.BigInt.zero()) }
+    let .Ascii(s) = t.slice(start, end) else { return .None }
+    let b: [u8] = s
+    if b.len() > 2 && b[0] == '0' {
+        let radix: u32 = if b[1] == 'x' || b[1] == 'X' { 16 } else if b[1] == 'o' || b[1] == 'O' { 8 } else if b[1] == 'b' || b[1] == 'B' { 2 } else { 0 }
+        if radix != 0 {
+            for i in 2..b.len() {
+                if digit_value(b[i]) >= radix.to_u64() { return .None }
+            }
+            return (try std.bigint.BigInt.parse_radix(s[2..], radix)).ok()
+        }
+    }
+    let i: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if i == b.len() { return .None }
+    for k in i..b.len() {
+        if b[k] < '0' || b[k] > '9' { return .None }
+    }
+    let digits: view str = if b[0] == '+' { s[1..] } else { s[0..] }
+    (try std.bigint.BigInt.parse(digits)).ok()
+}
+
+/// How `a` compares with `b` for `<` and its kin, or nothing when one is NaN.
+priv fn compare(mut vm: Vm, code: Code, a0: Value, b0: Value) -> Option<Ordering> needs { Host } fails { Fault } {
+    let a = a0
+    let b = b0
+    if a is .Object(_) || b is .Object(_) {
+        let floor = vm.roots.len()
+        a = to_primitive(mut vm, code, a, .Number)?
+        let _ = hold(mut vm, a)
+        b = to_primitive(mut vm, code, b, .Number)?
+        vm.roots.truncate(floor)
+    }
+    if a is .Str(x) {
+        if b is .Str(y) {
+            flatten(mut vm.heap, x)
+            flatten(mut vm.heap, y)
+            return .Some(text_of(vm.heap, x).cmp(text_of(vm.heap, y)))
+        }
+        if b is .BigInt(y) {
+            let .Some(n) = text_to_bigint(flat_text(mut vm, x)) else { return .None }
+            return .Some(n.cmp(vm.heap.bigs.get(y)))
+        }
+    }
+    if a is .BigInt(x) {
+        if b is .Str(y) {
+            let .Some(n) = text_to_bigint(flat_text(mut vm, y)) else { return .None }
+            return .Some(vm.heap.bigs.get(x).cmp(n))
+        }
+    }
+    let p = to_numeric(mut vm, code, a)?
+    let q = to_numeric(mut vm, code, b)?
+    match (p, q) {
+        (.Num(x), .Num(y)) => if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None }
+        (.BigInt(x), .BigInt(y)) => .Some(vm.heap.bigs.get(x).cmp(vm.heap.bigs.get(y)))
+        (.BigInt(x), .Num(y)) => big_cmp_num(vm.heap.bigs.get(x), y)
+        (.Num(x), .BigInt(y)) => match big_cmp_num(vm.heap.bigs.get(y), x) {
+            .Some(o) => .Some(if o == .Less { .Greater } else if o == .Greater { .Less } else { .Equal })
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+/// The text of `s`, flattened first.
+priv fn flat_text(mut vm: Vm, s: StrId) -> view Text from { vm } {
+    flatten(mut vm.heap, s)
+    text_of(vm.heap, s)
+}
+
+// Operators.
+
+/// `a + b` when they are not both numbers. The operands stay on the stack while they convert.
+@inline(never)
+priv fn add_slow(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let n = vm.stack.len()
+    if vm.stack[n - 2] is .Object(_) || vm.stack[n - 1] is .Object(_) {
+        let x = vm.stack[n - 2]
+        vm.stack[n - 2] = to_primitive(mut vm, code, x, .Default)?
+        let y = vm.stack[n - 1]
+        vm.stack[n - 1] = to_primitive(mut vm, code, y, .Default)?
+    }
+    let a = vm.stack[n - 2]
+    let b = vm.stack[n - 1]
+    if a is .Str(_) || b is .Str(_) {
+        let s = to_str(mut vm, code, a)?
+        let t = to_str(mut vm, code, b)?
+        if str_len(vm.heap, s) + str_len(vm.heap, t) > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+        vm.stack.truncate(n - 1)
+        vm.stack[n - 2] = .Str(concat(mut vm.heap, s, t))
+        return
+    }
+    let r = arith(mut vm, code, .Add, a, b)?
+    vm.stack.truncate(n - 1)
+    vm.stack[n - 2] = r
+}
+
+/// Any binary operator on the top two operands, which stay in place while they convert.
+@inline(never)
+priv fn binary_slow(mut vm: Vm, code: Code, op: BinaryOp) needs { Host } fails { Fault } {
+    let n = vm.stack.len()
+    let a = vm.stack[n - 2]
+    let b = vm.stack[n - 1]
+    let r: Value = match op {
+        .Add => return add_slow(mut vm, code)?
+        .Eq => .Bool(loose_equal(mut vm, code, a, b)?)
+        .Ne => .Bool(!loose_equal(mut vm, code, a, b)?)
+        .StrictEq => .Bool(strict_equal(mut vm, a, b))
+        .StrictNe => .Bool(!strict_equal(mut vm, a, b))
+        .Lt => .Bool(compare(mut vm, code, a, b)? is .Some(o) && o == .Less)
+        .Gt => .Bool(compare(mut vm, code, a, b)? is .Some(o) && o == .Greater)
+        .Le => .Bool(compare(mut vm, code, a, b)? is .Some(o) && o != .Greater)
+        .Ge => .Bool(compare(mut vm, code, a, b)? is .Some(o) && o != .Less)
+        .In => .Bool(has_in(mut vm, code, a, b)?)
+        .InstanceOf => .Bool(instance_of(mut vm, code, a, b)?)
+        _ => {
+            let x = to_numeric(mut vm, code, a)?
+            vm.stack[n - 2] = x
+            let y = to_numeric(mut vm, code, b)?
+            arith(mut vm, code, op, x, y)?
+        }
+    }
+    vm.stack.truncate(n - 1)
+    vm.stack[n - 2] = r
+}
+
+/// Arithmetic on two primitives that hold no string to join.
+priv fn arith(mut vm: Vm, code: Code, op: BinaryOp, a: Value, b: Value) -> Value needs { Host } fails { Fault } {
+    let x = to_numeric(mut vm, code, a)?
+    let y = to_numeric(mut vm, code, b)?
+    match (x, y) {
+        (.Num(p), .Num(q)) => .Num(num_op(op, p, q))
+        (.BigInt(p), .BigInt(q)) => big_op(mut vm, code, op, p, q)?
+        _ => fail type_error(mut vm, code, "Cannot mix BigInt and other types, use explicit conversions")
+    }
+}
+
+priv fn num_op(op: BinaryOp, x: f64, y: f64) -> f64 {
+    match op {
+        .Add => x + y
+        .Sub => x - y
+        .Mul => x * y
+        .Div => x / y
+        .Mod => num_rem(x, y)
+        .Pow => num_pow(x, y)
+        .BitAnd => (to_int32(x) & to_int32(y)).to_f64()
+        .BitOr => (to_int32(x) | to_int32(y)).to_f64()
+        .BitXor => (to_int32(x) ^ to_int32(y)).to_f64()
+        .Shl => (to_uint32(x) << (to_uint32(y) & 31)).to_i32().to_f64()
+        .Shr => (to_int32(x) >> (to_uint32(y) & 31).to_i32()).to_f64()
+        .UShr => (to_uint32(x) >> (to_uint32(y) & 31)).to_f64()
+        _ => std.f64.NAN
+    }
+}
+
+priv fn num_rem(x: f64, y: f64) -> f64 {
+    if x.abs() < 4503599627370496.0 && y.abs() < 4503599627370496.0 && y != 0.0 && x.trunc() == x && y.trunc() == y {
+        let r = (x.to_i64() % y.to_i64()).to_f64()
+        return if r == 0.0 && (x < 0.0 || (x == 0.0 && x.to_bits() != 0)) { -0.0 } else { r }
+    }
+    if y.is_infinite() && !x.is_infinite() { return x }
+    x % y
+}
+
+priv fn num_pow(x: f64, y: f64) -> f64 {
+    if y.is_nan() { return y }
+    if y.is_infinite() && x.abs() == 1.0 { return std.f64.NAN }
+    std.f64.pow(x, y)
+}
+
+/// The most bits a bigint may have.
+priv const MAX_BIG_BITS: u64 = 1 << 24
+
+priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Value fails { Fault } {
+    let x = vm.heap.bigs.get(p).to_owned()
+    let y = vm.heap.bigs.get(q).to_owned()
+    let zero = y.is_zero()
+    let r = match op {
+        .Add => x.add(y)
+        .Sub => x.sub(y)
+        .Mul => {
+            if x.bit_len() + y.bit_len() > MAX_BIG_BITS { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
+            x.mul(y)
+        }
+        .Div => {
+            if zero { fail range_error(mut vm, code, "Division by zero") }
+            x.div(y) ?? std.bigint.BigInt.zero()
+        }
+        .Mod => {
+            if zero { fail range_error(mut vm, code, "Division by zero") }
+            x.rem(y) ?? std.bigint.BigInt.zero()
+        }
+        .Pow => {
+            if y.is_neg() { fail range_error(mut vm, code, "Exponent must be non-negative") }
+            let e = big_small(y)
+            if x.bit_len() > 1 && e > MAX_BIG_BITS / x.bit_len() { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
+            if x.bit_len() <= 1 {
+                // 0, 1 and -1 to any power.
+                if e == 0 || x.is_neg() && big_even(y) { std.bigint.BigInt.one() } else { x.clone() }
+            } else {
+                x.pow(e.to_u32())
+            }
+        }
+        .BitAnd => x.bit_and(y)
+        .BitOr => x.bit_or(y)
+        .BitXor => x.bit_xor(y)
+        .Shl | .Shr => {
+            let left = (op == .Shl) != y.is_neg()
+            let n = big_small(y.abs())
+            if left {
+                if !x.is_zero() && n > MAX_BIG_BITS { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
+                if x.is_zero() { move x } else { x.shl(n) }
+            } else {
+                if n > MAX_BIG_BITS { if x.is_neg() { std.bigint.BigInt.one().neg() } else { std.bigint.BigInt.zero() } } else { x.shr(n) }
+            }
+        }
+        _ => fail type_error(mut vm, code, "BigInts have no unsigned right shift, use >> instead")
+    }
+    big_value(mut vm, move r)
+}
+
+priv fn big_value(mut vm: Vm, move b: std.bigint.BigInt) -> Value {
+    charge(mut vm.heap, 1 + b.bit_len() / 64)
+    .BigInt(vm.heap.bigs.add(move b))
+}
+
+/// The value of `b >= 0`, or the largest u32 when it is past that.
+priv fn big_small(b: std.bigint.BigInt) -> u64 {
+    if b.bit_len() > 32 { return 0xffff_ffff }
+    b.to_u64_wrapping()
+}
+
+priv fn big_even(b: std.bigint.BigInt) -> bool { b.bit_and(std.bigint.BigInt.one()).is_zero() }
+
+/// Adds one step to the number or bigint on top of the stack.
+@inline(never)
+priv fn step_slow(mut vm: Vm, code: Code, by: i64) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let x = to_numeric(mut vm, code, v)?
+    let r: Value = match x {
+        .BigInt(b) => {
+            let n = vm.heap.bigs.get(b).add(std.bigint.BigInt.from_i64(by))
+            big_value(mut vm, move n)
+        }
+        .Num(n) => .Num(n + by.to_f64())
+        _ => x
+    }
+    set_top(mut vm, r)
+}
+
+/// `key in object`
+priv fn has_in(mut vm: Vm, code: Code, k: Value, v: Value) -> bool needs { Host } fails { Fault } {
+    let .Object(o) = v else { fail type_error(mut vm, code, "The 'in' operator requires a data object on the right-hand side.") }
+    let key = to_key(mut vm, code, k)?
+    has_prop(mut vm, code, o, key)?
+}
+
+priv fn instance_of(mut vm: Vm, code: Code, v: Value, f: Value) -> bool needs { Host } fails { Fault } {
+    let .Object(o) = f else { fail type_error(mut vm, code, "The right-hand side of 'instanceof' is not callable.") }
+    let h = get(mut vm, code, f, o, S_HAS_INSTANCE)?
+    if !is_nullish(h) && !(h is .Object(x) && x == vm.realm.has_instance) {
+        let r = call(mut vm, code, h, f, [v])?
+        return truthy(vm, r)
+    }
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "The right-hand side of 'instanceof' is not callable.") }
+    ordinary_instance(mut vm, code, v, o)?
+}
+
+/// Whether `f.prototype` is on `v`'s prototype chain.
+priv fn ordinary_instance(mut vm: Vm, code: Code, v: Value, f: ObjId) -> bool needs { Host } fails { Fault } {
+    if kind_of(vm.heap, f) is .Bound {
+        let target = item(vm.heap, f, 0)
+        return instance_of(mut vm, code, v, target)?
+    }
+    let .Object(o) = v else { return false }
+    let .Object(p) = get(mut vm, code, .Object(f), f, K_PROTOTYPE)? else {
+        fail type_error(mut vm, code, "The right-hand side of 'instanceof' has no 'prototype' object.")
+    }
+    let at = get_proto(mut vm, code, o)?
+    while at is .Some(x) {
+        if x == p { return true }
+        at = get_proto(mut vm, code, x)?
+    }
+    false
+}

@@ -1,0 +1,1262 @@
+/// The interpreter loop. The instructions a program spends its time in are written out here; the rest
+/// are calls to functions that work on the machine's stack.
+namespace js
+
+/// Why the loop stopped: the entry frame has left the stack, with its value on top.
+@derive(Copy, Eq)
+priv enum Outcome { Return, Yield, Await }
+
+/// Runs until frame `floor` leaves the stack, first throwing `thrown` into it if given.
+priv fn run(mut vm: Vm, code: Code, floor: u64, thrown: Option<Value>) -> Outcome needs { Host } fails { Fault } {
+    if vm.depth >= MAX_DEPTH {
+        unwind_to(mut vm, floor)
+        fail too_deep(mut vm, code)
+    }
+    vm.depth += 1
+    let pending = thrown
+    while true {
+        if pending is .Some(v) {
+            pending = .None
+            match catch_throw(mut vm, code, floor, v) {
+                .Resumed => {}
+                .Finished => {
+                    vm.depth -= 1
+                    return .Return
+                }
+                .Uncaught => {
+                    vm.depth -= 1
+                    fail .Throw(v)
+                }
+            }
+        }
+        try {
+            let out = exec(mut vm, code)?
+            vm.depth -= 1
+            return out
+        } catch {
+            Fault.Throw(v) => { pending = .Some(v) }
+            Fault.Halt(k) => {
+                vm.depth -= 1
+                fail .Halt(k)
+            }
+        }
+    }
+    .Return
+}
+
+/// Takes frame `floor` and everything above it off the stack.
+priv fn unwind_to(mut vm: Vm, floor: u64) {
+    while vm.frames.len() > floor {
+        let f = vm.frames[vm.frames.len() - 1]
+        let _ = vm.frames.try_pop()
+        vm.stack.truncate(f.base.to_u64() - 2)
+        vm.tries.truncate(f.tries.to_u64())
+        if f.co is .Some(co) { let _ = finish_coroutine(mut vm, co) }
+    }
+    restore_pc(mut vm)
+}
+
+@inline
+priv fn restore_pc(mut vm: Vm) {
+    let n = vm.frames.len()
+    if n > 0 { vm.pc = vm.frames[n - 1].pc }
+}
+
+@derive(Copy, Eq)
+priv enum Caught {
+    /// A handler took it, or an async function turned it into a rejected promise.
+    Resumed
+    /// As `Resumed`, for the entry frame's own promise.
+    Finished
+    Uncaught
+}
+
+/// Unwinds to the nearest handler for `v`, not past frame `floor`.
+@inline(never)
+priv fn catch_throw(mut vm: Vm, code: Code, floor: u64, v: Value) -> Caught {
+    while vm.frames.len() > floor {
+        let n = vm.frames.len()
+        let f = vm.frames[n - 1]
+        if vm.tries.len() > f.tries.to_u64() {
+            let h = vm.tries.try_pop() ?? Handler { at: 0, height: 0 }
+            vm.stack.truncate(f.base.to_u64() + h.height.to_u64())
+            push(mut vm, v)
+            vm.pc = h.at
+            vm.frames[n - 1].pc = h.at
+            return .Resumed
+        }
+        let p = code.protos[f.proto]
+        let _ = vm.frames.try_pop()
+        vm.stack.truncate(f.base.to_u64() - 2)
+        restore_pc(mut vm)
+        if p.is_async && !p.is_generator {
+            // The call that made it already has the promise once the function has awaited.
+            let promise = if f.co is .Some(co) { finish_coroutine(mut vm, co) } else { new_promise(mut vm) }
+            reject_promise(mut vm, promise, v)
+            push(mut vm, .Object(promise))
+            return if f.entry { .Finished } else { .Resumed }
+        }
+        if f.co is .Some(co) { let _ = finish_coroutine(mut vm, co) }
+        if f.entry { return .Uncaught }
+    }
+    .Uncaught
+}
+
+/// Runs instructions from the top frame until an entry frame leaves the stack.
+@overflow(wrap)
+priv fn exec(mut vm: Vm, code: Code) -> Outcome needs { Host } fails { Fault } {
+    while true {
+        let f = vm.frames[vm.frames.len() - 1]
+        let ops: [Op] = code.protos[f.proto].ops
+        let base = f.base
+        let pc = vm.pc
+        while true {
+            let op = ops[pc]
+            pc += 1
+            vm.pc = pc
+            match op {
+                .Undefined => push(mut vm, .Undefined)
+                .Null => push(mut vm, .Null)
+                .Bool(b) => push(mut vm, .Bool(b))
+                .Hole => push(mut vm, .Hole)
+                .Num(n) => push(mut vm, .Num(n))
+                .Const(c) => push(mut vm, code.consts[c])
+                .Pop => { let _ = pop(mut vm) }
+                .Dup => {
+                    let v = peek(vm, 0)
+                    push(mut vm, v)
+                }
+                .Dup2 => {
+                    let a = peek(vm, 1)
+                    let b = peek(vm, 0)
+                    push(mut vm, a)
+                    push(mut vm, b)
+                }
+                .Swap => {
+                    let n = vm.stack.len()
+                    let a = vm.stack[n - 1]
+                    vm.stack[n - 1] = vm.stack[n - 2]
+                    vm.stack[n - 2] = a
+                }
+                .Rot3 => rotate(mut vm, 3)
+                .Rot4 => rotate(mut vm, 4)
+                .Reset => vm.stack.truncate(base.to_u64() + code.protos[f.proto].slots.to_u64())
+
+                .Get(s) => {
+                    let v = vm.stack[base + s]
+                    push(mut vm, v)
+                }
+                .GetChecked { slot, name } => {
+                    let v = vm.stack[base + slot]
+                    if v is .Hole { fail uninitialized(mut vm, code, name) }
+                    push(mut vm, v)
+                }
+                .Set(s) => {
+                    let v = pop(mut vm)
+                    vm.stack[base + s] = v
+                }
+                .SetChecked { slot, name } => {
+                    if vm.stack[base + slot] is .Hole { fail uninitialized(mut vm, code, name) }
+                    let v = pop(mut vm)
+                    vm.stack[base + slot] = v
+                }
+                .Clear(s) => { vm.stack[base + s] = .Hole }
+                .Box(s) => {
+                    let v = vm.stack[base + s]
+                    charge(mut vm.heap, 1)
+                    vm.stack[base + s] = .Cell(vm.heap.cells.add(v))
+                }
+                .Rebox(s) => {
+                    if vm.stack[base + s] is .Cell(c) {
+                        let v: Value = vm.heap.cells.slots[c.slot].value
+                        charge(mut vm.heap, 1)
+                        vm.stack[base + s] = .Cell(vm.heap.cells.add(v))
+                    }
+                }
+                .GetCell(s) => {
+                    if vm.stack[base + s] is .Cell(c) {
+                        let v = vm.heap.cells.get(c)
+                        push(mut vm, v)
+                    }
+                }
+                .GetCellChecked { slot, name } => {
+                    if vm.stack[base + slot] is .Cell(c) {
+                        let v = vm.heap.cells.get(c)
+                        if v is .Hole { fail uninitialized(mut vm, code, name) }
+                        push(mut vm, v)
+                    }
+                }
+                .SetCell(s) => {
+                    let v = pop(mut vm)
+                    if vm.stack[base + s] is .Cell(c) { set_cell(mut vm, c, v) }
+                }
+                .SetCellChecked { slot, name } => {
+                    if vm.stack[base + slot] is .Cell(c) {
+                        if vm.heap.cells.get(c) is .Hole { fail uninitialized(mut vm, code, name) }
+                        let v = pop(mut vm)
+                        set_cell(mut vm, c, v)
+                    }
+                }
+                .GetGlobal { name, ic } => {
+                    let g = vm.realm.global
+                    if ic_get(vm, g, ic) is .Some(v) { push(mut vm, v) } else {
+                        push(mut vm, .Object(g))
+                        global_slow(mut vm, code, name, ic)?
+                    }
+                }
+                .TypeofGlobal(name) => {
+                    let g = vm.realm.global
+                    let v = get(mut vm, code, .Object(g), g, code.names[name])?
+                    push(mut vm, word(type_name(vm, v)))
+                }
+                .SetGlobal(name) => {
+                    let g = vm.realm.global
+                    if !has_prop(mut vm, code, g, code.names[name])? { fail undefined_name(mut vm, code, name) }
+                    let v = peek(vm, 0)
+                    set(mut vm, code, g, code.names[name], v)?
+                    let _ = pop(mut vm)
+                }
+
+                .Add => {
+                    let n = vm.stack.len()
+                    if vm.stack[n - 2] is .Num(x) {
+                        if vm.stack[n - 1] is .Num(y) {
+                            let _ = pop(mut vm)
+                            vm.stack[n - 2] = .Num(x + y)
+                            continue
+                        }
+                    }
+                    add_slow(mut vm, code)?
+                }
+                .Sub => {
+                    let n = vm.stack.len()
+                    if vm.stack[n - 2] is .Num(x) {
+                        if vm.stack[n - 1] is .Num(y) {
+                            let _ = pop(mut vm)
+                            vm.stack[n - 2] = .Num(x - y)
+                            continue
+                        }
+                    }
+                    binary_slow(mut vm, code, .Sub)?
+                }
+                .Mul => {
+                    let n = vm.stack.len()
+                    if vm.stack[n - 2] is .Num(x) {
+                        if vm.stack[n - 1] is .Num(y) {
+                            let _ = pop(mut vm)
+                            vm.stack[n - 2] = .Num(x * y)
+                            continue
+                        }
+                    }
+                    binary_slow(mut vm, code, .Mul)?
+                }
+                .Lt => {
+                    let n = vm.stack.len()
+                    if vm.stack[n - 2] is .Num(x) {
+                        if vm.stack[n - 1] is .Num(y) {
+                            let _ = pop(mut vm)
+                            vm.stack[n - 2] = .Bool(x < y)
+                            continue
+                        }
+                    }
+                    binary_slow(mut vm, code, .Lt)?
+                }
+                .Le => {
+                    let n = vm.stack.len()
+                    if vm.stack[n - 2] is .Num(x) {
+                        if vm.stack[n - 1] is .Num(y) {
+                            let _ = pop(mut vm)
+                            vm.stack[n - 2] = .Bool(x <= y)
+                            continue
+                        }
+                    }
+                    binary_slow(mut vm, code, .Le)?
+                }
+                .Gt => {
+                    let n = vm.stack.len()
+                    if vm.stack[n - 2] is .Num(x) {
+                        if vm.stack[n - 1] is .Num(y) {
+                            let _ = pop(mut vm)
+                            vm.stack[n - 2] = .Bool(x > y)
+                            continue
+                        }
+                    }
+                    binary_slow(mut vm, code, .Gt)?
+                }
+                .Ge => {
+                    let n = vm.stack.len()
+                    if vm.stack[n - 2] is .Num(x) {
+                        if vm.stack[n - 1] is .Num(y) {
+                            let _ = pop(mut vm)
+                            vm.stack[n - 2] = .Bool(x >= y)
+                            continue
+                        }
+                    }
+                    binary_slow(mut vm, code, .Ge)?
+                }
+                .StrictEq => {
+                    let b = pop(mut vm)
+                    let a = peek(vm, 0)
+                    let r = same_fast(mut vm, a, b)
+                    set_top(mut vm, .Bool(r))
+                }
+                .StrictNe => {
+                    let b = pop(mut vm)
+                    let a = peek(vm, 0)
+                    let r = same_fast(mut vm, a, b)
+                    set_top(mut vm, .Bool(!r))
+                }
+                .Binary(b) => {
+                    let n = vm.stack.len()
+                    if vm.stack[n - 2] is .Num(x) {
+                        if vm.stack[n - 1] is .Num(y) {
+                            if !(b is .Eq | .Ne | .In | .InstanceOf) {
+                                let _ = pop(mut vm)
+                                vm.stack[n - 2] = .Num(num_op(b, x, y))
+                                continue
+                            }
+                        }
+                    }
+                    binary_slow(mut vm, code, b)?
+                }
+                .Neg => {
+                    let v = peek(vm, 0)
+                    if v is .Num(x) { set_top(mut vm, .Num(-x)) } else { negate(mut vm, code)? }
+                }
+                .Plus => {
+                    let v = peek(vm, 0)
+                    if !(v is .Num(_)) {
+                        let n = to_number(mut vm, code, v)?
+                        set_top(mut vm, .Num(n))
+                    }
+                }
+                .Not => {
+                    let v = peek(vm, 0)
+                    let r = !truthy(vm, v)
+                    set_top(mut vm, .Bool(r))
+                }
+                .BitNot => {
+                    let v = peek(vm, 0)
+                    if v is .Num(x) { set_top(mut vm, .Num((~to_int32(x)).to_f64())) } else { bit_not_slow(mut vm, code)? }
+                }
+                .Typeof => {
+                    let v = peek(vm, 0)
+                    let k = type_name(vm, v)
+                    set_top(mut vm, word(k))
+                }
+                .ToNumeric => {
+                    let v = peek(vm, 0)
+                    if !(v is .Num(_)) {
+                        let r = to_numeric(mut vm, code, v)?
+                        set_top(mut vm, r)
+                    }
+                }
+                .Inc => {
+                    let v = peek(vm, 0)
+                    if v is .Num(x) { set_top(mut vm, .Num(x + 1.0)) } else { step_slow(mut vm, code, 1)? }
+                }
+                .Dec => {
+                    let v = peek(vm, 0)
+                    if v is .Num(x) { set_top(mut vm, .Num(x - 1.0)) } else { step_slow(mut vm, code, -1)? }
+                }
+                .ToKey => {
+                    let v = peek(vm, 0)
+                    if v is .Object(_) {
+                        let k = to_key(mut vm, code, v)?
+                        let r = key_value(mut vm.heap, k)
+                        set_top(mut vm, r)
+                    }
+                }
+                .Concat(n) => join_parts(mut vm, code, n.to_u64())?
+                .Step { slot, by } => {
+                    if vm.stack[base + slot] is .Num(x) { vm.stack[base + slot] = .Num(x + by.to_f64()) } else {
+                        let v = vm.stack[base + slot]
+                        push(mut vm, v)
+                        step_slow(mut vm, code, by.to_i64())?
+                        let r = pop(mut vm)
+                        vm.stack[base + slot] = r
+                    }
+                }
+
+                .Jump(to) => {
+                    if to < pc { tick(mut vm, code)? }
+                    pc = to
+                }
+                .JumpIfFalse(to) => {
+                    let v = pop(mut vm)
+                    let yes = if v is .Bool(b) { b } else { truthy(vm, v) }
+                    if !yes { pc = to }
+                }
+                .JumpIfTrue(to) => {
+                    let v = pop(mut vm)
+                    let yes = if v is .Bool(b) { b } else { truthy(vm, v) }
+                    if yes {
+                        if to < pc { tick(mut vm, code)? }
+                        pc = to
+                    }
+                }
+                .JumpIfFalseKeep(to) => {
+                    let v = peek(vm, 0)
+                    if truthy(vm, v) { let _ = pop(mut vm) } else { pc = to }
+                }
+                .JumpIfTrueKeep(to) => {
+                    let v = peek(vm, 0)
+                    if truthy(vm, v) { pc = to } else { let _ = pop(mut vm) }
+                }
+                .JumpIfPresentKeep(to) => {
+                    if is_nullish(peek(vm, 0)) { let _ = pop(mut vm) } else { pc = to }
+                }
+                .JumpIfDefinedKeep(to) => {
+                    if peek(vm, 0) is .Undefined | .Hole { let _ = pop(mut vm) } else { pc = to }
+                }
+                .JumpIfNullish(to) => {
+                    if is_nullish(peek(vm, 0)) {
+                        let _ = pop(mut vm)
+                        pc = to
+                    }
+                }
+                .JumpIfNoCallee(to) => {
+                    if is_nullish(peek(vm, 1)) {
+                        drop_values(mut vm, 2)
+                        pc = to
+                    }
+                }
+                .JumpIfLess(to) => {
+                    if less(mut vm, code)? {
+                        if to < pc { tick(mut vm, code)? }
+                        pc = to
+                    }
+                }
+                .JumpUnlessLess(to) => {
+                    if !less(mut vm, code)? {
+                        if to < pc { tick(mut vm, code)? }
+                        pc = to
+                    }
+                }
+                .JumpIfSame(to) => {
+                    let b = pop(mut vm)
+                    let a = pop(mut vm)
+                    if same_fast(mut vm, a, b) {
+                        if to < pc { tick(mut vm, code)? }
+                        pc = to
+                    }
+                }
+                .JumpUnlessSame(to) => {
+                    let b = pop(mut vm)
+                    let a = pop(mut vm)
+                    if !same_fast(mut vm, a, b) {
+                        if to < pc { tick(mut vm, code)? }
+                        pc = to
+                    }
+                }
+
+                .PushTry(to) => vm.tries.push(Handler { at: to, height: (vm.stack.len() - base.to_u64()).to_u32() })
+                .PopTry => { let _ = vm.tries.try_pop() }
+                .Throw => {
+                    let v = pop(mut vm)
+                    fail .Throw(v)
+                }
+                .ThrowConst(name) => fail type_error(mut vm, code, "Assignment to constant variable '${key_show(vm.heap, code.names[name])}'.")
+                .RequireHole => {
+                    if !(pop(mut vm) is .Hole) { fail throw_error(mut vm, code, .ReferenceError, "Super constructor may only be called once") }
+                }
+                .RequireObject => {
+                    let v = peek(vm, 0)
+                    if is_nullish(v) { fail type_error(mut vm, code, "Cannot destructure ${describe(vm, v)}.") }
+                }
+
+                .NewObject => {
+                    let o = new_object(mut vm)
+                    push(mut vm, .Object(o))
+                }
+                .NewArray(n) => {
+                    let at = vm.stack.len() - n.to_u64()
+                    let items = vm.stack.view_of()[at..].to_vec()
+                    let a = new_array(mut vm, move items)
+                    vm.stack.truncate(at)
+                    push(mut vm, .Object(a))
+                }
+                .ArrayPush => {
+                    let v = pop(mut vm)
+                    if peek(vm, 0) is .Object(a) {
+                        charge(mut vm.heap, 1)
+                        push_item(mut vm.heap, a, v)
+                    }
+                }
+                .ArraySpread => array_spread(mut vm, code)?
+                .DefField { name, ic } => {
+                    let v = pop(mut vm)
+                    if peek(vm, 0) is .Object(o) {
+                        if !ic_set(mut vm, o, ic, v) { def_field_slow(mut vm, code, o, name, ic, v)? }
+                    }
+                }
+                .DefElem => {
+                    let v = peek(vm, 0)
+                    let k = peek(vm, 1)
+                    let key = to_key(mut vm, code, k)?
+                    if peek(vm, 2) is .Object(o) { define_field(mut vm, code, o, key, v)? }
+                    drop_values(mut vm, 2)
+                }
+                .DefProto => {
+                    let v = pop(mut vm)
+                    if peek(vm, 0) is .Object(o) {
+                        if v is .Object(p) { set_proto(mut vm.heap, o, .Some(p)) } else if v is .Null { set_proto(mut vm.heap, o, .None) }
+                    }
+                }
+                .DefSpread => {
+                    let v = peek(vm, 0)
+                    if peek(vm, 1) is .Object(o) { copy_props(mut vm, code, o, v, [])? }
+                    let _ = pop(mut vm)
+                }
+                .DefMethod { kind, enumerable } => {
+                    let v = peek(vm, 0)
+                    let k = peek(vm, 1)
+                    if peek(vm, 2) is .Object(o) {
+                        let key = to_key(mut vm, code, k)?
+                        set_home(mut vm, v, o)
+                        define_method(mut vm, code, o, key, v, kind, enumerable)?
+                    }
+                    drop_values(mut vm, 2)
+                }
+                .NameFunction => {
+                    let v = peek(vm, 0)
+                    let k = peek(vm, 1)
+                    name_function(mut vm, code, v, k)
+                }
+                .ObjectRest => object_rest(mut vm, code)?
+
+                .GetProp { name, ic } => {
+                    let v = peek(vm, 0)
+                    if v is .Object(o) {
+                        if ic_get(vm, o, ic) is .Some(x) {
+                            set_top(mut vm, x)
+                            continue
+                        }
+                    }
+                    get_prop_slow(mut vm, code, name, ic)?
+                }
+                .GetMethod { name, ic } => {
+                    let v = peek(vm, 0)
+                    let o = if v is .Object(x) { x } else if v is .Str(_) { vm.realm.string } else { vm.realm.global }
+                    if v is .Object(_) | .Str(_) {
+                        if ic_get(vm, o, ic) is .Some(x) {
+                            set_top(mut vm, x)
+                            push(mut vm, v)
+                            continue
+                        }
+                    }
+                    get_prop_slow(mut vm, code, name, ic)?
+                    push(mut vm, v)
+                }
+                .SetProp { name, ic } => {
+                    let v = peek(vm, 0)
+                    if peek(vm, 1) is .Object(o) {
+                        if ic_set(mut vm, o, ic, v) {
+                            let _ = pop(mut vm)
+                            set_top(mut vm, v)
+                            continue
+                        }
+                    }
+                    set_prop_slow(mut vm, code, name, ic)?
+                    let _ = pop(mut vm)
+                    set_top(mut vm, v)
+                }
+                .PutProp { name, ic } => {
+                    let v = peek(vm, 0)
+                    if peek(vm, 1) is .Object(o) {
+                        if ic_set(mut vm, o, ic, v) {
+                            drop_values(mut vm, 2)
+                            continue
+                        }
+                    }
+                    set_prop_slow(mut vm, code, name, ic)?
+                    drop_values(mut vm, 2)
+                }
+                .GetElem => {
+                    let n = vm.stack.len()
+                    if elem_fast(vm, vm.stack[n - 2], vm.stack[n - 1]) is .Some(v) {
+                        let _ = pop(mut vm)
+                        vm.stack[n - 2] = v
+                        continue
+                    }
+                    let v = elem_slow(mut vm, code)?
+                    let _ = pop(mut vm)
+                    set_top(mut vm, v)
+                }
+                .GetElemKeep => {
+                    let v = elem_slow(mut vm, code)?
+                    push(mut vm, v)
+                }
+                .GetElemMethod => {
+                    let v = elem_slow(mut vm, code)?
+                    let _ = pop(mut vm)
+                    let o = peek(vm, 0)
+                    set_top(mut vm, v)
+                    push(mut vm, o)
+                }
+                .SetElem => {
+                    let v = peek(vm, 0)
+                    set_elem(mut vm, code)?
+                    drop_values(mut vm, 2)
+                    set_top(mut vm, v)
+                }
+                .PutElem => {
+                    set_elem(mut vm, code)?
+                    drop_values(mut vm, 3)
+                }
+                .DelProp(name) => {
+                    let key = code.names[name]
+                    delete_slow(mut vm, code, key)?
+                }
+                .DelElem => {
+                    let k = peek(vm, 0)
+                    if is_nullish(peek(vm, 1)) {
+                        let v = peek(vm, 1)
+                        let what = key_text(mut vm, k)
+                        fail type_error(mut vm, code, "Cannot read properties of ${describe(vm, v)} (reading '$what').")
+                    }
+                    let key = to_key(mut vm, code, k)?
+                    let _ = pop(mut vm)
+                    delete_slow(mut vm, code, key)?
+                }
+                .GetSuper => super_get(mut vm, code)?
+                .SetSuper => super_set(mut vm, code)?
+                .Regex { pattern, flags } => {
+                    let usual = vm.realm.regexp
+                    let v = make_regexp(mut vm, code, usual, code.consts[pattern], code.consts[flags])?
+                    push(mut vm, v)
+                }
+                .Template(at) => {
+                    let v = template_object(mut vm, code, at)
+                    push(mut vm, .Object(v))
+                }
+
+                .Closure(p) => {
+                    let o = make_closure(mut vm, code, p)
+                    push(mut vm, .Object(o))
+                }
+                .Call(n) => {
+                    if enter_call(mut vm, code, n.to_u64())? == .Frame { break }
+                }
+                .CallSpread => {
+                    let n = spread_args(mut vm)
+                    if enter_call(mut vm, code, n)? == .Frame { break }
+                }
+                .New(n) => {
+                    let target = peek(vm, n.to_u64() + 1)
+                    if enter_new(mut vm, code, n.to_u64(), target)? == .Frame { break }
+                }
+                .NewSpread => {
+                    let n = spread_args(mut vm)
+                    let target = peek(vm, n + 1)
+                    if enter_new(mut vm, code, n, target)? == .Frame { break }
+                }
+                .SuperCall(n) => {
+                    let target = pop(mut vm)
+                    if super_call(mut vm, code, n.to_u64(), target)? == .Frame { break }
+                }
+                .SuperCallSpread => {
+                    let target = pop(mut vm)
+                    let n = spread_args(mut vm)
+                    if super_call(mut vm, code, n, target)? == .Frame { break }
+                }
+                .SuperCtor => {
+                    if peek(vm, 0) is .Object(o) {
+                        let p: Value = match proto_of(vm.heap, o) { .Some(x) => .Object(x), .None => .Null }
+                        set_top(mut vm, p)
+                    }
+                }
+                .InitFields => {
+                    if peek(vm, 1) is .Object(o) {
+                        if peek(vm, 0) is .Object(c) { init_fields(mut vm, code, o, c)? }
+                    }
+                    drop_values(mut vm, 2)
+                }
+                .Return => {
+                    if leave_frame(mut vm, code)? { return .Return }
+                    break
+                }
+                .JumpIfObject(to) => {
+                    let v = peek(vm, 0)
+                    if v is .Object(_) { pc = to } else {
+                        if !(v is .Undefined) { fail type_error(mut vm, code, "Derived constructors may only return object or undefined") }
+                        let _ = pop(mut vm)
+                    }
+                }
+                .This => {
+                    let v = vm.stack[base - 1]
+                    push(mut vm, v)
+                }
+                .Callee => {
+                    let v = vm.stack[base - 2]
+                    push(mut vm, v)
+                }
+                .NewTarget => push(mut vm, f.new_target)
+                .Home => {
+                    let v = home_of(vm, vm.stack[base - 2])
+                    push(mut vm, v)
+                }
+
+                .Class { extends } => make_class(mut vm, code, extends)?
+                .AddField => {
+                    let init = pop(mut vm)
+                    let k = pop(mut vm)
+                    if peek(vm, 0) is .Object(p) { set_home(mut vm, init, p) }
+                    if peek(vm, 1) is .Object(c) {
+                        push_item(mut vm.heap, c, k)
+                        push_item(mut vm.heap, c, init)
+                    }
+                }
+                .StaticField => static_field(mut vm, code)?
+
+                .IterInit(slot) => iter_init(mut vm, code, base + slot, false)?
+                .DelegateInit(slot) => iter_init(mut vm, code, base + slot, true)?
+                .IterNext { slot, to } => {
+                    if iter_next(mut vm, code, base + slot)? is .Some(v) { push(mut vm, v) } else { pc = to }
+                }
+                .IterStep(slot) => {
+                    let v = iter_next(mut vm, code, base + slot)? ?? .Undefined
+                    push(mut vm, v)
+                }
+                .IterRest(slot) => iter_rest(mut vm, code, base + slot)?
+                .IterClose(slot) => iter_close(mut vm, code, base + slot)?
+                .IterCloseQuiet(slot) => iter_close_quiet(mut vm, code, base + slot)?
+                .AsyncIterInit(slot) => async_iter_init(mut vm, code, base + slot)?
+                .AsyncIterNext(slot) => async_iter_next(mut vm, code, base + slot)?
+                .IterResult { slot, to } => {
+                    if iter_result_value(mut vm, code, base + slot)? is .Some(v) { push(mut vm, v) } else { pc = to }
+                }
+                .AsyncIterClose { slot, to } => {
+                    if async_iter_close(mut vm, code, base + slot)? is .Some(v) { push(mut vm, v) } else { pc = to }
+                }
+                .CheckResult => {
+                    let v = pop(mut vm)
+                    if !(v is .Object(_)) { fail type_error(mut vm, code, "Iterator return() result must be an object.") }
+                }
+                .ForInInit(slot) => for_in_init(mut vm, code, base + slot)?
+                .ForInNext { slot, to } => {
+                    if for_in_next(mut vm, code, base + slot)? is .Some(v) { push(mut vm, v) } else { pc = to }
+                }
+
+                .GeneratorStart => {
+                    if start_generator(mut vm, code) { return .Return }
+                    break
+                }
+                .Yield(_) | .DelegateYield(_) => {
+                    let v = pop(mut vm)
+                    if f.co is .Some(co) { suspend(mut vm, co, .Suspended) }
+                    push(mut vm, v)
+                    return .Yield
+                }
+                .Await => {
+                    if await_value(mut vm, code)? { return .Await }
+                    break
+                }
+                .DelegateCall { slot, to } => {
+                    if delegate_call(mut vm, code, base + slot)? { pc = to }
+                }
+                .DelegateResult(to) => {
+                    let r = peek(vm, 0)
+                    let .Object(o) = r else { fail type_error(mut vm, code, "Iterator next() result must be an object.") }
+                    let d = get(mut vm, code, r, o, K_DONE)?
+                    let done = truthy(vm, d)
+                    let v = get(mut vm, code, r, o, K_VALUE)?
+                    set_top(mut vm, v)
+                    if done { pc = to }
+                }
+            }
+        }
+    }
+    .Return
+}
+
+// The rest of the instructions.
+
+/// Moves the top of the stack under the `n - 1` values below it.
+@inline
+@overflow(wrap)
+priv fn rotate(mut vm: Vm, n: u64) {
+    let top = vm.stack.len() - 1
+    let v = vm.stack[top]
+    for i in 0..n - 1 { vm.stack[top - i] = vm.stack[top - i - 1] }
+    vm.stack[top - (n - 1)] = v
+}
+
+@inline
+priv fn set_cell(mut vm: Vm, c: CellId, v: Value) {
+    let at = vm.heap.cells.index(c)
+    vm.heap.cells.slots[at].value = v
+}
+
+@inline
+priv fn same_fast(mut vm: Vm, a: Value, b: Value) -> bool {
+    if a is .Num(x) {
+        if b is .Num(y) { return x == y }
+    }
+    strict_equal(mut vm, a, b)
+}
+
+/// Pops two operands and compares them.
+@inline
+priv fn less(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
+    let n = vm.stack.len()
+    if vm.stack[n - 2] is .Num(x) {
+        if vm.stack[n - 1] is .Num(y) {
+            vm.stack.truncate(n - 2)
+            return x < y
+        }
+    }
+    binary_slow(mut vm, code, .Lt)?
+    pop(mut vm) is .Bool(b) && b
+}
+
+@cold
+priv fn uninitialized(mut vm: Vm, code: Code, name: u32) -> Fault {
+    let n = key_show(vm.heap, code.names[name])
+    if n == "this" { return throw_error(mut vm, code, .ReferenceError, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor") }
+    throw_error(mut vm, code, .ReferenceError, "Cannot access '$n' before initialization.")
+}
+
+@cold
+priv fn undefined_name(mut vm: Vm, code: Code, name: u32) -> Fault {
+    throw_error(mut vm, code, .ReferenceError, "${key_show(vm.heap, code.names[name])} is not defined")
+}
+
+priv fn negate(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let r: Value = match to_numeric(mut vm, code, v)? {
+        .BigInt(b) => {
+            let n = vm.heap.bigs.get(b).neg()
+            big_value(mut vm, move n)
+        }
+        .Num(n) => .Num(-n)
+        other => other
+    }
+    set_top(mut vm, r)
+}
+
+priv fn bit_not_slow(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let r: Value = match to_numeric(mut vm, code, v)? {
+        .BigInt(b) => {
+            let n = vm.heap.bigs.get(b).bit_not()
+            big_value(mut vm, move n)
+        }
+        .Num(n) => .Num((~to_int32(n)).to_f64())
+        other => other
+    }
+    set_top(mut vm, r)
+}
+
+/// Joins the top `n` values as strings, converting each in place.
+priv fn join_parts(mut vm: Vm, code: Code, n: u64) needs { Host } fails { Fault } {
+    let at = vm.stack.len() - n
+    for i in at..at + n {
+        let v = vm.stack[i]
+        if !(v is .Str(_)) { vm.stack[i] = .Str(to_str(mut vm, code, v)?) }
+    }
+    let total: u64 = 0
+    for i in at..at + n {
+        if vm.stack[i] is .Str(s) { total += str_len(vm.heap, s) }
+    }
+    if total > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+    let r: StrId = key_str(K_EMPTY)
+    if total < 256 {
+        let out = TextBuilder.new()
+        for i in at..at + n {
+            if vm.stack[i] is .Str(s) { out.push_text(flat_text(mut vm, s)) }
+        }
+        r = add_str(mut vm.heap, out.finish())
+    } else {
+        for i in at..at + n {
+            if vm.stack[i] is .Str(s) { r = concat(mut vm.heap, r, s) }
+        }
+    }
+    vm.stack.truncate(at)
+    push(mut vm, .Str(r))
+}
+
+// Property access with inline caches.
+
+@inline
+priv fn ic_get(vm: Vm, o: ObjId, ic: u32) -> Option<Value> {
+    let row = vm.heap.objs.index(o)
+    let c = vm.ics[ic]
+    if vm.heap.objs.slots[row].value.shape != c.shape { return .None }
+    if c.holder is .Some(h) {
+        if c.epoch != vm.heap.epoch { return .None }
+        return .Some(slot_value(vm, h, c.slot))
+    }
+    .Some(vm.heap.objs.slots[row].value.slots[c.slot])
+}
+
+@inline
+priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
+    let row = vm.heap.objs.index(o)
+    let c = vm.ics[ic]
+    if vm.heap.objs.slots[row].value.shape != c.shape { return false }
+    if c.to != 0 {
+        if c.epoch != vm.heap.epoch { return false }
+        vm.heap.objs.slots[row].value.shape = c.to
+        charge(mut vm.heap, 1)
+        vm.heap.objs.slots[row].value.slots.push(v)
+        return true
+    }
+    vm.heap.objs.slots[row].value.slots[c.slot] = v
+    true
+}
+
+/// Finds data property `key` from `o`, remembering where in cache `ic`.
+priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: u32) -> Value needs { Host } fails { Fault } {
+    let row = vm.heap.objs.index(o)
+    if vm.heap.objs.slots[row].value.flags & O_LAZY == 0 && !(vm.heap.objs.slots[row].value.kind is .Proxy { .. }) && !(is_exotic(vm.heap.objs.slots[row].value.kind) && (key == K_LENGTH || key_index(key) is .Some(_))) {
+        let shape = vm.heap.objs.slots[row].value.shape
+        if shape_find(vm.heap.shapes[shape], key) is .Some(i) {
+            if !has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) {
+                vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: 0, holder: .None }
+                return vm.heap.objs.slots[row].value.slots[i]
+            }
+        } else if vm.heap.shapes[shape].shared {
+            if find_holder(mut vm, code, o, key) is .Some((h, i)) {
+                vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: vm.heap.epoch, holder: .Some(h) }
+                return slot_value(vm, h, i)
+            }
+        }
+    }
+    get(mut vm, code, recv, o, key)?
+}
+
+@inline
+priv fn is_exotic(k: Kind) -> bool { k is .Array | .Arguments | .String(_) }
+
+/// The prototype of `o` that holds data property `key` in a slot, if every one before it is ordinary.
+priv fn find_holder(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<(ObjId, u32)> {
+    let at = proto_of(vm.heap, o) ?? return .None
+    while true {
+        match own(mut vm, code, at, key) {
+            .Missing => {}
+            .Slot { at: i, flags } => {
+                if has(flags, ACCESSOR) { return .None }
+                return .Some((at, i))
+            }
+            _ => return .None
+        }
+        at = proto_of(vm.heap, at) ?? return .None
+    }
+    .None
+}
+
+/// Replaces the object on top of the stack by its property.
+@inline(never)
+priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let key = code.names[name]
+    let r = match v {
+        .Object(o) => {
+            if key == K_LENGTH && kind_of(vm.heap, o) is .Array {
+                own_length(vm, o)
+            } else {
+                cached_get(mut vm, code, v, o, key, ic)?
+            }
+        }
+        .Str(s) => {
+            let proto = vm.realm.string
+            if key == K_LENGTH { Value.Num(str_len(vm.heap, s).to_f64()) } else if key_index(key) is .Some(_) { get_value(mut vm, code, v, key)? } else { cached_get(mut vm, code, v, proto, key, ic)? }
+        }
+        _ => get_value(mut vm, code, v, key)?
+    }
+    set_top(mut vm, r)
+}
+
+/// Replaces the global object on top of the stack by global `name`.
+@inline(never)
+priv fn global_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } fails { Fault } {
+    let g = vm.realm.global
+    let key = code.names[name]
+    if !has_prop(mut vm, code, g, key)? { fail undefined_name(mut vm, code, name) }
+    let v = cached_get(mut vm, code, .Object(g), g, key, ic)?
+    set_top(mut vm, v)
+}
+
+/// Writes the top of the stack to property `name` of the object under it.
+@inline(never)
+priv fn set_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let target = peek(vm, 1)
+    let key = code.names[name]
+    let .Object(o) = target else {
+        set_value(mut vm, code, target, key, v)?
+        return
+    }
+    let row = vm.heap.objs.index(o)
+    let from = vm.heap.objs.slots[row].value.shape
+    let plain = vm.heap.objs.slots[row].value.flags & O_LAZY == 0 && !(vm.heap.objs.slots[row].value.kind is .Proxy { .. }) && !(is_exotic(vm.heap.objs.slots[row].value.kind) && (key == K_LENGTH || key_index(key) is .Some(_)))
+    set(mut vm, code, o, key, v)?
+    if !plain { return }
+    remember_write(mut vm, code, o, from, key, ic)
+}
+
+/// Fills cache `ic` after a write of `key` to `o`, which had shape `from`.
+priv fn remember_write(mut vm: Vm, code: Code, o: ObjId, from: u32, key: Key, ic: u32) {
+    let row = vm.heap.objs.index(o)
+    let now = vm.heap.objs.slots[row].value.shape
+    let .Some(i) = shape_find(vm.heap.shapes[now], key) else { return }
+    let flags = vm.heap.shapes[now].props[i].flags
+    if has(flags, ACCESSOR) || !has(flags, WRITABLE) { return }
+    if now == from {
+        vm.ics[ic] = Ic { shape: now, to: 0, slot: i, epoch: 0, holder: .None }
+        return
+    }
+
+    // An addition is safe to repeat while no prototype gains the key, which the epoch tells.
+    if !vm.heap.shapes[from].shared || !vm.heap.shapes[now].shared || i.to_u64() + 1 != vm.heap.shapes[now].props.len() { return }
+    if vm.heap.shapes[now].props.len() != vm.heap.shapes[from].props.len() + 1 { return }
+    if vm.heap.objs.slots[row].value.flags & O_PROTO != 0 { return }
+    let at = vm.heap.shapes[now].proto
+    while at is .Some(p) {
+        if own(mut vm, code, p, key) is .Missing | .Slot { .. } {} else { return }
+        at = proto_of(vm.heap, p)
+    }
+    vm.ics[ic] = Ic { shape: from, to: now, slot: i, epoch: vm.heap.epoch, holder: .None }
+}
+
+@inline(never)
+priv fn def_field_slow(mut vm: Vm, code: Code, o: ObjId, name: u32, ic: u32, v: Value) needs { Host } fails { Fault } {
+    let key = code.names[name]
+    let row = vm.heap.objs.index(o)
+    let from = vm.heap.objs.slots[row].value.shape
+    define_field(mut vm, code, o, key, v)?
+    if key_index(key) is .None { remember_write(mut vm, code, o, from, key, ic) }
+}
+
+/// An element read that needs no conversion.
+@inline
+priv fn elem_fast(vm: Vm, v: Value, k: Value) -> Option<Value> {
+    if v is .Object(o) {
+        if k is .Num(n) {
+            let row = vm.heap.objs.index(o)
+            if vm.heap.objs.slots[row].value.kind is .Array {
+                let i = n.to_u64()
+                if i.to_f64() == n && i < vm.heap.objs.slots[row].value.items.len() {
+                    let x = vm.heap.objs.slots[row].value.items[i]
+                    if !(x is .Hole) { return .Some(x) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The element the top of the stack names on the value under it, leaving both.
+@inline(never)
+priv fn elem_slow(mut vm: Vm, code: Code) -> Value needs { Host } fails { Fault } {
+    let v = peek(vm, 1)
+    let k = peek(vm, 0)
+    if elem_fast(vm, v, k) is .Some(x) { return x }
+    if is_nullish(v) {
+        let what = key_text(mut vm, k)
+        fail type_error(mut vm, code, "Cannot read properties of ${describe(vm, v)} (reading '$what').")
+    }
+    let key = to_key(mut vm, code, k)?
+    get_value(mut vm, code, v, key)?
+}
+
+/// A computed key for a message, made without running program code.
+priv fn key_text(mut vm: Vm, k: Value) -> str {
+    match k {
+        .Symbol(s) => symbol_show(vm.heap, s)
+        .Object(o) => "[object ${kind_tag(kind_of(vm.heap, o))}]"
+        .Str(s) => flat_text(mut vm, s).to_utf8()
+        .Num(n) => num_to_str(n)
+        .BigInt(b) => vm.heap.bigs.get(b).to_str()
+        .Bool(b) => if b { "true" } else { "false" }
+        .Null => "null"
+        _ => "undefined"
+    }
+}
+
+/// `object[key] = v` for the top three values, leaving them.
+priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let k = peek(vm, 1)
+    let target = peek(vm, 2)
+    if target is .Object(o) {
+        if k is .Num(n) {
+            let row = vm.heap.objs.index(o)
+            if vm.heap.objs.slots[row].value.kind is .Array {
+                let i = n.to_u64()
+                if i.to_f64() == n && vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) == 0 && vm.heap.objs.slots[row].value.flags & O_EXTENSIBLE != 0 {
+                    let len = vm.heap.objs.slots[row].value.items.len()
+                    if i < len {
+                        if !(vm.heap.objs.slots[row].value.items[i] is .Hole) {
+                            vm.heap.objs.slots[row].value.items[i] = v
+                            return
+                        }
+                    } else if i == len && i < vm.limits.array {
+                        charge(mut vm.heap, 1)
+                        vm.heap.objs.slots[row].value.items.push(v)
+                        return
+                    }
+                }
+            }
+        }
+    }
+    if is_nullish(target) {
+        let what = key_text(mut vm, k)
+        fail type_error(mut vm, code, "Cannot set properties of ${describe(vm, target)} (setting '$what').")
+    }
+    let key = to_key(mut vm, code, k)?
+    set_value(mut vm, code, target, key, v)?
+}
+
+/// Replaces the value on top of the stack by whether its `key` was deleted.
+priv fn delete_slow(mut vm: Vm, code: Code, key: Key) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    if is_nullish(v) { fail type_error(mut vm, code, "Cannot read properties of ${describe(vm, v)} (reading '${key_show(vm.heap, key)}').") }
+    if v is .Object(o) {
+        if !delete(mut vm, code, o, key)? { fail type_error(mut vm, code, "Cannot delete property '${key_show(vm.heap, key)}'.") }
+    }
+    set_top(mut vm, .Bool(true))
+}
+
+/// `source keys -> rest`
+priv fn object_rest(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let skip: Vec<Key> = []
+    if peek(vm, 0) is .Object(list) {
+        for i in 0..vm.heap.objs.get(list).items.len() {
+            let v = item(vm.heap, list, i)
+            skip.push(to_key(mut vm, code, v)?)
+        }
+    }
+    let o = new_object(mut vm)
+    let from = peek(vm, 1)
+    set_top(mut vm, .Object(o))
+    copy_props(mut vm, code, o, from, skip)?
+    let _ = pop(mut vm)
+    set_top(mut vm, .Object(o))
+}
+
+// Super.
+
+priv fn home_of(vm: Vm, f: Value) -> Value {
+    if f is .Object(o) {
+        if kind_of(vm.heap, o) is .Function(row) {
+            if vm.heap.closures.rows[row].home is .Some(h) { return .Object(h) }
+        }
+    }
+    .Undefined
+}
+
+/// `this home key -> value`
+priv fn super_get(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let k = peek(vm, 0)
+    let key = to_key(mut vm, code, k)?
+    let this = peek(vm, 2)
+    let r: Value = .Undefined
+    if peek(vm, 1) is .Object(home) {
+        if proto_of(vm.heap, home) is .Some(p) { r = get(mut vm, code, this, p, key)? }
+    }
+    drop_values(mut vm, 2)
+    set_top(mut vm, r)
+}
+
+/// `this home key v -> v`
+priv fn super_set(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let k = peek(vm, 1)
+    let key = to_key(mut vm, code, k)?
+    let this = peek(vm, 3)
+    if peek(vm, 2) is .Object(home) {
+        if proto_of(vm.heap, home) is .Some(p) {
+            if try_set(mut vm, code, p, key, v, this)? != .Done { fail read_only(mut vm, code, key) }
+        }
+    }
+    drop_values(mut vm, 3)
+    set_top(mut vm, v)
+}
+
+/// Starts `super(...)`: the parent constructor is under `argc` arguments.
+priv fn super_call(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered needs { Host } fails { Fault } {
+    let parent = peek(vm, argc + 1)
+    if parent is .Null { fail type_error(mut vm, code, "Super constructor null of anonymous class is not a constructor") }
+    enter_new(mut vm, code, argc, target)?
+}
+
+/// Replaces the array on top of the stack by its elements, giving how many.
+priv fn spread_args(mut vm: Vm) -> u64 {
+    if pop(mut vm) is .Object(a) {
+        let items = vm.heap.objs.get(a).items.clone()
+        for v in items { push(mut vm, if v is .Hole { .Undefined } else { v }) }
+        return items.len()
+    }
+    0
+}
+
+/// `constructor key init -> constructor`
+priv fn static_field(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let init = peek(vm, 0)
+    let k = peek(vm, 1)
+    let c = peek(vm, 2)
+    if c is .Object(o) {
+        let v: Value = .Undefined
+        if !(init is .Undefined) {
+            set_home(mut vm, init, o)
+            v = call(mut vm, code, init, c, [])?
+        }
+        set_top(mut vm, v)
+        let key = to_key(mut vm, code, k)?
+        if key == K_PROTOTYPE { fail type_error(mut vm, code, "Classes may not have a static property named 'prototype'.") }
+        define_field(mut vm, code, o, key, v)?
+    }
+    drop_values(mut vm, 2)
+}
+
+/// The strings array of tagged template `at`, the same one each time.
+priv fn template_object(mut vm: Vm, code: Code, at: u32) -> ObjId {
+    if vm.templates[at] is .Some(o) { return o }
+    let site = code.templates[at]
+    let cooked: Vec<Value> = []
+    for c in site.cooked { cooked.push(if c is .Some(i) { code.consts[i] } else { .Undefined }) }
+    let raw: Vec<Value> = []
+    for r in site.raw { raw.push(code.consts[r]) }
+    let strings = new_array(mut vm, move cooked)
+    let raws = new_array(mut vm, move raw)
+    restrict(mut vm, code, raws, true, true)
+    add_prop(mut vm.heap, strings, K_RAW, .Object(raws), F_NONE)
+    restrict(mut vm, code, strings, true, true)
+    vm.templates[at] = .Some(strings)
+    strings
+}
+
+// Leaving frames.
+
+/// Returns the top of the stack from the running frame; whether that was an entry frame.
+@inline
+priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
+    let v = pop(mut vm)
+    let f = vm.frames.try_pop() ?? return true
+    restore_pc(mut vm)
+    let p = code.protos[f.proto]
+    if p.is_async || p.is_generator || !(f.new_target is .Undefined) { v = leave_special(mut vm, code, f, p.is_async && !p.is_generator, v)? }
+    vm.stack.truncate(f.base.to_u64() - 2)
+    push(mut vm, v)
+    f.entry
+}
+
+/// What a constructor, async function or generator gives its caller for returning `v`.
+priv fn leave_special(mut vm: Vm, code: Code, f: Frame, is_async: bool, v: Value) -> Value needs { Host } fails { Fault } {
+    if is_async {
+        let promise = if f.co is .Some(co) { finish_coroutine(mut vm, co) } else { new_promise(mut vm) }
+
+        // Resolving may run a `then` getter, so both stay on the stack until it has.
+        push(mut vm, v)
+        push(mut vm, .Object(promise))
+        resolve_promise(mut vm, code, promise, v)?
+        return .Object(promise)
+    }
+    if f.co is .Some(co) {
+        let _ = finish_coroutine(mut vm, co)
+        return v
+    }
+    if v is .Object(_) { v } else { vm.stack[f.base - 1] }
+}

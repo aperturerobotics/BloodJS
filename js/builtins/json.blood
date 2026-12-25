@@ -1,0 +1,416 @@
+/// `JSON`.
+namespace js
+
+priv fn install_json(mut vm: Vm) {
+    let j = new_object(mut vm)
+    methods(mut vm, j, [("parse", 2, .JsonParse), ("stringify", 3, .JsonStringify)])
+    tag(mut vm, j, "JSON")
+    global(mut vm, "JSON", .Object(j))
+}
+
+/// The deepest value JSON reads or writes.
+priv const JSON_DEPTH: u64 = 2000
+
+// Parsing. The reader keeps the containers it is inside on a list of its own, so depth costs no native
+// stack, and no program code runs until the whole text is read.
+
+priv struct Reader { text: Text, at: u64 }
+
+/// A container being filled, with the key its next value goes under.
+@derive(Copy) priv struct Open { value: ObjId, is_array: bool, key: Key }
+
+priv fn json_parse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = arg_str(mut vm, code, a, 0)?
+    let r = Reader { text: flat_text(mut vm, s).to_owned(), at: 0 }
+    let v = parse_json(mut vm, code, mut r)?
+    let f = arg(vm, a, 1)
+    if !is_callable(vm, f) { return v }
+    let root = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, root, K_EMPTY, v, F_ALL)
+    revive(mut vm, code, root, K_EMPTY, f, 0)?
+}
+
+priv fn json_space(mut r: Reader) {
+    while r.at < r.text.len() {
+        let u = r.text.unit(r.at)
+        if u != ' ' && u != '\n' && u != '\r' && u != '\t' { return }
+        r.at += 1
+    }
+}
+
+priv fn json_error(mut vm: Vm, code: Code, r: Reader) -> Fault {
+    if r.at >= r.text.len() { return throw_error(mut vm, code, .SyntaxError, "Unexpected end of JSON input") }
+    let c = Text.from_scalar(r.text.scalar(r.at)).to_utf8()
+    throw_error(mut vm, code, .SyntaxError, "Unexpected token '$c' at position ${r.at} in JSON")
+}
+
+priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader) -> Value needs { Host } fails { Fault } {
+    let open: Vec<Open> = []
+    while true {
+        // Read a value, or open a container and read its first.
+        json_space(mut r)
+        if r.at >= r.text.len() { fail json_error(mut vm, code, r) }
+        let u = r.text.unit(r.at)
+        let v: Value = .Undefined
+        if u == '{' || u == '[' {
+            if open.len() >= JSON_DEPTH { fail range_error(mut vm, code, "JSON nesting is too deep") }
+            r.at += 1
+            json_space(mut r)
+            let o = if u == '[' { new_array(mut vm, []) } else { new_object(mut vm) }
+            v = .Object(o)
+            let end: u16 = if u == '[' { ']' } else { '}' }
+            if r.at < r.text.len() && r.text.unit(r.at) == end {
+                r.at += 1
+            } else {
+                let key = if u == '{' { json_key(mut vm, code, mut r)? } else { K_EMPTY }
+                open.push(Open { value: o, is_array: u == '[', key })
+                continue
+            }
+        } else {
+            v = json_scalar(mut vm, code, mut r)?
+        }
+
+        // Put it in its container, closing every container that ends here.
+        while true {
+            let n = open.len()
+            json_space(mut r)
+            if n == 0 {
+                if r.at < r.text.len() { fail json_error(mut vm, code, r) }
+                return v
+            }
+            let o = open[n - 1].value
+            charge(mut vm.heap, 1)
+            if open[n - 1].is_array { push_item(mut vm.heap, o, v) } else { define_field(mut vm, code, o, open[n - 1].key, v)? }
+            if r.at >= r.text.len() { fail json_error(mut vm, code, r) }
+            let c = r.text.unit(r.at)
+            let is_array = open[n - 1].is_array
+            if c == ',' {
+                r.at += 1
+                if !is_array {
+                    json_space(mut r)
+                    open[n - 1].key = json_key(mut vm, code, mut r)?
+                }
+                break
+            }
+            if c != (if is_array { ']' } else { '}' }) { fail json_error(mut vm, code, r) }
+            r.at += 1
+            v = .Object(o)
+            let _ = open.try_pop()
+        }
+    }
+    .Undefined
+}
+
+/// Reads `"key" :`.
+priv fn json_key(mut vm: Vm, code: Code, mut r: Reader) -> Key fails { Fault } {
+    if r.at >= r.text.len() || r.text.unit(r.at) != '"' { fail json_error(mut vm, code, r) }
+    let t = json_string(mut vm, code, mut r)?
+    json_space(mut r)
+    if r.at >= r.text.len() || r.text.unit(r.at) != ':' { fail json_error(mut vm, code, r) }
+    r.at += 1
+    text_key(mut vm.heap, t)
+}
+
+priv fn json_scalar(mut vm: Vm, code: Code, mut r: Reader) -> Value fails { Fault } {
+    let u = r.text.unit(r.at)
+    if u == '"' {
+        let t = json_string(mut vm, code, mut r)?
+        return text_value(mut vm, move t)
+    }
+    for w in [("true", true, false), ("false", false, false), ("null", false, true)] {
+        if r.text.matches_at(.Ascii(w.0.clone()), r.at) {
+            r.at += w.0.len()
+            return if w.2 { .Null } else { .Bool(w.1) }
+        }
+    }
+    let from = r.at
+    let n = r.text.len()
+    if u == '-' { r.at += 1 }
+    if r.at >= n || !is_digit_unit(r.text.unit(r.at)) { fail json_error(mut vm, code, r) }
+    if r.text.unit(r.at) == '0' { r.at += 1 } else { skip_digits(mut r) }
+    if r.at < n && r.text.unit(r.at) == '.' {
+        r.at += 1
+        if r.at >= n || !is_digit_unit(r.text.unit(r.at)) { fail json_error(mut vm, code, r) }
+        skip_digits(mut r)
+    }
+    if r.at < n && (r.text.unit(r.at) == 'e' || r.text.unit(r.at) == 'E') {
+        r.at += 1
+        if r.at < n && (r.text.unit(r.at) == '+' || r.text.unit(r.at) == '-') { r.at += 1 }
+        if r.at >= n || !is_digit_unit(r.text.unit(r.at)) { fail json_error(mut vm, code, r) }
+        skip_digits(mut r)
+    }
+    .Num(text_to_num(r.text.slice(from, r.at)))
+}
+
+priv fn skip_digits(mut r: Reader) {
+    while r.at < r.text.len() && is_digit_unit(r.text.unit(r.at)) { r.at += 1 }
+}
+
+priv fn json_string(mut vm: Vm, code: Code, mut r: Reader) -> Text fails { Fault } {
+    r.at += 1
+    let from = r.at
+    let n = r.text.len()
+    while r.at < n && r.text.unit(r.at) != '"' && r.text.unit(r.at) != '\\' && r.text.unit(r.at) >= 32 { r.at += 1 }
+    if r.at < n && r.text.unit(r.at) == '"' {
+        r.at += 1
+        return r.text.slice(from, r.at - 1)
+    }
+    let out = TextBuilder.new()
+    out.push_range(r.text, from, r.at)
+    while true {
+        if r.at >= n { fail throw_error(mut vm, code, .SyntaxError, "Unterminated string in JSON at position ${r.at}") }
+        let u = r.text.unit(r.at)
+        if u < 32 { fail throw_error(mut vm, code, .SyntaxError, "Bad control character in string literal in JSON at position ${r.at}") }
+        r.at += 1
+        if u == '"' { break }
+        if u != '\\' {
+            out.push_unit(u)
+            continue
+        }
+        if r.at >= n { fail json_error(mut vm, code, r) }
+        let e = r.text.unit(r.at)
+        r.at += 1
+        if e == 'u' {
+            let c: u32 = 0
+            for _ in 0..4 {
+                let d: u64 = if r.at < n && r.text.unit(r.at) < 128 { digit_value(r.text.unit(r.at).to_u8()) } else { 99 }
+                if d >= 16 { fail throw_error(mut vm, code, .SyntaxError, "Bad Unicode escape in JSON at position ${r.at}") }
+                c = c * 16 + d.to_u32()
+                r.at += 1
+            }
+            out.push_unit(c.to_u16())
+            continue
+        }
+        let c: u16 = match e {
+            '"' => '"'
+            '\\' => '\\'
+            '/' => '/'
+            'b' => 8
+            'f' => 12
+            'n' => 10
+            'r' => 13
+            't' => 9
+            _ => 0
+        }
+        if c == 0 { fail throw_error(mut vm, code, .SyntaxError, "Bad escaped character in JSON at position ${r.at - 1}") }
+        out.push_unit(c)
+    }
+    out.finish()
+}
+
+/// Passes each value through `f`, innermost first.
+priv fn revive(mut vm: Vm, code: Code, holder: ObjId, key: Key, f: Value, depth: u32) -> Value needs { Host } fails { Fault } {
+    if depth > MAX_DEPTH { fail too_deep(mut vm, code) }
+    let floor = vm.roots.len()
+    let v = hold(mut vm, get(mut vm, code, .Object(holder), holder, key)?)
+    if v is .Object(o) {
+        let keys: Vec<Key> = []
+        if is_array(vm, v) {
+            for i in 0..length_of(mut vm, code, o)?.to_u64() { keys.push(pos_key(mut vm, i)) }
+        } else {
+            keys = enumerable_keys(mut vm, code, o)?
+        }
+        for k in keys {
+            let x = revive(mut vm, code, o, k, f, depth + 1)?
+            if x is .Undefined { let _ = delete(mut vm, code, o, k)? } else {
+                let d = Desc { value: .Some(x), writable: .Some(true), enumerable: .Some(true), configurable: .Some(true) }
+                let _ = hold(mut vm, x)
+                let _ = define(mut vm, code, o, k, d)?
+            }
+        }
+    }
+    let k = key_value(mut vm.heap, key)
+    let r = call(mut vm, code, f, .Object(holder), [k, v])?
+    vm.roots.truncate(floor)
+    r
+}
+
+// Writing.
+
+priv struct Writer {
+    out: TextBuilder
+    /// The text of one level of indentation, empty for none.
+    gap: Text
+    indent: u64
+    replacer: Value
+    /// The only keys to write, when the replacer is a list.
+    allow: Option<Vec<Key>>
+    depth: u32
+}
+
+priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let w = Writer { out: TextBuilder.new(), gap: Text.empty(), indent: 0, replacer: .Undefined, allow: .None, depth: 0 }
+    let r = arg(vm, a, 1)
+    if is_callable(vm, r) { w.replacer = r } else if is_array(vm, r) && r is .Object(list) {
+        let keys: Vec<Key> = []
+        for i in 0..length_of(mut vm, code, list)?.to_u64() {
+            let x = get_index(mut vm, code, list, i)?
+            let ok = x is .Str(_) | .Num(_) || x is .Object(o) && kind_of(vm.heap, o) is .String(_) | .Number(_)
+            if !ok { continue }
+            let s = to_str(mut vm, code, x)?
+            let k = str_key(mut vm.heap, s)
+            if !keys.contains(k) { keys.push(k) }
+        }
+        w.allow = .Some(move keys)
+    }
+    let space = arg(vm, a, 2)
+    if space is .Object(o) {
+        if kind_of(vm.heap, o) is .Number(_) { space = .Num(to_number(mut vm, code, space)?) } else if kind_of(vm.heap, o) is .String(_) { space = .Str(to_str(mut vm, code, space)?) }
+    }
+    if space is .Num(n) {
+        let k = std.f64.min(std.f64.max(to_integer(n), 0.0), 10.0).to_u64()
+        w.gap = .Ascii(" ".repeat(k))
+    } else if space is .Str(s) {
+        let t = flat_text(mut vm, s)
+        w.gap = t.slice(0, std.num.min(t.len(), 10))
+    }
+    let v = arg(vm, a, 0)
+    let holder = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, holder, K_EMPTY, v, F_ALL)
+    let floor = vm.visiting.len()
+    let x = json_value(mut vm, code, w, holder, K_EMPTY, v)?
+    if x is .Undefined { return .Undefined }
+    let done = try write_json(mut vm, code, mut w, x)
+    vm.visiting.truncate(floor)
+    done?
+    text_value(mut vm, w.out.finish())
+}
+
+/// What JSON writes for `v0`, the value of `holder[key]`: the result of its `toJSON` and the replacer, or
+/// undefined when JSON leaves it out.
+priv fn json_value(mut vm: Vm, code: Code, w: Writer, holder: ObjId, key: Key, v0: Value) -> Value needs { Host } fails { Fault } {
+    let v = v0
+    if v is .Object(_) | .BigInt(_) {
+        let f = get_value(mut vm, code, v, K_TO_JSON)?
+        if is_callable(vm, f) {
+            let k = key_value(mut vm.heap, key)
+            v = call(mut vm, code, f, v, [k])?
+        }
+    }
+    if !(w.replacer is .Undefined) {
+        let k = key_value(mut vm.heap, key)
+        let _ = hold(mut vm, v)
+        v = call(mut vm, code, w.replacer, .Object(holder), [k, v])?
+    }
+    if v is .Object(o) {
+        match kind_of(vm.heap, o) {
+            .Number(_) => { v = .Num(to_number(mut vm, code, v)?) }
+            .String(_) => { v = .Str(to_str(mut vm, code, v)?) }
+            .Boolean(b) => { v = .Bool(b) }
+            .BigInt(b) => { v = .BigInt(b) }
+            _ => {}
+        }
+    }
+    if v is .Symbol(_) | .Hole || is_callable(vm, v) { .Undefined } else { v }
+}
+
+/// Writes a value [[json_value]] gave.
+priv fn write_json(mut vm: Vm, code: Code, mut w: Writer, v: Value) needs { Host } fails { Fault } {
+    match v {
+        .Undefined | .Null | .Symbol(_) | .Hole | .Cell(_) => w.out.push_str("null")
+        .Bool(b) => w.out.push_str(if b { "true" } else { "false" })
+        .Num(n) => w.out.push_str(if n.is_nan() || n.is_infinite() { "null" } else { num_to_str(n) })
+        .Str(s) => push_quoted(mut w.out, flat_text(mut vm, s))
+        .BigInt(_) => fail type_error(mut vm, code, "Do not know how to serialize a BigInt")
+        .Object(o) => {
+            let floor = vm.roots.len()
+            let _ = hold(mut vm, v)
+            write_object(mut vm, code, mut w, o)?
+            vm.roots.truncate(floor)
+        }
+    }
+    if w.out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+}
+
+priv fn new_line(mut w: Writer) {
+    if w.gap.is_empty() { return }
+    w.out.push_str("\n")
+    for _ in 0..w.indent { w.out.push_text(w.gap) }
+}
+
+priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Host } fails { Fault } {
+    if vm.visiting.contains(o) { fail type_error(mut vm, code, "Converting circular structure to JSON.") }
+    if w.depth > MAX_DEPTH * 2 { fail too_deep(mut vm, code) }
+    tick(mut vm, code)?
+    vm.visiting.push(o)
+    w.depth += 1
+    w.indent += 1
+    if is_array(vm, .Object(o)) {
+        let n = length_of(mut vm, code, o)?.to_u64()
+        w.out.push_str("[")
+        for i in 0..n {
+            if i > 0 { w.out.push_str(",") }
+            new_line(mut w)
+            let v = get_index(mut vm, code, o, i)?
+            let k = pos_key(mut vm, i)
+            let x = json_value(mut vm, code, w, o, k, v)?
+            write_json(mut vm, code, mut w, x)?
+        }
+        w.indent -= 1
+        if n > 0 { new_line(mut w) }
+        w.out.push_str("]")
+    } else {
+        let keys = match w.allow { .Some(list) => list.clone(), .None => enumerable_keys(mut vm, code, o)? }
+        let any = false
+        w.out.push_str("{")
+        for k in keys {
+            let v = get(mut vm, code, .Object(o), o, k)?
+            let x = json_value(mut vm, code, w, o, k, v)?
+            if x is .Undefined { continue }
+            if any { w.out.push_str(",") }
+            new_line(mut w)
+            if key_index(k) is .Some(i) { w.out.push_str("\"$i\"") } else { push_quoted(mut w.out, text_of(vm.heap, key_str(k))) }
+            w.out.push_str(if w.gap.is_empty() { ":" } else { ": " })
+            any = true
+            write_json(mut vm, code, mut w, x)?
+        }
+        w.indent -= 1
+        if any { new_line(mut w) }
+        w.out.push_str("}")
+    }
+    w.depth -= 1
+    let _ = vm.visiting.try_pop()
+}
+
+/// Appends `t` as a JSON string.
+priv fn push_quoted(mut out: TextBuilder, t: Text) {
+    out.push_unit('"')
+    let n = t.len()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let u = t.unit(i)
+        let lone = false
+        if u >= 0xd800 && u < 0xe000 {
+            if t.scalar(i) >= 0x10000 {
+                i += 2
+                continue
+            }
+            lone = true
+        }
+        if u >= 32 && u != '"' && u != '\\' && !lone {
+            i += 1
+            continue
+        }
+        out.push_range(t, from, i)
+        match u {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            8 => out.push_str("\\b")
+            12 => out.push_str("\\f")
+            10 => out.push_str("\\n")
+            13 => out.push_str("\\r")
+            9 => out.push_str("\\t")
+            _ => {
+                out.push_str("\\u")
+                for s in [12u16, 8, 4, 0] { out.push_unit(HEX[(u >> s) & 15].to_u16()) }
+            }
+        }
+        i += 1
+        from = i
+    }
+    out.push_range(t, from, n)
+    out.push_unit('"')
+}
+
+priv const HEX: [u8; 16] = b"0123456789abcdef"

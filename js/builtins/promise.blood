@@ -1,0 +1,249 @@
+/// `Promise`.
+namespace js
+
+priv fn install_promise(mut vm: Vm) {
+    let p = proto_object(mut vm, vm.realm.object)
+    vm.realm.promise = p
+    methods(mut vm, p, [("then", 2, .PromiseThen), ("catch", 1, .PromiseCatch), ("finally", 1, .PromiseFinally)])
+    tag(mut vm, p, "Promise")
+    let f = constructor(mut vm, "Promise", 1, .PromiseConstructor, p)
+    vm.realm.promise_ctor = .Object(f)
+    methods(mut vm, f, [
+        ("resolve", 1, .PromiseResolve), ("reject", 1, .PromiseReject), ("all", 1, .PromiseAll), ("allSettled", 1, .PromiseAllSettled)
+        ("any", 1, .PromiseAny), ("race", 1, .PromiseRace), ("withResolvers", 0, .PromiseWithResolvers), ("try", 1, .PromiseTry)
+    ])
+}
+
+priv fn promise_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Promise constructor cannot be invoked without 'new'") }
+    let f = arg(vm, a, 0)
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "Promise resolver ${describe(vm, f)} is not a function") }
+    let usual = vm.realm.promise
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    if proto != vm.realm.promise { set_proto(mut vm.heap, p, .Some(proto)) }
+    let (ok, err) = resolving_functions(mut vm, p)
+    let _ = hold(mut vm, ok)
+    let _ = hold(mut vm, err)
+    let _ = call(mut vm, code, f, .Undefined, [ok, err]) catch {
+        Fault.Throw(e) => call(mut vm, code, err, .Undefined, [e])?
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    .Object(p)
+}
+
+/// Whether this is the first call of a pair of resolving functions, which it uses up.
+priv fn first_call(mut vm: Vm, a: Args) -> bool {
+    let .Object(once) = captured(vm, a, 1) else { return false }
+    let used = item(vm.heap, once, 0) is .Bool(b) && b
+    if used { return false }
+    set_item(mut vm.heap, once, 0, .Bool(true))
+    true
+}
+
+priv fn promise_resolver(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if first_call(mut vm, a) && captured(vm, a, 0) is .Object(p) { resolve_promise(mut vm, code, p, arg(vm, a, 0))? }
+    .Undefined
+}
+
+priv fn promise_rejecter(mut vm: Vm, _code: Code, a: Args) -> Value {
+    if first_call(mut vm, a) && captured(vm, a, 0) is .Object(p) { reject_promise(mut vm, p, arg(vm, a, 0)) }
+    .Undefined
+}
+
+priv fn this_promise(mut vm: Vm, code: Code, a: Args, name: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .Promise(_) { return o }
+    }
+    fail type_error(mut vm, code, "Promise.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn promise_then(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let p = this_promise(mut vm, code, a, "then")?
+    .Object(then(mut vm, p, arg(vm, a, 0), arg(vm, a, 1)))
+}
+
+priv fn invoke_then(mut vm: Vm, code: Code, v: Value, ok: Value, err: Value) -> Value needs { Host } fails { Fault } {
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .Promise(_) {
+            let f = get(mut vm, code, v, o, K_THEN)?
+            if f is .Object(x) {
+                if kind_of(vm.heap, x) is .Native(n) { if n is .PromiseThen { return .Object(then(mut vm, o, ok, err)) } }
+            }
+            return call(mut vm, code, f, v, [ok, err])?
+        }
+    }
+    let f = get_method(mut vm, code, v, K_THEN)?
+    call(mut vm, code, f, v, [ok, err])?
+}
+
+priv fn promise_catch(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    invoke_then(mut vm, code, this_of(vm, a), .Undefined, arg(vm, a, 0))?
+}
+
+priv fn promise_finally(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    if !(v is .Object(_)) { fail type_error(mut vm, code, "Promise.prototype.finally called on incompatible receiver ${describe(vm, v)}.") }
+    let f = arg(vm, a, 0)
+    if !is_callable(vm, f) { return invoke_then(mut vm, code, v, f, f)? }
+    let ok = hold(mut vm, .Object(native_fn(mut vm, "", 1, .FinallyDone, [f, .Bool(true)])))
+    let err = hold(mut vm, .Object(native_fn(mut vm, "", 1, .FinallyDone, [f, .Bool(false)])))
+    invoke_then(mut vm, code, v, ok, err)?
+}
+
+/// Runs a `finally` callback, then passes the outcome it was called with along.
+priv fn finally_done(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let r = hold(mut vm, call(mut vm, code, captured(vm, a, 0), .Undefined, [])?)
+    let p = hold_obj(mut vm, promise_of(mut vm, code, r)?)
+    let pass = native_fn(mut vm, "", 0, .PassOutcome, [arg(vm, a, 0), captured(vm, a, 1)])
+    .Object(then(mut vm, p, .Object(pass), .Undefined))
+}
+
+priv fn pass_outcome(vm: Vm, _code: Code, a: Args) -> Value fails { Fault } {
+    if captured(vm, a, 1) is .Bool(b) && b { return captured(vm, a, 0) }
+    fail .Throw(captured(vm, a, 0))
+}
+
+priv fn promise_resolve(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { .Object(promise_of(mut vm, code, arg(vm, a, 0))?) }
+
+priv fn promise_reject(mut vm: Vm, _code: Code, a: Args) -> Value {
+    let p = new_promise(mut vm)
+    reject_promise(mut vm, p, arg(vm, a, 0))
+    .Object(p)
+}
+
+priv fn promise_with_resolvers(mut vm: Vm, _code: Code, _a: Args) -> Value {
+    let p = new_promise(mut vm)
+    let (ok, err) = resolving_functions(mut vm, p)
+    let o = new_object(mut vm)
+    add_prop(mut vm.heap, o, K_PROMISE, .Object(p), F_ALL)
+    add_prop(mut vm.heap, o, K_RESOLVE, ok, F_ALL)
+    add_prop(mut vm.heap, o, K_REJECT, err, F_ALL)
+    .Object(o)
+}
+
+priv fn promise_try(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = arg(vm, a, 0)
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "Promise.try expects a function, received ${describe(vm, f)}.") }
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let r = call(mut vm, code, f, .Undefined, args_from(vm, a, 1)) catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, p, e)
+            return .Object(p)
+        }
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    let _ = hold(mut vm, r)
+    resolve_promise(mut vm, code, p, r)?
+    .Object(p)
+}
+
+// Combinators. What the element functions share is one object: the values so far, how many are still
+// out, and the promise to settle.
+
+@derive(Copy, Eq) priv enum Combine { All, Settled, Any, Race }
+
+priv fn combine(mut vm: Vm, code: Code, a: Args, how: Combine, name: str) -> Value needs { Host } fails { Fault } {
+    let out = hold_obj(mut vm, new_promise(mut vm))
+    let list = arg(vm, a, 0)
+    if is_nullish(list) || !(list is .Object(_) | .Str(_)) {
+        if type_error(mut vm, code, "Promise.$name expects a synchronous iterable, received ${describe(vm, list)}.") is .Throw(e) { reject_promise(mut vm, out, e) }
+        return .Object(out)
+    }
+    try { combine_all(mut vm, code, out, list, how)? } catch {
+        Fault.Throw(e) => reject_promise(mut vm, out, e)
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    .Object(out)
+}
+
+priv fn combine_all(mut vm: Vm, code: Code, out: ObjId, list: Value, how: Combine) needs { Host } fails { Fault } {
+    let values = hold_obj(mut vm, new_array(mut vm, []))
+    let shared = hold_obj(mut vm, add_obj(mut vm.heap, .None, .Accessor))
+    set_items(mut vm.heap, shared, [.Object(values), .Num(1.0), .Object(out)])
+    let at = iter_operands(mut vm, code, list)?
+    let i: f64 = 0.0
+    let floor = vm.roots.len()
+    while iter_next(mut vm, code, at)? is .Some(v) {
+        let _ = hold(mut vm, v)
+        try {
+            let p = hold_obj(mut vm, promise_of(mut vm, code, v)?)
+            let ok: Value = .Undefined
+            let err: Value = .Undefined
+            if how == .Race {
+                let (x, y) = resolving_functions(mut vm, out)
+                ok = x
+                err = y
+            } else {
+                push_item(mut vm.heap, values, .Undefined)
+                if item(vm.heap, shared, 1) is .Num(n) { set_item(mut vm.heap, shared, 1, .Num(n + 1.0)) }
+                let once = add_obj(mut vm.heap, .None, .Accessor)
+                set_items(mut vm.heap, once, [.Bool(false)])
+                let element = native_fn(mut vm, "", 1, if how == .Settled { .CombineFulfilled } else { .CombineElement }, [.Object(shared), .Object(once), .Num(i), .Bool(how == .Any)])
+                let other = if how == .Settled { native_fn(mut vm, "", 1, .CombineRejected, [.Object(shared), .Object(once), .Num(i)]) } else { native_fn(mut vm, "", 1, if how == .All { .PromiseRejecter } else { .PromiseResolver }, [.Object(out), .Object(once)]) }
+                ok = .Object(if how == .Any { other } else { element })
+                err = .Object(if how == .Any { element } else { other })
+            }
+            let _ = hold(mut vm, ok)
+            let _ = hold(mut vm, err)
+            let _ = invoke_then(mut vm, code, .Object(p), ok, err)?
+        } catch {
+            Fault.Throw(e) => fail close_with(mut vm, code, at, e)?
+            Fault.Halt(k) => fail .Halt(k)
+        }
+        vm.roots.truncate(floor)
+        i += 1.0
+    }
+    drop_values(mut vm, 2)
+    if how != .Race { combine_one(mut vm, code, shared, how == .Any)? }
+}
+
+/// Counts one element settled, settling the whole when it was the last.
+priv fn combine_one(mut vm: Vm, code: Code, shared: ObjId, any: bool) needs { Host } fails { Fault } {
+    let .Num(n) = item(vm.heap, shared, 1) else { return }
+    set_item(mut vm.heap, shared, 1, .Num(n - 1.0))
+    if n > 1.0 { return }
+    let values = item(vm.heap, shared, 0)
+    let .Object(out) = item(vm.heap, shared, 2) else { return }
+    if !any {
+        resolve_promise(mut vm, code, out, values)?
+        return
+    }
+    let m = str_value(mut vm.heap, "All promises were rejected")
+    let usual = vm.realm.errors[7]
+    let e = make_error(mut vm, code, usual, .Some(m))
+    add_prop(mut vm.heap, e, K_ERRORS, values, F_HIDDEN)
+    reject_promise(mut vm, out, .Object(e))
+}
+
+priv fn combine_set(mut vm: Vm, code: Code, a: Args, v: Value) -> Value needs { Host } fails { Fault } {
+    let .Object(shared) = captured(vm, a, 0) else { return .Undefined }
+    if item(vm.heap, shared, 0) is .Object(values) {
+        if captured(vm, a, 2) is .Num(i) { set_item(mut vm.heap, values, i.to_u64(), v) }
+    }
+    let any = captured(vm, a, 3) is .Bool(b) && b
+    combine_one(mut vm, code, shared, any)?
+    .Undefined
+}
+
+priv fn combine_element(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if !first_call(mut vm, a) { return .Undefined }
+    combine_set(mut vm, code, a, arg(vm, a, 0))?
+}
+
+priv fn combine_outcome(mut vm: Vm, code: Code, a: Args, ok: bool) -> Value needs { Host } fails { Fault } {
+    if !first_call(mut vm, a) { return .Undefined }
+    let o = new_object(mut vm)
+    add_prop(mut vm.heap, o, K_STATUS, word(if ok { K_FULFILLED } else { K_REJECTED }), F_ALL)
+    add_prop(mut vm.heap, o, if ok { K_VALUE } else { K_REASON }, arg(vm, a, 0), F_ALL)
+    combine_set(mut vm, code, a, .Object(o))?
+}
+
+priv fn combine_fulfilled(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine_outcome(mut vm, code, a, true)? }
+priv fn combine_rejected(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine_outcome(mut vm, code, a, false)? }
+
+priv fn promise_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .All, "all")? }
+priv fn promise_all_settled(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .Settled, "allSettled")? }
+priv fn promise_any(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .Any, "any")? }
+priv fn promise_race(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { combine(mut vm, code, a, .Race, "race")? }

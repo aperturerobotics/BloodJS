@@ -1,0 +1,740 @@
+/// The property model: finding, reading, writing, defining, deleting and listing properties, for
+/// ordinary objects and for the kinds that answer some keys themselves.
+namespace js
+
+/// Where an object keeps an own property.
+@derive(Copy)
+priv enum Own {
+    Missing
+    /// Slot `at` of the object.
+    Slot { at: u32, flags: Flags }
+    /// An element of `items`.
+    Elem(u32)
+    /// An array's or string's `length`.
+    Length
+    /// A character of a `String` object.
+    Unit(u32)
+    /// The handler decides.
+    Proxy
+}
+
+/// A property as `getOwnPropertyDescriptor` sees it.
+@derive(Copy)
+priv struct PropView { value: Value, getter: Value, setter: Value, flags: Flags }
+
+/// A property as `defineProperty` is asked for it.
+priv struct Desc {
+    value: Option<Value> = .None
+    getter: Option<Value> = .None
+    setter: Option<Value> = .None
+    writable: Option<bool> = .None
+    enumerable: Option<bool> = .None
+    configurable: Option<bool> = .None
+}
+
+/// Finds `key` on `o` alone.
+priv fn own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Own {
+    let row = vm.heap.objs.index(o)
+    if vm.heap.objs.slots[row].value.flags & O_LAZY != 0 { make_lazy(mut vm, code, o) }
+    match vm.heap.objs.slots[row].value.kind {
+        .Array => {
+            if key_index(key) is .Some(i) {
+                let items: [Value] = vm.heap.objs.slots[row].value.items
+                if i.to_u64() < items.len() && !(items[i] is .Hole) { return .Elem(i) }
+                return .Missing
+            }
+            if key == K_LENGTH { return .Length }
+        }
+        .Arguments => {
+            if key_index(key) is .Some(i) {
+                let items: [Value] = vm.heap.objs.slots[row].value.items
+                if i.to_u64() < items.len() && !(items[i] is .Hole) { return .Elem(i) }
+            }
+        }
+        .String(s) => {
+            if key_index(key) is .Some(i) {
+                if i.to_u64() < str_len(vm.heap, s) { return .Unit(i) }
+            }
+            if key == K_LENGTH { return .Length }
+        }
+        .Proxy { .. } => return .Proxy
+        _ => {}
+    }
+    let shape = vm.heap.objs.slots[row].value.shape
+    if shape_find(vm.heap.shapes[shape], key) is .Some(at) { return .Slot { at, flags: vm.heap.shapes[shape].props[at].flags } }
+    .Missing
+}
+
+/// Gives a function the properties it was created without.
+@inline(never)
+priv fn make_lazy(mut vm: Vm, code: Code, f: ObjId) {
+    let at = vm.heap.objs.index(f)
+    vm.heap.objs.slots[at].value.flags &= ~O_LAZY
+    match vm.heap.objs.slots[at].value.kind {
+        .Native(_) => {
+            let n = item(vm.heap, f, 1)
+            let s = item(vm.heap, f, 0)
+            add_missing(mut vm.heap, f, K_LENGTH, n, F_CONFIGURABLE)
+            add_missing(mut vm.heap, f, K_NAME, s, F_CONFIGURABLE)
+        }
+        .Function(row) => {
+            let p = code.protos[vm.heap.closures.rows[row].proto]
+            add_missing(mut vm.heap, f, K_LENGTH, .Num(p.length.to_f64()), F_CONFIGURABLE)
+            let s = key_value(mut vm.heap, code.names[p.name])
+            add_missing(mut vm.heap, f, K_NAME, s, F_CONFIGURABLE)
+            if p.is_generator {
+                let parent = if p.is_async { vm.realm.async_generator } else { vm.realm.generator }
+                let o = add_obj(mut vm.heap, .Some(parent), .Plain)
+                add_missing(mut vm.heap, f, K_PROTOTYPE, .Object(o), Flags { bits: WRITABLE })
+            } else if p.kind == .Normal && !p.is_async && vm.limits.function_constructors {
+                let o = new_object(mut vm)
+                add_prop(mut vm.heap, o, K_CONSTRUCTOR, .Object(f), F_HIDDEN)
+                add_missing(mut vm.heap, f, K_PROTOTYPE, .Object(o), Flags { bits: WRITABLE })
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn add_missing(mut h: Heap, o: ObjId, key: Key, v: Value, flags: Flags) {
+    if shape_find(h.shapes[h.objs.get(o).shape], key) is .None { add_prop(mut h, o, key, v, flags) }
+}
+
+@inline
+priv fn slot_value(vm: Vm, o: ObjId, at: u32) -> Value { vm.heap.objs.get(o).slots[at] }
+
+/// The length of an array or `String` object.
+priv fn own_length(vm: Vm, o: ObjId) -> Value {
+    let row = vm.heap.objs.index(o)
+    let n = if vm.heap.objs.slots[row].value.kind is .String(s) { str_len(vm.heap, s) } else { vm.heap.objs.slots[row].value.items.len() }
+    .Num(n.to_f64())
+}
+
+/// The value at an own property that is not an accessor.
+priv fn own_data(mut vm: Vm, o: ObjId, p: Own) -> Value {
+    match p {
+        .Slot { at, .. } => slot_value(vm, o, at)
+        .Elem(i) => item(vm.heap, o, i.to_u64())
+        .Length => own_length(vm, o)
+        .Unit(i) => {
+            if kind_of(vm.heap, o) is .String(s) {
+                let u = text_of(vm.heap, s).unit(i.to_u64())
+                .Str(unit_str(mut vm.heap, u))
+            } else {
+                .Undefined
+            }
+        }
+        .Missing | .Proxy => .Undefined
+    }
+}
+
+// Reading.
+
+/// `o[key]` with `this` as `recv`.
+priv fn get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key) -> Value needs { Host } fails { Fault } {
+    let at = o
+    while true {
+        let p = own(mut vm, code, at, key)
+        match p {
+            .Missing => {}
+            .Slot { at: slot, flags } => {
+                let v = slot_value(vm, at, slot)
+                if !has(flags, ACCESSOR) { return v }
+                let .Object(pair) = v else { return .Undefined }
+                let g = item(vm.heap, pair, 0)
+                if g is .Undefined { return g }
+                return call(mut vm, code, g, recv, [])?
+            }
+            .Proxy => return proxy_get(mut vm, code, at, key, recv)?
+            _ => return own_data(mut vm, at, p)
+        }
+        at = proto_of(vm.heap, at) ?? return .Undefined
+    }
+    .Undefined
+}
+
+/// `v[key]` for any value.
+@inline(never)
+priv fn get_value(mut vm: Vm, code: Code, v: Value, key: Key) -> Value needs { Host } fails { Fault } {
+    match v {
+        .Object(o) => get(mut vm, code, v, o, key)?
+        .Str(s) => {
+            if key == K_LENGTH { return .Num(str_len(vm.heap, s).to_f64()) }
+            if key_index(key) is .Some(i) {
+                if i.to_u64() < str_len(vm.heap, s) {
+                    let u = flat_text(mut vm, s).unit(i.to_u64())
+                    return .Str(unit_str(mut vm.heap, u))
+                }
+            }
+            let usual = vm.realm.string
+            get(mut vm, code, v, usual, key)?
+        }
+        .Undefined | .Null | .Hole | .Cell(_) => {
+            let what = if v is .Null { "null" } else { "undefined" }
+            fail type_error(mut vm, code, "Cannot read properties of $what (reading '${key_show(vm.heap, key)}').")
+        }
+        _ => {
+            let p = primitive_proto(vm, v) ?? return .Undefined
+            get(mut vm, code, v, p, key)?
+        }
+    }
+}
+
+priv fn primitive_proto(vm: Vm, v: Value) -> Option<ObjId> {
+    match v {
+        .Str(_) => .Some(vm.realm.string)
+        .Num(_) => .Some(vm.realm.number)
+        .Bool(_) => .Some(vm.realm.boolean)
+        .Symbol(_) => .Some(vm.realm.symbol)
+        .BigInt(_) => .Some(vm.realm.bigint)
+        _ => .None
+    }
+}
+
+/// The method `key` of `v`, or undefined when it has none.
+priv fn get_method(mut vm: Vm, code: Code, v: Value, key: Key) -> Value needs { Host } fails { Fault } {
+    let f = get_value(mut vm, code, v, key)?
+    if is_nullish(f) { return .Undefined }
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "${key_show(vm.heap, key)} is not a function.") }
+    f
+}
+
+priv fn get_proto(mut vm: Vm, code: Code, o: ObjId) -> Option<ObjId> needs { Host } fails { Fault } {
+    if kind_of(vm.heap, o) is .Proxy { .. } { return proxy_get_proto(mut vm, code, o)? }
+    proto_of(vm.heap, o)
+}
+
+priv fn has_prop(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Host } fails { Fault } {
+    let at = o
+    while true {
+        match own(mut vm, code, at, key) {
+            .Missing => {}
+            .Proxy => return proxy_has(mut vm, code, at, key)?
+            _ => return true
+        }
+        at = proto_of(vm.heap, at) ?? return false
+    }
+    false
+}
+
+/// The own property `key` of `o`.
+priv fn get_own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<PropView> needs { Host } fails { Fault } {
+    let p = own(mut vm, code, o, key)
+    match p {
+        .Missing => .None
+        .Proxy => proxy_get_own(mut vm, code, o, key)?
+        .Slot { at, flags } => {
+            let v = slot_value(vm, o, at)
+            if has(flags, ACCESSOR) {
+                let .Object(pair) = v else { return .None }
+                return .Some(PropView { value: .Undefined, getter: item(vm.heap, pair, 0), setter: item(vm.heap, pair, 1), flags })
+            }
+            .Some(PropView { value: v, getter: .Undefined, setter: .Undefined, flags })
+        }
+        .Elem(_) => .Some(PropView { value: own_data(mut vm, o, p), getter: .Undefined, setter: .Undefined, flags: elem_flags(vm, o) })
+        .Length => {
+            let w = kind_of(vm.heap, o) is .Array && !obj_has(vm.heap, o, O_FROZEN | O_FIXED_LENGTH)
+            .Some(PropView { value: own_length(vm, o), getter: .Undefined, setter: .Undefined, flags: Flags { bits: if w { WRITABLE } else { 0 } } })
+        }
+        .Unit(_) => .Some(PropView { value: own_data(mut vm, o, p), getter: .Undefined, setter: .Undefined, flags: Flags { bits: ENUMERABLE } })
+    }
+}
+
+/// The attributes every element of `o` has.
+priv fn elem_flags(vm: Vm, o: ObjId) -> Flags {
+    if obj_has(vm.heap, o, O_FROZEN) { return Flags { bits: ENUMERABLE } }
+    if obj_has(vm.heap, o, O_SEALED) { return Flags { bits: ENUMERABLE | WRITABLE } }
+    F_ALL
+}
+
+priv fn read_only(mut vm: Vm, code: Code, key: Key) -> Fault {
+    type_error(mut vm, code, "Cannot assign to read only property '${key_show(vm.heap, key)}'.")
+}
+
+priv fn not_extensible(mut vm: Vm, code: Code, key: Key) -> Fault {
+    type_error(mut vm, code, "Cannot add property ${key_show(vm.heap, key)}, object is not extensible.")
+}
+
+// Writing.
+
+/// `target[key] = v`, failing as strict code does.
+@inline(never)
+priv fn set_value(mut vm: Vm, code: Code, target: Value, key: Key, v: Value) needs { Host } fails { Fault } {
+    let .Object(o) = target else {
+        if is_nullish(target) {
+            let what = if target is .Null { "null" } else { "undefined" }
+            fail type_error(mut vm, code, "Cannot set properties of $what (setting '${key_show(vm.heap, key)}').")
+        }
+        fail type_error(mut vm, code, "Cannot create property '${key_show(vm.heap, key)}' on ${describe(vm, target)}.")
+    }
+    set(mut vm, code, o, key, v)?
+}
+
+/// `o[key] = v`, failing when it is refused.
+priv fn set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value) needs { Host } fails { Fault } {
+    match try_set(mut vm, code, o, key, v, .Object(o))? {
+        .Done => {}
+        .ReadOnly => fail read_only(mut vm, code, key)
+        .NoSetter => fail type_error(mut vm, code, "Cannot set property '${key_show(vm.heap, key)}' of ${describe(vm, .Object(o))} which has only a getter.")
+        .NotExtensible => fail not_extensible(mut vm, code, key)
+        .Refused => fail type_error(mut vm, code, "'set' on proxy: trap returned falsish for property '${key_show(vm.heap, key)}'")
+    }
+}
+
+@derive(Copy, Eq) priv enum SetResult { Done, ReadOnly, NoSetter, NotExtensible, Refused }
+
+/// OrdinarySet: writes `key` found from `o` on to `recv`.
+priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Value) -> SetResult needs { Host } fails { Fault } {
+    let at = o
+    while true {
+        let p = own(mut vm, code, at, key)
+        match p {
+            .Missing => {}
+            .Proxy => return proxy_set(mut vm, code, at, key, v, recv)?
+            .Slot { at: slot, flags } => {
+                if has(flags, ACCESSOR) {
+                    let .Object(pair) = slot_value(vm, at, slot) else { return .NoSetter }
+                    let s = item(vm.heap, pair, 1)
+                    if s is .Undefined { return .NoSetter }
+                    let _ = call(mut vm, code, s, recv, [v])?
+                    return .Done
+                }
+                if !has(flags, WRITABLE) { return .ReadOnly }
+                if recv is .Object(r) && r == at {
+                    let row = vm.heap.objs.index(at)
+                    vm.heap.objs.slots[row].value.slots[slot] = v
+                    return .Done
+                }
+                break
+            }
+            .Elem(i) => {
+                if obj_has(vm.heap, at, O_FROZEN) { return .ReadOnly }
+                if recv is .Object(r) && r == at {
+                    set_item(mut vm.heap, at, i.to_u64(), v)
+                    return .Done
+                }
+                break
+            }
+            .Length => {
+                if !(kind_of(vm.heap, at) is .Array) || obj_has(vm.heap, at, O_FROZEN | O_FIXED_LENGTH) { return .ReadOnly }
+                if recv is .Object(r) && r == at {
+                    return if set_length(mut vm, code, at, v)? { .Done } else { .ReadOnly }
+                }
+                break
+            }
+            .Unit(_) => return .ReadOnly
+        }
+        at = proto_of(vm.heap, at) ?? break
+    }
+    let .Object(r) = recv else { return .Refused }
+    if r != o || kind_of(vm.heap, r) is .Proxy { .. } {
+        // The property is found on one object and written on another, which may define it differently.
+        if get_own(mut vm, code, r, key)? is .Some(have) {
+            if has(have.flags, ACCESSOR) || !has(have.flags, WRITABLE) { return .ReadOnly }
+            return if define(mut vm, code, r, key, Desc { value: .Some(v) })? { .Done } else { .Refused }
+        }
+        let d = Desc { value: .Some(v), writable: .Some(true), enumerable: .Some(true), configurable: .Some(true) }
+        return if define(mut vm, code, r, key, d)? { .Done } else { .NotExtensible }
+    }
+    if !obj_has(vm.heap, r, O_EXTENSIBLE) { return .NotExtensible }
+    if !add_own(mut vm, code, r, key, v)? { return .NotExtensible }
+    .Done
+}
+
+/// Adds property `key`, which `o` lacks; whether it could.
+priv fn add_own(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value) -> bool fails { Fault } {
+    if key_index(key) is .Some(i) {
+        match kind_of(vm.heap, o) {
+            .Array => return add_elem(mut vm, code, o, i.to_u64(), v)?
+            .Arguments => {
+                if i.to_u64() < vm.heap.objs.get(o).items.len() {
+                    set_item(mut vm.heap, o, i.to_u64(), v)
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    charge(mut vm.heap, 1)
+    add_prop(mut vm.heap, o, key, v, F_ALL)
+    true
+}
+
+/// Puts `v` at a hole or past the end of array `o`; whether the array may grow.
+priv fn add_elem(mut vm: Vm, code: Code, o: ObjId, i: u64, v: Value) -> bool fails { Fault } {
+    let row = vm.heap.objs.index(o)
+    let n = vm.heap.objs.slots[row].value.items.len()
+    if i < n {
+        vm.heap.objs.slots[row].value.items[i] = v
+        return true
+    }
+    if vm.heap.objs.slots[row].value.flags & (O_FIXED_LENGTH | O_SEALED) != 0 { return false }
+    if i >= vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
+    charge(mut vm.heap, (i - n) / 2 + 1)
+    for _ in n..i { vm.heap.objs.slots[row].value.items.push(.Hole) }
+    vm.heap.objs.slots[row].value.items.push(v)
+    true
+}
+
+/// Sets array `o`'s length to `v`; whether that was allowed.
+priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { Host } fails { Fault } {
+    let n = to_number(mut vm, code, v)?
+    if n < 0.0 || n > 4294967295.0 || n.trunc() != n || n.is_nan() { fail range_error(mut vm, code, "Invalid array length") }
+    let to = n.to_u64()
+    let row = vm.heap.objs.index(o)
+    let have = vm.heap.objs.slots[row].value.items.len()
+    if to == have { return true }
+    if vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) != 0 { return false }
+    if to < have {
+        vm.heap.objs.slots[row].value.items.truncate(to)
+        return true
+    }
+    if to > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
+    charge(mut vm.heap, (to - have) / 2)
+    for _ in have..to { vm.heap.objs.slots[row].value.items.push(.Hole) }
+    true
+}
+
+// Defining.
+
+/// Sets or adds plain property `key` on `o` as an object literal does, whatever is there now.
+priv fn define_field(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value) needs { Host } fails { Fault } {
+    if own(mut vm, code, o, key) is .Missing && obj_has(vm.heap, o, O_EXTENSIBLE) {
+        if add_own(mut vm, code, o, key, v)? { return }
+    }
+    let d = Desc { value: .Some(v), writable: .Some(true), enumerable: .Some(true), configurable: .Some(true) }
+    if !define(mut vm, code, o, key, d)? { fail cannot_define(mut vm, code, o, key) }
+}
+
+priv fn cannot_define(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Fault {
+    if !obj_has(vm.heap, o, O_EXTENSIBLE) && own(mut vm, code, o, key) is .Missing {
+        return type_error(mut vm, code, "Cannot define property ${key_show(vm.heap, key)}, object is not extensible.")
+    }
+    type_error(mut vm, code, "Cannot redefine property: ${key_show(vm.heap, key)}")
+}
+
+/// `flags` with the attributes `d` gives changed.
+priv fn merged(flags: Flags, d: Desc) -> Flags {
+    let bits = flags.bits
+    if d.writable is .Some(b) { bits = if b { bits | WRITABLE } else { bits & ~WRITABLE } }
+    if d.enumerable is .Some(b) { bits = if b { bits | ENUMERABLE } else { bits & ~ENUMERABLE } }
+    if d.configurable is .Some(b) { bits = if b { bits | CONFIGURABLE } else { bits & ~CONFIGURABLE } }
+    Flags { bits }
+}
+
+/// [[DefineOwnProperty]]: whether `o` took the property.
+priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool needs { Host } fails { Fault } {
+    let p = own(mut vm, code, o, key)
+    let accessor = d.getter is .Some(_) || d.setter is .Some(_)
+    match p {
+        .Proxy => return proxy_define(mut vm, code, o, key, d)?
+        .Missing => {
+            if !obj_has(vm.heap, o, O_EXTENSIBLE) { return false }
+            let flags = merged(F_NONE, d)
+            if key_index(key) is .Some(i) {
+                if kind_of(vm.heap, o) is .Array {
+                    if accessor || flags != F_ALL { fail element_attributes(mut vm, code, accessor) }
+                    return add_elem(mut vm, code, o, i.to_u64(), d.value ?? .Undefined)?
+                }
+            }
+            if accessor {
+                let pair = accessor_pair(mut vm, d.getter ?? .Undefined, d.setter ?? .Undefined)
+                add_prop(mut vm.heap, o, key, pair, Flags { bits: flags.bits & ~WRITABLE | ACCESSOR })
+            } else {
+                add_prop(mut vm.heap, o, key, d.value ?? .Undefined, flags)
+            }
+            return true
+        }
+        .Slot { at, flags } => {
+            let old = slot_value(vm, o, at)
+            let was_accessor = has(flags, ACCESSOR)
+            if !has(flags, CONFIGURABLE) {
+                if d.configurable == .Some(true) { return false }
+                if d.enumerable is .Some(e) && e != has(flags, ENUMERABLE) { return false }
+                if accessor != was_accessor && (accessor || d.value is .Some(_) || d.writable is .Some(_)) { return false }
+                if was_accessor {
+                    let .Object(pair) = old else { return false }
+                    if d.getter is .Some(g) { if !same_value(mut vm, g, item(vm.heap, pair, 0)) { return false } }
+                    if d.setter is .Some(s) { if !same_value(mut vm, s, item(vm.heap, pair, 1)) { return false } }
+                } else if !has(flags, WRITABLE) {
+                    if d.writable == .Some(true) { return false }
+                    if d.value is .Some(v) { return same_value(mut vm, v, old) }
+                }
+            }
+            let next = merged(flags, d)
+            let v = old
+            if accessor {
+                let g: Value = .Undefined
+                let s: Value = .Undefined
+                if was_accessor && old is .Object(pair) {
+                    g = item(vm.heap, pair, 0)
+                    s = item(vm.heap, pair, 1)
+                }
+                v = accessor_pair(mut vm, d.getter ?? g, d.setter ?? s)
+                next = Flags { bits: next.bits & ~WRITABLE | ACCESSOR }
+            } else if d.value is .Some(x) {
+                v = x
+            } else if was_accessor && d.writable is .Some(_) {
+                v = .Undefined
+            }
+            if !accessor && (d.value is .Some(_) || d.writable is .Some(_)) {
+                next = Flags { bits: next.bits & ~ACCESSOR }
+                if was_accessor && d.writable is .None { next = Flags { bits: next.bits & ~WRITABLE } }
+            }
+            set_flags(mut vm.heap, o, at, next)
+            let row = vm.heap.objs.index(o)
+            vm.heap.objs.slots[row].value.slots[at] = v
+            return true
+        }
+        .Elem(i) => {
+            let flags = elem_flags(vm, o)
+            let next = merged(flags, d)
+            if accessor || next != flags {
+                if !has(flags, CONFIGURABLE) { return false }
+                fail element_attributes(mut vm, code, accessor)
+            }
+            let .Some(v) = d.value else { return true }
+            if !has(flags, WRITABLE) {
+                let old = item(vm.heap, o, i.to_u64())
+                return same_value(mut vm, v, old)
+            }
+            set_item(mut vm.heap, o, i.to_u64(), v)
+            return true
+        }
+        .Length => {
+            if accessor || d.configurable == .Some(true) || d.enumerable == .Some(true) { return false }
+            let fixed = !(kind_of(vm.heap, o) is .Array) || obj_has(vm.heap, o, O_FROZEN | O_FIXED_LENGTH)
+            if fixed && d.writable == .Some(true) { return false }
+            if d.value is .Some(v) {
+                if fixed {
+                    let old = own_length(vm, o)
+                    return same_value(mut vm, v, old)
+                }
+                if !set_length(mut vm, code, o, v)? { return false }
+            }
+            if d.writable == .Some(false) {
+                let row = vm.heap.objs.index(o)
+                vm.heap.objs.slots[row].value.flags |= O_FIXED_LENGTH
+            }
+            return true
+        }
+        .Unit(_) => {
+            let .Some(v) = d.value else { return !accessor && d.writable != .Some(true) && d.configurable != .Some(true) && d.enumerable != .Some(false) }
+            let old = own_data(mut vm, o, p)
+            return same_value(mut vm, v, old)
+        }
+    }
+}
+
+priv fn element_attributes(mut vm: Vm, code: Code, accessor: bool) -> Fault {
+    if accessor { return type_error(mut vm, code, "Accessor properties are not supported on array elements; store the value or use a plain object.") }
+    type_error(mut vm, code, "Array elements share their attributes; only writable, enumerable and configurable equal to the array's are supported.")
+}
+
+priv fn accessor_pair(mut vm: Vm, getter: Value, setter: Value) -> Value {
+    let pair = add_obj(mut vm.heap, .None, .Accessor)
+    set_items(mut vm.heap, pair, [getter, setter])
+    .Object(pair)
+}
+
+/// Defines `f` as method, getter or setter `key` of `o`, keeping the other half of an accessor.
+priv fn define_method(mut vm: Vm, code: Code, o: ObjId, key: Key, f: Value, kind: MethodKind, enumerable: bool) needs { Host } fails { Fault } {
+    let d = Desc { enumerable: .Some(enumerable), configurable: .Some(true) }
+    match kind {
+        .Method => {
+            d.value = .Some(f)
+            d.writable = .Some(true)
+        }
+        .Get => { d.getter = .Some(f) }
+        .Set => { d.setter = .Some(f) }
+    }
+    if !define(mut vm, code, o, key, d)? { fail cannot_define(mut vm, code, o, key) }
+}
+
+// Deleting and listing.
+
+/// Deletes `key` from `o`; false when it may not go.
+priv fn delete(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Host } fails { Fault } {
+    match own(mut vm, code, o, key) {
+        .Missing => true
+        .Proxy => proxy_delete(mut vm, code, o, key)?
+        .Slot { at, flags } => {
+            if !has(flags, CONFIGURABLE) { return false }
+            remove_prop(mut vm.heap, o, at)
+            true
+        }
+        .Elem(i) => {
+            if obj_has(vm.heap, o, O_SEALED | O_FROZEN) { return false }
+            set_item(mut vm.heap, o, i.to_u64(), .Hole)
+            true
+        }
+        .Length | .Unit(_) => false
+    }
+}
+
+/// [[OwnPropertyKeys]]: indices in order, then names, then symbols.
+priv fn own_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Host } fails { Fault } {
+    if kind_of(vm.heap, o) is .Proxy { .. } { return proxy_keys(mut vm, code, o)? }
+    plain_keys(mut vm, code, o)
+}
+
+/// The own keys of an object that is not a proxy.
+priv fn plain_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> {
+    let row = vm.heap.objs.index(o)
+    if vm.heap.objs.slots[row].value.flags & O_LAZY != 0 { make_lazy(mut vm, code, o) }
+    let out: Vec<Key> = []
+    let length = false
+    match vm.heap.objs.slots[row].value.kind {
+        .Array | .Arguments => {
+            let items: [Value] = vm.heap.objs.slots[row].value.items
+            for i in 0..items.len() {
+                if !(items[i] is .Hole) { out.push(index_key(i.to_u32())) }
+            }
+            length = vm.heap.objs.slots[row].value.kind is .Array
+        }
+        .String(s) => {
+            for i in 0..str_len(vm.heap, s) { out.push(index_key(i.to_u32())) }
+            length = true
+        }
+        _ => {}
+    }
+    let props: [ShapeProp] = vm.heap.shapes[vm.heap.objs.slots[row].value.shape].props
+    let indices: Vec<u32> = []
+    let symbols = false
+    for p in props {
+        if key_index(p.key) is .Some(i) { indices.push(i) }
+        if is_symbol(p.key) { symbols = true }
+    }
+    if !indices.is_empty() {
+        indices.sort()
+        for i in indices { out.push(index_key(i)) }
+    }
+    if length { out.push(K_LENGTH) }
+    for p in props {
+        if is_name(p.key) { out.push(p.key) }
+    }
+    if symbols {
+        for p in props {
+            if is_symbol(p.key) { out.push(p.key) }
+        }
+    }
+    out
+}
+
+/// The own enumerable string keys of `o`, as `Object.keys` lists them.
+priv fn enumerable_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Host } fails { Fault } {
+    let keys = own_keys(mut vm, code, o)?
+    let out: Vec<Key> = []
+    for k in keys {
+        if is_symbol(k) { continue }
+        if get_own(mut vm, code, o, k)? is .Some(p) {
+            if has(p.flags, ENUMERABLE) { out.push(k) }
+        }
+    }
+    out
+}
+
+/// Copies the own enumerable properties of `v` to `o`, except those in `skip`.
+priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) needs { Host } fails { Fault } {
+    if is_nullish(v) { return }
+    let floor = vm.roots.len()
+    let from = to_object(mut vm, code, v)?
+    let _ = hold_obj(mut vm, from)
+    let keys = own_keys(mut vm, code, from)?
+    for k in keys {
+        if skip.contains(k) { continue }
+        if get_own(mut vm, code, from, k)? is .Some(p) {
+            if !has(p.flags, ENUMERABLE) { continue }
+            let x = if has(p.flags, ACCESSOR) || kind_of(vm.heap, from) is .Proxy { .. } { get(mut vm, code, v, from, k)? } else { p.value }
+            define_field(mut vm, code, o, k, x)?
+        }
+    }
+    vm.roots.truncate(floor)
+}
+
+/// Freezes or seals `o`, or only stops it growing.
+priv fn restrict(mut vm: Vm, code: Code, o: ObjId, seal: bool, freeze: bool) {
+    let row = vm.heap.objs.index(o)
+    if vm.heap.objs.slots[row].value.flags & O_LAZY != 0 { make_lazy(mut vm, code, o) }
+    vm.heap.objs.slots[row].value.flags &= ~O_EXTENSIBLE
+    if seal { vm.heap.objs.slots[row].value.flags |= O_SEALED }
+    if freeze { vm.heap.objs.slots[row].value.flags |= O_FROZEN | O_SEALED }
+    if seal || freeze {
+        let n = vm.heap.objs.slots[row].value.slots.len()
+        for i in 0..n.to_u32() {
+            let f = vm.heap.shapes[vm.heap.objs.slots[row].value.shape].props[i].flags
+            let bits = f.bits & ~CONFIGURABLE
+            if freeze && !has(f, ACCESSOR) { bits = bits & ~WRITABLE }
+            set_flags(mut vm.heap, o, i, Flags { bits })
+        }
+    }
+
+    // A cached write that adds a key must not reach an object that no longer takes one.
+    own_shape(mut vm.heap, row)
+    renumber_shape(mut vm.heap, row)
+}
+
+/// Whether `o` is sealed, or frozen when `frozen` is set.
+priv fn is_restricted(mut vm: Vm, code: Code, o: ObjId, frozen: bool) -> bool needs { Host } fails { Fault } {
+    if obj_has(vm.heap, o, O_EXTENSIBLE) { return false }
+    let keys = own_keys(mut vm, code, o)?
+    for k in keys {
+        if get_own(mut vm, code, o, k)? is .Some(p) {
+            if has(p.flags, CONFIGURABLE) || (frozen && !has(p.flags, ACCESSOR) && has(p.flags, WRITABLE)) { return false }
+        }
+    }
+    true
+}
+
+// Descriptors.
+
+/// ToPropertyDescriptor. The caller keeps `v` alive, which keeps the halves alive too.
+priv fn to_desc(mut vm: Vm, code: Code, v: Value) -> Desc needs { Host } fails { Fault } {
+    let .Object(o) = v else { fail type_error(mut vm, code, "Property description must be an object, received ${describe(vm, v)}.") }
+    let d = Desc {}
+    if has_prop(mut vm, code, o, K_ENUMERABLE)? {
+        let x = get(mut vm, code, v, o, K_ENUMERABLE)?
+        d.enumerable = .Some(truthy(vm, x))
+    }
+    if has_prop(mut vm, code, o, K_CONFIGURABLE)? {
+        let x = get(mut vm, code, v, o, K_CONFIGURABLE)?
+        d.configurable = .Some(truthy(vm, x))
+    }
+    if has_prop(mut vm, code, o, K_VALUE)? {
+        let x = get(mut vm, code, v, o, K_VALUE)?
+        d.value = .Some(hold(mut vm, x))
+    }
+    if has_prop(mut vm, code, o, K_WRITABLE)? {
+        let x = get(mut vm, code, v, o, K_WRITABLE)?
+        d.writable = .Some(truthy(vm, x))
+    }
+    if has_prop(mut vm, code, o, K_GET)? {
+        let x = get(mut vm, code, v, o, K_GET)?
+        if !(x is .Undefined) && !is_callable(vm, x) { fail type_error(mut vm, code, "Getter must be a function: ${describe(vm, x)}") }
+        d.getter = .Some(hold(mut vm, x))
+    }
+    if has_prop(mut vm, code, o, K_SET)? {
+        let x = get(mut vm, code, v, o, K_SET)?
+        if !(x is .Undefined) && !is_callable(vm, x) { fail type_error(mut vm, code, "Setter must be a function: ${describe(vm, x)}") }
+        d.setter = .Some(hold(mut vm, x))
+    }
+    if (d.getter is .Some(_) || d.setter is .Some(_)) && (d.value is .Some(_) || d.writable is .Some(_)) {
+        fail type_error(mut vm, code, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+    }
+    d
+}
+
+/// FromPropertyDescriptor.
+priv fn from_prop(mut vm: Vm, p: PropView) -> Value {
+    let o = new_object(mut vm)
+    if has(p.flags, ACCESSOR) {
+        add_prop(mut vm.heap, o, K_GET, p.getter, F_ALL)
+        add_prop(mut vm.heap, o, K_SET, p.setter, F_ALL)
+    } else {
+        add_prop(mut vm.heap, o, K_VALUE, p.value, F_ALL)
+        add_prop(mut vm.heap, o, K_WRITABLE, .Bool(has(p.flags, WRITABLE)), F_ALL)
+    }
+    add_prop(mut vm.heap, o, K_ENUMERABLE, .Bool(has(p.flags, ENUMERABLE)), F_ALL)
+    add_prop(mut vm.heap, o, K_CONFIGURABLE, .Bool(has(p.flags, CONFIGURABLE)), F_ALL)
+    .Object(o)
+}

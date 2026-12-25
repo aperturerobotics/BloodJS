@@ -1,0 +1,525 @@
+/// `Date`. Local time is UTC: a program sees no more of the machine it runs on than the clock.
+namespace js
+
+priv const DAY_MS: i64 = 86_400_000
+priv const DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+@derive(Copy, Eq) priv enum Part { Year, Month, Day, Weekday, Hour, Minute, Second, Ms }
+
+/// A time value as calendar fields; `month` counts from zero.
+@derive(Copy)
+priv struct Civil { year: i64, month: i64, day: i64, weekday: i64, hour: i64, minute: i64, second: i64, ms: i64 }
+
+priv fn install_date(mut vm: Vm) {
+    let p = proto_object(mut vm, vm.realm.object)
+    vm.realm.date = p
+    let f = constructor(mut vm, "Date", 7, .DateConstructor, p)
+    methods(mut vm, f, [("now", 0, .DateNow), ("parse", 1, .DateParse), ("UTC", 7, .DateUtc)])
+    methods(mut vm, p, [
+        ("getTime", 0, .DateGetTime), ("valueOf", 0, .DateValueOf), ("getTimezoneOffset", 0, .DateGetTimezoneOffset), ("setTime", 1, .DateSetTime)
+        ("getFullYear", 0, .DateGetFullYear), ("getUTCFullYear", 0, .DateGetUtcFullYear), ("getMonth", 0, .DateGetMonth), ("getUTCMonth", 0, .DateGetUtcMonth)
+        ("getDate", 0, .DateGetDate), ("getUTCDate", 0, .DateGetUtcDate), ("getDay", 0, .DateGetDay), ("getUTCDay", 0, .DateGetUtcDay)
+        ("getHours", 0, .DateGetHours), ("getUTCHours", 0, .DateGetUtcHours), ("getMinutes", 0, .DateGetMinutes), ("getUTCMinutes", 0, .DateGetUtcMinutes)
+        ("getSeconds", 0, .DateGetSeconds), ("getUTCSeconds", 0, .DateGetUtcSeconds), ("getMilliseconds", 0, .DateGetMilliseconds), ("getUTCMilliseconds", 0, .DateGetUtcMilliseconds)
+        ("setMilliseconds", 1, .DateSetMilliseconds), ("setUTCMilliseconds", 1, .DateSetUtcMilliseconds), ("setSeconds", 2, .DateSetSeconds), ("setUTCSeconds", 2, .DateSetUtcSeconds)
+        ("setMinutes", 3, .DateSetMinutes), ("setUTCMinutes", 3, .DateSetUtcMinutes), ("setHours", 4, .DateSetHours), ("setUTCHours", 4, .DateSetUtcHours)
+        ("setDate", 1, .DateSetDate), ("setUTCDate", 1, .DateSetUtcDate), ("setMonth", 2, .DateSetMonth), ("setUTCMonth", 2, .DateSetUtcMonth)
+        ("setFullYear", 3, .DateSetFullYear), ("setUTCFullYear", 3, .DateSetUtcFullYear)
+        ("toISOString", 0, .DateToIsoString), ("toJSON", 1, .DateToJson), ("toString", 0, .DateToString), ("toUTCString", 0, .DateToUtcString)
+        ("toDateString", 0, .DateToDateString), ("toTimeString", 0, .DateToTimeString), ("toLocaleString", 0, .DateToLocaleString)
+        ("toLocaleDateString", 0, .DateToLocaleDateString), ("toLocaleTimeString", 0, .DateToLocaleTimeString)
+    ])
+    let g = native_fn(mut vm, "[Symbol.toPrimitive]", 1, .DateToPrimitive, [])
+    add_prop(mut vm.heap, p, S_TO_PRIMITIVE, .Object(g), F_CONFIGURABLE)
+}
+
+// The calendar.
+
+@inline priv fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+@inline priv fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+/// Days from the epoch to a date, `month` counting from one. Years are taken from March so that a leap
+/// day ends one.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+priv fn civil(t: f64) -> Civil {
+    let n = t.to_i64()
+    let days = floor_div(n, DAY_MS)
+    let rest = n - days * DAY_MS
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Civil {
+        year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month: month - 1, day: doy - (153 * mp + 2) / 5 + 1
+        weekday: floor_mod(days + 4, 7), hour: rest / 3_600_000, minute: rest / 60_000 % 60, second: rest / 1000 % 60, ms: rest % 1000
+    }
+}
+
+/// MakeDate and MakeTime of whole or fractional fields, NaN when any is not finite.
+priv fn time_of(f: [f64; 7]) -> f64 {
+    let v = f
+    for i in 0..7u64 {
+        if v[i].is_nan() || v[i].is_infinite() { return std.f64.NAN }
+        v[i] = v[i].trunc()
+    }
+    let year = v[0] + (v[1] / 12.0).floor()
+    if year.abs() > 400_000.0 { return std.f64.NAN }
+    let month = v[1] - (v[1] / 12.0).floor() * 12.0
+    let days = days_from_civil(year.to_i64(), month.to_i64() + 1, 1).to_f64() + v[2] - 1.0
+    days * 86_400_000.0 + v[3] * 3_600_000.0 + v[4] * 60_000.0 + v[5] * 1000.0 + v[6]
+}
+
+priv fn time_clip(t: f64) -> f64 {
+    if t.is_nan() || t.abs() > 8.64e15 { return std.f64.NAN }
+    t.trunc() + 0.0
+}
+
+/// The time the first arguments give as calendar fields, with years 0 to 99 in the 1900s.
+priv fn time_from_args(mut vm: Vm, code: Code, a: Args) -> f64 needs { Host } fails { Fault } {
+    let f: [f64; 7] = [std.f64.NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..std.num.min(a.count, 7) { f[i] = arg_num(mut vm, code, a, i)? }
+    let y = f[0].trunc()
+    if y >= 0.0 && y <= 99.0 { f[0] = 1900.0 + y }
+    time_clip(time_of(f))
+}
+
+priv fn date_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { return str_value(mut vm.heap, date_text(time_clip(Host.now_ms()))) }
+    let t: f64 = 0.0
+    if a.count == 0 {
+        t = time_clip(Host.now_ms())
+    } else if a.count > 1 {
+        t = time_from_args(mut vm, code, a)?
+    } else {
+        let v = arg(vm, a, 0)
+        let made = false
+        if v is .Object(o) {
+            if kind_of(vm.heap, o) is .Date(x) {
+                t = x
+                made = true
+            }
+        }
+        if !made {
+            let p = to_primitive(mut vm, code, v, .Default)?
+            if p is .Str(s) { t = parse_date(flat_text(mut vm, s).to_utf8()) } else { t = time_clip(to_number(mut vm, code, p)?) }
+        }
+    }
+    let usual = vm.realm.date
+    let p = target_proto(mut vm, code, a.target, usual)?
+    .Object(add_obj(mut vm.heap, .Some(p), .Date(t)))
+}
+
+priv fn date_now(_vm: Vm, _code: Code, _a: Args) -> Value needs { Host } { .Num(Host.now_ms().floor()) }
+
+priv fn date_parse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = arg_str(mut vm, code, a, 0)?
+    .Num(parse_date(flat_text(mut vm, s).to_utf8()))
+}
+
+priv fn date_utc(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { .Num(time_from_args(mut vm, code, a)?) }
+
+// Reading and writing.
+
+priv fn this_date(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, f64) fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .Date(t) { return (o, t) }
+    }
+    fail type_error(mut vm, code, "Date.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn date_part(mut vm: Vm, code: Code, a: Args, name: str, part: Part) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, name)?
+    if t.is_nan() { return .Num(t) }
+    let c = civil(t)
+    let n = match part {
+        .Year => c.year
+        .Month => c.month
+        .Day => c.day
+        .Weekday => c.weekday
+        .Hour => c.hour
+        .Minute => c.minute
+        .Second => c.second
+        .Ms => c.ms
+    }
+    .Num(n.to_f64())
+}
+
+/// Sets up to `most` fields from `first` on to the arguments.
+priv fn date_set(mut vm: Vm, code: Code, a: Args, name: str, first: Part, most: u32) -> Value needs { Host } fails { Fault } {
+    let (o, t) = this_date(mut vm, code, a, name)?
+    let args: Vec<f64> = []
+    for i in 0..std.num.max(std.num.min(a.count, most), 1) { args.push(arg_num(mut vm, code, a, i)?) }
+    if t.is_nan() {
+        // Only setting the year brings an invalid date back.
+        if first != .Year { return .Num(t) }
+        t = 0.0
+    }
+    let c = civil(t)
+    let f: [f64; 7] = [c.year.to_f64(), c.month.to_f64(), c.day.to_f64(), c.hour.to_f64(), c.minute.to_f64(), c.second.to_f64(), c.ms.to_f64()]
+    let at: u64 = match first { .Year => 0, .Month => 1, .Day | .Weekday => 2, .Hour => 3, .Minute => 4, .Second => 5, .Ms => 6 }
+    for i in 0..args.len() { f[at + i] = args[i] }
+    let v = time_clip(time_of(f))
+    set_kind(mut vm.heap, o, .Date(v))
+    .Num(v)
+}
+
+priv fn date_get_time(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Num(this_date(mut vm, code, a, "getTime")?.1) }
+priv fn date_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Num(this_date(mut vm, code, a, "valueOf")?.1) }
+priv fn date_get_timezone_offset(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "getTimezoneOffset")?
+    .Num(if t.is_nan() { t } else { 0.0 })
+}
+
+priv fn date_set_time(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, _) = this_date(mut vm, code, a, "setTime")?
+    let t = time_clip(arg_num(mut vm, code, a, 0)?)
+    set_kind(mut vm.heap, o, .Date(t))
+    .Num(t)
+}
+
+priv fn date_get_full_year(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getFullYear", .Year)? }
+priv fn date_get_utc_full_year(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getUTCFullYear", .Year)? }
+priv fn date_get_month(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getMonth", .Month)? }
+priv fn date_get_utc_month(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getUTCMonth", .Month)? }
+priv fn date_get_date(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getDate", .Day)? }
+priv fn date_get_utc_date(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getUTCDate", .Day)? }
+priv fn date_get_day(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getDay", .Weekday)? }
+priv fn date_get_utc_day(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getUTCDay", .Weekday)? }
+priv fn date_get_hours(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getHours", .Hour)? }
+priv fn date_get_utc_hours(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getUTCHours", .Hour)? }
+priv fn date_get_minutes(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getMinutes", .Minute)? }
+priv fn date_get_utc_minutes(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getUTCMinutes", .Minute)? }
+priv fn date_get_seconds(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getSeconds", .Second)? }
+priv fn date_get_utc_seconds(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getUTCSeconds", .Second)? }
+priv fn date_get_milliseconds(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getMilliseconds", .Ms)? }
+priv fn date_get_utc_milliseconds(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { date_part(mut vm, code, a, "getUTCMilliseconds", .Ms)? }
+
+priv fn date_set_milliseconds(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setMilliseconds", .Ms, 1)? }
+priv fn date_set_utc_milliseconds(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setUTCMilliseconds", .Ms, 1)? }
+priv fn date_set_seconds(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setSeconds", .Second, 2)? }
+priv fn date_set_utc_seconds(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setUTCSeconds", .Second, 2)? }
+priv fn date_set_minutes(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setMinutes", .Minute, 3)? }
+priv fn date_set_utc_minutes(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setUTCMinutes", .Minute, 3)? }
+priv fn date_set_hours(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setHours", .Hour, 4)? }
+priv fn date_set_utc_hours(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setUTCHours", .Hour, 4)? }
+priv fn date_set_date(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setDate", .Day, 1)? }
+priv fn date_set_utc_date(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setUTCDate", .Day, 1)? }
+priv fn date_set_month(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setMonth", .Month, 2)? }
+priv fn date_set_utc_month(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setUTCMonth", .Month, 2)? }
+priv fn date_set_full_year(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setFullYear", .Year, 3)? }
+priv fn date_set_utc_full_year(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setUTCFullYear", .Year, 3)? }
+
+// Writing as text.
+
+priv fn pad(n: i64, width: u64) -> str {
+    let s = "${n.abs()}"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+priv fn pad_year(y: i64) -> str { if y < 0 { "-${pad(y, 4)}" } else { pad(y, 4) } }
+
+priv fn iso_text(t: f64) -> str {
+    let c = civil(t)
+    let y = if c.year >= 0 && c.year <= 9999 { pad(c.year, 4) } else if c.year < 0 { "-${pad(c.year, 6)}" } else { "+${pad(c.year, 6)}" }
+    "$y-${pad(c.month + 1, 2)}-${pad(c.day, 2)}T${clock_text(c)}.${pad(c.ms, 3)}Z"
+}
+
+priv fn clock_text(c: Civil) -> str { "${pad(c.hour, 2)}:${pad(c.minute, 2)}:${pad(c.second, 2)}" }
+
+priv fn day_text(c: Civil) -> str {
+    let d: str = DAYS[c.weekday.to_u64()]
+    let m: str = MONTHS[c.month.to_u64()]
+    "$d $m ${pad(c.day, 2)} ${pad_year(c.year)}"
+}
+
+priv const INVALID_DATE: str = "Invalid Date"
+
+/// `Thu Dec 24 2026 08:00:00 GMT+0000 (Coordinated Universal Time)`
+priv fn date_text(t: f64) -> str {
+    if t.is_nan() { return INVALID_DATE }
+    let c = civil(t)
+    "${day_text(c)} ${clock_text(c)} GMT+0000 (Coordinated Universal Time)"
+}
+
+priv fn date_to_iso_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "toISOString")?
+    if t.is_nan() { fail range_error(mut vm, code, "Invalid time value") }
+    str_value(mut vm.heap, iso_text(t))
+}
+
+priv fn date_to_json(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    if to_primitive(mut vm, code, v, .Number)? is .Num(n) {
+        if n.is_nan() || n.is_infinite() { return .Null }
+    }
+    let k = name(mut vm.heap, "toISOString")
+    let f = get_method(mut vm, code, v, k)?
+    call(mut vm, code, f, v, [])?
+}
+
+priv fn date_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "toString")?
+    str_value(mut vm.heap, date_text(t))
+}
+
+priv fn date_to_utc_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "toUTCString")?
+    if t.is_nan() { return str_value(mut vm.heap, INVALID_DATE) }
+    let c = civil(t)
+    let d: str = DAYS[c.weekday.to_u64()]
+    let m: str = MONTHS[c.month.to_u64()]
+    str_value(mut vm.heap, "$d, ${pad(c.day, 2)} $m ${pad_year(c.year)} ${clock_text(c)} GMT")
+}
+
+priv fn date_to_date_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "toDateString")?
+    str_value(mut vm.heap, if t.is_nan() { INVALID_DATE } else { day_text(civil(t)) })
+}
+
+priv fn date_to_time_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "toTimeString")?
+    str_value(mut vm.heap, if t.is_nan() { INVALID_DATE } else { "${clock_text(civil(t))} GMT+0000 (Coordinated Universal Time)" })
+}
+
+/// The en-US forms: `12/24/2026` and `8:00:00 AM`.
+priv fn locale_day(c: Civil) -> str { "${c.month + 1}/${c.day}/${c.year}" }
+priv fn locale_clock(c: Civil) -> str {
+    let h = if c.hour % 12 == 0 { 12 } else { c.hour % 12 }
+    let half = if c.hour < 12 { "AM" } else { "PM" }
+    "$h:${pad(c.minute, 2)}:${pad(c.second, 2)} $half"
+}
+
+priv fn date_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "toLocaleString")?
+    if t.is_nan() { return str_value(mut vm.heap, INVALID_DATE) }
+    let c = civil(t)
+    str_value(mut vm.heap, "${locale_day(c)}, ${locale_clock(c)}")
+}
+
+priv fn date_to_locale_date_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "toLocaleDateString")?
+    str_value(mut vm.heap, if t.is_nan() { INVALID_DATE } else { locale_day(civil(t)) })
+}
+
+priv fn date_to_locale_time_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "toLocaleTimeString")?
+    str_value(mut vm.heap, if t.is_nan() { INVALID_DATE } else { locale_clock(civil(t)) })
+}
+
+priv fn date_to_primitive(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    if !(v is .Object(_)) { fail type_error(mut vm, code, "Date.prototype[Symbol.toPrimitive] called on incompatible receiver ${describe(vm, v)}.") }
+    let hint = arg_str(mut vm, code, a, 0)?
+    let order = if flat_text(mut vm, hint).to_utf8() == "number" { [K_VALUE_OF, K_TO_STRING] } else { [K_TO_STRING, K_VALUE_OF] }
+    for k in order {
+        let f = get_value(mut vm, code, v, k)?
+        if is_callable(vm, f) {
+            let r = call(mut vm, code, f, v, [])?
+            if !(r is .Object(_)) { return r }
+        }
+    }
+    fail type_error(mut vm, code, "Cannot convert object to primitive value")
+}
+
+// Parsing.
+
+/// The time `s` names: the ISO format first, then the forms `toString` and people write.
+priv fn parse_date(s: str) -> f64 {
+    if parse_iso(s) is .Some(t) { return time_clip(t) }
+    if parse_loose(s) is .Some(t) { return time_clip(t) }
+    std.f64.NAN
+}
+
+/// Exactly `n` digits at `at`, which moves past them.
+priv fn read_digits(b: [u8], mut at: u64, n: u64) -> Option<i64> {
+    if at + n > b.len() { return .None }
+    let v: i64 = 0
+    for i in at..at + n {
+        if b[i] < '0' || b[i] > '9' { return .None }
+        v = v * 10 + (b[i] - '0').to_i64()
+    }
+    at += n
+    .Some(v)
+}
+
+priv fn parse_iso(s: str) -> Option<f64> {
+    let b: [u8] = s
+    if b.len() == 0 { return .None }
+    let i: u64 = 0
+    let year: i64 = 0
+    if b[0] == '+' || b[0] == '-' {
+        i = 1
+        year = read_digits(b, mut i, 6)?
+        if b[0] == '-' {
+            if year == 0 { return .None }
+            year = 0 - year
+        }
+    } else {
+        year = read_digits(b, mut i, 4)?
+    }
+    let month: i64 = 1
+    let day: i64 = 1
+    if i < b.len() && b[i] == '-' {
+        i += 1
+        month = read_digits(b, mut i, 2)?
+        if i < b.len() && b[i] == '-' {
+            i += 1
+            day = read_digits(b, mut i, 2)?
+        }
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+    let ms: i64 = 0
+    let offset: i64 = 0
+    if i < b.len() && (b[i] == 'T' || b[i] == 't' || b[i] == ' ') {
+        i += 1
+        hour = read_digits(b, mut i, 2)?
+        if i >= b.len() || b[i] != ':' { return .None }
+        i += 1
+        minute = read_digits(b, mut i, 2)?
+        if i < b.len() && b[i] == ':' {
+            i += 1
+            second = read_digits(b, mut i, 2)?
+            if i < b.len() && b[i] == '.' {
+                i += 1
+                let start = i
+                let scale: i64 = 100
+                while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+                    ms += (b[i] - '0').to_i64() * scale
+                    scale /= 10
+                    i += 1
+                }
+                if i == start { return .None }
+            }
+        }
+        if hour > 24 || minute > 59 || second > 59 || hour == 24 && (minute > 0 || second > 0 || ms > 0) { return .None }
+        if i < b.len() && (b[i] == '+' || b[i] == '-') {
+            let sign: i64 = if b[i] == '-' { -1 } else { 1 }
+            i += 1
+            let h = read_digits(b, mut i, 2)?
+            if i < b.len() && b[i] == ':' { i += 1 }
+            let m = read_digits(b, mut i, 2)?
+            if h > 23 || m > 59 { return .None }
+            offset = sign * (h * 60 + m)
+        } else if i < b.len() && (b[i] == 'Z' || b[i] == 'z') {
+            i += 1
+        }
+    } else if i < b.len() && (b[i] == 'Z' || b[i] == 'z') {
+        i += 1
+    }
+    if i != b.len() { return .None }
+    let t = days_from_civil(year, month, day) * DAY_MS + hour * 3_600_000 + minute * 60_000 + second * 1000 + ms - offset * 60_000
+    .Some(t.to_f64())
+}
+
+/// `Thu Dec 24 2026 08:00:00 GMT+0100`, `24 December 2026`, `12/24/2026, 8:00 PM` and the like.
+priv fn parse_loose(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let i: u64 = 0
+    let numbers: Vec<i64> = []
+    let month: i64 = 0
+    let clock: [i64; 3] = [0, 0, 0]
+    let timed = false
+    let offset: i64 = 0
+    let half: i64 = -1
+    let slashes = false
+    let year: Option<i64> = .None
+    while i < b.len() {
+        let c = b[i]
+        if c == '(' {
+            while i < b.len() && b[i] != ')' { i += 1 }
+            i += 1
+        } else if c >= '0' && c <= '9' {
+            let start = i
+            let n: i64 = 0
+            while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+                n = std.num.min(n * 10 + (b[i] - '0').to_i64(), 1_000_000)
+                i += 1
+            }
+            if i < b.len() && b[i] == ':' && !timed {
+                timed = true
+                clock[0] = n
+                let part: u64 = 1
+                while part < 3 && i < b.len() && b[i] == ':' {
+                    i += 1
+                    clock[part] = read_digits(b, mut i, 2)?
+                    part += 1
+                }
+            } else if i - start >= 3 && year is .None {
+                year = .Some(n)
+            } else {
+                numbers.push(n)
+            }
+            if i < b.len() && b[i] == '/' { slashes = true }
+        } else if (c | 32) >= 'a' && (c | 32) <= 'z' {
+            let w = ""
+            while i < b.len() && (b[i] | 32) >= 'a' && (b[i] | 32) <= 'z' {
+                w.push_byte((b[i] | 32) & 127)
+                i += 1
+            }
+            if w == "am" { half = 0 } else if w == "pm" { half = 12 } else if w == "gmt" || w == "utc" || w == "z" {
+                if i < b.len() && (b[i] == '+' || b[i] == '-') {
+                    let sign: i64 = if b[i] == '-' { -1 } else { 1 }
+                    i += 1
+                    let h = read_digits(b, mut i, 2)?
+                    if i < b.len() && b[i] == ':' { i += 1 }
+                    offset = sign * (h * 60 + (read_digits(b, mut i, 2) ?? 0))
+                }
+            } else {
+                if w.len() < 3 { return .None }
+                let known = false
+                for m in 0..12u64 {
+                    if std.text.ascii_lower_str(MONTHS[m]) == w[0..3] {
+                        month = m.to_i64() + 1
+                        known = true
+                    }
+                }
+                for d in DAYS { if std.text.ascii_lower_str(d) == w[0..3] { known = true } }
+                if !known { return .None }
+            }
+        } else if (c == '+' || c == '-') && timed {
+            let sign: i64 = if c == '-' { -1 } else { 1 }
+            i += 1
+            let h = read_digits(b, mut i, 2)?
+            if i < b.len() && b[i] == ':' { i += 1 }
+            offset = sign * (h * 60 + (read_digits(b, mut i, 2) ?? 0))
+        } else if c == ' ' || c == ',' || c == '/' || c == '-' || c == '.' {
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    let day: i64 = 1
+    if month == 0 {
+        if !slashes && !(year is .Some(_)) || numbers.is_empty() { return .None }
+        month = numbers[0]
+        if numbers.len() > 1 { day = numbers[1] }
+        if year is .None && numbers.len() > 2 { year = .Some(numbers[2] + (if numbers[2] < 50 { 2000 } else { 1900 })) }
+    } else if !numbers.is_empty() {
+        day = numbers[0]
+        if year is .None && numbers.len() > 1 { year = .Some(numbers[1] + (if numbers[1] < 50 { 2000 } else { 1900 })) }
+    }
+    let y = year?
+    if half >= 0 {
+        if clock[0] < 1 || clock[0] > 12 { return .None }
+        clock[0] = clock[0] % 12 + half
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 || clock[0] > 24 || clock[1] > 59 || clock[2] > 59 { return .None }
+    let t = days_from_civil(y, month, day) * DAY_MS + clock[0] * 3_600_000 + clock[1] * 60_000 + clock[2] * 1000 - offset * 60_000
+    .Some(t.to_f64())
+}

@@ -1,0 +1,102 @@
+namespace js
+
+/// Runs `source` and gives its result, or how it failed, as text.
+priv fn eval(source: str, move limits: Limits) -> str {
+    provide { Host.Null } {
+        match run_source(source, move limits) {
+            .Returned(json) => json
+            .Threw { text, .. } => "threw $text"
+            .Rejected { line, column, message } => "$line:$column $message"
+            .Halted(k) => "halted $k"
+        }
+    }
+}
+
+/// Checks what `source` gives, then again collecting garbage at every chance, which finds a value the
+/// machine or a built-in forgot to hold.
+priv fn check(source: str, want: str) {
+    for stress in [false, true] {
+        assert eval(source, Limits { function_constructors: true, steps: .Some(1_000_000), stress }) == want
+    }
+}
+
+test "operators and coercion" {
+    check(r#"return [1 + 2 * 3, '1' + 2, '6' * '7', 7 % -3, -7 % 3, 2 ** 10, 1 / 0 > 1e308, 5 & 3 | 8, 1 << 31, -1 >>> 0]"#, r#"[7,"12",42,1,-1,1024,true,9,-2147483648,4294967295]"#)
+    check(r#"return [null == undefined, null == 0, '' == 0, NaN == NaN, [1] == 1, '1' === 1, 1n == 1, 2n > 1]"#, r#"[true,false,true,false,true,false,true,true]"#)
+    check(r#"return [typeof null, typeof undefined, typeof 1n, typeof (() => 1), typeof Symbol.iterator, void 0 ?? 'x', 0 || 'y', 0 ?? 'z']"#, r#"["object","undefined","bigint","function","symbol","x","y",0]"#)
+    check(r#"const o = { valueOf() { return 41 }, toString() { return 's' } }; return [o + 1, `${o}`, o > 40]"#, r#"[42,"s",true]"#)
+    check(r#"let x = 5; x **= 2; x -= 1; const y = x++ + ++x; return [x, y]"#, r#"[26,50]"#)
+    check(r#"return String((2n ** 64n - 1n) / 3n)"#, r#""6148914691236517205""#)
+}
+
+test "scopes and closures" {
+    check(r#"const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); return fs.map(f => f())"#, r#"[0,1,2]"#)
+    check(r#"function counter() { let n = 0; return { up: () => ++n, get n() { return n } } } const c = counter(); c.up(); c.up(); return c.n"#, r#"2"#)
+    check(r#"try { x; let x = 1 } catch (e) { return e.name + ': ' + e.message }"#, r#""ReferenceError: Cannot access 'x' before initialization.""#)
+    check(r#"return f(5); function f(n) { return n < 2 ? 1 : n * f(n - 1) }"#, r#"120"#)
+    check(r#"const { a, b: { c = 9, ...r }, ...s } = { a: 1, b: { d: 2, e: 3 }, f: 4 }; const [p, , q = 7, ...t] = [1, 2, undefined, 4, 5]; return [a, c, r, s, p, q, t]"#, r#"[1,9,{"d":2,"e":3},{"f":4},1,7,[4,5]]"#)
+}
+
+test "control flow" {
+    check(r#"let n = 0; outer: for (let i = 0; i < 5; i++) { for (let j = 0; j < 5; j++) { if (j == 3) continue outer; if (i == 3) break outer; n++ } } return n"#, r#"9"#)
+    check(r#"const log = []; function f() { try { log.push(1); return 'a' } finally { log.push(2) } } return [f(), log]"#, r#"["a",[1,2]]"#)
+    check(r#"function f() { for (const x of [1, 2, 3]) { try { if (x == 2) continue; if (x == 3) return x } finally { log.push(x) } } } const log = []; return [f(), log]"#, r#"[3,[1,2,3]]"#)
+    check(r#"let s = ''; for (const k in { b: 1, a: 2, 1: 3 }) s += k; switch (s) { case '1ba': s += '!'; default: s += '?' } return s"#, r#""1ba!?""#)
+    check(r#"try { try { throw new Error('a') } finally { throw new TypeError('b', { cause: 'c' }) } } catch (e) { return [e.name, e.message, e.cause, e instanceof Error] }"#, r#"["TypeError","b","c",true]"#)
+}
+
+test "objects, prototypes and classes" {
+    check(r#"class A { static n = 1; x = 2; constructor(y) { this.y = y } get sum() { return this.x + this.y } static make() { return new this(3) } } class B extends A { x = 10; get sum() { return super.sum * 2 } } const b = B.make(); return [b.sum, b instanceof A, B.n, Object.keys(b)]"#, r#"[26,true,1,["x","y"]]"#)
+    check(r#"const o = Object.create({ inherited: 1 }, { hidden: { value: 2 }, shown: { value: 3, enumerable: true } }); return [Object.keys(o), o.hidden, 'inherited' in o, Object.hasOwn(o, 'inherited')]"#, r#"[["shown"],2,true,false]"#)
+    check(r#"const o = Object.freeze({ a: 1 }); try { o.a = 2 } catch (e) { return e.name + Object.isFrozen(o) }"#, r#""TypeErrortrue""#)
+    check(r#"const o = { a: 1, b: 2 }; delete o.a; o.c = 3; o[1] = 0; return [Object.entries(o), 'a' in o]"#, r#"[[["1",0],["b",2],["c",3]],false]"#)
+    check(r#"function P(x) { this.x = x } P.prototype.twice = function () { return this.x * 2 }; return new P(4).twice()"#, r#"8"#)
+    check(r#"const log = []; const p = new Proxy({ a: 1 }, { get(t, k) { log.push(k); return Reflect.get(t, k) }, has: () => true }); return [p.a, 'zz' in p, log]"#, r#"[1,true,["a"]]"#)
+}
+
+test "arrays" {
+    check(r#"return [[3, 1, 2].sort(), [1, 2, 3, 4].filter(x => x % 2).map(x => x * x), [1, 2, 3].reduce((a, b) => a + b), [[1, [2]], 3].flat(Infinity)]"#, r#"[[1,2,3],[1,9],6,[1,2,3]]"#)
+    check(r#"const a = [1, 2, 3, 4, 5]; const r = a.splice(1, 2, 'x'); a.unshift(0); a.length = 4; return [a, r, a.indexOf('x'), a.at(-1), a.includes(9)]"#, r#"[[0,1,"x",4],[2,3],2,4,false]"#)
+    check(r#"const a = [, 1]; return [0 in a, a.length, a.findLast(x => x), Array.from({ length: 3 }, (_, i) => i * 2), Array.of(7).concat([8], 9)]"#, r#"[false,2,1,[0,2,4],[7,8,9]]"#)
+    check(r#"const a = [5, 1, 4]; return [a.toSorted((x, y) => x - y), a.with(0, 9), a.toReversed(), a, Object.groupBy(a, x => x > 3 ? 'big' : 'small')]"#, r#"[[1,4,5],[9,1,4],[4,1,5],[5,1,4],{"big":[5,4],"small":[1]}]"#)
+}
+
+test "strings and regular expressions" {
+    check(r#"return ['a-b-c'.split('-'), 'abc'.at(-1), 'x'.padStart(3, 'ab'), ' t '.trim(), 'abcabc'.lastIndexOf('b'), '\u{1F600}'.length, [...'\u{1F600}x'].length]"#, r#"[["a","b","c"],"c","abx","t",4,2,2]"#)
+    check(r#"return 'John Smith'.replace(/(?<f>\w+) (?<l>\w+)/, '$<l>, $<f> [$&]')"#, r#""Smith, John [John Smith]""#)
+    check(r#"return ['2026-12-24'.match(/(\d+)-(\d+)/).slice(0, 3), [...'a1b22'.matchAll(/\d+/g)].map(m => m.index), 'aBc'.replace(/b/i, x => x + x), 'a, b;c'.split(/[,;]\s*/)]"#, r#"[["2026-12","2026","12"],[1,3],"aBBc",["a","b","c"]]"#)
+    check(r#"return [/(?<=\$)\d+/.exec('cost $42')[0], /^(a+)+$/.test('aaaaaaaaaaaaaaab'), /(\w)\1/.exec('hello')[0], /\p{L}+/u.exec('12 \u00e9t\u00e9')[0]]"#, r#"["42",false,"ll","été"]"#)
+    check(r#"let s = ''; for (let i = 0; i < 100; i++) s += i; return [s.length, s.slice(-4), s.charCodeAt(0)]"#, r#"[190,"9899",48]"#)
+}
+
+test "iterators and generators" {
+    check(r#"function* g() { const x = yield 1; try { yield x * 2 } finally { yield 'cleanup' } } const i = g(); return [i.next(), i.next(21), i.return('r'), i.next(), i.next()]"#, r#"[{"value":1,"done":false},{"value":42,"done":false},{"value":"cleanup","done":false},{"value":"r","done":true},{"done":true}]"#)
+    check(r#"function* a() { return yield* b() } function* b() { yield 1; return 2 } const i = a(); return [i.next().value, i.next()]"#, r#"[1,{"value":2,"done":true}]"#)
+    check(r#"const it = { *[Symbol.iterator]() { yield* [1, 2, 3] } }; const m = new Map([[1, 'a'], ['k', 'b']]); return [[...it], Math.max(...it), [...m.entries()], [...new Set([1, 1, 2])].length]"#, r#"[[1,2,3],3,[[1,"a"],["k","b"]],2]"#)
+    check(r#"function* nat() { let n = 0; while (true) yield n++ } return nat().filter(x => x % 2).map(x => x * x).take(3).toArray()"#, r#"[1,9,25]"#)
+}
+
+test "promises and async functions" {
+    check(r#"const log = []; const p = (async () => { log.push(1); await null; log.push(3); return 'v' })(); log.push(2); log.push(await p); return log"#, r#"[1,2,3,"v"]"#)
+    check(r#"const r = await Promise.allSettled([1, Promise.reject(new Error('no')), new Promise(f => f(3))]); return r.map(x => x.status + (x.value ?? x.reason.message))"#, r#"["fulfilled1","rejectedno","fulfilled3"]"#)
+    check(r#"async function* g() { yield 1; yield Promise.resolve(2) } const out = []; for await (const x of g()) out.push(x); return out"#, r#"[1,2]"#)
+    check(r#"try { await Promise.any([Promise.reject(1)]) } catch (e) { return [e.name, e.errors] }"#, r#"["AggregateError",[1]]"#)
+    check(r#"return { p: Promise.resolve([1]), then: 1 }"#, r#"{"p":[1],"then":1}"#)
+}
+
+test "JSON, dates and collections" {
+    check(r#"return [JSON.stringify({ a: [1, undefined, () => 1], b: undefined, c: new Date(0), d: NaN }), JSON.parse('{"x":[1,{"y":null}]}', (k, v) => v === null ? 'n' : v), JSON.stringify([1, { a: 2 }], null, 2)]"#, r#"["{\"a\":[1,null,null],\"c\":\"1970-01-01T00:00:00.000Z\",\"d\":null}",{"x":[1,{"y":"n"}]},"[\n  1,\n  {\n    \"a\": 2\n  }\n]"]"#)
+    check(r#"const d = new Date(Date.UTC(2024, 1, 29, 12)); d.setUTCFullYear(2025); return [d.toISOString(), Date.parse('2026-12-24T08:00:00+01:00'), new Date('x').getTime()]"#, r#"["2025-03-01T12:00:00.000Z",1798095600000,null]"#)
+    check(r#"const m = new Map(); for (let i = 0; i < 50; i++) m.set('k' + i, { i }); for (let i = 0; i < 45; i++) m.delete('k' + i); return [m.size, [...m.keys()], m.get('k47').i]"#, r#"[5,["k45","k46","k47","k48","k49"],47]"#)
+    check(r#"const c = structuredClone({ s: new Set([1]), self: [new Map([[1, 2]])] }); return [c.s.has(1), c.self[0].get(1)]"#, r#"[true,2]"#)
+}
+
+test "a run stops at its limits" {
+    assert eval("while (true) {}", Limits { steps: .Some(1000) }) == "halted HaltKind.Steps"
+    assert eval("let a = []; while (true) a.push([1, 2, 3])", Limits { memory: 1_000_000 }) == "halted HaltKind.Memory"
+    assert eval("const f = () => f(); try { f() } catch (e) { return e.name }", Limits { steps: .None }) == "\"RangeError\""
+}
+
+test "a source that is not a program is rejected where it goes wrong" {
+    assert eval("let a = 1;\nlet a = 2", Limits { steps: .None }) == "2:5 Identifier 'a' has already been declared"
+}

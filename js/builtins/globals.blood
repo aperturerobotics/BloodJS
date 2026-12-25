@@ -1,0 +1,542 @@
+/// The global functions, `console` and `structuredClone`.
+namespace js
+
+priv fn install_globals(mut vm: Vm) {
+    for f in [
+        ("encodeURI", Native.EncodeUri), ("encodeURIComponent", Native.EncodeUriComponent), ("decodeURI", Native.DecodeUri)
+        ("decodeURIComponent", Native.DecodeUriComponent), ("structuredClone", Native.StructuredClone), ("queueMicrotask", Native.QueueMicrotask)
+    ] {
+        let x = native_fn(mut vm, f.0, 1, f.1, [])
+        global(mut vm, f.0, .Object(x))
+    }
+    let c = new_object(mut vm)
+    methods(mut vm, c, [
+        ("log", 0, .ConsoleLog), ("info", 0, .ConsoleLog), ("debug", 0, .ConsoleDebug), ("warn", 0, .ConsoleWarn), ("error", 0, .ConsoleError)
+        ("dir", 0, .ConsoleDir), ("table", 0, .ConsoleTable), ("assert", 0, .ConsoleAssert), ("count", 0, .ConsoleCount)
+        ("countReset", 0, .ConsoleCountReset), ("group", 0, .ConsoleGroup), ("groupCollapsed", 0, .ConsoleGroup), ("groupEnd", 0, .ConsoleGroupEnd)
+        ("trace", 0, .ConsoleTrace), ("time", 0, .ConsoleTime), ("timeLog", 0, .ConsoleTimeLog), ("timeEnd", 0, .ConsoleTimeEnd)
+    ])
+    global(mut vm, "console", .Object(c))
+}
+
+priv fn queue_microtask(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let f = arg_fn(mut vm, code, a, 0, "queueMicrotask")?
+    vm.jobs.push_back(.Run(f))
+    .Undefined
+}
+
+// URIs.
+
+priv const URI_RESERVED: str = ";/?:@&=+$$,#"
+priv const URI_MARKS: str = "-_.!~*'()"
+
+priv fn uri_keeps(u: u16, also: str) -> bool {
+    if u >= 128 { return false }
+    let c = u.to_u32()
+    if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { return true }
+    let s = std.text.from_scalar(c)
+    also.contains(s) || URI_MARKS.contains(s)
+}
+
+priv fn uri_error(mut vm: Vm, code: Code, name: str, why: str) -> Fault { throw_error(mut vm, code, .URIError, "$name received malformed URI data: $why") }
+
+priv const UPPER_HEX: [u8; 16] = b"0123456789ABCDEF"
+
+priv fn encode(mut vm: Vm, code: Code, a: Args, name: str, also: str) -> Value needs { Host } fails { Fault } {
+    let s = arg_str(mut vm, code, a, 0)?
+    let t = flat_text(mut vm, s).to_owned()
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        let u = t.unit(i)
+        if uri_keeps(u, also) {
+            out.push_byte(u.to_u8() & 127)
+            i += 1
+            continue
+        }
+        let c = t.scalar(i)
+        if c >= 0xd800 && c < 0xe000 { fail uri_error(mut vm, code, name, "String contained an illegal UTF-16 sequence.") }
+        i += scalar_units(c)
+        let one = std.text.from_scalar(c)
+        let bytes: [u8] = one
+        for b in bytes {
+            out.push("%")
+            out.push_byte(UPPER_HEX[b >> 4] & 127)
+            out.push_byte(UPPER_HEX[b & 15] & 127)
+        }
+    }
+    str_value(mut vm.heap, out)
+}
+
+/// The byte a `%XX` at `i` stands for.
+priv fn percent_byte(t: Text, i: u64) -> Option<u8> {
+    if i + 2 >= t.len() || t.unit(i) != '%' { return .None }
+    let a = t.unit(i + 1)
+    let b = t.unit(i + 2)
+    if a >= 128 || b >= 128 { return .None }
+    let x = digit_value(a.to_u8())
+    let y = digit_value(b.to_u8())
+    if x >= 16 || y >= 16 { return .None }
+    .Some((x * 16 + y).to_u8())
+}
+
+priv fn decode(mut vm: Vm, code: Code, a: Args, name: str, keep: str) -> Value needs { Host } fails { Fault } {
+    let s = arg_str(mut vm, code, a, 0)?
+    let t = flat_text(mut vm, s).to_owned()
+    let out = TextBuilder.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let u = t.unit(i)
+        if u != '%' {
+            out.push_unit(u)
+            i += 1
+            continue
+        }
+        let start = i
+        let .Some(first) = percent_byte(t, i) else { fail uri_error(mut vm, code, name, "URI error") }
+        i += 3
+        if first < 128 {
+            if keep.contains(std.text.from_scalar(first.to_u32())) { out.push_range(t, start, i) } else { out.push_unit(first.to_u16()) }
+            continue
+        }
+        let more: u64 = if first >= 0xc2 && first < 0xe0 { 1 } else if first >= 0xe0 && first < 0xf0 { 2 } else if first >= 0xf0 && first < 0xf5 { 3 } else { 0 }
+        if more == 0 { fail uri_error(mut vm, code, name, "URI error") }
+        let c: u32 = first.to_u32() & (0x3fu32 >> more.to_u32())
+        for _ in 0..more {
+            let .Some(b) = percent_byte(t, i) else { fail uri_error(mut vm, code, name, "URI error") }
+            if b & 0xc0 != 0x80 { fail uri_error(mut vm, code, name, "URI error") }
+            c = c << 6 | (b & 0x3f).to_u32()
+            i += 3
+        }
+        let least: u32 = if more == 1 { 0x80 } else if more == 2 { 0x800 } else { 0x10000 }
+        if c < least || c > 0x10ffff || c >= 0xd800 && c < 0xe000 { fail uri_error(mut vm, code, name, "URI error") }
+        out.push_scalar(c)
+    }
+    text_value(mut vm, out.finish())
+}
+
+priv fn encode_uri(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { encode(mut vm, code, a, "encodeURI", URI_RESERVED)? }
+priv fn encode_uri_component(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { encode(mut vm, code, a, "encodeURIComponent", "")? }
+priv fn decode_uri(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { decode(mut vm, code, a, "decodeURI", URI_RESERVED)? }
+priv fn decode_uri_component(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { decode(mut vm, code, a, "decodeURIComponent", "")? }
+
+// structuredClone.
+
+/// The copies made so far, so that shared and circular references stay shared.
+priv struct Cloner { seen: Map<u64, ObjId> }
+
+priv fn structured_clone(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.count == 0 { fail type_error(mut vm, code, "structuredClone requires 1 argument") }
+    let c = Cloner { seen: Map.new() }
+    clone_value(mut vm, code, mut c, arg(vm, a, 0), 0)?
+}
+
+priv fn clone_value(mut vm: Vm, code: Code, mut c: Cloner, v: Value, depth: u32) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = v else {
+        if v is .Symbol(_) { fail type_error(mut vm, code, "DataCloneError: a symbol could not be cloned.") }
+        return v
+    }
+    let id = o.gen.to_u64() << 32 | o.slot.to_u64()
+    if c.seen.get_cloned(id) is .Some(x) { return .Object(x) }
+    if depth > MAX_DEPTH { fail too_deep(mut vm, code) }
+    tick(mut vm, code)?
+    let to = match kind_of(vm.heap, o) {
+        .Plain | .Arguments => new_object(mut vm)
+        .Array => new_array(mut vm, Vec.filled(vm.heap.objs.get(o).items.len(), .Hole))
+        .Date(t) => add_obj(mut vm.heap, .Some(vm.realm.date), .Date(t))
+        .Boolean(b) => add_obj(mut vm.heap, .Some(vm.realm.boolean), .Boolean(b))
+        .Number(n) => add_obj(mut vm.heap, .Some(vm.realm.number), .Number(n))
+        .String(s) => add_obj(mut vm.heap, .Some(vm.realm.string), .String(s))
+        .Map(_) => {
+            let row = vm.heap.maps.add(std.Default.default())
+            add_obj(mut vm.heap, .Some(vm.realm.map), .Map(row))
+        }
+        .Set(_) => {
+            let row = vm.heap.maps.add(std.Default.default())
+            add_obj(mut vm.heap, .Some(vm.realm.set), .Set(row))
+        }
+        .RegExp(row) => {
+            let source = hold(mut vm, text_value(mut vm, vm.heap.regexps.rows[row].source.clone()))
+            let flags = hold(mut vm, str_value(mut vm.heap, vm.heap.regexps.rows[row].flags))
+            let usual = vm.realm.regexp
+            let .Object(r) = make_regexp(mut vm, code, usual, source, flags)? else { return .Undefined }
+            r
+        }
+        .Error => clone_error(mut vm, code, o)?
+        _ => fail type_error(mut vm, code, "DataCloneError: ${describe(vm, v)} could not be cloned.")
+    }
+    c.seen.insert(id, to)
+    let _ = hold_obj(mut vm, to)
+    match kind_of(vm.heap, o) {
+        .Map(row) | .Set(row) => {
+            let is_map = kind_of(vm.heap, o) is .Map(_)
+            let list: Vec<(Value, Value)> = []
+            for e in vm.heap.maps.rows[row].entries { if e.live { list.push((e.key, e.value)) } }
+            for e in list {
+                let k = clone_value(mut vm, code, mut c, e.0, depth + 1)?
+                let x: Value = if is_map { clone_value(mut vm, code, mut c, e.1, depth + 1)? } else { k }
+                match kind_of(vm.heap, to) {
+                    .Map(r) | .Set(r) => table_put(mut vm, r, k, x)
+                    _ => {}
+                }
+            }
+        }
+        .Plain | .Arguments | .Array => {
+            for k in enumerable_keys(mut vm, code, o)? {
+                let x = get(mut vm, code, v, o, k)?
+                let y = clone_value(mut vm, code, mut c, x, depth + 1)?
+                define_field(mut vm, code, to, k, y)?
+            }
+        }
+        .Error => {
+            if get_own(mut vm, code, o, K_CAUSE)? is .Some(p) {
+                let y = clone_value(mut vm, code, mut c, p.value, depth + 1)?
+                add_prop(mut vm.heap, to, K_CAUSE, y, F_HIDDEN)
+            }
+        }
+        _ => {}
+    }
+    .Object(to)
+}
+
+/// A new error of the standard class `o` names, with its message.
+priv fn clone_error(mut vm: Vm, code: Code, o: ObjId) -> ObjId needs { Host } fails { Fault } {
+    let proto = vm.realm.errors[0]
+    let n = get(mut vm, code, .Object(o), o, K_NAME)?
+    if n is .Str(s) {
+        for p in vm.realm.errors {
+            if find_data(vm, p, K_NAME) is .Some(x) {
+                if x is .Str(have) { if strs_equal(mut vm.heap, s, have) { proto = p } }
+            }
+        }
+    }
+    let m = get(mut vm, code, .Object(o), o, K_MESSAGE)?
+    let message: Option<Value> = if m is .Undefined { .None } else { .Some(hold(mut vm, .Str(to_str(mut vm, code, m)?))) }
+    make_error(mut vm, code, proto, message)
+}
+
+// The console.
+
+/// What `count`, `group` and `time` remember between calls.
+priv struct ConsoleState {
+    indent: str
+    counts: Vec<(str, f64)>
+    timers: Vec<(str, f64)>
+}
+
+/// Sends one line to the host, each of its lines indented by the open groups.
+priv fn console_push(vm: Vm, prefix: str, message: str) needs { Host } {
+    let indent = vm.console.indent
+    if indent == "" {
+        Host.log("$prefix$message")
+        return
+    }
+    let body = message.replace("\n", "\n$indent")
+    Host.log("$prefix$indent$body")
+}
+
+/// Arguments from `from` on as the console shows them, joined by spaces.
+priv fn shown_args(mut vm: Vm, code: Code, a: Args, from: u32) -> str {
+    let out = ""
+    for i in from..a.count {
+        if i > from { out.push(" ") }
+        out.push(show(mut vm, code, arg(vm, a, i)))
+    }
+    out
+}
+
+priv fn console_line(mut vm: Vm, code: Code, a: Args, prefix: str) -> Value needs { Host } {
+    let s = shown_args(mut vm, code, a, 0)
+    console_push(vm, prefix, s)
+    .Undefined
+}
+
+priv fn console_log(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } { console_line(mut vm, code, a, "") }
+priv fn console_debug(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } { console_line(mut vm, code, a, "[debug] ") }
+priv fn console_warn(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } { console_line(mut vm, code, a, "[warn] ") }
+priv fn console_error(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } { console_line(mut vm, code, a, "[error] ") }
+
+priv fn console_dir(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } {
+    let s = show(mut vm, code, arg(vm, a, 0))
+    console_push(vm, "", s)
+    .Undefined
+}
+
+priv fn console_trace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } {
+    let s = if a.count == 0 { "Trace" } else { "Trace: ${shown_args(mut vm, code, a, 0)}" }
+    console_push(vm, "[error] ", s)
+    .Undefined
+}
+
+priv fn console_assert(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } {
+    if truthy(vm, arg(vm, a, 0)) { return .Undefined }
+    let s = "Assertion failed"
+    if a.count > 1 {
+        s.push(if arg(vm, a, 1) is .Str(_) { ": " } else { " " })
+        s.push(shown_args(mut vm, code, a, 1))
+    }
+    console_push(vm, "[error] ", s)
+    .Undefined
+}
+
+priv fn console_group(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } {
+    if a.count > 0 { let _ = console_line(mut vm, code, a, "") }
+    vm.console.indent.push("  ")
+    .Undefined
+}
+
+priv fn console_group_end(mut vm: Vm, _code: Code, _a: Args) -> Value {
+    let n = vm.console.indent.len()
+    if n >= 2 { vm.console.indent = "  ".repeat(n / 2 - 1) }
+    .Undefined
+}
+
+/// The name a counter or timer goes by.
+priv fn console_label(mut vm: Vm, code: Code, a: Args) -> str needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    if v is .Undefined { return "default" }
+    to_text(mut vm, code, v)?.to_utf8()
+}
+
+priv fn label_at(list: [(str, f64)], label: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].0 == label { return .Some(i) }
+    }
+    .None
+}
+
+priv fn console_count(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let label = console_label(mut vm, code, a)?
+    let n = 1.0
+    if label_at(vm.console.counts, label) is .Some(i) {
+        n = vm.console.counts[i].1 + 1.0
+        vm.console.counts[i].1 = n
+    } else {
+        vm.console.counts.push((label.clone(), n))
+    }
+    console_push(vm, "", "$label: ${num_to_str(n)}")
+    .Undefined
+}
+
+priv fn console_count_reset(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let label = console_label(mut vm, code, a)?
+    if label_at(vm.console.counts, label) is .Some(i) { vm.console.counts[i].1 = 0.0 } else { console_push(vm, "[warn] ", "Count for '$label' does not exist") }
+    .Undefined
+}
+
+priv fn console_time(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let label = console_label(mut vm, code, a)?
+    if label_at(vm.console.timers, label) is .Some(_) {
+        console_push(vm, "[warn] ", "Label '$label' already exists for console.time()")
+    } else {
+        vm.console.timers.push((label, Host.now_ms()))
+    }
+    .Undefined
+}
+
+/// Logs the time since `label` started and the arguments after it.
+priv fn console_elapsed(mut vm: Vm, code: Code, a: Args, method: str) -> Option<u64> needs { Host } fails { Fault } {
+    let label = console_label(mut vm, code, a)?
+    let .Some(i) = label_at(vm.console.timers, label) else {
+        console_push(vm, "[warn] ", "No such label '$label' for console.$method()")
+        return .None
+    }
+    let ms = Host.now_ms() - vm.console.timers[i].1
+    let t = if ms < 1000.0 { "${num_to_fixed(ms, 3)}ms" } else { "${num_to_fixed(ms / 1000.0, 3)}s" }
+    let rest = if method == "timeLog" && a.count > 1 { " ${shown_args(mut vm, code, a, 1)}" } else { "" }
+    console_push(vm, "", "$label: $t$rest")
+    .Some(i)
+}
+
+priv fn console_time_log(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let _ = console_elapsed(mut vm, code, a, "timeLog")?
+    .Undefined
+}
+
+priv fn console_time_end(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if console_elapsed(mut vm, code, a, "timeEnd")? is .Some(i) { let _ = vm.console.timers.try_remove(i) }
+    .Undefined
+}
+
+/// `console.table` shows its value as `console.log` does.
+priv fn console_table(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } {
+    let s = show(mut vm, code, arg(vm, a, 0))
+    console_push(vm, "", s)
+    .Undefined
+}
+
+// Showing values. None of this runs program code: a getter shows as `[Getter]`.
+
+/// An object nested deeper than this shows as `...`.
+priv const SHOW_DEPTH: u64 = 32
+/// Text past this is left out.
+priv const SHOW_MAX: u64 = 3 << 24
+
+/// `v` as `console.log` shows it: a string as itself, and anything else as data.
+priv fn show(mut vm: Vm, code: Code, v: Value) -> str {
+    match v {
+        .Undefined | .Hole | .Cell(_) => "undefined"
+        .Str(s) => flat_text(mut vm, s).to_utf8()
+        _ => {
+            let out = ""
+            show_inner(mut vm, code, mut out, v, [])
+            out
+        }
+    }
+}
+
+priv fn quoted(t: Text) -> str {
+    let b = TextBuilder.new()
+    push_quoted(mut b, t)
+    b.finish().to_utf8()
+}
+
+priv fn show_inner(mut vm: Vm, code: Code, mut out: str, v: Value, seen: Vec<ObjId>) {
+    if out.len() > SHOW_MAX { return }
+    match v {
+        .Undefined => out.push("undefined")
+        .Null | .Hole | .Cell(_) => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Num(n) => out.push(num_to_str(n))
+        .Str(s) => out.push(quoted(flat_text(mut vm, s)))
+        .Symbol(s) => out.push(symbol_show(vm.heap, s))
+        .BigInt(b) => {
+            out.push(vm.heap.bigs.get(b).to_str())
+            out.push("n")
+        }
+        .Object(o) => {
+            if seen.len() > SHOW_DEPTH { out.push("...") } else if seen.contains(o) { out.push("[Circular]") } else {
+                let inside = seen.clone()
+                inside.push(o)
+                show_object(mut vm, code, mut out, o, inside)
+            }
+        }
+    }
+}
+
+priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<ObjId>) {
+    match kind_of(vm.heap, o) {
+        .Array => {
+            let items = vm.heap.objs.get(o).items.clone()
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                if !(items[i] is .Hole) { show_inner(mut vm, code, mut out, items[i], seen) }
+            }
+            out.push("]")
+        }
+        .Plain | .Arguments => {
+            let class = class_name_of(mut vm, code, o)
+            if class != "" { out.push("$class ") }
+            out.push("{")
+            let first = true
+            for k in plain_keys(mut vm, code, o) {
+                if is_symbol(k) { continue }
+                let p = own(mut vm, code, o, k)
+                let v: Value = .Undefined
+                let label = ""
+                match p {
+                    .Slot { at, flags } => {
+                        if !has(flags, ENUMERABLE) { continue }
+                        v = slot_value(vm, o, at)
+                        if has(flags, ACCESSOR) { if v is .Object(pair) { label = accessor_label(vm, pair) } }
+                    }
+                    .Elem(i) => { v = item(vm.heap, o, i.to_u64()) }
+                    _ => continue
+                }
+                if !first { out.push(",") }
+                first = false
+                out.push(quoted(Text.of(key_show(vm.heap, k))))
+                out.push(":")
+                if label != "" { out.push(label) } else { show_inner(mut vm, code, mut out, v, seen) }
+            }
+            out.push("}")
+        }
+        .Map(row) | .Set(row) => {
+            let is_map = kind_of(vm.heap, o) is .Map(_)
+            let list: Vec<(Value, Value)> = []
+            for e in vm.heap.maps.rows[row].entries { if e.live { list.push((e.key, e.value)) } }
+            out.push(if is_map { "Map" } else { "Set" })
+            out.push("(${list.len()}) [")
+            for i in 0..list.len() {
+                if i > 0 { out.push(",") }
+                if is_map { out.push("[") }
+                show_inner(mut vm, code, mut out, list[i].0, seen)
+                if is_map {
+                    out.push(",")
+                    show_inner(mut vm, code, mut out, list[i].1, seen)
+                    out.push("]")
+                }
+            }
+            out.push("]")
+        }
+        .Error => out.push(error_text(mut vm, o))
+        .Promise(_) => out.push("[Promise (await it to get its value)]")
+        .Date(t) => out.push(if t.is_nan() { INVALID_DATE } else { iso_text(t) })
+        .RegExp(row) => out.push("/${shown_source(vm.heap.regexps.rows[row].source).to_utf8()}/${vm.heap.regexps.rows[row].flags}")
+        .WeakMap(_) => out.push("WeakMap { <items unknown> }")
+        .WeakSet(_) => out.push("WeakSet { <items unknown> }")
+        .Boolean(b) => out.push(if b { "true" } else { "false" })
+        .Number(n) => out.push(num_to_str(n))
+        .String(s) => out.push(quoted(flat_text(mut vm, s)))
+        .Function(row) => {
+            if code.protos[vm.heap.closures.rows[row].proto].kind is .Constructor | .DerivedConstructor { out.push(shown_class(mut vm, code, o)) } else { out.push("[opaque reference]") }
+        }
+        _ => out.push("[opaque reference]")
+    }
+}
+
+priv fn accessor_label(vm: Vm, pair: ObjId) -> str {
+    if item(vm.heap, pair, 0) is .Undefined { return "[Setter]" }
+    if item(vm.heap, pair, 1) is .Undefined { "[Getter]" } else { "[Getter/Setter]" }
+}
+
+/// The string in `o`'s own `name`, or nothing.
+priv fn own_name(mut vm: Vm, code: Code, o: ObjId) -> str {
+    if own(mut vm, code, o, K_NAME) is .Slot { at, flags } {
+        if !has(flags, ACCESSOR) {
+            if slot_value(vm, o, at) is .Str(s) { return flat_text(mut vm, s).to_utf8() }
+        }
+    }
+    ""
+}
+
+/// `[class B extends A]`
+priv fn shown_class(mut vm: Vm, code: Code, o: ObjId) -> str {
+    let n = own_name(mut vm, code, o)
+    if n == "" { n = "(anonymous)" }
+    if proto_of(vm.heap, o) is .Some(p) {
+        let parent = own_name(mut vm, code, p)
+        if parent != "" { return "[class $n extends $parent]" }
+    }
+    "[class $n]"
+}
+
+/// The name of the class that made `o`, or nothing when no class did.
+priv fn class_name_of(mut vm: Vm, code: Code, o: ObjId) -> str {
+    let .Some(p) = proto_of(vm.heap, o) else { return "" }
+    if own(mut vm, code, p, K_CONSTRUCTOR) is .Slot { at, flags } {
+        if has(flags, ACCESSOR) { return "" }
+        if slot_value(vm, p, at) is .Object(c) {
+            if kind_of(vm.heap, c) is .Function(row) {
+                if code.protos[vm.heap.closures.rows[row].proto].kind is .Constructor | .DerivedConstructor { return own_name(mut vm, code, c) }
+            }
+        }
+    }
+    ""
+}
+
+/// An error as its `toString` gives it.
+priv fn error_text(mut vm: Vm, o: ObjId) -> str {
+    let parts: Vec<str> = []
+    for k in [K_NAME, K_MESSAGE] {
+        let s = ""
+        if find_data(vm, o, k) is .Some(v) {
+            if v is .Str(x) { s = flat_text(mut vm, x).to_utf8() } else if v is .Num(n) { s = num_to_str(n) } else if v is .Undefined && k == K_NAME { s = "Error" }
+        }
+        parts.push(s)
+    }
+    if parts[1] == "" { return parts[0].clone() }
+    if parts[0] == "" { return parts[1].clone() }
+    "${parts[0]}: ${parts[1]}"
+}

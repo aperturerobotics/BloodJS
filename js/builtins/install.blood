@@ -1,0 +1,165 @@
+/// Building the global environment.
+namespace js
+
+/// The objects the engine itself refers to, whatever the program does to the globals that name them.
+priv struct Realm {
+    global: ObjId
+    object: ObjId
+    function: ObjId
+    array: ObjId
+    string: ObjId
+    number: ObjId
+    boolean: ObjId
+    symbol: ObjId
+    bigint: ObjId
+    /// Prototypes, by [[error_index]].
+    errors: [ObjId; 8]
+    iterator: ObjId
+    async_iterator: ObjId
+    array_iter: ObjId
+    map_iter: ObjId
+    set_iter: ObjId
+    string_iter: ObjId
+    regexp_iter: ObjId
+    helper: ObjId
+    wrapper: ObjId
+    async_from_sync: ObjId
+    generator: ObjId
+    async_generator: ObjId
+    generator_function: ObjId
+    async_generator_function: ObjId
+    async_function: ObjId
+    promise: ObjId
+    map: ObjId
+    set: ObjId
+    weak_map: ObjId
+    weak_set: ObjId
+    regexp: ObjId
+    date: ObjId
+    has_instance: ObjId
+    promise_ctor: Value
+    array_values: Value
+    array_to_string: Value
+    regexp_exec: Value
+    /// `next` of every built-in iterator but a generator.
+    iter_next: Value
+    generator_next: Value
+}
+
+priv fn blank_realm(o: ObjId) -> Realm {
+    Realm {
+        global: o, object: o, function: o, array: o, string: o, number: o, boolean: o, symbol: o, bigint: o
+        errors: [o, o, o, o, o, o, o, o], iterator: o, async_iterator: o, array_iter: o, map_iter: o, set_iter: o
+        string_iter: o, regexp_iter: o, helper: o, wrapper: o, async_from_sync: o, generator: o, async_generator: o
+        generator_function: o, async_generator_function: o, async_function: o, promise: o, map: o, set: o
+        weak_map: o, weak_set: o, regexp: o, date: o, has_instance: o, promise_ctor: .Undefined
+        array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, iter_next: .Undefined, generator_next: .Undefined
+    }
+}
+
+priv fn mark_realm(mut h: Heap, mut m: Marker, r: Realm) {
+    for o in [
+        r.global, r.object, r.function, r.array, r.string, r.number, r.boolean, r.symbol, r.bigint, r.iterator
+        r.async_iterator, r.array_iter, r.map_iter, r.set_iter, r.string_iter, r.regexp_iter, r.helper, r.wrapper
+        r.async_from_sync, r.generator, r.async_generator, r.generator_function, r.async_generator_function
+        r.async_function, r.promise, r.map, r.set, r.weak_map, r.weak_set, r.regexp, r.date, r.has_instance
+    ] { mark_obj(mut h, mut m, o) }
+    for o in r.errors { mark_obj(mut h, mut m, o) }
+    for v in [r.promise_ctor, r.array_values, r.array_to_string, r.regexp_exec, r.iter_next, r.generator_next] { mark(mut h, mut m, v) }
+}
+
+/// A built-in function. Its first two items are its `name` and `length`; `captured` follows.
+priv fn native_fn(mut vm: Vm, name: str, length: u8, n: Native, captured: [Value]) -> ObjId {
+    let f = add_obj(mut vm.heap, .Some(vm.realm.function), .Native(n))
+    let items: Vec<Value> = [.Str(intern(mut vm.heap, Text.of(name))), .Num(length.to_f64())]
+    append(mut items, captured)
+    set_items(mut vm.heap, f, move items)
+    let at = vm.heap.objs.index(f)
+    vm.heap.objs.slots[at].value.flags |= O_LAZY
+    f
+}
+
+/// Adds built-in methods to `o`.
+priv fn methods(mut vm: Vm, o: ObjId, list: [(str, u8, Native)]) {
+    for m in list {
+        let f = native_fn(mut vm, m.0, m.1, m.2, [])
+        let k = name(mut vm.heap, m.0)
+        add_prop(mut vm.heap, o, k, .Object(f), F_HIDDEN)
+    }
+}
+
+priv fn symbol_method(mut vm: Vm, o: ObjId, key: Key, name: str, length: u8, n: Native) -> ObjId {
+    let f = native_fn(mut vm, name, length, n, [])
+    add_prop(mut vm.heap, o, key, .Object(f), F_HIDDEN)
+    f
+}
+
+priv fn getter(mut vm: Vm, o: ObjId, key: Key, name: str, n: Native) {
+    let f = native_fn(mut vm, "get $name", 0, n, [])
+    let pair = accessor_pair(mut vm, .Object(f), .Undefined)
+    add_prop(mut vm.heap, o, key, pair, Flags { bits: CONFIGURABLE | ACCESSOR })
+}
+
+priv fn tag(mut vm: Vm, o: ObjId, name: str) {
+    let s = str_value(mut vm.heap, name)
+    add_prop(mut vm.heap, o, S_TO_STRING_TAG, s, F_CONFIGURABLE)
+}
+
+/// Makes global constructor `n` for `proto`.
+priv fn constructor(mut vm: Vm, name: str, length: u8, n: Native, proto: ObjId) -> ObjId {
+    let f = native_fn(mut vm, name, length, n, [])
+    add_prop(mut vm.heap, f, K_LENGTH, .Num(length.to_f64()), F_CONFIGURABLE)
+    let s = item(vm.heap, f, 0)
+    add_prop(mut vm.heap, f, K_NAME, s, F_CONFIGURABLE)
+    add_prop(mut vm.heap, f, K_PROTOTYPE, .Object(proto), F_NONE)
+    add_prop(mut vm.heap, proto, K_CONSTRUCTOR, .Object(f), F_HIDDEN)
+    global(mut vm, name, .Object(f))
+    f
+}
+
+priv fn global(mut vm: Vm, s: str, v: Value) {
+    let k = name(mut vm.heap, s)
+    add_prop(mut vm.heap, vm.realm.global, k, v, F_HIDDEN)
+}
+
+/// A new prototype that inherits from `parent`.
+priv fn proto_object(mut vm: Vm, parent: ObjId) -> ObjId { add_obj(mut vm.heap, .Some(parent), .Plain) }
+
+priv fn install(mut vm: Vm) {
+    // Object.prototype and Function.prototype come first, because everything else inherits from them.
+    let object = add_obj(mut vm.heap, .None, .Plain)
+    vm.realm.object = object
+    vm.realm.function = add_obj(mut vm.heap, .Some(object), .Native(.Nothing))
+    set_items(mut vm.heap, vm.realm.function, [word(K_EMPTY), .Num(0.0)])
+    vm.realm.global = proto_object(mut vm, object)
+    vm.realm.array = add_obj(mut vm.heap, .Some(object), .Array)
+    vm.realm.string = add_obj(mut vm.heap, .Some(object), .String(key_str(K_EMPTY)))
+    vm.realm.number = add_obj(mut vm.heap, .Some(object), .Number(0.0))
+    vm.realm.boolean = add_obj(mut vm.heap, .Some(object), .Boolean(false))
+    vm.realm.symbol = proto_object(mut vm, object)
+    vm.realm.bigint = proto_object(mut vm, object)
+    vm.realm.iterator = proto_object(mut vm, object)
+    vm.realm.async_iterator = proto_object(mut vm, object)
+
+    let g = vm.realm.global
+    global(mut vm, "globalThis", .Object(g))
+    add_prop(mut vm.heap, g, K_UNDEFINED, .Undefined, F_NONE)
+    add_prop(mut vm.heap, g, K_NAN, .Num(std.f64.NAN), F_NONE)
+    add_prop(mut vm.heap, g, K_INFINITY, .Num(std.f64.INFINITY), F_NONE)
+    install_object(mut vm)
+    install_function(mut vm)
+    install_array(mut vm)
+    install_iterators(mut vm)
+    install_string(mut vm)
+    install_number(mut vm)
+    install_math(mut vm)
+    install_symbol(mut vm)
+    install_errors(mut vm)
+    install_collections(mut vm)
+    install_promise(mut vm)
+    install_reflect(mut vm)
+    install_json(mut vm)
+    install_regexp(mut vm)
+    install_date(mut vm)
+    install_globals(mut vm)
+}

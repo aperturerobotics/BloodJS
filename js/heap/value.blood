@@ -1,0 +1,231 @@
+/// Values, property keys, strings and symbols.
+namespace js
+
+/// A JavaScript value, 16 bytes and `Copy`. `Hole` and `Cell` never reach a program: a hole is an
+/// uninitialized binding or a missing array element, and a cell is a captured variable in its slot.
+@derive(Copy)
+pub enum Value {
+    Undefined
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(StrId)
+    Symbol(SymbolId)
+    BigInt(BigId)
+    Object(ObjId)
+    Hole
+    Cell(CellId)
+}
+
+/// A property key: an interned string, a symbol, or an array index. One word, so keys compare in one
+/// instruction: the kind is in the top two bits, then a name's generation, then its slot or number.
+@derive(Copy, Eq)
+pub struct Key { priv bits: u64 }
+
+priv const KEY_SYMBOL: u64 = 1u64 << 62
+priv const KEY_INDEX: u64 = 2u64 << 62
+
+@inline priv fn index_key(i: u32) -> Key { Key { bits: KEY_INDEX | i.to_u64() } }
+@inline priv fn symbol_key(s: SymbolId) -> Key { Key { bits: KEY_SYMBOL | s.at.to_u64() } }
+@inline priv fn name_key(s: StrId) -> Key { Key { bits: s.gen.to_u64() << 32 | s.slot.to_u64() } }
+@inline priv fn is_name(k: Key) -> bool { k.bits >> 62 == 0 }
+@inline priv fn is_symbol(k: Key) -> bool { k.bits >> 62 == 1 }
+
+/// The array index `k` is, if it is one.
+@inline priv fn key_index(k: Key) -> Option<u32> { if k.bits >> 62 == 2 { .Some(k.bits.to_u32()) } else { .None } }
+@inline priv fn key_str(k: Key) -> StrId { StrId { slot: k.bits.to_u32(), gen: (k.bits >> 32).to_u32() } }
+@inline priv fn key_symbol(k: Key) -> SymbolId { SymbolId { at: k.bits.to_u32() } }
+
+/// A string's content. Concatenation makes a `Rope` and copies nothing until something reads the
+/// text, so building a string piece by piece is linear.
+priv enum StrBody {
+    Flat(Text)
+    Rope { left: StrId, right: StrId, len: u32 }
+}
+
+priv struct Str {
+    body: StrBody
+    /// The interned string with this text, once it has been looked up; an interned one names itself.
+    atom: Option<StrId>
+}
+
+impl std.Default for Str {
+    fn default() -> Self { Str { body: .Flat(.Ascii("")), atom: .None } }
+}
+
+/// Interned strings by content: an open-addressed table of slots plus one, at most half full.
+priv struct Atoms { table: Vec<u32>, count: u64 }
+
+priv struct Symbol {
+    /// The description, absent for `Symbol()`.
+    text: Option<Text>
+    /// Whether `Symbol.for` made it.
+    registered: bool
+}
+
+/// Concatenations at least this long stay ropes.
+priv const ROPE_MIN: u64 = 32
+/// The longest string, in units.
+pub const MAX_STRING: u64 = 536870888
+
+priv fn add_str(mut h: Heap, move t: Text) -> StrId {
+    charge(mut h, 1 + t.len() / 16)
+    h.strs.add(Str { body: .Flat(move t), atom: .None })
+}
+
+/// The length of a string in units, without flattening it.
+@inline
+priv fn str_len(h: Heap, s: StrId) -> u64 {
+    match h.strs.get(s).body {
+        .Flat(t) => t.len()
+        .Rope { len, .. } => len.to_u64()
+    }
+}
+
+/// The text of `s`, which must be flat.
+@inline
+priv fn text_of(h: Heap, s: StrId) -> view Text from { h } {
+    let at = h.strs.index(s)
+    match h.strs.slots[at].value.body {
+        .Flat(t) => t
+        .Rope { .. } => h.blank
+    }
+}
+
+/// Makes the text of `s` readable by [[text_of]].
+@inline
+priv fn flatten(mut h: Heap, s: StrId) {
+    if h.strs.get(s).body is .Rope { .. } { flatten_rope(mut h, s) }
+}
+
+@inline(never)
+priv fn flatten_rope(mut h: Heap, s: StrId) {
+    // Walk the leaves left to right with a stack of what is still to the right.
+    let out = TextBuilder.new()
+    let todo: Vec<StrId> = [s]
+    while todo.try_pop() is .Some(id) {
+        match h.strs.get(id).body {
+            .Flat(t) => out.push_text(t)
+            .Rope { left, right, .. } => {
+                todo.push(right)
+                todo.push(left)
+            }
+        }
+    }
+    let at = h.strs.index(s)
+    h.strs.slots[at].value.body = .Flat(out.finish())
+}
+
+/// `a + b` as strings.
+priv fn concat(mut h: Heap, a: StrId, b: StrId) -> StrId {
+    let n = str_len(h, a)
+    let m = str_len(h, b)
+    if n == 0 { return b }
+    if m == 0 { return a }
+    if n + m >= ROPE_MIN {
+        charge(mut h, 1)
+        return h.strs.add(Str { body: .Rope { left: a, right: b, len: (n + m).to_u32() }, atom: .None })
+    }
+    let out = TextBuilder.new()
+    out.push_text(text_of(h, a))
+    out.push_text(text_of(h, b))
+    add_str(mut h, out.finish())
+}
+
+/// The string of one code unit.
+priv fn unit_str(mut h: Heap, u: u16) -> StrId {
+    if u < 128 { return h.units[u] }
+    add_str(mut h, .Wide([u]))
+}
+
+priv fn str_value(mut h: Heap, s: str) -> Value { .Str(add_str(mut h, Text.of(s))) }
+
+priv fn strs_equal(mut h: Heap, a: StrId, b: StrId) -> bool {
+    if a == b { return true }
+    if str_len(h, a) != str_len(h, b) { return false }
+    flatten(mut h, a)
+    flatten(mut h, b)
+    text_of(h, a) == text_of(h, b)
+}
+
+/// The interned string with text `t`.
+priv fn intern(mut h: Heap, t: Text) -> StrId {
+    let hash = t.hash32()
+    let mask = h.atoms.table.len() - 1
+    let i = hash.to_u64() & mask
+    while h.atoms.table[i] != 0 {
+        let at = h.atoms.table[i] - 1
+        if h.strs.slots[at].value.body is .Flat(have) {
+            if have == t { return StrId { slot: at, gen: h.strs.slots[at].gen } }
+        }
+        i = (i + 1) & mask
+    }
+    let id = h.strs.add(Str { body: .Flat(t.clone()), atom: .None })
+    charge(mut h, 1 + t.len() / 16)
+    h.strs.slots[id.slot].value.atom = .Some(id)
+    h.atoms.table[i] = id.slot + 1
+    h.atoms.count += 1
+    if h.atoms.count * 2 > h.atoms.table.len() { rehash_atoms(mut h, h.atoms.table.len() * 2) }
+    id
+}
+
+/// Rebuilds the table with `size` slots, a power of two, from the entries that are still live.
+priv fn rehash_atoms(mut h: Heap, size: u64) {
+    let old = std.mem.replace(mut h.atoms.table, Vec.filled(size, 0))
+    h.atoms.count = 0
+    for e in old {
+        if e != 0 { place_atom(mut h, e) }
+    }
+}
+
+priv fn place_atom(mut h: Heap, entry: u32) {
+    let s = h.strs.slots[entry - 1].value.body
+    let hash: u32 = match s { .Flat(t) => t.hash32(), .Rope { .. } => 0 }
+    let mask = h.atoms.table.len() - 1
+    let i = hash.to_u64() & mask
+    while h.atoms.table[i] != 0 { i = (i + 1) & mask }
+    h.atoms.table[i] = entry
+    h.atoms.count += 1
+}
+
+/// The key text `t` names.
+priv fn text_key(mut h: Heap, t: Text) -> Key {
+    if text_index(t) is .Some(i) { return index_key(i) }
+    name_key(intern(mut h, t))
+}
+
+priv fn name(mut h: Heap, s: str) -> Key { text_key(mut h, Text.of(s)) }
+
+/// The key string `s` names, remembering its interned form.
+priv fn str_key(mut h: Heap, s: StrId) -> Key {
+    flatten(mut h, s)
+    if text_index(text_of(h, s)) is .Some(i) { return index_key(i) }
+    if h.strs.get(s).atom is .Some(a) { return name_key(a) }
+    let t = text_of(h, s).to_owned()
+    let a = intern(mut h, t)
+    h.strs.slots[s.slot].value.atom = .Some(a)
+    name_key(a)
+}
+
+/// The value a program sees for `k`: a string or a symbol.
+priv fn key_value(mut h: Heap, k: Key) -> Value {
+    if key_index(k) is .Some(i) { return .Str(add_str(mut h, .Ascii("$i"))) }
+    if is_symbol(k) { .Symbol(key_symbol(k)) } else { .Str(key_str(k)) }
+}
+
+/// A key for an error message: `name`, `0` or `Symbol(name)`.
+priv fn key_show(h: Heap, k: Key) -> str {
+    if key_index(k) is .Some(i) { return "$i" }
+    if is_symbol(k) { return symbol_show(h, key_symbol(k)) }
+    text_of(h, key_str(k)).to_utf8()
+}
+
+priv fn symbol_show(h: Heap, s: SymbolId) -> str {
+    let t = match h.symbols[s.at].text { .Some(x) => x.to_utf8(), .None => "" }
+    "Symbol($t)"
+}
+
+priv fn add_symbol(mut h: Heap, move text: Option<Text>) -> SymbolId {
+    h.symbols.push(Symbol { text: move text, registered: false })
+    SymbolId { at: (h.symbols.len() - 1).to_u32() }
+}

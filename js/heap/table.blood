@@ -1,0 +1,176 @@
+/// The insertion-ordered hash table behind `Map` and `Set`, and the rows the other kinds own.
+namespace js
+
+/// What makes two values the same key: the kind and the bits that decide it.
+@derive(Copy, Eq) priv struct Ident { kind: u8, bits: u64 }
+
+@derive(Copy) priv struct Entry { id: Ident, key: Value, value: Value, live: bool }
+
+priv struct MapData {
+    entries: Vec<Entry>
+    /// Positions in `entries` plus one, by hash.
+    table: Vec<u32>
+    live: u64
+    /// Iterators part way through. While there are any, a removed entry keeps its place, so that they
+    /// keep theirs.
+    open: u32
+}
+
+impl std.Default for MapData {
+    fn default() -> Self { MapData { entries: [], table: [], live: 0, open: 0 } }
+}
+
+/// The identity of `v` as a key. Strings and bigints are interned, so that equal ones match.
+priv fn ident(mut h: Heap, v: Value) -> Ident {
+    match v {
+        .Undefined | .Hole => Ident { kind: 0, bits: 0 }
+        .Null => Ident { kind: 1, bits: 0 }
+        .Bool(b) => Ident { kind: 2, bits: if b { 1 } else { 0 } }
+        .Num(n) => Ident { kind: 3, bits: if n == 0.0 { 0 } else if n.is_nan() { 1 } else { n.to_bits() } }
+        .Str(s) => Ident { kind: 4, bits: name_key(atom_of(mut h, s)).bits }
+        .Symbol(s) => Ident { kind: 5, bits: s.at.to_u64() }
+        .BigInt(b) => {
+            let t = Text.of(h.bigs.get(b).to_str())
+            Ident { kind: 6, bits: name_key(intern(mut h, t)).bits }
+        }
+        .Object(o) => Ident { kind: 7, bits: o.gen.to_u64() << 32 | o.slot.to_u64() }
+        .Cell(_) => Ident { kind: 8, bits: 0 }
+    }
+}
+
+/// The interned form of `s`.
+priv fn atom_of(mut h: Heap, s: StrId) -> StrId {
+    if h.strs.get(s).atom is .Some(a) { return a }
+    flatten(mut h, s)
+    let t = text_of(h, s).to_owned()
+    let a = intern(mut h, t)
+    h.strs.slots[s.slot].value.atom = .Some(a)
+    a
+}
+
+@inline
+@overflow(wrap)
+priv fn ident_hash(i: Ident) -> u64 {
+    let x = (i.bits + i.kind.to_u64()) * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 29)
+}
+
+/// Where the live entry for `i` is.
+priv fn map_find(m: MapData, i: Ident) -> Option<u64> {
+    if m.table.is_empty() { return .None }
+    let mask = m.table.len() - 1
+    let at = ident_hash(i) & mask
+    while m.table[at] != 0 {
+        let e = m.table[at].to_u64() - 1
+        if m.entries[e].live && m.entries[e].id == i { return .Some(e) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+/// Sets the entry for `i`, keeping an existing key's place.
+priv fn map_put(mut m: MapData, i: Ident, key: Value, value: Value) {
+    if map_find(m, i) is .Some(at) {
+        m.entries[at].value = value
+        return
+    }
+    if (m.entries.len() + 1) * 2 > m.table.len() { map_grow(mut m) }
+    m.entries.push(Entry { id: i, key, value, live: true })
+    m.live += 1
+    map_place(mut m, m.entries.len() - 1)
+}
+
+priv fn map_place(mut m: MapData, e: u64) {
+    let mask = m.table.len() - 1
+    let at = ident_hash(m.entries[e].id) & mask
+    while m.table[at] != 0 { at = (at + 1) & mask }
+    m.table[at] = e.to_u32() + 1
+}
+
+/// Rebuilds the table with room to grow, dropping removed entries when no iterator is open.
+priv fn map_grow(mut m: MapData) {
+    if m.open == 0 && m.live < m.entries.len() { m.entries.retain { e => e.live } }
+    let size: u64 = 8
+    while size < (m.entries.len() + 1) * 4 { size *= 2 }
+    m.table = Vec.filled(size, 0)
+    for e in 0..m.entries.len() { map_place(mut m, e) }
+}
+
+/// Removes the entry for `i`; whether there was one.
+priv fn map_remove(mut m: MapData, i: Ident) -> bool {
+    let .Some(at) = map_find(m, i) else { return false }
+    m.entries[at].live = false
+    m.entries[at].key = .Undefined
+    m.entries[at].value = .Undefined
+    m.live -= 1
+    if m.open == 0 && m.entries.len() > 32 && m.live * 4 < m.entries.len() { map_grow(mut m) }
+    true
+}
+
+priv fn map_clear(mut m: MapData) {
+    if m.open == 0 {
+        m.entries.clear()
+    } else {
+        for e in mut m.entries {
+            e.live = false
+            e.key = .Undefined
+            e.value = .Undefined
+        }
+    }
+    m.table = []
+    m.live = 0
+    if !m.entries.is_empty() { map_grow(mut m) }
+}
+
+@derive(Copy, Eq) priv enum Settled { Pending, Fulfilled, Rejected }
+
+/// What a promise does when it settles.
+@derive(Copy)
+priv enum Reaction {
+    /// `then(ok, err)`, whose own promise is `to`.
+    Then { ok: Value, err: Value, to: ObjId }
+    /// Resumes the coroutine that awaits it.
+    Await(ObjId)
+}
+
+priv struct PromiseData {
+    state: Settled
+    value: Value
+    reactions: Vec<Reaction>
+    /// Whether anything has asked for the outcome.
+    handled: bool
+}
+
+impl std.Default for PromiseData {
+    fn default() -> Self { PromiseData { state: .Pending, value: .Undefined, reactions: [], handled: false } }
+}
+
+@derive(Copy, Eq) priv enum Phase { Start, Suspended, Running, Done }
+
+/// How a suspended function goes on: with a value, a throw, or a return.
+@derive(Copy, Eq) priv enum Resume { Next, Throw, Return }
+
+/// A call of an async generator's `next`, `throw` or `return` that waits its turn.
+@derive(Copy) priv struct Request { how: Resume, value: Value, to: ObjId }
+
+/// A function whose frame has left the stack.
+priv struct Coroutine {
+    phase: Phase
+    frame: Option<Frame>
+    /// The callee, `this`, the slots and the operands.
+    stack: Vec<Value>
+    /// Active handlers, with heights relative to the frame's base.
+    tries: Vec<Handler>
+    /// The promise an async function returned.
+    promise: Option<ObjId>
+    queue: std.VecDeque<Request>
+}
+
+impl std.Default for Coroutine {
+    fn default() -> Self { Coroutine { phase: .Done, frame: .None, stack: [], tries: [], promise: .None, queue: std.VecDeque.new() } }
+}
+
+/// The `i`th request waiting on coroutine `row`.
+priv fn request_at(h: Heap, row: u32, i: u64) -> Option<Request> {
+    if h.coroutines.rows[row].queue.get(i) is .Some(r) { .Some(Request { how: r.how, value: r.value, to: r.to }) } else { .None }
+}

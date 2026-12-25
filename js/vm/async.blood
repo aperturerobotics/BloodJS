@@ -1,0 +1,400 @@
+/// Promises, the job queue, and functions that leave the stack part way: async functions, generators
+/// and async generators. A suspended function is a [[Coroutine]] row that holds its frame and operands.
+namespace js
+
+// Promises.
+
+priv fn new_promise(mut vm: Vm) -> ObjId {
+    let row = vm.heap.promises.add(std.Default.default())
+    add_obj(mut vm.heap, .Some(vm.realm.promise), .Promise(row))
+}
+
+priv fn promise_row(vm: Vm, v: Value) -> Option<u32> {
+    let .Object(o) = v else { return .None }
+    if kind_of(vm.heap, o) is .Promise(row) { .Some(row) } else { .None }
+}
+
+/// Settles `p` and queues what was waiting for it.
+priv fn settle(mut vm: Vm, p: ObjId, state: Settled, v: Value) {
+    let .Some(row) = promise_row(vm, .Object(p)) else { return }
+    if vm.heap.promises.rows[row].state != .Pending { return }
+    vm.heap.promises.rows[row].state = state
+    vm.heap.promises.rows[row].value = v
+    let waiting = std.mem.take(mut vm.heap.promises.rows[row].reactions)
+    for r in waiting { vm.jobs.push_back(.React { with: r, state, value: v }) }
+}
+
+priv fn reject_promise(mut vm: Vm, p: ObjId, v: Value) { settle(mut vm, p, .Rejected, v) }
+
+/// Resolves `p` with `v`, following a thenable. Both must be reachable.
+priv fn resolve_promise(mut vm: Vm, code: Code, p: ObjId, v: Value) needs { Host } fails { Fault } {
+    let .Object(o) = v else {
+        settle(mut vm, p, .Fulfilled, v)
+        return
+    }
+    if o == p {
+        if type_error(mut vm, code, "Chaining cycle detected for promise #<Promise>") is .Throw(e) { reject_promise(mut vm, p, e) }
+        return
+    }
+    let then = get(mut vm, code, v, o, K_THEN) catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, p, e)
+            return
+        }
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    if is_callable(vm, then) { vm.jobs.push_back(.Adopt { to: p, from: o, then }) } else { settle(mut vm, p, .Fulfilled, v) }
+}
+
+/// PromiseResolve: `v` itself when it is a promise, else one resolved with it.
+priv fn promise_of(mut vm: Vm, code: Code, v: Value) -> ObjId needs { Host } fails { Fault } {
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .Promise(_) {
+            let usual = vm.realm.promise_ctor
+            if is_same_obj(get(mut vm, code, v, o, K_CONSTRUCTOR)?, usual) { return o }
+        }
+    }
+    let p = new_promise(mut vm)
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, p)
+    let _ = hold(mut vm, v)
+    resolve_promise(mut vm, code, p, v)?
+    vm.roots.truncate(floor)
+    p
+}
+
+priv fn add_reaction(mut vm: Vm, p: ObjId, r: Reaction) {
+    let .Some(row) = promise_row(vm, .Object(p)) else { return }
+    vm.heap.promises.rows[row].handled = true
+    let state = vm.heap.promises.rows[row].state
+    if state == .Pending {
+        vm.heap.promises.rows[row].reactions.push(r)
+    } else {
+        vm.jobs.push_back(.React { with: r, state, value: vm.heap.promises.rows[row].value })
+    }
+}
+
+/// `p.then(ok, err)`, giving the promise it returns.
+priv fn then(mut vm: Vm, p: ObjId, ok: Value, err: Value) -> ObjId {
+    let to = new_promise(mut vm)
+    add_reaction(mut vm, p, .Then { ok, err, to })
+    to
+}
+
+/// The functions an executor or thenable gets to settle `p`, of which only the first call counts.
+priv fn resolving_functions(mut vm: Vm, p: ObjId) -> (Value, Value) {
+    let once = add_obj(mut vm.heap, .None, .Accessor)
+    set_items(mut vm.heap, once, [.Bool(false)])
+    let a = native_fn(mut vm, "", 1, .PromiseResolver, [.Object(p), .Object(once)])
+    let b = native_fn(mut vm, "", 1, .PromiseRejecter, [.Object(p), .Object(once)])
+    (.Object(a), .Object(b))
+}
+
+// Jobs.
+
+/// Runs jobs until `until` settles, or none are left.
+priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fails { Fault } {
+    while true {
+        if until is .Some(p) {
+            if promise_row(vm, .Object(p)) is .Some(row) {
+                if vm.heap.promises.rows[row].state != .Pending { return }
+            }
+        }
+        if vm.jobs.is_empty() { return }
+
+        // A collection may come here, while the queue still holds the job.
+        tick(mut vm, code)?
+        let .Some(j) = vm.jobs.pop_front() else { return }
+        let floor = vm.roots.len()
+        run_job(mut vm, code, j)?
+        vm.roots.truncate(floor)
+    }
+}
+
+priv fn run_job(mut vm: Vm, code: Code, j: Job) needs { Host } fails { Fault } {
+    match j {
+        .React { with, state, value } => {
+            let _ = hold(mut vm, value)
+            match with {
+                .Await(co) => {
+                    let _ = hold_obj(mut vm, co)
+                    resume_await(mut vm, code, co, if state == .Fulfilled { .Next } else { .Throw }, value)?
+                }
+                .Then { ok, err, to } => {
+                    let _ = hold_obj(mut vm, to)
+                    let f = if state == .Fulfilled { ok } else { err }
+                    if !is_callable(vm, f) {
+                        if state == .Fulfilled { resolve_promise(mut vm, code, to, value)? } else { reject_promise(mut vm, to, value) }
+                        return
+                    }
+                    let r = call(mut vm, code, f, .Undefined, [value]) catch {
+                        Fault.Throw(e) => {
+                            reject_promise(mut vm, to, e)
+                            return
+                        }
+                        Fault.Halt(k) => fail .Halt(k)
+                    }
+                    let _ = hold(mut vm, r)
+                    resolve_promise(mut vm, code, to, r)?
+                }
+            }
+        }
+        .Run(f) => { let _ = call(mut vm, code, f, .Undefined, [])? }
+        .Adopt { to, from, then } => {
+            let _ = hold_obj(mut vm, to)
+            let _ = hold_obj(mut vm, from)
+            let _ = hold(mut vm, then)
+            let (a, b) = resolving_functions(mut vm, to)
+            let _ = hold(mut vm, a)
+            let _ = hold(mut vm, b)
+            let _ = call(mut vm, code, then, .Object(from), [a, b]) catch {
+                Fault.Throw(e) => {
+                    let _ = call(mut vm, code, b, .Undefined, [e])?
+                    .Undefined
+                }
+                Fault.Halt(k) => fail .Halt(k)
+            }
+        }
+    }
+}
+
+// Suspending.
+
+priv fn co_row(vm: Vm, co: ObjId) -> u32 {
+    match kind_of(vm.heap, co) {
+        .Coroutine(row) | .Generator(row) | .AsyncGenerator(row) => row
+        _ => 0
+    }
+}
+
+/// Moves the running frame into `co`.
+priv fn suspend(mut vm: Vm, co: ObjId, phase: Phase) {
+    let row = co_row(vm, co)
+    let f = vm.frames.try_pop() ?? return
+    let at = f.base.to_u64() - 2
+    vm.heap.coroutines.rows[row].stack = vm.stack.view_of()[at..].to_vec()
+    vm.stack.truncate(at)
+    let from = f.tries.to_u64()
+    vm.heap.coroutines.rows[row].tries = vm.tries.view_of()[from..].to_vec()
+    vm.tries.truncate(from)
+    vm.heap.coroutines.rows[row].frame = .Some(Frame { pc: vm.pc, entry: false, co: .Some(co), ..f })
+    vm.heap.coroutines.rows[row].phase = phase
+    restore_pc(mut vm)
+}
+
+/// Marks `co` finished and gives the promise it settles.
+priv fn finish_coroutine(mut vm: Vm, co: ObjId) -> ObjId {
+    let row = co_row(vm, co)
+    vm.heap.coroutines.rows[row].phase = .Done
+    vm.heap.coroutines.rows[row].frame = .None
+    vm.heap.coroutines.rows[row].stack = []
+    vm.heap.coroutines.rows[row].tries = []
+    vm.heap.coroutines.rows[row].promise ?? co
+}
+
+/// Puts `co` back on the stack and runs it until it suspends or ends, leaving a value on top.
+priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outcome needs { Host } fails { Fault } {
+    tick(mut vm, code)?
+    if vm.frames.len() >= MAX_FRAMES || vm.depth >= MAX_DEPTH { fail too_deep(mut vm, code) }
+    let row = co_row(vm, co)
+    let .Some(f) = vm.heap.coroutines.rows[row].frame else {
+        push(mut vm, .Undefined)
+        return .Return
+    }
+    let fresh = vm.heap.coroutines.rows[row].phase == .Start
+    vm.heap.coroutines.rows[row].phase = .Running
+    let floor = vm.frames.len()
+    if floor > 0 { vm.frames[floor - 1].pc = vm.pc }
+    let base = vm.stack.len() + 2
+    vm.stack.append_move(std.mem.take(mut vm.heap.coroutines.rows[row].stack))
+    let tries = vm.tries.len()
+    vm.tries.append_move(std.mem.take(mut vm.heap.coroutines.rows[row].tries))
+    vm.frames.push(Frame { base: base.to_u32(), tries: tries.to_u32(), entry: true, ..f })
+    vm.pc = f.pc
+    if fresh { return run(mut vm, code, floor, .None)? }
+
+    match code.protos[f.proto].ops[f.pc - 1] {
+        .DelegateYield(slot) => {
+            vm.stack[base + slot.to_u64() + 2] = .Num(match how { .Next => 0.0, .Throw => 1.0, .Return => 2.0 })
+            push(mut vm, v)
+        }
+        .Yield(to) if how == .Return => {
+            vm.pc = to
+            push(mut vm, v)
+        }
+        _ => {
+            if how == .Throw { return run(mut vm, code, floor, .Some(v))? }
+            push(mut vm, v)
+        }
+    }
+    run(mut vm, code, floor, .None)?
+}
+
+/// Suspends the running function until the value on top of the stack settles; whether that left an
+/// entry frame. The first time, the function's caller gets its promise.
+priv fn await_value(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let p = promise_of(mut vm, code, v)?
+    set_top(mut vm, .Object(p))
+    let n = vm.frames.len() - 1
+    let f = vm.frames[n]
+    let co: ObjId = p
+    let result: Value = .Undefined
+    if f.co is .Some(c) { co = c } else {
+        let promise = new_promise(mut vm)
+        let row = vm.heap.coroutines.add(Coroutine { promise: .Some(promise), ..std.Default.default() })
+        co = add_obj(mut vm.heap, .None, .Coroutine(row))
+        result = .Object(promise)
+    }
+    let _ = pop(mut vm)
+    suspend(mut vm, co, .Running)
+    add_reaction(mut vm, p, .Await(co))
+    push(mut vm, result)
+    f.entry
+}
+
+/// Goes on after an `await`.
+priv fn resume_await(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) needs { Host } fails { Fault } {
+    if kind_of(vm.heap, co) is .AsyncGenerator(_) {
+        async_gen_run(mut vm, code, co, how, v)?
+        async_gen_drain(mut vm, code, co)?
+        return
+    }
+    let _ = resume(mut vm, code, co, how, v)?
+    let _ = pop(mut vm)
+}
+
+// Generators.
+
+/// Turns the running call into a generator object, its result; whether that left an entry frame.
+priv fn start_generator(mut vm: Vm, code: Code) -> bool {
+    let f = vm.frames[vm.frames.len() - 1]
+    let is_async = code.protos[f.proto].is_async
+    let proto = if is_async { vm.realm.async_generator } else { vm.realm.generator }
+    if vm.stack[f.base - 2] is .Object(callee) {
+        if own(mut vm, code, callee, K_PROTOTYPE) is .Slot { at, .. } {
+            if slot_value(vm, callee, at) is .Object(p) { proto = p }
+        }
+    }
+    let row = vm.heap.coroutines.add(std.Default.default())
+    let g = add_obj(mut vm.heap, .Some(proto), if is_async { .AsyncGenerator(row) } else { .Generator(row) })
+    suspend(mut vm, g, .Start)
+    push(mut vm, .Object(g))
+    f.entry
+}
+
+/// Resumes a generator, giving what it yields or returns and whether it is done.
+priv fn gen_resume(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Value) -> (Value, bool) needs { Host } fails { Fault } {
+    let row = co_row(vm, g)
+    let phase = vm.heap.coroutines.rows[row].phase
+    if phase == .Running { fail type_error(mut vm, code, "Generator is already running") }
+    if phase == .Start && how != .Next { let _ = finish_coroutine(mut vm, g) }
+    if vm.heap.coroutines.rows[row].phase == .Done {
+        match how {
+            .Next => return (.Undefined, true)
+            .Throw => fail .Throw(v)
+            .Return => return (v, true)
+        }
+    }
+    push(mut vm, .Object(g))
+    let out = resume(mut vm, code, g, how, v)?
+    let r = pop(mut vm)
+    let _ = pop(mut vm)
+    (r, out != .Yield)
+}
+
+/// Queues a call of async generator `g`'s `next`, `throw` or `return`, giving its promise.
+priv fn async_gen_request(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Value) -> ObjId needs { Host } fails { Fault } {
+    let to = new_promise(mut vm)
+    let row = co_row(vm, g)
+    vm.heap.coroutines.rows[row].queue.push_back(Request { how, value: v, to })
+    let _ = hold_obj(mut vm, to)
+    async_gen_drain(mut vm, code, g)?
+    to
+}
+
+/// Serves queued requests until the generator is waiting or there are none.
+priv fn async_gen_drain(mut vm: Vm, code: Code, g: ObjId) needs { Host } fails { Fault } {
+    let row = co_row(vm, g)
+    while vm.heap.coroutines.rows[row].phase != .Running && vm.heap.coroutines.rows[row].queue.len() > 0 {
+        let .Some(r) = request_at(vm.heap, row, 0) else { return }
+        if vm.heap.coroutines.rows[row].phase == .Start && r.how != .Next { let _ = finish_coroutine(mut vm, g) }
+        if vm.heap.coroutines.rows[row].phase == .Done {
+            match r.how {
+                .Next => async_gen_answer(mut vm, g, .Undefined, true)
+                .Throw => async_gen_fail(mut vm, g, r.value)
+                .Return => {
+                    // The value is awaited before the request is answered.
+                    vm.heap.coroutines.rows[row].phase = .Running
+                    let p = promise_of(mut vm, code, r.value) catch {
+                        Fault.Throw(e) => {
+                            vm.heap.coroutines.rows[row].phase = .Done
+                            async_gen_fail(mut vm, g, e)
+                            continue
+                        }
+                        Fault.Halt(k) => fail .Halt(k)
+                    }
+                    let _ = hold_obj(mut vm, p)
+                    let ok = native_fn(mut vm, "", 1, .AsyncGeneratorReturned, [.Object(g)])
+                    let _ = hold_obj(mut vm, ok)
+                    let err = native_fn(mut vm, "", 1, .AsyncGeneratorFailed, [.Object(g)])
+                    let _ = then(mut vm, p, .Object(ok), .Object(err))
+                    return
+                }
+            }
+            continue
+        }
+        async_gen_run(mut vm, code, g, r.how, r.value)?
+    }
+}
+
+/// Runs async generator `g` on, answering its first request if it yields or ends.
+priv fn async_gen_run(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Value) needs { Host } fails { Fault } {
+    let out = resume(mut vm, code, g, how, v) catch {
+        Fault.Throw(e) => {
+            async_gen_fail(mut vm, g, e)
+            return
+        }
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    let r = pop(mut vm)
+    if out != .Await { async_gen_answer(mut vm, g, r, out == .Return) }
+}
+
+priv fn async_gen_answer(mut vm: Vm, g: ObjId, v: Value, done: bool) {
+    let row = co_row(vm, g)
+    let .Some(r) = vm.heap.coroutines.rows[row].queue.pop_front() else { return }
+    let x = iter_result(mut vm, v, done)
+    settle(mut vm, r.to, .Fulfilled, x)
+}
+
+priv fn async_gen_fail(mut vm: Vm, g: ObjId, e: Value) {
+    let row = co_row(vm, g)
+    if vm.heap.coroutines.rows[row].queue.pop_front() is .Some(r) { reject_promise(mut vm, r.to, e) }
+}
+
+// Running a program.
+
+/// Runs the linked program to the end of its body, giving what it returned.
+priv fn run_program(mut vm: Vm, code: Code) -> Value needs { Host } fails { Fault } {
+    if vm.limits.timeout is .Some(ms) { vm.deadline = .Some(Host.now_ms() + ms) }
+    let row = vm.heap.closures.add(Closure { proto: code.entry, cells: [], home: .None })
+    let f = add_obj(mut vm.heap, .Some(vm.realm.function), .Function(row))
+    let p = call(mut vm, code, .Object(f), .Undefined, [])?
+    let _ = hold(mut vm, p)
+    wait_for(mut vm, code, p)?
+}
+
+/// Runs jobs until promise `p` settles, giving its value.
+priv fn wait_for(mut vm: Vm, code: Code, p: Value) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = p else { return p }
+    run_jobs(mut vm, code, .Some(o))?
+    let .Some(row) = promise_row(vm, p) else { return p }
+    vm.heap.promises.rows[row].handled = true
+    let v = vm.heap.promises.rows[row].value
+    match vm.heap.promises.rows[row].state {
+        .Fulfilled => v
+        .Rejected => fail .Throw(v)
+        .Pending => fail throw_error(mut vm, code, .Error, "This promise never settles: nothing is left to run that could settle it.")
+    }
+}

@@ -1,0 +1,116 @@
+/// Names the engine itself uses. The heap interns them first and in this order, so their keys are
+/// constants and comparing with one costs nothing.
+namespace js
+
+/// Generation one, after the one-unit strings.
+priv const WORD_BASE: u64 = 0x1_0000_0080
+
+priv const K_EMPTY: Key = Key { bits: WORD_BASE + 0 }
+priv const K_LENGTH: Key = Key { bits: WORD_BASE + 1 }
+priv const K_NAME: Key = Key { bits: WORD_BASE + 2 }
+priv const K_PROTOTYPE: Key = Key { bits: WORD_BASE + 3 }
+priv const K_CONSTRUCTOR: Key = Key { bits: WORD_BASE + 4 }
+priv const K_MESSAGE: Key = Key { bits: WORD_BASE + 5 }
+priv const K_STACK: Key = Key { bits: WORD_BASE + 6 }
+priv const K_CAUSE: Key = Key { bits: WORD_BASE + 7 }
+priv const K_ERRORS: Key = Key { bits: WORD_BASE + 8 }
+priv const K_VALUE: Key = Key { bits: WORD_BASE + 9 }
+priv const K_DONE: Key = Key { bits: WORD_BASE + 10 }
+priv const K_NEXT: Key = Key { bits: WORD_BASE + 11 }
+priv const K_RETURN: Key = Key { bits: WORD_BASE + 12 }
+priv const K_THROW: Key = Key { bits: WORD_BASE + 13 }
+priv const K_GET: Key = Key { bits: WORD_BASE + 14 }
+priv const K_SET: Key = Key { bits: WORD_BASE + 15 }
+priv const K_ENUMERABLE: Key = Key { bits: WORD_BASE + 16 }
+priv const K_CONFIGURABLE: Key = Key { bits: WORD_BASE + 17 }
+priv const K_WRITABLE: Key = Key { bits: WORD_BASE + 18 }
+priv const K_TO_STRING: Key = Key { bits: WORD_BASE + 19 }
+priv const K_VALUE_OF: Key = Key { bits: WORD_BASE + 20 }
+priv const K_TO_JSON: Key = Key { bits: WORD_BASE + 21 }
+priv const K_THEN: Key = Key { bits: WORD_BASE + 22 }
+priv const K_INDEX: Key = Key { bits: WORD_BASE + 23 }
+priv const K_INPUT: Key = Key { bits: WORD_BASE + 24 }
+priv const K_GROUPS: Key = Key { bits: WORD_BASE + 25 }
+priv const K_LAST_INDEX: Key = Key { bits: WORD_BASE + 26 }
+priv const K_SOURCE: Key = Key { bits: WORD_BASE + 27 }
+priv const K_FLAGS: Key = Key { bits: WORD_BASE + 28 }
+priv const K_RAW: Key = Key { bits: WORD_BASE + 29 }
+priv const K_CALLEE: Key = Key { bits: WORD_BASE + 30 }
+priv const K_SIZE: Key = Key { bits: WORD_BASE + 31 }
+priv const K_HAS: Key = Key { bits: WORD_BASE + 32 }
+priv const K_KEYS: Key = Key { bits: WORD_BASE + 33 }
+priv const K_DEFAULT: Key = Key { bits: WORD_BASE + 34 }
+priv const K_OBJECT: Key = Key { bits: WORD_BASE + 35 }
+priv const K_NUMBER: Key = Key { bits: WORD_BASE + 36 }
+priv const K_STRING: Key = Key { bits: WORD_BASE + 37 }
+priv const K_BOOLEAN: Key = Key { bits: WORD_BASE + 38 }
+priv const K_UNDEFINED: Key = Key { bits: WORD_BASE + 39 }
+priv const K_FUNCTION: Key = Key { bits: WORD_BASE + 40 }
+priv const K_SYMBOL: Key = Key { bits: WORD_BASE + 41 }
+priv const K_BIGINT: Key = Key { bits: WORD_BASE + 42 }
+priv const K_TRUE: Key = Key { bits: WORD_BASE + 43 }
+priv const K_FALSE: Key = Key { bits: WORD_BASE + 44 }
+priv const K_NULL: Key = Key { bits: WORD_BASE + 45 }
+priv const K_NAN: Key = Key { bits: WORD_BASE + 46 }
+priv const K_INFINITY: Key = Key { bits: WORD_BASE + 47 }
+priv const K_NEG_INFINITY: Key = Key { bits: WORD_BASE + 48 }
+priv const K_OBJECT_TAG: Key = Key { bits: WORD_BASE + 49 }
+priv const K_FULFILLED: Key = Key { bits: WORD_BASE + 50 }
+priv const K_REJECTED: Key = Key { bits: WORD_BASE + 51 }
+priv const K_STATUS: Key = Key { bits: WORD_BASE + 52 }
+priv const K_REASON: Key = Key { bits: WORD_BASE + 53 }
+priv const K_JOIN: Key = Key { bits: WORD_BASE + 54 }
+priv const K_PROXY: Key = Key { bits: WORD_BASE + 55 }
+priv const K_REVOKE: Key = Key { bits: WORD_BASE + 56 }
+priv const K_DELETE_PROPERTY: Key = Key { bits: WORD_BASE + 57 }
+priv const K_OWN_KEYS: Key = Key { bits: WORD_BASE + 58 }
+priv const K_GET_OWN_PROPERTY_DESCRIPTOR: Key = Key { bits: WORD_BASE + 59 }
+priv const K_DEFINE_PROPERTY: Key = Key { bits: WORD_BASE + 60 }
+priv const K_GET_PROTOTYPE_OF: Key = Key { bits: WORD_BASE + 61 }
+priv const K_SET_PROTOTYPE_OF: Key = Key { bits: WORD_BASE + 62 }
+priv const K_IS_EXTENSIBLE: Key = Key { bits: WORD_BASE + 63 }
+priv const K_PREVENT_EXTENSIONS: Key = Key { bits: WORD_BASE + 64 }
+priv const K_APPLY: Key = Key { bits: WORD_BASE + 65 }
+priv const K_CONSTRUCT: Key = Key { bits: WORD_BASE + 66 }
+priv const K_PROMISE: Key = Key { bits: WORD_BASE + 67 }
+priv const K_RESOLVE: Key = Key { bits: WORD_BASE + 68 }
+priv const K_REJECT: Key = Key { bits: WORD_BASE + 69 }
+priv const K_INDICES: Key = Key { bits: WORD_BASE + 70 }
+priv const K_ADD: Key = Key { bits: WORD_BASE + 71 }
+priv const K_EXEC: Key = Key { bits: WORD_BASE + 72 }
+priv const K_CATCH: Key = Key { bits: WORD_BASE + 73 }
+
+priv const WORDS: [str; 74] = [
+    "", "length", "name", "prototype", "constructor", "message", "stack", "cause", "errors", "value",
+    "done", "next", "return", "throw", "get", "set", "enumerable", "configurable", "writable", "toString",
+    "valueOf", "toJSON", "then", "index", "input", "groups", "lastIndex", "source", "flags", "raw",
+    "callee", "size", "has", "keys", "default", "object", "number", "string", "boolean", "undefined",
+    "function", "symbol", "bigint", "true", "false", "null", "NaN", "Infinity", "-Infinity",
+    "[object Object]", "fulfilled", "rejected", "status", "reason", "join", "proxy", "revoke",
+    "deleteProperty", "ownKeys", "getOwnPropertyDescriptor", "defineProperty", "getPrototypeOf",
+    "setPrototypeOf", "isExtensible", "preventExtensions", "apply", "construct", "promise", "resolve",
+    "reject", "indices", "add", "exec", "catch"
+]
+
+/// `k`, which must be a name, as a value.
+@inline priv fn word(k: Key) -> Value { .Str(key_str(k)) }
+
+// The well-known symbols, which the heap makes first and in this order.
+priv const S_ITERATOR: Key = Key { bits: KEY_SYMBOL + 0 }
+priv const S_ASYNC_ITERATOR: Key = Key { bits: KEY_SYMBOL + 1 }
+priv const S_HAS_INSTANCE: Key = Key { bits: KEY_SYMBOL + 2 }
+priv const S_TO_PRIMITIVE: Key = Key { bits: KEY_SYMBOL + 3 }
+priv const S_TO_STRING_TAG: Key = Key { bits: KEY_SYMBOL + 4 }
+priv const S_SPECIES: Key = Key { bits: KEY_SYMBOL + 5 }
+priv const S_IS_CONCAT_SPREADABLE: Key = Key { bits: KEY_SYMBOL + 6 }
+priv const S_MATCH: Key = Key { bits: KEY_SYMBOL + 7 }
+priv const S_MATCH_ALL: Key = Key { bits: KEY_SYMBOL + 8 }
+priv const S_REPLACE: Key = Key { bits: KEY_SYMBOL + 9 }
+priv const S_SEARCH: Key = Key { bits: KEY_SYMBOL + 10 }
+priv const S_SPLIT: Key = Key { bits: KEY_SYMBOL + 11 }
+priv const S_UNSCOPABLES: Key = Key { bits: KEY_SYMBOL + 12 }
+
+priv const SYMBOLS: [str; 13] = [
+    "iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species", "isConcatSpreadable"
+    "match", "matchAll", "replace", "search", "split", "unscopables"
+]

@@ -1,0 +1,402 @@
+/// Iteration. An open iterator takes two frame slots: what is iterated, or undefined once it is done,
+/// and how to step it. A number is the next index of an array read directly, `true` a built-in iterator
+/// stepped without making result objects, and anything else the iterator's `next`.
+namespace js
+
+/// Where the array iteration methods live, so that checking they are untouched is two reads.
+@derive(Copy)
+priv struct IterGuard { epoch: u32, values: u32, next: u32 }
+
+priv const NO_GUARD: IterGuard = IterGuard { epoch: 0, values: 0, next: 0 }
+
+/// Whether iterating a plain array still means reading its elements in order.
+@inline
+priv fn arrays_pristine(mut vm: Vm) -> bool {
+    if vm.iter_guard.epoch != vm.heap.epoch { refresh_guard(mut vm) }
+    let g = vm.iter_guard
+    if g.epoch == 0 { return false }
+    let a = vm.realm.array_values
+    let b = vm.realm.iter_next
+    is_same_obj(slot_value(vm, vm.realm.array, g.values), a) && is_same_obj(slot_value(vm, vm.realm.array_iter, g.next), b)
+}
+
+@inline
+priv fn is_same_obj(a: Value, b: Value) -> bool { a is .Object(x) && b is .Object(y) && x == y }
+
+@inline(never)
+priv fn refresh_guard(mut vm: Vm) {
+    vm.iter_guard = NO_GUARD
+    let .Some(i) = shape_find(vm.heap.shapes[vm.heap.objs.get(vm.realm.array).shape], S_ITERATOR) else { return }
+    let .Some(j) = shape_find(vm.heap.shapes[vm.heap.objs.get(vm.realm.array_iter).shape], K_NEXT) else { return }
+    vm.iter_guard = IterGuard { epoch: vm.heap.epoch, values: i, next: j }
+}
+
+/// Whether `v` is an array that iterates as its elements.
+priv fn plain_array(mut vm: Vm, v: Value) -> Option<ObjId> {
+    let .Object(o) = v else { return .None }
+    if !(kind_of(vm.heap, o) is .Array) { return .None }
+    let s = vm.heap.objs.get(o).shape
+    if vm.heap.shapes[s].proto != .Some(vm.realm.array) { return .None }
+    if !vm.heap.shapes[s].props.is_empty() && shape_find(vm.heap.shapes[s], S_ITERATOR) is .Some(_) { return .None }
+    if arrays_pristine(mut vm) { .Some(o) } else { .None }
+}
+
+/// Opens an iterator over the top of the stack in slots `at` and `at + 1`.
+priv fn iter_init(mut vm: Vm, code: Code, at: u32, delegate: bool) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    if !delegate && plain_array(mut vm, v) is .Some(_) {
+        vm.stack[at] = v
+        vm.stack[at + 1] = .Num(0.0)
+        let _ = pop(mut vm)
+        return
+    }
+    vm.stack[at] = .Undefined
+    let it = open_iterator(mut vm, code, v)?
+    vm.stack[at] = .Object(it)
+    let next = get(mut vm, code, .Object(it), it, K_NEXT)?
+    vm.stack[at + 1] = if !delegate && steps_directly(vm, it, next) { .Bool(true) } else { next }
+    let _ = pop(mut vm)
+}
+
+/// Calls the iterator method of `v`.
+priv fn open_iterator(mut vm: Vm, code: Code, v: Value) -> ObjId needs { Host } fails { Fault } {
+    let f: Value = if is_nullish(v) { .Undefined } else { get_value(mut vm, code, v, S_ITERATOR)? }
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "for...of requires an iterable value, received ${describe(vm, v)}.") }
+    let it = call(mut vm, code, f, v, [])?
+    let .Object(o) = it else { fail type_error(mut vm, code, "Result of the Symbol.iterator method is not an object") }
+    o
+}
+
+/// Whether `it` is a built-in iterator whose `next` is still the built-in one.
+priv fn steps_directly(vm: Vm, it: ObjId, next: Value) -> bool {
+    match kind_of(vm.heap, it) {
+        .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .RegExpIter | .IterHelper { .. } => is_same_obj(next, vm.realm.iter_next)
+        .Generator(_) => is_same_obj(next, vm.realm.generator_next)
+        _ => false
+    }
+}
+
+/// The next value, or nothing when the iterator is done.
+@inline
+priv fn iter_next(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host } fails { Fault } {
+    if vm.stack[at + 1] is .Num(i) {
+        if vm.stack[at] is .Object(o) {
+            let row = vm.heap.objs.index(o)
+            let n = i.to_u64()
+            if n < vm.heap.objs.slots[row].value.items.len() {
+                let v = vm.heap.objs.slots[row].value.items[n]
+                vm.stack[at + 1] = .Num(i + 1.0)
+                return .Some(if v is .Hole { .Undefined } else { v })
+            }
+            vm.stack[at] = .Undefined
+        }
+        return .None
+    }
+    iter_step(mut vm, code, at)?
+}
+
+@inline(never)
+priv fn iter_step(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host } fails { Fault } {
+    let v = vm.stack[at]
+    let .Object(it) = v else { return .None }
+    let next = vm.stack[at + 1]
+
+    // An iterator that throws is done, and is not closed. It stays reachable as an operand meanwhile.
+    vm.stack[at] = .Undefined
+    push(mut vm, v)
+    let r: Option<Value> = if next is .Bool(_) { step_builtin(mut vm, code, it)? } else { step_object(mut vm, code, v, next)? }
+    let _ = pop(mut vm)
+    if r is .Some(_) { vm.stack[at] = v }
+    r
+}
+
+/// Steps an iterator by calling its `next`.
+priv fn step_object(mut vm: Vm, code: Code, it: Value, next: Value) -> Option<Value> needs { Host } fails { Fault } {
+    let r = call(mut vm, code, next, it, [])?
+    let .Object(o) = r else { fail type_error(mut vm, code, "Iterator next() result must be an object.") }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let d = get(mut vm, code, r, o, K_DONE)?
+    let out: Option<Value> = if truthy(vm, d) { .None } else { .Some(get(mut vm, code, r, o, K_VALUE)?) }
+    vm.roots.truncate(floor)
+    out
+}
+
+/// Steps built-in iterator `it`.
+priv fn step_builtin(mut vm: Vm, code: Code, it: ObjId) -> Option<Value> needs { Host } fails { Fault } {
+    match kind_of(vm.heap, it) {
+        .ArrayIter { at, mode } => step_array(mut vm, code, it, at, mode)?
+        .MapIter { at, mode } => step_table(mut vm, it, at, mode, true)
+        .SetIter { at, mode } => step_table(mut vm, it, at, mode, false)
+        .StringIter { at } => {
+            let .Str(s) = item(vm.heap, it, 0) else { return .None }
+            if at.to_u64() >= str_len(vm.heap, s) {
+                set_items(mut vm.heap, it, [])
+                return .None
+            }
+            let c = flat_text(mut vm, s).scalar(at.to_u64())
+            set_kind(mut vm.heap, it, .StringIter { at: at + scalar_units(c).to_u32() })
+            .Some(text_value(mut vm, Text.from_scalar(c)))
+        }
+        .RegExpIter => step_regexp(mut vm, code, it)?
+        .IterHelper { .. } => step_helper(mut vm, code, it)?
+        .Generator(_) => {
+            let (v, done) = gen_resume(mut vm, code, it, .Next, .Undefined)?
+            if done { .None } else { .Some(v) }
+        }
+        _ => .None
+    }
+}
+
+priv fn step_array(mut vm: Vm, code: Code, it: ObjId, at: u32, mode: IterMode) -> Option<Value> needs { Host } fails { Fault } {
+    let .Object(o) = item(vm.heap, it, 0) else { return .None }
+    let n = length_of(mut vm, code, o)?
+    if at.to_f64() >= n {
+        set_items(mut vm.heap, it, [])
+        return .None
+    }
+    set_kind(mut vm.heap, it, .ArrayIter { at: at + 1, mode })
+    if mode == .Keys { return .Some(.Num(at.to_f64())) }
+    let v = get_index(mut vm, code, o, at.to_u64())?
+    if mode == .Values { return .Some(v) }
+    .Some(.Object(new_array(mut vm, [.Num(at.to_f64()), v])))
+}
+
+priv fn step_table(mut vm: Vm, it: ObjId, at: u32, mode: IterMode, is_map: bool) -> Option<Value> {
+    let .Object(o) = item(vm.heap, it, 0) else { return .None }
+    let .Some(row) = table_row(vm.heap, o) else { return .None }
+    let i = at.to_u64()
+    while i < vm.heap.maps.rows[row].entries.len() && !vm.heap.maps.rows[row].entries[i].live { i += 1 }
+    if i >= vm.heap.maps.rows[row].entries.len() {
+        set_items(mut vm.heap, it, [])
+        iter_closed(mut vm.heap, o)
+        return .None
+    }
+    let next = i.to_u32() + 1
+    set_kind(mut vm.heap, it, if is_map { .MapIter { at: next, mode } } else { .SetIter { at: next, mode } })
+    let k = vm.heap.maps.rows[row].entries[i].key
+    let v = if is_map { vm.heap.maps.rows[row].entries[i].value } else { k }
+    .Some(match mode {
+        .Keys => k
+        .Values => v
+        .Entries => .Object(new_array(mut vm, [k, v]))
+    })
+}
+
+/// `-> array` of what the iterator has left.
+priv fn iter_rest(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
+    let a = new_array(mut vm, [])
+    push(mut vm, .Object(a))
+    while iter_next(mut vm, code, at)? is .Some(v) {
+        charge(mut vm.heap, 1)
+        push_item(mut vm.heap, a, v)
+    }
+}
+
+/// `array iterable -> array`
+priv fn array_spread(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let .Object(a) = peek(vm, 1) else { return }
+    let v = peek(vm, 0)
+    if plain_array(mut vm, v) is .Some(o) {
+        let items = vm.heap.objs.get(o).items.clone()
+        charge(mut vm.heap, items.len() / 2)
+        for x in items { push_item(mut vm.heap, a, if x is .Hole { .Undefined } else { x }) }
+        let _ = pop(mut vm)
+        return
+    }
+    if is_nullish(v) || !is_callable(vm, get_value(mut vm, code, v, S_ITERATOR)?) { fail type_error(mut vm, code, "Spread requires a synchronous iterable.") }
+    let at = vm.stack.len().to_u32()
+    push(mut vm, .Undefined)
+    push(mut vm, .Undefined)
+    push(mut vm, v)
+    iter_init(mut vm, code, at, false)?
+    while iter_next(mut vm, code, at)? is .Some(x) {
+        charge(mut vm.heap, 1)
+        push_item(mut vm.heap, a, x)
+    }
+    drop_values(mut vm, 3)
+}
+
+/// Opens an iterator over `v` for a built-in, in two operands it later drops with [[close_operands]].
+priv fn iter_operands(mut vm: Vm, code: Code, v: Value) -> u32 needs { Host } fails { Fault } {
+    let at = vm.stack.len().to_u32()
+    push(mut vm, .Undefined)
+    push(mut vm, .Undefined)
+    push(mut vm, v)
+    iter_init(mut vm, code, at, false)?
+    at
+}
+
+/// Closes the iterator in slot `at` unless it is done.
+priv fn iter_close(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
+    let v = vm.stack[at]
+    let .Object(it) = v else { return }
+    let how = vm.stack[at + 1]
+    vm.stack[at] = .Undefined
+    if how is .Num(_) { return }
+    push(mut vm, v)
+    if how is .Bool(_) {
+        match kind_of(vm.heap, it) {
+            .Generator(_) => { let _ = gen_resume(mut vm, code, it, .Return, .Undefined)? }
+            .IterHelper { .. } => close_helper(mut vm, code, it)?
+            .MapIter { .. } | .SetIter { .. } => {
+                if item(vm.heap, it, 0) is .Object(o) { iter_closed(mut vm.heap, o) }
+                set_items(mut vm.heap, it, [])
+            }
+            _ => {}
+        }
+    } else {
+        let f = get_method(mut vm, code, v, K_RETURN)?
+        if !(f is .Undefined) {
+            let r = call(mut vm, code, f, v, [])?
+            if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator return() result must be an object.") }
+        }
+    }
+    let _ = pop(mut vm)
+}
+
+/// Closes the iterator on the way out with an error, which any new one gives way to.
+priv fn iter_close_quiet(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
+    let height = vm.stack.len()
+    try { iter_close(mut vm, code, at)? } catch {
+        Fault.Throw(_) => vm.stack.truncate(height)
+        Fault.Halt(k) => fail .Halt(k)
+    }
+}
+
+/// Closes the iterator a built-in opened, because `e` stopped it, and gives `e` back.
+priv fn close_with(mut vm: Vm, code: Code, at: u32, e: Value) -> Fault needs { Host } fails { Fault } {
+    let _ = hold(mut vm, e)
+    iter_close_quiet(mut vm, code, at)?
+    .Throw(e)
+}
+
+// Asynchronous iteration.
+
+priv fn async_iter_init(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    vm.stack[at] = .Undefined
+    let f: Value = if is_nullish(v) { .Undefined } else { get_method(mut vm, code, v, S_ASYNC_ITERATOR)? }
+    let it: ObjId = vm.realm.object
+    if f is .Undefined {
+        let inner = open_iterator(mut vm, code, v)?
+        set_top(mut vm, .Object(inner))
+        let next = get(mut vm, code, .Object(inner), inner, K_NEXT)?
+        it = add_obj(mut vm.heap, .Some(vm.realm.async_from_sync), .AsyncFromSync)
+        set_items(mut vm.heap, it, [.Object(inner), next])
+    } else {
+        let r = call(mut vm, code, f, v, [])?
+        let .Object(o) = r else { fail type_error(mut vm, code, "Result of the Symbol.asyncIterator method is not an object") }
+        it = o
+    }
+    vm.stack[at] = .Object(it)
+    vm.stack[at + 1] = get(mut vm, code, .Object(it), it, K_NEXT)?
+    let _ = pop(mut vm)
+}
+
+priv fn async_iter_next(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
+    let v = vm.stack[at]
+    let next = vm.stack[at + 1]
+    push(mut vm, v)
+    vm.stack[at] = .Undefined
+    let r = call(mut vm, code, next, v, [])?
+    set_top(mut vm, r)
+    vm.stack[at] = v
+}
+
+/// Pops an iterator result and gives its value, or nothing when it says the iterator is done.
+priv fn iter_result_value(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host } fails { Fault } {
+    let r = peek(vm, 0)
+    let v = vm.stack[at]
+    vm.stack[at] = .Undefined
+    let .Object(o) = r else { fail type_error(mut vm, code, "Iterator next() result must be an object.") }
+    let keep = vm.roots.len()
+    let _ = hold(mut vm, v)
+    let d = get(mut vm, code, r, o, K_DONE)?
+    let out: Option<Value> = if truthy(vm, d) { .None } else { .Some(get(mut vm, code, r, o, K_VALUE)?) }
+    vm.roots.truncate(keep)
+    let _ = pop(mut vm)
+    if out is .Some(_) { vm.stack[at] = v }
+    out
+}
+
+priv fn async_iter_close(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host } fails { Fault } {
+    let v = vm.stack[at]
+    let .Object(_) = v else { return .None }
+    push(mut vm, v)
+    vm.stack[at] = .Undefined
+    let f = get_method(mut vm, code, v, K_RETURN)?
+    let r: Option<Value> = if f is .Undefined { .None } else { .Some(call(mut vm, code, f, v, [])?) }
+    let _ = pop(mut vm)
+    r
+}
+
+/// `received -> result`, or true to jump when the delegate has no `return` to pass one to.
+priv fn delegate_call(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fails { Fault } {
+    let it = vm.stack[at]
+    let x = peek(vm, 0)
+    let mode: f64 = if vm.stack[at + 2] is .Num(n) { n } else { 0.0 }
+    let f = vm.stack[at + 1]
+    if mode == 1.0 {
+        f = get_method(mut vm, code, it, K_THROW)?
+        if f is .Undefined {
+            let r = get_method(mut vm, code, it, K_RETURN)?
+            if !(r is .Undefined) { let _ = call(mut vm, code, r, it, [])? }
+            fail type_error(mut vm, code, "The iterator does not provide a 'throw' method")
+        }
+    } else if mode == 2.0 {
+        f = get_method(mut vm, code, it, K_RETURN)?
+        if f is .Undefined { return true }
+    }
+    let r = call(mut vm, code, f, it, [x])?
+    set_top(mut vm, r)
+    false
+}
+
+// `for`-`in`.
+
+/// Lists the enumerable string keys of the top of the stack and its prototypes. The list's first item
+/// is the object, to tell when a key has gone by its turn.
+priv fn for_in_init(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
+    let v = peek(vm, 0)
+    let list = new_array(mut vm, [])
+    vm.stack[at] = .Object(list)
+    vm.stack[at + 1] = .Num(1.0)
+    if !is_nullish(v) {
+        let o = to_object(mut vm, code, v)?
+        push_item(mut vm.heap, list, .Object(o))
+        let from: Option<ObjId> = .Some(o)
+        let seen: Set<u64> = Set.new()
+        while from is .Some(x) {
+            let keys = own_keys(mut vm, code, x)?
+            for k in keys {
+                if is_symbol(k) || seen.contains(k.bits) { continue }
+                let .Some(p) = get_own(mut vm, code, x, k)? else { continue }
+                seen.insert(k.bits)
+                if has(p.flags, ENUMERABLE) {
+                    charge(mut vm.heap, 1)
+                    let s = key_value(mut vm.heap, k)
+                    push_item(mut vm.heap, list, s)
+                }
+            }
+            from = get_proto(mut vm, code, x)?
+        }
+    }
+    let _ = pop(mut vm)
+}
+
+priv fn for_in_next(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host } fails { Fault } {
+    let .Object(list) = vm.stack[at] else { return .None }
+    let .Num(n) = vm.stack[at + 1] else { return .None }
+    let i = n.to_u64()
+    while i < vm.heap.objs.get(list).items.len() {
+        let k = item(vm.heap, list, i)
+        i += 1
+        vm.stack[at + 1] = .Num(i.to_f64())
+        let key = to_key(mut vm, code, k)?
+        if item(vm.heap, list, 0) is .Object(o) {
+            if has_prop(mut vm, code, o, key)? { return .Some(k) }
+        }
+    }
+    .None
+}

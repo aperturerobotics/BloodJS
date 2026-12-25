@@ -1,0 +1,421 @@
+/// Objects and their shapes.
+///
+/// A shape is the prototype and the ordered property keys an object has; objects built the same way
+/// share one, so an inline cache can answer a property read by comparing one number. An object with
+/// many keys, or one that has lost or reconfigured a key, gets a shape of its own instead.
+namespace js
+
+@derive(Copy, Eq) priv struct Flags { bits: u8 }
+priv const WRITABLE: u8 = 1
+priv const ENUMERABLE: u8 = 2
+priv const CONFIGURABLE: u8 = 4
+/// The slot holds an [[Kind.Accessor]] object rather than the value.
+priv const ACCESSOR: u8 = 8
+priv const F_ALL: Flags = Flags { bits: 7 }
+/// What a built-in method has: everything but enumerable.
+priv const F_HIDDEN: Flags = Flags { bits: 5 }
+priv const F_CONFIGURABLE: Flags = Flags { bits: 4 }
+priv const F_NONE: Flags = Flags { bits: 0 }
+
+@inline priv fn has(f: Flags, bit: u8) -> bool { f.bits & bit != 0 }
+
+@derive(Copy) priv struct ShapeProp { key: Key, flags: Flags }
+@derive(Copy) priv struct Transition { key: Key, flags: Flags, to: u32 }
+
+priv struct Shape {
+    proto: Option<ObjId>
+    props: Vec<ShapeProp>
+    /// Positions in `props` plus one, by hash of key; empty while there are few.
+    index: Vec<u32>
+    next: Vec<Transition>
+    /// Whether other objects may have this shape, which makes it immutable.
+    shared: bool
+    marked: bool
+    live: bool
+}
+
+impl std.Default for Shape {
+    fn default() -> Self { Shape { proto: .None, props: [], index: [], next: [], shared: false, marked: false, live: false } }
+}
+
+/// The longest key list that is scanned rather than hashed.
+priv const SCAN_MAX: u64 = 8
+/// The longest key list objects share.
+priv const SHARED_MAX: u64 = 64
+
+@derive(Copy, Eq)
+pub enum IterMode { Keys, Values, Entries }
+
+/// What an object is beyond its properties. A payload too big to copy lives in a [[Pool]] row the
+/// object owns, or in its `items`.
+@derive(Copy)
+pub enum Kind {
+    Plain
+    /// Elements are in `items`.
+    Array
+    Arguments
+    /// A row of `closures`. A class's instance fields are in `items`, as key and initializer pairs.
+    Function(u32)
+    /// A built-in, with any values it closes over in `items`.
+    Native(Native)
+    /// `items` holds the target, `this`, and the leading arguments.
+    Bound
+    Error
+    Boolean(bool)
+    Number(f64)
+    String(StrId)
+    Symbol(SymbolId)
+    BigInt(BigId)
+    Date(f64)
+    /// A row of `regexps`.
+    RegExp(u32)
+    /// A row of `maps`.
+    Map(u32)
+    Set(u32)
+    WeakMap(u32)
+    WeakSet(u32)
+    /// `items` holds what is iterated, or nothing once it is done.
+    ArrayIter { at: u32, mode: IterMode }
+    MapIter { at: u32, mode: IterMode }
+    SetIter { at: u32, mode: IterMode }
+    StringIter { at: u32 }
+    /// `items` holds the source, its `next`, the callback, and any inner iterator.
+    IterHelper { op: HelperOp, count: u32 }
+    /// `items` holds an iterator and its `next`.
+    IterWrapper
+    /// An async iterator over a plain one: `items` holds the iterator and its `next`.
+    AsyncFromSync
+    /// `items` holds the expression and the string.
+    RegExpIter
+    /// A row of `coroutines`.
+    Generator(u32)
+    AsyncGenerator(u32)
+    /// An async function's activation, which no program sees.
+    Coroutine(u32)
+    /// A row of `promises`.
+    Promise(u32)
+    /// `items` holds the getter and the setter.
+    Accessor
+    /// `items` holds the target and the handler, or nothing once it is revoked.
+    Proxy { callable: bool, constructs: bool }
+}
+
+@derive(Copy, Eq)
+pub enum HelperOp { Map, Filter, Take, Drop, FlatMap }
+
+priv const O_EXTENSIBLE: u8 = 1
+/// A function whose `length`, `name` and `prototype` have not been made yet.
+priv const O_LAZY: u8 = 2
+/// Some object's prototype, so changing its keys outdates every inline cache.
+priv const O_PROTO: u8 = 4
+/// `items` cannot be removed or added to.
+priv const O_SEALED: u8 = 8
+/// `items` cannot be written either.
+priv const O_FROZEN: u8 = 16
+/// An array whose `length` is read-only.
+priv const O_FIXED_LENGTH: u8 = 32
+
+pub struct Obj {
+    priv shape: u32
+    /// The empty shape of objects whose prototype this is, or zero.
+    priv root: u32
+    priv flags: u8
+    priv kind: Kind
+    /// Property values, in the shape's order.
+    priv slots: Vec<Value>
+    priv items: Vec<Value>
+}
+
+impl std.Default for Obj {
+    fn default() -> Self { Obj { shape: 0, root: 0, flags: 0, kind: .Plain, slots: [], items: [] } }
+}
+
+/// A function's code and the variables it captured.
+priv struct Closure {
+    proto: u32
+    cells: Vec<CellId>
+    /// The object `super` starts from.
+    home: Option<ObjId>
+}
+
+impl std.Default for Closure {
+    fn default() -> Self { Closure { proto: 0, cells: [], home: .None } }
+}
+
+/// Everything a program has allocated.
+pub struct Heap {
+    priv objs: Arena<ObjId, Obj>
+    priv strs: Arena<StrId, Str>
+    priv cells: Arena<CellId, Value>
+    priv bigs: Arena<BigId, std.bigint.BigInt>
+    priv closures: Pool<Closure>
+    priv maps: Pool<MapData>
+    priv promises: Pool<PromiseData>
+    priv coroutines: Pool<Coroutine>
+    priv regexps: Pool<RegExpData>
+    /// Slot zero is never a shape, so an empty cache matches nothing.
+    priv shapes: Vec<Shape>
+    priv free_shapes: Vec<u32>
+    /// Shapes given up since the last collection, which a cache may still name.
+    priv retired: Vec<u32>
+    priv symbols: Vec<Symbol>
+    priv atoms: Atoms
+    /// The one-unit ASCII strings.
+    priv units: Vec<StrId>
+    priv blank: Text
+    /// Allocation since the last collection, in slots, with long text and arrays counted by length.
+    priv debt: u64
+    /// What the program may still do before the machine checks its limits: work and allocation spend it.
+    priv fuel: i64
+    /// Changes when a prototype's keys do, which outdates inline caches.
+    priv epoch: u32
+}
+
+impl std.Default for Value { fn default() -> Self { .Undefined } }
+
+pub fn Heap.new() -> Heap {
+    let h = Heap {
+        objs: Arena.new(), strs: Arena.new(), cells: Arena.new(), bigs: Arena.new()
+        closures: Pool.new(), maps: Pool.new(), promises: Pool.new(), coroutines: Pool.new(), regexps: Pool.new()
+        shapes: [std.Default.default()], free_shapes: [], retired: [], symbols: []
+        atoms: Atoms { table: Vec.filled(1024, 0), count: 0 }, units: [], blank: .Ascii(""), debt: 0, fuel: 0, epoch: 1
+    }
+    for u in 0..128u64 {
+        let s = ""
+        s.push_byte(u.to_u8() & 127)
+        h.units.push(intern(mut h, .Ascii(move s)))
+    }
+    for w in WORDS { let _ = intern(mut h, Text.of(w)) }
+    for s in SYMBOLS { let _ = add_symbol(mut h, .Some(Text.of("Symbol.$s"))) }
+    h
+}
+
+/// Counts an allocation of `n` slots.
+@inline
+priv fn charge(mut h: Heap, n: u64) {
+    h.debt += n
+    h.fuel -= n.to_i64()
+}
+
+// Shapes.
+
+priv fn add_shape(mut h: Heap, move s: Shape) -> u32 {
+    if h.free_shapes.try_pop() is .Some(at) {
+        h.shapes[at] = move s
+        return at
+    }
+    h.shapes.push(move s)
+    (h.shapes.len() - 1).to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn key_hash(k: Key) -> u64 {
+    let x = k.bits * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 32)
+}
+
+/// Where `key` is in shape `s`.
+@inline
+priv fn shape_find(s: Shape, key: Key) -> Option<u32> {
+    if s.index.is_empty() {
+        for i in 0..s.props.len() {
+            if s.props[i].key == key { return .Some(i.to_u32()) }
+        }
+        return .None
+    }
+    let mask = s.index.len() - 1
+    let i = key_hash(key) & mask
+    while s.index[i] != 0 {
+        let at = s.index[i] - 1
+        if s.props[at].key == key { return .Some(at) }
+        i = (i + 1) & mask
+    }
+    .None
+}
+
+/// Adds a key to an unshared shape under construction.
+priv fn shape_push(mut s: Shape, key: Key, flags: Flags) {
+    s.props.push(ShapeProp { key, flags })
+    if s.props.len() <= SCAN_MAX { return }
+    if s.props.len() * 2 > s.index.len() {
+        shape_reindex(mut s)
+        return
+    }
+    let mask = s.index.len() - 1
+    let i = key_hash(key) & mask
+    while s.index[i] != 0 { i = (i + 1) & mask }
+    s.index[i] = s.props.len().to_u32()
+}
+
+priv fn shape_reindex(mut s: Shape) {
+    if s.props.len() <= SCAN_MAX {
+        s.index = []
+        return
+    }
+    let size: u64 = 32
+    while size < s.props.len() * 4 { size *= 2 }
+    s.index = Vec.filled(size, 0)
+    for at in 0..s.props.len() {
+        let i = key_hash(s.props[at].key) & (size - 1)
+        while s.index[i] != 0 { i = (i + 1) & (size - 1) }
+        s.index[i] = at.to_u32() + 1
+    }
+}
+
+/// The empty shape of objects whose prototype is `proto`.
+priv fn root_shape(mut h: Heap, proto: Option<ObjId>) -> u32 {
+    let .Some(p) = proto else {
+        return add_shape(mut h, Shape { shared: true, live: true, ..std.Default.default() })
+    }
+    let at = h.objs.index(p)
+    let have = h.objs.slots[at].value.root
+    if have != 0 { return have }
+    let s = add_shape(mut h, Shape { proto, shared: true, live: true, ..std.Default.default() })
+    h.objs.slots[at].value.root = s
+    h.objs.slots[at].value.flags |= O_PROTO
+    s
+}
+
+/// The shape reached from shared shape `from` by adding `key`.
+priv fn shape_add(mut h: Heap, from: u32, key: Key, flags: Flags) -> u32 {
+    for t in h.shapes[from].next {
+        if t.key == key && t.flags == flags { return t.to }
+    }
+    let s = Shape { proto: h.shapes[from].proto, props: h.shapes[from].props.clone(), index: h.shapes[from].index.clone(), next: [], shared: true, marked: false, live: true }
+    shape_push(mut s, key, flags)
+    let to = add_shape(mut h, move s)
+    h.shapes[from].next.push(Transition { key, flags, to })
+    to
+}
+
+/// Gives the object at `at` a shape no other object has, so its keys can change in place.
+priv fn own_shape(mut h: Heap, at: u32) {
+    let s = h.objs.slots[at].value.shape
+    if !h.shapes[s].shared { return }
+    let c = Shape { proto: h.shapes[s].proto, props: h.shapes[s].props.clone(), index: h.shapes[s].index.clone(), next: [], shared: false, marked: false, live: true }
+    let to = add_shape(mut h, move c)
+    h.objs.slots[at].value.shape = to
+}
+
+/// Replaces an unshared shape by a copy under a new number, so no cache filled for the old matches.
+priv fn renumber_shape(mut h: Heap, at: u32) {
+    let s = h.objs.slots[at].value.shape
+    let c = std.mem.replace(mut h.shapes[s], std.Default.default())
+    let to = add_shape(mut h, move c)
+
+    // A cache may still name the old number, so it stays out of use until a collection clears them.
+    h.retired.push(s)
+    h.objs.slots[at].value.shape = to
+}
+
+/// Notes that the keys of the object at `at` changed, if any cache could have relied on them.
+@inline
+priv fn touch_proto(mut h: Heap, at: u32) {
+    if h.objs.slots[at].value.flags & O_PROTO != 0 { h.epoch += 1 }
+}
+
+// Objects.
+
+priv fn add_obj(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> ObjId {
+    let shape = root_shape(mut h, proto)
+    add_shaped(mut h, shape, kind)
+}
+
+@inline
+priv fn add_shaped(mut h: Heap, shape: u32, kind: Kind) -> ObjId {
+    charge(mut h, 3)
+    h.objs.add(Obj { shape, root: 0, flags: O_EXTENSIBLE, kind, slots: [], items: [] })
+}
+
+@inline priv fn kind_of(h: Heap, id: ObjId) -> Kind { h.objs.get(id).kind }
+
+@inline priv fn proto_of(h: Heap, id: ObjId) -> Option<ObjId> { h.shapes[h.objs.get(id).shape].proto }
+
+@inline priv fn obj_has(h: Heap, id: ObjId, flag: u8) -> bool { h.objs.get(id).flags & flag != 0 }
+
+/// The `i`th of an object's `items`, or undefined past the end.
+@inline
+priv fn item(h: Heap, id: ObjId, i: u64) -> Value {
+    let o = h.objs.get(id)
+    if i < o.items.len() { o.items[i] } else { .Undefined }
+}
+
+@inline priv fn set_kind(mut h: Heap, id: ObjId, kind: Kind) {
+    let at = h.objs.index(id)
+    h.objs.slots[at].value.kind = kind
+}
+
+@inline priv fn set_item(mut h: Heap, id: ObjId, i: u64, v: Value) {
+    let at = h.objs.index(id)
+    h.objs.slots[at].value.items[i] = v
+}
+
+@inline priv fn push_item(mut h: Heap, id: ObjId, v: Value) {
+    let at = h.objs.index(id)
+    h.objs.slots[at].value.items.push(v)
+}
+
+priv fn set_items(mut h: Heap, id: ObjId, move items: Vec<Value>) {
+    let at = h.objs.index(id)
+    charge(mut h, items.len() / 4)
+    h.objs.slots[at].value.items = move items
+}
+
+/// Points `id` at another prototype.
+priv fn set_proto(mut h: Heap, id: ObjId, proto: Option<ObjId>) {
+    let at = h.objs.index(id)
+    if proto is .Some(p) {
+        let i = h.objs.index(p)
+        h.objs.slots[i].value.flags |= O_PROTO
+    }
+    touch_proto(mut h, at)
+    let s = h.objs.slots[at].value.shape
+    if h.shapes[s].props.is_empty() && h.shapes[s].shared {
+        h.objs.slots[at].value.shape = root_shape(mut h, proto)
+        return
+    }
+    own_shape(mut h, at)
+    renumber_shape(mut h, at)
+    h.shapes[h.objs.slots[at].value.shape].proto = proto
+}
+
+/// Adds property `key`, which `id` must not have.
+priv fn add_prop(mut h: Heap, id: ObjId, key: Key, v: Value, flags: Flags) {
+    let at = h.objs.index(id)
+    let s = h.objs.slots[at].value.shape
+    if h.shapes[s].shared {
+        if h.shapes[s].props.len() < SHARED_MAX {
+            h.objs.slots[at].value.shape = shape_add(mut h, s, key, flags)
+        } else {
+            own_shape(mut h, at)
+            shape_push(mut h.shapes[h.objs.slots[at].value.shape], key, flags)
+        }
+    } else {
+        shape_push(mut h.shapes[s], key, flags)
+    }
+    touch_proto(mut h, at)
+    h.objs.slots[at].value.slots.push(v)
+}
+
+/// Changes the flags of the property in slot `i`.
+priv fn set_flags(mut h: Heap, id: ObjId, i: u32, flags: Flags) {
+    let at = h.objs.index(id)
+    if h.shapes[h.objs.slots[at].value.shape].props[i].flags == flags { return }
+    own_shape(mut h, at)
+    renumber_shape(mut h, at)
+    touch_proto(mut h, at)
+    h.shapes[h.objs.slots[at].value.shape].props[i].flags = flags
+}
+
+/// Removes the property in slot `i`.
+priv fn remove_prop(mut h: Heap, id: ObjId, i: u32) {
+    let at = h.objs.index(id)
+    own_shape(mut h, at)
+    renumber_shape(mut h, at)
+    touch_proto(mut h, at)
+    let s = h.objs.slots[at].value.shape
+    let _ = h.shapes[s].props.try_remove(i.to_u64())
+    shape_reindex(mut h.shapes[s])
+    let _ = h.objs.slots[at].value.slots.try_remove(i.to_u64())
+}

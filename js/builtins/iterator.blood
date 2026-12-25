@@ -1,0 +1,405 @@
+/// `Iterator` and its helpers, the `next` built-in iterators share, and generator objects.
+namespace js
+
+priv fn install_iterators(mut vm: Vm) {
+    let base = vm.realm.iterator
+    let _ = symbol_method(mut vm, base, S_ITERATOR, "[Symbol.iterator]", 0, .ReturnThis)
+    methods(mut vm, base, [
+        ("map", 1, .IteratorMap), ("filter", 1, .IteratorFilter), ("take", 1, .IteratorTake), ("drop", 1, .IteratorDrop)
+        ("flatMap", 1, .IteratorFlatMap), ("reduce", 1, .IteratorReduce), ("toArray", 0, .IteratorToArray), ("forEach", 1, .IteratorForEach)
+        ("some", 1, .IteratorSome), ("every", 1, .IteratorEvery), ("find", 1, .IteratorFind)
+    ])
+    let f = constructor(mut vm, "Iterator", 0, .IteratorConstructor, base)
+    methods(mut vm, f, [("from", 1, .IteratorFrom)])
+    tag(mut vm, base, "Iterator")
+
+    let next = native_fn(mut vm, "next", 0, .IteratorNext, [])
+    vm.realm.iter_next = .Object(next)
+    vm.realm.array_iter = iter_proto(mut vm, "Array Iterator")
+    vm.realm.map_iter = iter_proto(mut vm, "Map Iterator")
+    vm.realm.set_iter = iter_proto(mut vm, "Set Iterator")
+    vm.realm.string_iter = iter_proto(mut vm, "String Iterator")
+    vm.realm.regexp_iter = iter_proto(mut vm, "RegExp String Iterator")
+    vm.realm.helper = iter_proto(mut vm, "Iterator Helper")
+    methods(mut vm, vm.realm.helper, [("return", 0, .HelperReturn)])
+    vm.realm.wrapper = proto_object(mut vm, base)
+    methods(mut vm, vm.realm.wrapper, [("next", 0, .WrapperNext), ("return", 0, .WrapperReturn)])
+
+    let a = vm.realm.async_iterator
+    let _ = symbol_method(mut vm, a, S_ASYNC_ITERATOR, "[Symbol.asyncIterator]", 0, .ReturnThis)
+    vm.realm.async_from_sync = proto_object(mut vm, a)
+    methods(mut vm, vm.realm.async_from_sync, [("next", 1, .AsyncFromSyncNext), ("return", 1, .AsyncFromSyncReturn), ("throw", 1, .AsyncFromSyncThrow)])
+
+    // Generator functions inherit from an object whose `prototype` their generators inherit from.
+    let g = proto_object(mut vm, base)
+    vm.realm.generator = g
+    methods(mut vm, g, [("next", 1, .GeneratorNext), ("return", 1, .GeneratorReturn), ("throw", 1, .GeneratorThrow)])
+    tag(mut vm, g, "Generator")
+    vm.realm.generator_next = find_data(vm, g, K_NEXT) ?? .Undefined
+    vm.realm.generator_function = proto_object(mut vm, vm.realm.function)
+    link_generator(mut vm, vm.realm.generator_function, g, "GeneratorFunction")
+    let ag = proto_object(mut vm, a)
+    vm.realm.async_generator = ag
+    methods(mut vm, ag, [("next", 1, .AsyncGeneratorNext), ("return", 1, .AsyncGeneratorReturn), ("throw", 1, .AsyncGeneratorThrow)])
+    tag(mut vm, ag, "AsyncGenerator")
+    vm.realm.async_generator_function = proto_object(mut vm, vm.realm.function)
+    link_generator(mut vm, vm.realm.async_generator_function, ag, "AsyncGeneratorFunction")
+}
+
+priv fn link_generator(mut vm: Vm, f: ObjId, g: ObjId, name: str) {
+    add_prop(mut vm.heap, f, K_PROTOTYPE, .Object(g), F_CONFIGURABLE)
+    add_prop(mut vm.heap, g, K_CONSTRUCTOR, .Object(f), F_CONFIGURABLE)
+    tag(mut vm, f, name)
+}
+
+priv fn iter_proto(mut vm: Vm, name: str) -> ObjId {
+    let p = proto_object(mut vm, vm.realm.iterator)
+    add_prop(mut vm.heap, p, K_NEXT, vm.realm.iter_next, F_HIDDEN)
+    tag(mut vm, p, name)
+    p
+}
+
+priv fn return_this(vm: Vm, _code: Code, a: Args) -> Value { this_of(vm, a) }
+
+priv fn iterator_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if is_same_obj(a.target, vm.stack[a.base - 2]) || a.target is .Undefined { fail type_error(mut vm, code, "Iterator is an abstract class and cannot be constructed directly") }
+    let usual = vm.realm.iterator
+    let p = target_proto(mut vm, code, a.target, usual)?
+    .Object(add_obj(mut vm.heap, .Some(p), .Plain))
+}
+
+/// `next` of every built-in iterator but a generator.
+priv fn iterator_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if this_of(vm, a) is .Object(it) {
+        if kind_of(vm.heap, it) is .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .RegExpIter | .IterHelper { .. } {
+            let r = step_builtin(mut vm, code, it)?
+            return iter_result(mut vm, r ?? .Undefined, r is .None)
+        }
+    }
+    fail type_error(mut vm, code, "next method called on incompatible receiver")
+}
+
+// Generators.
+
+priv fn this_generator(mut vm: Vm, code: Code, a: Args) -> ObjId fails { Fault } {
+    if this_of(vm, a) is .Object(g) {
+        if kind_of(vm.heap, g) is .Generator(_) { return g }
+    }
+    fail type_error(mut vm, code, "Generator method called on incompatible receiver")
+}
+
+priv fn generator_step(mut vm: Vm, code: Code, a: Args, how: Resume) -> Value needs { Host } fails { Fault } {
+    let g = this_generator(mut vm, code, a)?
+    let (v, done) = gen_resume(mut vm, code, g, how, arg(vm, a, 0))?
+    iter_result(mut vm, v, done)
+}
+
+priv fn generator_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { generator_step(mut vm, code, a, .Next)? }
+priv fn generator_return(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { generator_step(mut vm, code, a, .Return)? }
+priv fn generator_throw(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { generator_step(mut vm, code, a, .Throw)? }
+
+priv fn async_generator_step(mut vm: Vm, code: Code, a: Args, how: Resume) -> Value needs { Host } fails { Fault } {
+    if this_of(vm, a) is .Object(g) {
+        if kind_of(vm.heap, g) is .AsyncGenerator(_) { return .Object(async_gen_request(mut vm, code, g, how, arg(vm, a, 0))?) }
+    }
+    let p = new_promise(mut vm)
+    if type_error(mut vm, code, "AsyncGenerator method called on incompatible receiver") is .Throw(e) { reject_promise(mut vm, p, e) }
+    .Object(p)
+}
+
+priv fn async_generator_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { async_generator_step(mut vm, code, a, .Next)? }
+priv fn async_generator_return(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { async_generator_step(mut vm, code, a, .Return)? }
+priv fn async_generator_throw(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { async_generator_step(mut vm, code, a, .Throw)? }
+
+/// Answers a `return` on a finished async generator once its value has settled.
+priv fn async_generator_settled(mut vm: Vm, code: Code, a: Args, ok: bool) -> Value needs { Host } fails { Fault } {
+    let .Object(g) = captured(vm, a, 0) else { return .Undefined }
+    let row = co_row(vm, g)
+    vm.heap.coroutines.rows[row].phase = .Done
+    if ok { async_gen_answer(mut vm, g, arg(vm, a, 0), true) } else { async_gen_fail(mut vm, g, arg(vm, a, 0)) }
+    async_gen_drain(mut vm, code, g)?
+    .Undefined
+}
+
+priv fn async_generator_returned(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { async_generator_settled(mut vm, code, a, true)? }
+priv fn async_generator_failed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { async_generator_settled(mut vm, code, a, false)? }
+
+// A sync iterator used by `for await` or `yield*` in an async generator.
+
+priv fn async_from_sync(mut vm: Vm, code: Code, a: Args, method: Key) -> Value needs { Host } fails { Fault } {
+    let out = hold_obj(mut vm, new_promise(mut vm))
+    try {
+        let .Object(w) = this_of(vm, a) else { fail type_error(mut vm, code, "next method called on incompatible receiver") }
+        let it = item(vm.heap, w, 0)
+        let f = if method == K_NEXT { item(vm.heap, w, 1) } else { get_method(mut vm, code, it, method)? }
+        if f is .Undefined {
+            if method == K_THROW { fail type_error(mut vm, code, "The iterator does not provide a 'throw' method") }
+            let r = iter_result(mut vm, arg(vm, a, 0), true)
+            settle(mut vm, out, .Fulfilled, r)
+            return .Object(out)
+        }
+        let r = hold(mut vm, call(mut vm, code, f, it, args_from(vm, a, 0))?)
+        let .Object(o) = r else { fail type_error(mut vm, code, "Iterator next() result must be an object.") }
+        let done = truthy(vm, get(mut vm, code, r, o, K_DONE)?)
+        let v = hold(mut vm, get(mut vm, code, r, o, K_VALUE)?)
+        let p = hold_obj(mut vm, promise_of(mut vm, code, v)?)
+        let wrap = native_fn(mut vm, "", 1, .WrapResult, [.Bool(done)])
+        add_reaction(mut vm, p, .Then { ok: .Object(wrap), err: .Undefined, to: out })
+    } catch {
+        Fault.Throw(e) => reject_promise(mut vm, out, e)
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    .Object(out)
+}
+
+priv fn wrap_result(mut vm: Vm, _code: Code, a: Args) -> Value {
+    let done = captured(vm, a, 0) is .Bool(b) && b
+    iter_result(mut vm, arg(vm, a, 0), done)
+}
+
+priv fn async_from_sync_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { async_from_sync(mut vm, code, a, K_NEXT)? }
+priv fn async_from_sync_return(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { async_from_sync(mut vm, code, a, K_RETURN)? }
+priv fn async_from_sync_throw(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { async_from_sync(mut vm, code, a, K_THROW)? }
+
+// Helpers.
+
+/// The receiver and its `next`, for method `name`.
+priv fn this_iterator(mut vm: Vm, code: Code, a: Args, name: str) -> (Value, Value) needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let .Object(o) = v else { fail type_error(mut vm, code, "Iterator.prototype.$name called on ${describe(vm, v)}.") }
+    (v, hold(mut vm, get(mut vm, code, v, o, K_NEXT)?))
+}
+
+priv fn make_helper(mut vm: Vm, code: Code, a: Args, op: HelperOp, name: str) -> Value needs { Host } fails { Fault } {
+    let count: u32 = 0
+    let v = this_of(vm, a)
+    if !(v is .Object(_)) { fail type_error(mut vm, code, "Iterator.prototype.$name called on ${describe(vm, v)}.") }
+    if op is .Take | .Drop {
+        let n = arg_num(mut vm, code, a, 0)?
+        if n.is_nan() || to_integer(n) < 0.0 { fail range_error(mut vm, code, "${num_to_str(n)} must be positive") }
+        count = std.f64.min(to_integer(n), 4294967295.0).to_u32()
+    } else {
+        let _ = arg_fn(mut vm, code, a, 0, "Iterator.$name")?
+    }
+    let (it, next) = this_iterator(mut vm, code, a, name)?
+    let h = add_obj(mut vm.heap, .Some(vm.realm.helper), .IterHelper { op, count })
+    set_items(mut vm.heap, h, [it, next, arg(vm, a, 0), .Num(0.0), .Undefined, .Undefined])
+    .Object(h)
+}
+
+priv fn iterator_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_helper(mut vm, code, a, .Map, "map")? }
+priv fn iterator_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_helper(mut vm, code, a, .Filter, "filter")? }
+priv fn iterator_take(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_helper(mut vm, code, a, .Take, "take")? }
+priv fn iterator_drop(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_helper(mut vm, code, a, .Drop, "drop")? }
+priv fn iterator_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_helper(mut vm, code, a, .FlatMap, "flatMap")? }
+
+/// Steps a helper. Its items are the source, the source's `next`, the callback, the count so far, and
+/// `flatMap`'s inner iterator with its `next`. A running helper has no items, so it cannot reenter.
+priv fn step_helper(mut vm: Vm, code: Code, h: ObjId) -> Option<Value> needs { Host } fails { Fault } {
+    let .IterHelper { op, count } = kind_of(vm.heap, h) else { return .None }
+    let s = take_items(mut vm, h)
+    if s.is_empty() { return .None }
+    let floor = vm.roots.len()
+    for v in s { let _ = hold(mut vm, v) }
+    let r = helper_next(mut vm, code, op, count, mut s)?
+    vm.roots.truncate(floor)
+    if r is .Some(_) { set_items(mut vm.heap, h, move s) }
+    r
+}
+
+priv fn helper_next(mut vm: Vm, code: Code, op: HelperOp, count: u32, mut s: Vec<Value>) -> Option<Value> needs { Host } fails { Fault } {
+    let i: f64 = if s[3] is .Num(n) { n } else { 0.0 }
+    if op == .Take {
+        if i >= count.to_f64() {
+            close_source(mut vm, code, s[0])?
+            return .None
+        }
+        s[3] = .Num(i + 1.0)
+        return step_object(mut vm, code, s[0], s[1])?
+    }
+    if op == .Drop {
+        while i < count.to_f64() {
+            i += 1.0
+            s[3] = .Num(i)
+            if step_object(mut vm, code, s[0], s[1])? is .None { return .None }
+        }
+        return step_object(mut vm, code, s[0], s[1])?
+    }
+    while true {
+        if op == .FlatMap && !(s[4] is .Undefined) {
+            if step_object(mut vm, code, s[4], s[5])? is .Some(v) { return .Some(v) }
+            s[4] = .Undefined
+        }
+        let .Some(v) = step_object(mut vm, code, s[0], s[1])? else { return .None }
+        let _ = hold(mut vm, v)
+        s[3] = .Num(i + 1.0)
+        try {
+            let r = call(mut vm, code, s[2], .Undefined, [v, .Num(i)])?
+            i += 1.0
+            if op == .Map { return .Some(r) }
+            if op == .Filter {
+                if truthy(vm, r) { return .Some(v) }
+            } else {
+                if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator.prototype.flatMap callback must return an iterable object") }
+                let _ = hold(mut vm, r)
+                let inner = hold_obj(mut vm, open_iterator(mut vm, code, r)?)
+                s[4] = .Object(inner)
+                s[5] = hold(mut vm, get(mut vm, code, .Object(inner), inner, K_NEXT)?)
+            }
+        } catch {
+            Fault.Throw(e) => {
+                let _ = hold(mut vm, e)
+                quiet_close(mut vm, code, s[0])?
+                fail .Throw(e)
+            }
+            Fault.Halt(k) => fail .Halt(k)
+        }
+    }
+    .None
+}
+
+/// Calls the `return` of iterator `it`, if it has one.
+priv fn close_source(mut vm: Vm, code: Code, it: Value) needs { Host } fails { Fault } {
+    let f = get_method(mut vm, code, it, K_RETURN)?
+    if f is .Undefined { return }
+    let r = call(mut vm, code, f, it, [])?
+    if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator return() result must be an object.") }
+}
+
+priv fn quiet_close(mut vm: Vm, code: Code, it: Value) needs { Host } fails { Fault } {
+    let height = vm.stack.len()
+    try { close_source(mut vm, code, it)? } catch {
+        Fault.Throw(_) => vm.stack.truncate(height)
+        Fault.Halt(k) => fail .Halt(k)
+    }
+}
+
+/// Ends helper `h` and closes what it reads from.
+priv fn close_helper(mut vm: Vm, code: Code, h: ObjId) needs { Host } fails { Fault } {
+    let s = take_items(mut vm, h)
+    if s.is_empty() { return }
+    for v in s { let _ = hold(mut vm, v) }
+    if !(s[4] is .Undefined) { close_source(mut vm, code, s[4])? }
+    close_source(mut vm, code, s[0])?
+}
+
+priv fn helper_return(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if this_of(vm, a) is .Object(h) {
+        if kind_of(vm.heap, h) is .IterHelper { .. } {
+            close_helper(mut vm, code, h)?
+            return iter_result(mut vm, .Undefined, true)
+        }
+    }
+    fail type_error(mut vm, code, "return method called on incompatible receiver")
+}
+
+/// Opens the receiver as an iterator in two operands for a method that runs it to the end.
+priv fn open_this(mut vm: Vm, code: Code, a: Args, name: str) -> u32 needs { Host } fails { Fault } {
+    let (it, next) = this_iterator(mut vm, code, a, name)?
+    let at = vm.stack.len().to_u32()
+    push(mut vm, it)
+    push(mut vm, if it is .Object(o) && steps_directly(vm, o, next) { .Bool(true) } else { next })
+    at
+}
+
+priv fn iterator_to_array(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let at = open_this(mut vm, code, a, "toArray")?
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    while iter_next(mut vm, code, at)? is .Some(v) {
+        charge(mut vm.heap, 1)
+        push_item(mut vm.heap, out, v)
+    }
+    .Object(out)
+}
+
+/// Calls the callback on each value; `how` says what result ends the pass early.
+priv fn iterate(mut vm: Vm, code: Code, a: Args, how: Option<Search>, name: str) -> Value needs { Host } fails { Fault } {
+    let f = arg_fn(mut vm, code, a, 0, "Iterator.$name")?
+    let at = open_this(mut vm, code, a, name)?
+    let i: f64 = 0.0
+    let floor = vm.roots.len()
+    while iter_next(mut vm, code, at)? is .Some(v) {
+        let _ = hold(mut vm, v)
+        let r = call(mut vm, code, f, .Undefined, [v, .Num(i)]) catch {
+            Fault.Throw(e) => fail close_with(mut vm, code, at, e)?
+            Fault.Halt(k) => fail .Halt(k)
+        }
+        i += 1.0
+        let yes = truthy(vm, r)
+        if (how == .Some(.Some) || how == .Some(.Find)) && yes || how == .Some(.Every) && !yes {
+            iter_close(mut vm, code, at)?
+            return if how == .Some(.Find) { v } else { .Bool(how == .Some(.Some)) }
+        }
+        vm.roots.truncate(floor)
+    }
+    if how == .Some(.Every) { .Bool(true) } else if how == .Some(.Some) { .Bool(false) } else { .Undefined }
+}
+
+priv fn iterator_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { iterate(mut vm, code, a, .None, "forEach")? }
+priv fn iterator_some(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { iterate(mut vm, code, a, .Some(.Some), "some")? }
+priv fn iterator_every(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { iterate(mut vm, code, a, .Some(.Every), "every")? }
+priv fn iterator_find(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { iterate(mut vm, code, a, .Some(.Find), "find")? }
+
+priv fn iterator_reduce(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = arg_fn(mut vm, code, a, 0, "Iterator.reduce")?
+    let at = open_this(mut vm, code, a, "reduce")?
+    let acc = arg(vm, a, 1)
+    let i: f64 = 0.0
+    if a.count < 2 {
+        let .Some(v) = iter_next(mut vm, code, at)? else { fail type_error(mut vm, code, "Reduce of empty iterator with no initial value") }
+        acc = v
+        i = 1.0
+    }
+    let floor = vm.roots.len()
+    let _ = hold(mut vm, acc)
+    while iter_next(mut vm, code, at)? is .Some(v) {
+        acc = call(mut vm, code, f, .Undefined, [acc, v, .Num(i)]) catch {
+            Fault.Throw(e) => fail close_with(mut vm, code, at, e)?
+            Fault.Halt(k) => fail .Halt(k)
+        }
+        i += 1.0
+        vm.roots.truncate(floor)
+        let _ = hold(mut vm, acc)
+    }
+    acc
+}
+
+priv fn iterator_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    if !(v is .Object(_) | .Str(_)) { fail type_error(mut vm, code, "Iterator.from expects an iterable, received ${describe(vm, v)}.") }
+    let f = get_method(mut vm, code, v, S_ITERATOR)?
+    let it = v
+    if !(f is .Undefined) { it = hold(mut vm, call(mut vm, code, f, v, [])?) }
+    let .Object(o) = it else { fail type_error(mut vm, code, "Result of the Symbol.iterator method is not an object") }
+    let next = hold(mut vm, get(mut vm, code, it, o, K_NEXT)?)
+    let at = proto_of(vm.heap, o)
+    while at is .Some(p) {
+        if p == vm.realm.iterator { return it }
+        at = proto_of(vm.heap, p)
+    }
+    let w = add_obj(mut vm.heap, .Some(vm.realm.wrapper), .IterWrapper)
+    set_items(mut vm.heap, w, [it, next])
+    .Object(w)
+}
+
+priv fn wrapper_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if this_of(vm, a) is .Object(w) {
+        if kind_of(vm.heap, w) is .IterWrapper {
+            let (it, next) = (item(vm.heap, w, 0), item(vm.heap, w, 1))
+            return call(mut vm, code, next, it, [])?
+        }
+    }
+    fail type_error(mut vm, code, "next method called on incompatible receiver")
+}
+
+priv fn wrapper_return(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if this_of(vm, a) is .Object(w) {
+        if kind_of(vm.heap, w) is .IterWrapper {
+            let it = item(vm.heap, w, 0)
+            let f = get_method(mut vm, code, it, K_RETURN)?
+            if f is .Undefined { return iter_result(mut vm, .Undefined, true) }
+            return call(mut vm, code, f, it, [])?
+        }
+    }
+    fail type_error(mut vm, code, "return method called on incompatible receiver")
+}

@@ -1,0 +1,160 @@
+/// Running a program from source: the whole of what an embedder uses.
+namespace js
+
+/// How a run ended.
+@derive(Eq, Show)
+pub enum Ending {
+    /// The program returned; what it returned as JSON, which is `null` for a value JSON leaves out.
+    Returned(str)
+    /// The program threw. `name` is a thrown error's name, empty for any other value.
+    Threw { name: str, text: str }
+    /// The source is not a program; lines and columns count from one.
+    Rejected { line: u64, column: u64, message: str }
+    /// A limit stopped the run.
+    Halted(HaltKind)
+}
+
+/// Runs `source` as the body of an async function in a fresh machine.
+pub fn run_source(source: str, move limits: Limits) -> Ending needs { Host } {
+    let module = match try compile(source) {
+        .Ok(m) => m
+        .Err(e) => {
+            let (line, column) = line_col(source, e.pos)
+            return .Rejected { line, column, message: e.message }
+        }
+    }
+    let vm = Vm.new(move limits)
+    let code = link(mut vm, move module, source)
+    let json = run_to_json(mut vm, code) catch {
+        Fault.Halt(k) => return .Halted(k)
+        Fault.Throw(v) => return threw(mut vm, code, v)
+    }
+    .Returned(json)
+}
+
+priv fn run_to_json(mut vm: Vm, code: Code) -> str needs { Host } fails { Fault } {
+    let v = hold(mut vm, run_program(mut vm, code)?)
+    let out = TextBuilder.new()
+    let x = crossing(mut vm, code, v, K_EMPTY, true)?
+    cross(mut vm, code, mut out, x, [])?
+    out.finish().to_utf8()
+}
+
+priv fn threw(mut vm: Vm, code: Code, v: Value) -> Ending needs { Host } {
+    let name = ""
+    if v is .Object(o) {
+        if (try get(mut vm, code, v, o, K_NAME)) is .Ok(n) {
+            if n is .Str(s) { name = flat_text(mut vm, s).to_utf8() }
+        }
+    }
+    .Threw { name: move name, text: show(mut vm, code, v) }
+}
+
+/// The deepest result that crosses to the host.
+priv const CROSS_DEPTH: u64 = 256
+
+priv fn invalid_data(mut vm: Vm, code: Code, message: str) -> Fault {
+    let f = type_error(mut vm, code, message)
+    if f is .Throw(.Object(e)) {
+        let n = str_value(mut vm.heap, "InvalidDataValue")
+        add_missing(mut vm.heap, e, K_NAME, n, F_HIDDEN)
+    }
+    f
+}
+
+/// What crosses to the host for `v0`, found under `key`: what a promise settles to, then the result of
+/// `toJSON`. Undefined when JSON leaves it out. The result is held.
+priv fn crossing(mut vm: Vm, code: Code, v0: Value, key: Key, root: bool) -> Value needs { Host } fails { Fault } {
+    let v = hold(mut vm, v0)
+    if promise_row(vm, v) is .Some(_) || root && is_thenable(mut vm, code, v)? {
+        let p = hold_obj(mut vm, promise_of(mut vm, code, v)?)
+        v = hold(mut vm, wait_for(mut vm, code, .Object(p))?)
+    }
+    if v is .Object(_) | .BigInt(_) {
+        let f = get_value(mut vm, code, v, K_TO_JSON)?
+        if is_callable(vm, f) {
+            let k = key_value(mut vm.heap, key)
+            v = hold(mut vm, call(mut vm, code, f, v, [k])?)
+        }
+    }
+    if is_callable(vm, v) { .Undefined } else { v }
+}
+
+/// Writes a value [[crossing]] gave as JSON for the host. A Set crosses as its values, and an error with
+/// its name and message first.
+priv fn cross(mut vm: Vm, code: Code, mut out: TextBuilder, v: Value, inside: Vec<ObjId>) needs { Host } fails { Fault } {
+    if inside.len() > CROSS_DEPTH { fail range_error(mut vm, code, "Value exceeds the maximum depth of $CROSS_DEPTH.") }
+    match v {
+        .Undefined | .Null | .Hole | .Cell(_) => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Num(n) => out.push_str(if n.is_nan() || n.is_infinite() { "null" } else { num_to_str(n) })
+        .Str(s) => {
+            let t = Text.of(flat_text(mut vm, s).to_utf8())
+            push_quoted(mut out, t)
+        }
+        .Symbol(_) => out.push_str("{}")
+        .BigInt(_) => fail invalid_data(mut vm, code, "A BigInt cannot cross to the host; pass text instead, e.g. `String(n)`.")
+        .Object(o) => {
+            if inside.contains(o) { fail type_error(mut vm, code, "Converting circular structure to JSON.") }
+            tick(mut vm, code)?
+            let within = inside.clone()
+            within.push(o)
+            cross_object(mut vm, code, mut out, o, within)?
+        }
+    }
+    if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+}
+
+priv fn is_thenable(mut vm: Vm, code: Code, v: Value) -> bool needs { Host } fails { Fault } {
+    let .Object(o) = v else { return false }
+    let then = get(mut vm, code, v, o, K_THEN)?
+    is_callable(vm, then)
+}
+
+priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, inside: Vec<ObjId>) needs { Host } fails { Fault } {
+    let kind = kind_of(vm.heap, o)
+    if kind is .Set(row) {
+        let list = hold_obj(mut vm, new_array(mut vm, members(mut vm, row)))
+        cross_items(mut vm, code, mut out, list, inside)?
+        return
+    }
+    if is_array(vm, .Object(o)) {
+        cross_items(mut vm, code, mut out, o, inside)?
+        return
+    }
+    let keys: Vec<Key> = if kind is .Error { [K_NAME, K_MESSAGE] } else { [] }
+    let fixed = keys.len()
+    for k in enumerable_keys(mut vm, code, o)? {
+        if fixed > 0 && (k == K_NAME || k == K_MESSAGE) || !is_symbol(k) && key_show(vm.heap, k) == "__proto__" { continue }
+        keys.push(k)
+    }
+    let first = true
+    out.push_str("{")
+    for k in keys {
+        let floor = vm.roots.len()
+        let v = get(mut vm, code, .Object(o), o, k)?
+        let x = crossing(mut vm, code, v, k, false)?
+        if x is .Undefined | .Hole { continue }
+        if !first { out.push_str(",") }
+        push_quoted(mut out, Text.of(key_show(vm.heap, k)))
+        out.push_str(":")
+        first = false
+        cross(mut vm, code, mut out, x, inside)?
+        vm.roots.truncate(floor)
+    }
+    out.push_str("}")
+}
+
+priv fn cross_items(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, inside: Vec<ObjId>) needs { Host } fails { Fault } {
+    out.push_str("[")
+    for i in 0..length_of(mut vm, code, o)?.to_u64() {
+        if i > 0 { out.push_str(",") }
+        let v = get_index(mut vm, code, o, i)?
+        let k = pos_key(mut vm, i)
+        let floor = vm.roots.len()
+        let x = crossing(mut vm, code, v, k, false)?
+        cross(mut vm, code, mut out, x, inside)?
+        vm.roots.truncate(floor)
+    }
+    out.push_str("]")
+}

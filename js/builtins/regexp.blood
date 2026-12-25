@@ -1,0 +1,539 @@
+/// `RegExp` and the string methods' regular expression half.
+namespace js
+
+/// What a `RegExp` object holds beyond its `lastIndex` property.
+priv struct RegExpData { source: Text, flags: str, program: Regex }
+
+impl std.Default for RegExpData {
+    fn default() -> Self { RegExpData { source: .Ascii(""), flags: "", program: std.Default.default() } }
+}
+
+/// Matcher steps one search may take before the run is out of time.
+priv const MATCH_FUEL: i64 = 1 << 27
+
+priv fn install_regexp(mut vm: Vm) {
+    let p = proto_object(mut vm, vm.realm.object)
+    vm.realm.regexp = p
+    let _ = constructor(mut vm, "RegExp", 2, .RegExpConstructor, p)
+    methods(mut vm, p, [("exec", 1, .RegExpExec), ("test", 1, .RegExpTest), ("toString", 0, .RegExpToString)])
+    if find_data(vm, p, K_EXEC) is .Some(v) { vm.realm.regexp_exec = v }
+    let _ = symbol_method(mut vm, p, S_MATCH, "[Symbol.match]", 1, .RegExpMatch)
+    let _ = symbol_method(mut vm, p, S_MATCH_ALL, "[Symbol.matchAll]", 1, .RegExpMatchAll)
+    let _ = symbol_method(mut vm, p, S_REPLACE, "[Symbol.replace]", 2, .RegExpReplace)
+    let _ = symbol_method(mut vm, p, S_SEARCH, "[Symbol.search]", 1, .RegExpSearch)
+    let _ = symbol_method(mut vm, p, S_SPLIT, "[Symbol.split]", 2, .RegExpSplit)
+    getter(mut vm, p, K_SOURCE, "source", .RegExpSource)
+    getter(mut vm, p, K_FLAGS, "flags", .RegExpFlags)
+    for f in [
+        ("dotAll", Native.RegExpDotAll), ("global", Native.RegExpGlobal), ("hasIndices", Native.RegExpHasIndices), ("ignoreCase", Native.RegExpIgnoreCase)
+        ("multiline", Native.RegExpMultiline), ("sticky", Native.RegExpSticky), ("unicode", Native.RegExpUnicode), ("unicodeSets", Native.RegExpUnicodeSets)
+    ] {
+        let k = name(mut vm.heap, f.0)
+        getter(mut vm, p, k, f.0, f.1)
+    }
+}
+
+/// A new `RegExp` for `pattern` and `flags`, which are strings or undefined.
+priv fn make_regexp(mut vm: Vm, code: Code, proto: ObjId, pattern: Value, flags: Value) -> Value needs { Host } fails { Fault } {
+    let source: Text = .Ascii("")
+    if !(pattern is .Undefined) { source = to_text(mut vm, code, pattern)? }
+    let fl = ""
+    if flags is .Str(s) {
+        fl = flat_text(mut vm, s).to_utf8()
+    } else if !(flags is .Undefined) {
+        fail throw_error(mut vm, code, .SyntaxError, "RegExp flags must be a string of flag characters (e.g. \"g\", \"gi\"), not ${describe(vm, flags)}.")
+    }
+    let program = match try compile_regex(source, fl) {
+        .Ok(p) => p
+        .Err(e) => fail throw_error(mut vm, code, .SyntaxError, e.message)
+    }
+    charge(mut vm.heap, 4 + program.insts.len())
+    let sorted = ""
+    for i in 0..8u64 {
+        let c: str = "dgimsuvy"[i..i + 1]
+        if fl.contains(c) { sorted.push(c) }
+    }
+    let row = vm.heap.regexps.add(RegExpData { source: move source, flags: move sorted, program: move program })
+    let o = add_obj(mut vm.heap, .Some(proto), .RegExp(row))
+    add_prop(mut vm.heap, o, K_LAST_INDEX, .Num(0.0), Flags { bits: WRITABLE })
+    .Object(o)
+}
+
+priv fn reg_exp_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let pattern = arg(vm, a, 0)
+    let flags = arg(vm, a, 1)
+    if pattern is .Object(o) {
+        if kind_of(vm.heap, o) is .RegExp(row) {
+            if a.target is .Undefined && flags is .Undefined { return pattern }
+            pattern = hold(mut vm, text_value(mut vm, vm.heap.regexps.rows[row].source.clone()))
+            if flags is .Undefined { flags = hold(mut vm, str_value(mut vm.heap, vm.heap.regexps.rows[row].flags)) }
+        }
+    }
+    let usual = vm.realm.regexp
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    make_regexp(mut vm, code, proto, pattern, flags)?
+}
+
+/// The row of the receiver, for `RegExp.prototype[name]`.
+priv fn this_regexp(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, u32) fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .RegExp(row) { return (o, row) }
+    }
+    fail type_error(mut vm, code, "RegExp.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+// Searching.
+
+/// Searches `s`, which must be flat, for regexp `row` from `from`, at `from` alone when `sticky`. Gives
+/// the bounds of each group, with [[UNSET]] for one that took no part.
+priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -> Option<Vec<u32>> fails { Fault } {
+    let m = Matcher { saves: [], counters: [], log: [], fuel: MATCH_FUEL }
+    let t = text_of(vm.heap, s)
+    let found = false
+    let out_of_time = false
+    let at = from
+    let n = t.len()
+    let r = vm.heap.regexps.rows[row].program
+
+    // When every match starts with one known character, skip to it.
+    let first = first_unit(r)
+    while at <= n {
+        if !sticky && first is .Some(u) {
+            while at < n && t.unit(at) != u { at += 1 }
+            if at >= n { break }
+        }
+        let end = match_at(r, t, at, mut m)
+        if end == .Yes {
+            found = true
+            break
+        }
+        if end == .Exhausted {
+            out_of_time = true
+            break
+        }
+        if sticky { break }
+        at += if r.unicode && at < n { scalar_units(t.scalar(at)) } else { 1 }
+    }
+    vm.heap.fuel -= (MATCH_FUEL - m.fuel) / 64
+    if out_of_time { fail .Halt(.Timeout) }
+    if found { .Some(move m.saves) } else { .None }
+}
+
+/// The unit every match of `r` must start with, if there is one.
+priv fn first_unit(r: Regex) -> Option<u16> {
+    if r.ignore_case { return .None }
+    let i: u64 = 0
+    while i < r.insts.len() {
+        match r.insts[i] {
+            .Save(_) => {}
+            .Char { c, back } => return if !back && c < 0xd800 { .Some(c.to_u16()) } else { .None }
+            _ => return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+/// One match, as every string method needs it.
+priv struct Found {
+    from: u64
+    to: u64
+    /// The groups after the whole match.
+    groups: Vec<Option<Text>>
+    names: Vec<(Text, Option<Text>)>
+}
+
+@inline priv fn is_global(vm: Vm, row: u32) -> bool { vm.heap.regexps.rows[row].flags.contains("g") }
+
+/// RegExpBuiltinExec: the group bounds, moving `lastIndex` for a global or sticky expression.
+priv fn exec_bounds(mut vm: Vm, code: Code, o: ObjId, row: u32, s: StrId) -> Option<Vec<u32>> needs { Host } fails { Fault } {
+    flatten(mut vm.heap, s)
+    let sticky = vm.heap.regexps.rows[row].flags.contains("y")
+    let moves = sticky || is_global(vm, row)
+    let last = to_integer(to_number(mut vm, code, get(mut vm, code, .Object(o), o, K_LAST_INDEX)?)?)
+    let from: u64 = 0
+    if moves {
+        if last > str_len(vm.heap, s).to_f64() {
+            set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))?
+            return .None
+        }
+        from = std.num.max(last, 0.0).to_u64()
+    }
+    let r = search_regexp(mut vm, row, s, from, sticky)?
+    if moves {
+        let next: f64 = if r is .Some(b) { b[1].to_f64() } else { 0.0 }
+        set(mut vm, code, o, K_LAST_INDEX, .Num(next))?
+    }
+    r
+}
+
+/// Group `g` of `bounds` in `s`.
+priv fn group_text(vm: Vm, s: StrId, bounds: [u32], g: u64) -> Option<Text> {
+    let from = bounds[g * 2]
+    let to = bounds[g * 2 + 1]
+    if from == UNSET || to == UNSET { return .None }
+    .Some(text_of(vm.heap, s).slice(from.to_u64(), to.to_u64()))
+}
+
+priv fn found_of(vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Found {
+    let f = Found { from: bounds[0].to_u64(), to: bounds[1].to_u64(), groups: [], names: [] }
+    for g in 1..bounds.len() / 2 { f.groups.push(group_text(vm, s, bounds, g)) }
+    for n in vm.heap.regexps.rows[row].program.names { f.names.push((n.0.clone(), group_text(vm, s, bounds, n.1.to_u64()))) }
+    f
+}
+
+/// The array `exec` gives for a match.
+priv fn match_array(mut vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Value {
+    let items: Vec<Value> = []
+    for g in 0..bounds.len() / 2 {
+        let t = group_text(vm, s, bounds, g)
+        items.push(match t { .Some(x) => hold(mut vm, text_value(mut vm, x.clone())), .None => .Undefined })
+    }
+    let list = items.clone()
+    let o = hold_obj(mut vm, new_array(mut vm, move items))
+    add_prop(mut vm.heap, o, K_INDEX, .Num(bounds[0].to_f64()), F_ALL)
+    add_prop(mut vm.heap, o, K_INPUT, .Str(s), F_ALL)
+    let groups: Value = .Undefined
+    let pairs: Vec<(Text, u32)> = vm.heap.regexps.rows[row].program.names.clone()
+    if !pairs.is_empty() {
+        let g = add_obj(mut vm.heap, .None, .Plain)
+        for p in pairs {
+            let k = text_key(mut vm.heap, p.0)
+            add_missing(mut vm.heap, g, k, list[p.1], F_ALL)
+        }
+        groups = .Object(g)
+    }
+    add_prop(mut vm.heap, o, K_GROUPS, groups, F_ALL)
+    if vm.heap.regexps.rows[row].flags.contains("d") {
+        let spans: Vec<Value> = []
+        for g in 0..bounds.len() / 2 {
+            if bounds[g * 2] == UNSET || bounds[g * 2 + 1] == UNSET {
+                spans.push(.Undefined)
+            } else {
+                spans.push(hold(mut vm, .Object(new_array(mut vm, [.Num(bounds[g * 2].to_f64()), .Num(bounds[g * 2 + 1].to_f64())]))))
+            }
+        }
+        let by_name: Value = .Undefined
+        if !pairs.is_empty() {
+            let g = add_obj(mut vm.heap, .None, .Plain)
+            for p in pairs {
+                let k = text_key(mut vm.heap, p.0)
+                add_missing(mut vm.heap, g, k, spans[p.1], F_ALL)
+            }
+            by_name = .Object(g)
+        }
+        let x = new_array(mut vm, move spans)
+        add_prop(mut vm.heap, x, K_GROUPS, by_name, F_ALL)
+        add_prop(mut vm.heap, o, K_INDICES, .Object(x), F_ALL)
+    }
+    .Object(o)
+}
+
+/// Whether `r` still has the `exec` it was made with, so that nothing can tell it was not called.
+priv fn plain_exec(mut vm: Vm, code: Code, r: ObjId) -> Option<u32> needs { Host } fails { Fault } {
+    let .RegExp(row) = kind_of(vm.heap, r) else { return .None }
+    let usual = vm.realm.regexp_exec
+    if is_same_obj(get(mut vm, code, .Object(r), r, K_EXEC)?, usual) { .Some(row) } else { .None }
+}
+
+/// RegExpExec, giving the match as an array or null.
+priv fn exec_value(mut vm: Vm, code: Code, r: ObjId, s: StrId) -> Value needs { Host } fails { Fault } {
+    if plain_exec(mut vm, code, r)? is .Some(row) {
+        let b = exec_bounds(mut vm, code, r, row, s)?
+        return match b { .Some(x) => match_array(mut vm, row, s, x), .None => .Null }
+    }
+    let f = get(mut vm, code, .Object(r), r, K_EXEC)?
+    let v = call(mut vm, code, f, .Object(r), [.Str(s)])?
+    if v is .Object(_) | .Null { return hold(mut vm, v) }
+    fail type_error(mut vm, code, "RegExp exec method returned something other than an Object or null")
+}
+
+/// RegExpExec, giving what the string methods use of the match.
+priv fn exec_found(mut vm: Vm, code: Code, r: ObjId, s: StrId) -> Option<Found> needs { Host } fails { Fault } {
+    if plain_exec(mut vm, code, r)? is .Some(row) {
+        let b = exec_bounds(mut vm, code, r, row, s)?
+        return match b { .Some(x) => .Some(found_of(vm, row, s, x)), .None => .None }
+    }
+    let v = exec_value(mut vm, code, r, s)?
+    let .Object(o) = v else { return .None }
+    let whole = to_text(mut vm, code, get(mut vm, code, v, o, index_key(0))?)?
+    let at = to_int(mut vm, code, get(mut vm, code, v, o, K_INDEX)?)?
+    let from = std.num.min(std.num.max(at, 0.0).to_u64(), str_len(vm.heap, s))
+    let n = to_int(mut vm, code, get(mut vm, code, v, o, K_LENGTH)?)?
+    let f = Found { from, to: from + whole.len(), groups: [], names: [] }
+    for i in 1..std.num.max(n, 1.0).to_u32() {
+        let g = get(mut vm, code, v, o, index_key(i))?
+        f.groups.push(if g is .Undefined { .None } else { .Some(to_text(mut vm, code, g)?) })
+    }
+    let named = get(mut vm, code, v, o, K_GROUPS)?
+    if named is .Object(x) {
+        for k in own_keys(mut vm, code, x)? {
+            let g = get(mut vm, code, named, x, k)?
+            f.names.push((Text.of(key_show(vm.heap, k)), if g is .Undefined { .None } else { .Some(to_text(mut vm, code, g)?) }))
+        }
+    }
+    .Some(f)
+}
+
+priv fn reg_exp_exec(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, row) = this_regexp(mut vm, code, a, "exec")?
+    let s = arg_str(mut vm, code, a, 0)?
+    let b = exec_bounds(mut vm, code, o, row, s)?
+    match b { .Some(x) => match_array(mut vm, row, s, x), .None => .Null }
+}
+
+/// The receiver as any object, which the symbol methods accept.
+priv fn this_searcher(mut vm: Vm, code: Code, a: Args, name: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { return o }
+    fail type_error(mut vm, code, "RegExp.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn reg_exp_test(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_searcher(mut vm, code, a, "test")?
+    let s = arg_str(mut vm, code, a, 0)?
+    if plain_exec(mut vm, code, o)? is .Some(row) { return .Bool(exec_bounds(mut vm, code, o, row, s)? is .Some(_)) }
+    .Bool(!(exec_value(mut vm, code, o, s)? is .Null))
+}
+
+priv fn flags_of(mut vm: Vm, code: Code, o: ObjId) -> str needs { Host } fails { Fault } {
+    to_text(mut vm, code, get(mut vm, code, .Object(o), o, K_FLAGS)?)?.to_utf8()
+}
+
+/// Moves `lastIndex` past an empty match.
+priv fn step_past(mut vm: Vm, code: Code, o: ObjId, s: StrId, unicode: bool) needs { Host } fails { Fault } {
+    let at = to_int(mut vm, code, get(mut vm, code, .Object(o), o, K_LAST_INDEX)?)?
+    let by: u64 = 1
+    if unicode && at >= 0.0 && at < str_len(vm.heap, s).to_f64() { by = scalar_units(text_of(vm.heap, s).scalar(at.to_u64())) }
+    set(mut vm, code, o, K_LAST_INDEX, .Num(at + by.to_f64()))?
+}
+
+priv fn reg_exp_match(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_searcher(mut vm, code, a, "[Symbol.match]")?
+    let s = arg_str(mut vm, code, a, 0)?
+    let flags = flags_of(mut vm, code, o)?
+    if !flags.contains("g") { return exec_value(mut vm, code, o, s)? }
+    let unicode = flags.contains("u") || flags.contains("v")
+    set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))?
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let any = false
+    while exec_found(mut vm, code, o, s)? is .Some(f) {
+        tick(mut vm, code)?
+        any = true
+        flatten(mut vm.heap, s)
+        let v = text_value(mut vm, text_of(vm.heap, s).slice(f.from, f.to))
+        charge(mut vm.heap, 1)
+        push_item(mut vm.heap, out, v)
+        if f.from == f.to { step_past(mut vm, code, o, s, unicode)? }
+    }
+    if any { .Object(out) } else { .Null }
+}
+
+priv fn reg_exp_match_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_searcher(mut vm, code, a, "[Symbol.matchAll]")?
+    let s = arg_str(mut vm, code, a, 0)?
+    let flags = flags_of(mut vm, code, o)?
+    let last = get(mut vm, code, .Object(o), o, K_LAST_INDEX)?
+    let source = hold(mut vm, get(mut vm, code, .Object(o), o, K_SOURCE)?)
+    let fl = hold(mut vm, str_value(mut vm.heap, flags))
+    let usual = vm.realm.regexp
+    let copy = hold(mut vm, make_regexp(mut vm, code, usual, source, fl)?)
+    if copy is .Object(c) { set(mut vm, code, c, K_LAST_INDEX, last)? }
+    let it = add_obj(mut vm.heap, .Some(vm.realm.regexp_iter), .RegExpIter)
+    set_items(mut vm.heap, it, [copy, .Str(s)])
+    .Object(it)
+}
+
+/// The next match of a `matchAll` iterator.
+priv fn step_regexp(mut vm: Vm, code: Code, it: ObjId) -> Option<Value> needs { Host } fails { Fault } {
+    let .Object(r) = item(vm.heap, it, 0) else { return .None }
+    let .Str(s) = item(vm.heap, it, 1) else { return .None }
+    let v = exec_value(mut vm, code, r, s)?
+    let flags = if v is .Null { "" } else { flags_of(mut vm, code, r)? }
+    let .Object(m) = v else {
+        set_items(mut vm.heap, it, [])
+        return .None
+    }
+    if !flags.contains("g") {
+        set_items(mut vm.heap, it, [])
+        return .Some(v)
+    }
+    let whole = to_str(mut vm, code, get(mut vm, code, v, m, index_key(0))?)?
+    if str_len(vm.heap, whole) == 0 { step_past(mut vm, code, r, s, flags.contains("u") || flags.contains("v"))? }
+    .Some(v)
+}
+
+priv fn reg_exp_replace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_searcher(mut vm, code, a, "[Symbol.replace]")?
+    let s = arg_str(mut vm, code, a, 0)?
+    let with = arg(vm, a, 1)
+    let calls = is_callable(vm, with)
+    let template: Text = .Ascii("")
+    if !calls { template = to_text(mut vm, code, with)? }
+    let flags = flags_of(mut vm, code, o)?
+    let all = flags.contains("g")
+    let unicode = flags.contains("u") || flags.contains("v")
+    if all { set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))? }
+    let found: Vec<Found> = []
+    while exec_found(mut vm, code, o, s)? is .Some(f) {
+        tick(mut vm, code)?
+        let blank = f.from == f.to
+        found.push(move f)
+        if !all { break }
+        if blank { step_past(mut vm, code, o, s, unicode)? }
+    }
+    if found.is_empty() { return .Str(s) }
+    flatten(mut vm.heap, s)
+    let out = TextBuilder.new()
+    let from: u64 = 0
+    for f in found {
+        if f.from < from { continue }
+        out.push_range(text_of(vm.heap, s), from, f.from)
+        if calls {
+            let floor = vm.roots.len()
+            let args: Vec<Value> = [hold(mut vm, text_value(mut vm, text_of(vm.heap, s).slice(f.from, f.to)))]
+            for g in f.groups { args.push(match g { .Some(t) => hold(mut vm, text_value(mut vm, t.clone())), .None => .Undefined }) }
+            args.push(.Num(f.from.to_f64()))
+            args.push(.Str(s))
+            if !f.names.is_empty() {
+                let g = hold_obj(mut vm, add_obj(mut vm.heap, .None, .Plain))
+                for n in f.names {
+                    let v: Value = match n.1 { .Some(t) => text_value(mut vm, t.clone()), .None => .Undefined }
+                    let k = text_key(mut vm.heap, n.0)
+                    add_missing(mut vm.heap, g, k, v, F_ALL)
+                }
+                args.push(.Object(g))
+            }
+            let v = call(mut vm, code, with, .Undefined, args)?
+            let t = to_text(mut vm, code, v)?
+            out.push_text(t)
+            vm.roots.truncate(floor)
+            flatten(mut vm.heap, s)
+        } else {
+            expand(mut out, template, text_of(vm.heap, s), f.from, f.to, f.groups, f.names)
+        }
+        if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
+        from = f.to
+    }
+    let n = str_len(vm.heap, s)
+    out.push_range(text_of(vm.heap, s), from, n)
+    text_value(mut vm, out.finish())
+}
+
+priv fn reg_exp_search(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_searcher(mut vm, code, a, "[Symbol.search]")?
+    let s = arg_str(mut vm, code, a, 0)?
+    let last = get(mut vm, code, .Object(o), o, K_LAST_INDEX)?
+    set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))?
+    let f = exec_found(mut vm, code, o, s)?
+    set(mut vm, code, o, K_LAST_INDEX, last)?
+    match f { .Some(x) => .Num(x.from.to_f64()), .None => .Num(-1.0) }
+}
+
+priv fn reg_exp_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_searcher(mut vm, code, a, "[Symbol.split]")?
+    let s = arg_str(mut vm, code, a, 0)?
+    flatten(mut vm.heap, s)
+    let max: u32 = 0xffff_ffff
+    if !(arg(vm, a, 1) is .Undefined) { max = to_uint32(arg_num(mut vm, code, a, 1)?) }
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    if max == 0 { return .Object(out) }
+
+    // Splitting never moves the receiver, so it searches with a sticky-free copy of it.
+    let source = hold(mut vm, get(mut vm, code, .Object(o), o, K_SOURCE)?)
+    let flags = flags_of(mut vm, code, o)?
+    let fl = hold(mut vm, str_value(mut vm.heap, flags))
+    let usual = vm.realm.regexp
+    let .Object(c) = hold(mut vm, make_regexp(mut vm, code, usual, source, fl)?) else { return .Undefined }
+    let .RegExp(row) = kind_of(vm.heap, c) else { return .Undefined }
+    let n = str_len(vm.heap, s)
+    if n == 0 {
+        if search_regexp(mut vm, row, s, 0, true)? is .None { push_item(mut vm.heap, out, .Str(s)) }
+        return .Object(out)
+    }
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        tick(mut vm, code)?
+        let .Some(b) = search_regexp(mut vm, row, s, at, false)? else { break }
+        let start = b[0].to_u64()
+        let end = b[1].to_u64()
+        if start >= n { break }
+        if end == start && start == from || end == from {
+            at = std.num.max(at, start) + 1
+            continue
+        }
+        let piece = text_value(mut vm, text_of(vm.heap, s).slice(from, start))
+        push_item(mut vm.heap, out, piece)
+        if vm.heap.objs.get(out).items.len() >= max.to_u64() { return .Object(out) }
+        for g in 1..b.len() / 2 {
+            let v: Value = match group_text(vm, s, b, g) { .Some(t) => text_value(mut vm, t.clone()), .None => .Undefined }
+            push_item(mut vm.heap, out, v)
+            if vm.heap.objs.get(out).items.len() >= max.to_u64() { return .Object(out) }
+        }
+        from = end
+        at = if end == start { end + 1 } else { end }
+    }
+    let rest = text_value(mut vm, text_of(vm.heap, s).slice(from, n))
+    push_item(mut vm.heap, out, rest)
+    .Object(out)
+}
+
+// Describing.
+
+/// The source with a `/` or line end outside a class escaped, so that it reads back as a literal.
+priv fn shown_source(t: Text) -> Text {
+    if t.len() == 0 { return .Ascii("(?:)") }
+    let out = TextBuilder.new()
+    let in_class = false
+    let i: u64 = 0
+    while i < t.len() {
+        let u = t.unit(i)
+        if u == '\\' && i + 1 < t.len() {
+            out.push_unit(u)
+            i += 1
+            u = t.unit(i)
+        } else if u == '[' { in_class = true } else if u == ']' { in_class = false } else if u == '/' && !in_class { out.push_unit('\\') }
+        if u == '\n' { out.push_str("\\n") } else if u == '\r' { out.push_str("\\r") } else if u == 0x2028 { out.push_str("\\u2028") } else if u == 0x2029 { out.push_str("\\u2029") } else { out.push_unit(u) }
+        i += 1
+    }
+    out.finish()
+}
+
+priv fn reg_exp_source(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    if is_same_obj(this_of(vm, a), .Object(vm.realm.regexp)) { return str_value(mut vm.heap, "(?:)") }
+    let (_, row) = this_regexp(mut vm, code, a, "source")?
+    text_value(mut vm, shown_source(vm.heap.regexps.rows[row].source))
+}
+
+priv fn reg_exp_flags(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, row) = this_regexp(mut vm, code, a, "flags")?
+    str_value(mut vm.heap, vm.heap.regexps.rows[row].flags)
+}
+
+priv fn has_flag(mut vm: Vm, code: Code, a: Args, flag: str, name: str) -> Value fails { Fault } {
+    if is_same_obj(this_of(vm, a), .Object(vm.realm.regexp)) { return .Undefined }
+    let (_, row) = this_regexp(mut vm, code, a, name)?
+    .Bool(vm.heap.regexps.rows[row].flags.contains(flag))
+}
+
+priv fn reg_exp_dot_all(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { has_flag(mut vm, code, a, "s", "dotAll")? }
+priv fn reg_exp_global(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { has_flag(mut vm, code, a, "g", "global")? }
+priv fn reg_exp_has_indices(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { has_flag(mut vm, code, a, "d", "hasIndices")? }
+priv fn reg_exp_ignore_case(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { has_flag(mut vm, code, a, "i", "ignoreCase")? }
+priv fn reg_exp_multiline(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { has_flag(mut vm, code, a, "m", "multiline")? }
+priv fn reg_exp_sticky(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { has_flag(mut vm, code, a, "y", "sticky")? }
+priv fn reg_exp_unicode(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { has_flag(mut vm, code, a, "u", "unicode")? }
+priv fn reg_exp_unicode_sets(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { has_flag(mut vm, code, a, "v", "unicodeSets")? }
+
+priv fn reg_exp_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_searcher(mut vm, code, a, "toString")?
+    let out = TextBuilder.new()
+    out.push_unit('/')
+    let source = to_text(mut vm, code, get(mut vm, code, .Object(o), o, K_SOURCE)?)?
+    out.push_text(source)
+    out.push_unit('/')
+    out.push_str(flags_of(mut vm, code, o)?)
+    text_value(mut vm, out.finish())
+}

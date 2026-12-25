@@ -1,0 +1,631 @@
+/// `Number`, `Boolean`, `BigInt`, `Symbol`, `Math` and the global number functions.
+namespace js
+
+priv fn install_number(mut vm: Vm) {
+    let p = vm.realm.number
+    methods(mut vm, p, [
+        ("toExponential", 1, .NumberToExponential), ("toFixed", 1, .NumberToFixed), ("toLocaleString", 0, .NumberToLocaleString)
+        ("toPrecision", 1, .NumberToPrecision), ("toString", 1, .NumberToString), ("valueOf", 0, .NumberValueOf)
+    ])
+    let f = constructor(mut vm, "Number", 1, .NumberConstructor, p)
+    let float = native_fn(mut vm, "parseFloat", 1, .ParseFloat, [])
+    let int = native_fn(mut vm, "parseInt", 2, .ParseInt, [])
+    methods(mut vm, f, [("isFinite", 1, .NumberIsFinite), ("isInteger", 1, .NumberIsInteger), ("isNaN", 1, .NumberIsNaN), ("isSafeInteger", 1, .NumberIsSafeInteger)])
+    let k = name(mut vm.heap, "parseFloat")
+    add_prop(mut vm.heap, f, k, .Object(float), F_HIDDEN)
+    k = name(mut vm.heap, "parseInt")
+    add_prop(mut vm.heap, f, k, .Object(int), F_HIDDEN)
+    global(mut vm, "parseFloat", .Object(float))
+    global(mut vm, "parseInt", .Object(int))
+    constants(mut vm, f, [
+        ("EPSILON", 2.220446049250313e-16), ("MAX_SAFE_INTEGER", MAX_SAFE_INTEGER), ("MAX_VALUE", 1.7976931348623157e308)
+        ("MIN_SAFE_INTEGER", -MAX_SAFE_INTEGER), ("MIN_VALUE", 5e-324), ("NaN", std.f64.NAN)
+        ("NEGATIVE_INFINITY", -std.f64.INFINITY), ("POSITIVE_INFINITY", std.f64.INFINITY)
+    ])
+    let g = vm.realm.global
+    methods(mut vm, g, [("isFinite", 1, .GlobalIsFinite), ("isNaN", 1, .GlobalIsNaN)])
+
+    let b = vm.realm.boolean
+    methods(mut vm, b, [("toString", 0, .BooleanToString), ("valueOf", 0, .BooleanValueOf)])
+    let _ = constructor(mut vm, "Boolean", 1, .BooleanConstructor, b)
+
+    let big = vm.realm.bigint
+    methods(mut vm, big, [("toLocaleString", 0, .BigIntToLocaleString), ("toString", 0, .BigIntToString), ("valueOf", 0, .BigIntValueOf)])
+    let bf = constructor(mut vm, "BigInt", 1, .BigIntConstructor, big)
+    methods(mut vm, bf, [("asIntN", 2, .BigIntAsIntN), ("asUintN", 2, .BigIntAsUintN)])
+    tag(mut vm, big, "BigInt")
+}
+
+priv fn constants(mut vm: Vm, o: ObjId, list: [(str, f64)]) {
+    for c in list {
+        let k = name(mut vm.heap, c.0)
+        add_prop(mut vm.heap, o, k, .Num(c.1), F_NONE)
+    }
+}
+
+priv fn number_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n: f64 = 0.0
+    if a.count > 0 {
+        n = match to_numeric(mut vm, code, arg(vm, a, 0))? {
+            .Num(x) => x
+            .BigInt(b) => vm.heap.bigs.get(b).to_f64()
+            _ => std.f64.NAN
+        }
+    }
+    if a.target is .Undefined { return .Num(n) }
+    let usual = vm.realm.number
+    let p = target_proto(mut vm, code, a.target, usual)?
+    .Object(add_obj(mut vm.heap, .Some(p), .Number(n)))
+}
+
+priv fn this_num(mut vm: Vm, code: Code, a: Args, name: str) -> f64 fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Num(n) { return n }
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .Number(n) { return n }
+    }
+    fail type_error(mut vm, code, "Number.prototype.$name requires that 'this' be a Number.")
+}
+
+priv fn number_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Num(this_num(mut vm, code, a, "valueOf")?) }
+
+/// A radix argument, or 10 when it is absent.
+priv fn radix(mut vm: Vm, code: Code, a: Args) -> u64 needs { Host } fails { Fault } {
+    if arg(vm, a, 0) is .Undefined { return 10 }
+    let r = arg_int(mut vm, code, a, 0)?
+    if r < 2.0 || r > 36.0 { fail range_error(mut vm, code, "toString() radix must be between 2 and 36") }
+    r.to_u64()
+}
+
+priv fn number_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = this_num(mut vm, code, a, "toString")?
+    let r = radix(mut vm, code, a)?
+    if r == 10 { return .Str(num_str(mut vm, n)) }
+    str_value(mut vm.heap, num_to_radix(n, r))
+}
+
+/// A digit-count argument from `lo` to 100.
+priv fn digits(mut vm: Vm, code: Code, a: Args, lo: f64, name: str) -> u64 needs { Host } fails { Fault } {
+    let d = arg_int(mut vm, code, a, 0)?
+    if d < lo || d > 100.0 { fail range_error(mut vm, code, "$name() argument must be between ${num_to_str(lo)} and 100") }
+    d.to_u64()
+}
+
+priv fn number_to_fixed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = this_num(mut vm, code, a, "toFixed")?
+    let d = digits(mut vm, code, a, 0.0, "toFixed")?
+    str_value(mut vm.heap, num_to_fixed(n, d))
+}
+
+priv fn number_to_exponential(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = this_num(mut vm, code, a, "toExponential")?
+    if arg(vm, a, 0) is .Undefined || n.is_nan() || n.is_infinite() { return str_value(mut vm.heap, num_to_exponential(n, .None)) }
+    let d = digits(mut vm, code, a, 0.0, "toExponential")?
+    str_value(mut vm.heap, num_to_exponential(n, .Some(d)))
+}
+
+priv fn number_to_precision(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = this_num(mut vm, code, a, "toPrecision")?
+    if arg(vm, a, 0) is .Undefined || n.is_nan() || n.is_infinite() { return str_value(mut vm.heap, num_to_str(n)) }
+    let d = digits(mut vm, code, a, 1.0, "toPrecision")?
+    str_value(mut vm.heap, num_to_precision(n, d))
+}
+
+/// Groups the digits of `s` before its point in threes.
+priv fn grouped(s: str) -> str {
+    let b: [u8] = s
+    let from: u64 = if b.len() > 0 && b[0] == '-' { 1 } else { 0 }
+    let end = from
+    while end < b.len() && b[end] >= '0' && b[end] <= '9' { end += 1 }
+    let out = s[0..from].clone()
+    for i in from..end {
+        if i > from && (end - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out.push(s[end..])
+    out
+}
+
+/// English grouping with the fraction digits the options ask for, by default at most three.
+priv fn number_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = this_num(mut vm, code, a, "toLocaleString")?
+    if n.is_nan() { return word(K_NAN) }
+    if n.is_infinite() { return str_value(mut vm.heap, if n > 0.0 { "∞" } else { "-∞" }) }
+    let lo: f64 = 0.0
+    let hi: f64 = 3.0
+    if arg(vm, a, 1) is .Object(o) {
+        let k = name(mut vm.heap, "minimumFractionDigits")
+        let x = get(mut vm, code, .Object(o), o, k)?
+        let k2 = name(mut vm.heap, "maximumFractionDigits")
+        let y = get(mut vm, code, .Object(o), o, k2)?
+        if !(x is .Undefined) {
+            lo = to_int(mut vm, code, x)?
+            hi = std.f64.max(hi, lo)
+        }
+        if !(y is .Undefined) {
+            hi = to_int(mut vm, code, y)?
+            if x is .Undefined { lo = std.f64.min(lo, hi) }
+        }
+        if lo < 0.0 || hi > 100.0 || lo > hi { fail range_error(mut vm, code, "maximumFractionDigits value is out of range.") }
+    }
+    let s = num_to_fixed(n, hi.to_u64())
+    if hi > lo {
+        let b: [u8] = s
+        let end = b.len()
+        let keep = b.len() - (hi - lo).to_u64()
+        while end > keep && b[end - 1] == '0' { end -= 1 }
+        if b[end - 1] == '.' { end -= 1 }
+        s = s[0..end].clone()
+    }
+    if s == "-0" { s = "-0" }
+    str_value(mut vm.heap, grouped(s))
+}
+
+priv fn number_is_finite(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Num(n) && !n.is_nan() && !n.is_infinite()) }
+priv fn number_is_nan(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Num(n) && n.is_nan()) }
+priv fn number_is_integer(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Num(n) && n.trunc() == n && !n.is_infinite()) }
+priv fn number_is_safe_integer(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Num(n) && n.trunc() == n && n.abs() <= MAX_SAFE_INTEGER) }
+
+priv fn global_is_finite(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Bool(!n.is_nan() && !n.is_infinite())
+}
+
+priv fn global_is_nan(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { .Bool(arg_num(mut vm, code, a, 0)?.is_nan()) }
+
+priv fn parse_float(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = arg_str(mut vm, code, a, 0)?
+    let t = flat_text(mut vm, s)
+    let from = t.skip_space(0)
+    let i = from
+    let n = t.len()
+    if i < n && (t.unit(i) == '+' || t.unit(i) == '-') { i += 1 }
+    if t.matches_at(.Ascii("Infinity"), i) { return .Num(if t.unit(from) == '-' { -std.f64.INFINITY } else { std.f64.INFINITY }) }
+    let digits: u64 = 0
+    while i < n && is_digit_unit(t.unit(i)) {
+        i += 1
+        digits += 1
+    }
+    if i < n && t.unit(i) == '.' {
+        let j = i + 1
+        while j < n && is_digit_unit(t.unit(j)) {
+            j += 1
+            digits += 1
+        }
+        i = j
+    }
+    if digits == 0 { return .Num(std.f64.NAN) }
+    if i < n && (t.unit(i) == 'e' || t.unit(i) == 'E') {
+        let j = i + 1
+        if j < n && (t.unit(j) == '+' || t.unit(j) == '-') { j += 1 }
+        if j < n && is_digit_unit(t.unit(j)) {
+            while j < n && is_digit_unit(t.unit(j)) { j += 1 }
+            i = j
+        }
+    }
+    .Num(text_to_num(t.slice(from, i)))
+}
+
+@inline priv fn is_digit_unit(u: u16) -> bool { u >= '0' && u <= '9' }
+
+priv fn parse_int(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = arg_str(mut vm, code, a, 0)?
+    let r = to_int32(arg_num(mut vm, code, a, 1)?)
+    let t = flat_text(mut vm, s)
+    let i = t.skip_space(0)
+    let n = t.len()
+    let minus = false
+    if i < n && (t.unit(i) == '+' || t.unit(i) == '-') {
+        minus = t.unit(i) == '-'
+        i += 1
+    }
+    if r != 0 && (r < 2 || r > 36) { return .Num(std.f64.NAN) }
+    if (r == 0 || r == 16) && i + 1 < n && t.unit(i) == '0' && (t.unit(i + 1) == 'x' || t.unit(i + 1) == 'X') {
+        i += 2
+        r = 16
+    }
+    if r == 0 { r = 10 }
+    let from = i
+    while i < n && t.unit(i) < 128 && digit_value(t.unit(i).to_u8()) < r.to_u64() { i += 1 }
+    if i == from { return .Num(std.f64.NAN) }
+    let .Ascii(d) = t.slice(from, i) else { return .Num(std.f64.NAN) }
+    let x = digits_to_num(d, r.to_u64()) ?? std.f64.NAN
+    .Num(if minus { -x } else { x })
+}
+
+// Boolean.
+
+priv fn boolean_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let b = truthy(vm, arg(vm, a, 0))
+    if a.target is .Undefined { return .Bool(b) }
+    let usual = vm.realm.boolean
+    let p = target_proto(mut vm, code, a.target, usual)?
+    .Object(add_obj(mut vm.heap, .Some(p), .Boolean(b)))
+}
+
+priv fn boolean_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Bool(_) { return v }
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .Boolean(b) { return .Bool(b) }
+    }
+    fail type_error(mut vm, code, "Boolean.prototype.valueOf requires that 'this' be a Boolean.")
+}
+
+priv fn boolean_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    if boolean_value_of(mut vm, code, a)? is .Bool(b) && b { word(K_TRUE) } else { word(K_FALSE) }
+}
+
+// BigInt.
+
+priv fn big_int_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = to_primitive(mut vm, code, arg(vm, a, 0), .Number)?
+    match v {
+        .Num(n) => {
+            if n.trunc() != n || n.is_nan() || n.is_infinite() { fail range_error(mut vm, code, "The number ${num_to_str(n)} cannot be converted to a BigInt because it is not an integer") }
+            big_value(mut vm, num_to_bigint(n))
+        }
+        _ => to_big(mut vm, code, v)?
+    }
+}
+
+/// ToBigInt.
+priv fn to_big(mut vm: Vm, code: Code, v: Value) -> Value needs { Host } fails { Fault } {
+    match to_primitive(mut vm, code, v, .Number)? {
+        .BigInt(b) => .BigInt(b)
+        .Bool(b) => big_value(mut vm, std.bigint.BigInt.from_u64(if b { 1 } else { 0 }))
+        .Str(s) => {
+            let t = flat_text(mut vm, s).clone()
+            let .Some(b) = text_to_bigint(t) else { fail throw_error(mut vm, code, .SyntaxError, "Cannot convert ${t.to_utf8()} to a BigInt") }
+            big_value(mut vm, move b)
+        }
+        other => {
+            let what = key_text(mut vm, other)
+            fail type_error(mut vm, code, "Cannot convert $what to a BigInt")
+        }
+    }
+}
+
+priv fn this_big(mut vm: Vm, code: Code, a: Args) -> BigId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .BigInt(b) { return b }
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .BigInt(b) { return b }
+    }
+    fail type_error(mut vm, code, "BigInt.prototype.valueOf requires that 'this' be a BigInt")
+}
+
+priv fn big_int_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .BigInt(this_big(mut vm, code, a)?) }
+
+priv fn big_int_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let b = this_big(mut vm, code, a)?
+    let r = radix(mut vm, code, a)?
+    let s = vm.heap.bigs.get(b).to_str_radix(r.to_u32())
+    str_value(mut vm.heap, s)
+}
+
+priv fn big_int_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let b = this_big(mut vm, code, a)?
+    let s = grouped(vm.heap.bigs.get(b).to_str())
+    str_value(mut vm.heap, s)
+}
+
+priv fn big_int_wrap(mut vm: Vm, code: Code, a: Args, signed: bool) -> Value needs { Host } fails { Fault } {
+    let bits = arg_int(mut vm, code, a, 0)?
+    if bits < 0.0 || bits > MAX_SAFE_INTEGER { fail range_error(mut vm, code, "Invalid value: not (convertible to) a safe integer") }
+    let .BigInt(id) = to_big(mut vm, code, arg(vm, a, 1))? else { return .Undefined }
+    let x = vm.heap.bigs.get(id).clone()
+    if bits == 0.0 { return big_value(mut vm, std.bigint.BigInt.zero()) }
+    if bits > x.bit_len().to_f64() + 1.0 && (signed || !x.is_neg()) { return .BigInt(id) }
+    if bits > MAX_BIG_BITS.to_f64() { fail range_error(mut vm, code, "Maximum BigInt size exceeded") }
+    let m = std.bigint.BigInt.one().shl(bits.to_u64())
+    let r = x.bit_and(m.sub(std.bigint.BigInt.one()))
+    if signed && r.bit_len() == bits.to_u64() { r = r.sub(m) }
+    big_value(mut vm, move r)
+}
+
+priv fn big_int_as_int_n(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { big_int_wrap(mut vm, code, a, true)? }
+priv fn big_int_as_uint_n(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { big_int_wrap(mut vm, code, a, false)? }
+
+// Symbol.
+
+priv fn install_symbol(mut vm: Vm) {
+    let p = vm.realm.symbol
+    methods(mut vm, p, [("toString", 0, .SymbolToString), ("valueOf", 0, .SymbolValueOf)])
+    getter(mut vm, p, name(mut vm.heap, "description"), "description", .SymbolDescription)
+    let h = native_fn(mut vm, "[Symbol.toPrimitive]", 1, .SymbolValueOf, [])
+    add_prop(mut vm.heap, p, S_TO_PRIMITIVE, .Object(h), F_CONFIGURABLE)
+    tag(mut vm, p, "Symbol")
+    let f = constructor(mut vm, "Symbol", 0, .SymbolConstructor, p)
+    methods(mut vm, f, [("for", 1, .SymbolFor), ("keyFor", 1, .SymbolKeyFor)])
+    for i in 0..SYMBOLS.len() {
+        let k = name(mut vm.heap, SYMBOLS[i])
+        add_prop(mut vm.heap, f, k, .Symbol(SymbolId { at: i.to_u32() }), F_NONE)
+    }
+}
+
+priv fn symbol_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if !(a.target is .Undefined) { fail type_error(mut vm, code, "Symbol is not a constructor") }
+    let t: Option<Text> = if arg(vm, a, 0) is .Undefined { .None } else { .Some(to_text(mut vm, code, arg(vm, a, 0))?) }
+    charge(mut vm.heap, 4)
+    .Symbol(add_symbol(mut vm.heap, move t))
+}
+
+priv fn symbol_for(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let t = to_text(mut vm, code, arg(vm, a, 0))?
+    for i in SYMBOLS.len()..vm.heap.symbols.len() {
+        let s = vm.heap.symbols[i]
+        if s.registered && s.text is .Some(x) && x == t { return .Symbol(SymbolId { at: i.to_u32() }) }
+    }
+    let s = add_symbol(mut vm.heap, .Some(move t))
+    vm.heap.symbols[s.at].registered = true
+    .Symbol(s)
+}
+
+priv fn symbol_key_for(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let .Symbol(s) = arg(vm, a, 0) else { fail type_error(mut vm, code, "${describe(vm, arg(vm, a, 0))} is not a symbol") }
+    if !vm.heap.symbols[s.at].registered { return .Undefined }
+    let t = vm.heap.symbols[s.at].text.clone() ?? Text.empty()
+    text_value(mut vm, move t)
+}
+
+priv fn this_symbol(mut vm: Vm, code: Code, a: Args) -> SymbolId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Symbol(s) { return s }
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .Symbol(s) { return s }
+    }
+    fail type_error(mut vm, code, "Symbol.prototype method requires that 'this' be a Symbol")
+}
+
+priv fn symbol_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let s = this_symbol(mut vm, code, a)?
+    str_value(mut vm.heap, symbol_show(vm.heap, s))
+}
+
+priv fn symbol_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { .Symbol(this_symbol(mut vm, code, a)?) }
+
+priv fn symbol_description(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let s = this_symbol(mut vm, code, a)?
+    let .Some(t) = vm.heap.symbols[s.at].text.clone() else { return .Undefined }
+    text_value(mut vm, move t)
+}
+
+// Math.
+
+priv fn install_math(mut vm: Vm) {
+    let m = new_object(mut vm)
+    methods(mut vm, m, [
+        ("abs", 1, .MathAbs), ("acos", 1, .MathAcos), ("acosh", 1, .MathAcosh), ("asin", 1, .MathAsin), ("asinh", 1, .MathAsinh)
+        ("atan", 1, .MathAtan), ("atan2", 2, .MathAtan2), ("atanh", 1, .MathAtanh), ("cbrt", 1, .MathCbrt), ("ceil", 1, .MathCeil)
+        ("clz32", 1, .MathClz32), ("cos", 1, .MathCos), ("cosh", 1, .MathCosh), ("exp", 1, .MathExp), ("expm1", 1, .MathExpm1)
+        ("floor", 1, .MathFloor), ("fround", 1, .MathFround), ("hypot", 2, .MathHypot), ("imul", 2, .MathImul), ("log", 1, .MathLog)
+        ("log10", 1, .MathLog10), ("log1p", 1, .MathLog1p), ("log2", 1, .MathLog2), ("max", 2, .MathMax), ("min", 2, .MathMin)
+        ("pow", 2, .MathPow), ("random", 0, .MathRandom), ("round", 1, .MathRound), ("sign", 1, .MathSign), ("sin", 1, .MathSin)
+        ("sinh", 1, .MathSinh), ("sqrt", 1, .MathSqrt), ("tan", 1, .MathTan), ("tanh", 1, .MathTanh), ("trunc", 1, .MathTrunc)
+    ])
+    constants(mut vm, m, [
+        ("E", 2.718281828459045), ("LN10", 2.302585092994046), ("LN2", 0.6931471805599453), ("LOG10E", 0.4342944819032518)
+        ("LOG2E", 1.4426950408889634), ("PI", 3.141592653589793), ("SQRT1_2", 0.7071067811865476), ("SQRT2", 1.4142135623730951)
+    ])
+    tag(mut vm, m, "Math")
+    global(mut vm, "Math", .Object(m))
+}
+
+priv fn math_abs(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(n.abs())
+}
+
+priv fn math_acos(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.acos(n))
+}
+
+priv fn math_acosh(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(if n < 1.0 { std.f64.NAN } else if n > 1e150 { std.f64.ln(n) + 0.6931471805599453 } else { std.f64.log1p(n - 1.0 + std.f64.sqrt((n - 1.0) * (n + 1.0))) })
+}
+
+priv fn math_asin(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.asin(n))
+}
+
+priv fn math_asinh(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(if n == 0.0 || n.is_infinite() { n } else { asinh_of(n) })
+}
+
+priv fn math_atan(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.atan(n))
+}
+
+priv fn math_atanh(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(0.5 * std.f64.log1p(2.0 * n / (1.0 - n)))
+}
+
+priv fn math_cbrt(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.cbrt(n))
+}
+
+priv fn math_ceil(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(n.ceil())
+}
+
+priv fn math_cos(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.cos(n))
+}
+
+priv fn math_cosh(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.cosh(n))
+}
+
+priv fn math_exp(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.exp(n))
+}
+
+priv fn math_expm1(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.expm1(n))
+}
+
+priv fn math_floor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(n.floor())
+}
+
+priv fn math_fround(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(n.to_f32().to_f64())
+}
+
+priv fn math_log(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.ln(n))
+}
+
+priv fn math_log10(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.log10(n))
+}
+
+priv fn math_log1p(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.log1p(n))
+}
+
+priv fn math_log2(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.log2(n))
+}
+
+priv fn math_sin(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.sin(n))
+}
+
+priv fn math_sinh(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.sinh(n))
+}
+
+priv fn math_sqrt(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.sqrt(n))
+}
+
+priv fn math_tan(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.tan(n))
+}
+
+priv fn math_tanh(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(std.f64.tanh(n))
+}
+
+priv fn math_trunc(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(n.trunc())
+}
+
+priv fn math_sign(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    .Num(if n > 0.0 { 1.0 } else if n < 0.0 { -1.0 } else { n })
+}
+
+priv fn asinh_of(n: f64) -> f64 {
+    let x = n.abs()
+    let r = if x > 1e150 { std.f64.ln(x) + 0.6931471805599453 } else { std.f64.log1p(x + x * x / (1.0 + std.f64.sqrt(x * x + 1.0))) }
+    if n < 0.0 { -r } else { r }
+}
+
+priv fn math_round(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = arg_num(mut vm, code, a, 0)?
+    if n.is_nan() || n.is_infinite() || n.abs() >= 4503599627370496.0 { return .Num(n) }
+    if n < 0.0 && n >= -0.5 { return .Num(-0.0) }
+    let f = n.floor()
+    .Num(if n - f >= 0.5 { f + 1.0 } else if f == 0.0 { n * 0.0 } else { f })
+}
+
+priv fn math_atan2(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let y = arg_num(mut vm, code, a, 0)?
+    let x = arg_num(mut vm, code, a, 1)?
+    .Num(std.f64.atan2(y, x))
+}
+
+priv fn math_pow(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let x = arg_num(mut vm, code, a, 0)?
+    let y = arg_num(mut vm, code, a, 1)?
+    .Num(num_pow(x, y))
+}
+
+priv fn math_imul(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let x = to_uint32(arg_num(mut vm, code, a, 0)?).to_u64()
+    let y = to_uint32(arg_num(mut vm, code, a, 1)?).to_u64()
+    .Num((x * y).to_u32().to_i32().to_f64())
+}
+
+priv fn math_clz32(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let x = to_uint32(arg_num(mut vm, code, a, 0)?)
+    let n: f64 = 32.0
+    while x != 0 {
+        x = x >> 1
+        n -= 1.0
+    }
+    .Num(n)
+}
+
+/// The largest or smallest argument, with -0 below 0 and NaN winning over everything.
+priv fn extreme(mut vm: Vm, code: Code, a: Args, max: bool) -> Value needs { Host } fails { Fault } {
+    let r = if max { -std.f64.INFINITY } else { std.f64.INFINITY }
+    for i in 0..a.count {
+        let n = arg_num(mut vm, code, a, i)?
+        if n.is_nan() || r.is_nan() { r = std.f64.NAN } else if n == r {
+            let minus = n.to_bits() >> 63 == 1
+            if minus != max { r = n }
+        } else if (n > r) == max {
+            r = n
+        }
+    }
+    .Num(r)
+}
+
+priv fn math_max(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { extreme(mut vm, code, a, true)? }
+priv fn math_min(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { extreme(mut vm, code, a, false)? }
+
+priv fn math_hypot(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let list: Vec<f64> = []
+    let top: f64 = 0.0
+    let nan = false
+    for i in 0..a.count {
+        let n = arg_num(mut vm, code, a, i)?.abs()
+        if n.is_nan() { nan = true } else { top = std.f64.max(top, n) }
+        list.push(n)
+    }
+    if top.is_infinite() { return .Num(top) }
+    if nan { return .Num(std.f64.NAN) }
+    if top == 0.0 { return .Num(0.0) }
+
+    // Scaled by the largest, so squares cannot overflow, and summed with their rounding errors.
+    let sum: f64 = 0.0
+    let lost: f64 = 0.0
+    for n in list {
+        let r = n / top
+        let y = r * r - lost
+        let t = sum + y
+        lost = (t - sum) - y
+        sum = t
+    }
+    .Num(std.f64.sqrt(sum) * top)
+}
+
+priv fn math_random(_vm: Vm, _code: Code, _a: Args) -> Value needs { Host } { .Num(Host.random()) }

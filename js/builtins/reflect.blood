@@ -1,0 +1,345 @@
+/// `Reflect` and `Proxy`. The `proxy_` functions are a proxy's internal methods, which the property
+/// model calls; each hands the work to the target when the handler has no trap for it.
+namespace js
+
+priv fn install_reflect(mut vm: Vm) {
+    let r = new_object(mut vm)
+    methods(mut vm, r, [
+        ("apply", 3, .ReflectApply), ("construct", 2, .ReflectConstruct), ("defineProperty", 3, .ReflectDefineProperty)
+        ("deleteProperty", 2, .ReflectDeleteProperty), ("get", 2, .ReflectGet), ("getOwnPropertyDescriptor", 2, .ReflectGetOwnPropertyDescriptor)
+        ("getPrototypeOf", 1, .ReflectGetPrototypeOf), ("has", 2, .ReflectHas), ("isExtensible", 1, .ReflectIsExtensible)
+        ("ownKeys", 1, .ReflectOwnKeys), ("preventExtensions", 1, .ReflectPreventExtensions), ("set", 3, .ReflectSet)
+        ("setPrototypeOf", 2, .ReflectSetPrototypeOf)
+    ])
+    tag(mut vm, r, "Reflect")
+    global(mut vm, "Reflect", .Object(r))
+    let f = native_fn(mut vm, "Proxy", 2, .ProxyConstructor, [])
+    methods(mut vm, f, [("revocable", 2, .ProxyRevocable)])
+    global(mut vm, "Proxy", .Object(f))
+}
+
+priv fn target_arg(mut vm: Vm, code: Code, a: Args, name: str) -> ObjId fails { Fault } {
+    if arg(vm, a, 0) is .Object(o) { return o }
+    fail type_error(mut vm, code, "Reflect.$name called on non-object")
+}
+
+priv fn reflect_apply(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = arg(vm, a, 0)
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "${describe(vm, f)} is not a function") }
+    let list = arg(vm, a, 2)
+    if !(list is .Object(_)) { fail type_error(mut vm, code, "CreateListFromArrayLike called on non-object") }
+    call(mut vm, code, f, arg(vm, a, 1), list_from(mut vm, code, list)?)?
+}
+
+priv fn reflect_construct(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = arg(vm, a, 0)
+    let target = if a.count > 2 { arg(vm, a, 2) } else { f }
+    if !is_constructor(vm, code, f) { fail type_error(mut vm, code, "${describe(vm, f)} is not a constructor") }
+    if !is_constructor(vm, code, target) { fail type_error(mut vm, code, "${describe(vm, target)} is not a constructor") }
+    let list = arg(vm, a, 1)
+    if !(list is .Object(_)) { fail type_error(mut vm, code, "CreateListFromArrayLike called on non-object") }
+    construct(mut vm, code, f, list_from(mut vm, code, list)?, target)?
+}
+
+priv fn reflect_define_property(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "defineProperty")?
+    let k = to_key(mut vm, code, arg(vm, a, 1))?
+    let d = to_desc(mut vm, code, arg(vm, a, 2))?
+    .Bool(define(mut vm, code, o, k, d)?)
+}
+
+priv fn reflect_delete_property(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "deleteProperty")?
+    let k = to_key(mut vm, code, arg(vm, a, 1))?
+    .Bool(delete(mut vm, code, o, k)?)
+}
+
+priv fn reflect_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "get")?
+    let k = to_key(mut vm, code, arg(vm, a, 1))?
+    get(mut vm, code, if a.count > 2 { arg(vm, a, 2) } else { .Object(o) }, o, k)?
+}
+
+priv fn reflect_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "set")?
+    let k = to_key(mut vm, code, arg(vm, a, 1))?
+    .Bool(try_set(mut vm, code, o, k, arg(vm, a, 2), if a.count > 3 { arg(vm, a, 3) } else { .Object(o) })? == .Done)
+}
+
+priv fn reflect_has(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "has")?
+    let k = to_key(mut vm, code, arg(vm, a, 1))?
+    .Bool(has_prop(mut vm, code, o, k)?)
+}
+
+priv fn reflect_get_own_property_descriptor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let _ = target_arg(mut vm, code, a, "getOwnPropertyDescriptor")?
+    object_get_own_property_descriptor(mut vm, code, a)?
+}
+
+priv fn reflect_get_prototype_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "getPrototypeOf")?
+    proto_value(get_proto(mut vm, code, o)?)
+}
+
+priv fn reflect_set_prototype_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "setPrototypeOf")?
+    let p: Option<ObjId> = match arg(vm, a, 1) {
+        .Object(x) => .Some(x)
+        .Null => .None
+        _ => fail type_error(mut vm, code, "Object prototype may only be an Object or null.")
+    }
+    .Bool(change_proto(mut vm, code, o, p)?)
+}
+
+priv fn reflect_is_extensible(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "isExtensible")?
+    .Bool(extensible(mut vm, code, o)?)
+}
+
+priv fn reflect_prevent_extensions(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "preventExtensions")?
+    if kind_of(vm.heap, o) is .Proxy { .. } { return .Bool(proxy_prevent(mut vm, code, o)?) }
+    restrict(mut vm, code, o, false, false)
+    .Bool(true)
+}
+
+priv fn reflect_own_keys(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = target_arg(mut vm, code, a, "ownKeys")?
+    .Object(key_array(mut vm, own_keys(mut vm, code, o)?))
+}
+
+priv fn key_array(mut vm: Vm, keys: [Key]) -> ObjId {
+    let out: Vec<Value> = []
+    for k in keys { out.push(key_value(mut vm.heap, k)) }
+    new_array(mut vm, move out)
+}
+
+// Proxy.
+
+priv fn make_proxy(mut vm: Vm, code: Code, a: Args) -> ObjId fails { Fault } {
+    let t = arg(vm, a, 0)
+    let h = arg(vm, a, 1)
+    if !(t is .Object(_)) || !(h is .Object(_)) { fail type_error(mut vm, code, "Cannot create proxy with a non-object as target or handler.") }
+    let p = add_obj(mut vm.heap, .None, .Proxy { callable: is_callable(vm, t), constructs: is_constructor(vm, code, t) })
+    set_items(mut vm.heap, p, [t, h])
+    p
+}
+
+priv fn proxy_constructor(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Proxy requires 'new'") }
+    .Object(make_proxy(mut vm, code, a)?)
+}
+
+priv fn proxy_revocable(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let p = make_proxy(mut vm, code, a)?
+    let f = native_fn(mut vm, "", 0, .ProxyRevoke, [.Object(p)])
+    let o = new_object(mut vm)
+    add_prop(mut vm.heap, o, K_PROXY, .Object(p), F_ALL)
+    add_prop(mut vm.heap, o, K_REVOKE, .Object(f), F_ALL)
+    .Object(o)
+}
+
+priv fn proxy_revoke(mut vm: Vm, _code: Code, a: Args) -> Value {
+    if captured(vm, a, 0) is .Object(p) { set_items(mut vm.heap, p, []) }
+    .Undefined
+}
+
+/// The target, the handler, and the handler's trap `key` or undefined.
+priv fn trap(mut vm: Vm, code: Code, p: ObjId, key: Key) -> (ObjId, Value, Value) needs { Host } fails { Fault } {
+    if vm.depth >= MAX_DEPTH { fail too_deep(mut vm, code) }
+    tick(mut vm, code)?
+    let .Object(t) = item(vm.heap, p, 0) else { fail type_error(mut vm, code, "Cannot perform '${key_show(vm.heap, key)}' on a proxy that has been revoked") }
+    let h = item(vm.heap, p, 1)
+    let _ = hold_obj(mut vm, t)
+    let _ = hold(mut vm, h)
+    (t, h, get_method(mut vm, code, h, key)?)
+}
+
+priv fn broken(mut vm: Vm, code: Code, name: str, why: str, key: Key) -> Fault {
+    type_error(mut vm, code, "'$name' on proxy: $why for property '${key_show(vm.heap, key)}'")
+}
+
+priv fn proxy_get(mut vm: Vm, code: Code, p: ObjId, key: Key, recv: Value) -> Value needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_GET)?
+    if f is .Undefined { return get(mut vm, code, recv, t, key)? }
+    let k = key_value(mut vm.heap, key)
+    let v = hold(mut vm, call(mut vm, code, f, h, [.Object(t), k, recv])?)
+    if get_own(mut vm, code, t, key)? is .Some(have) {
+        if !has(have.flags, CONFIGURABLE) {
+            if !has(have.flags, ACCESSOR) && !has(have.flags, WRITABLE) && !same_value(mut vm, v, have.value) || has(have.flags, ACCESSOR) && have.getter is .Undefined && !(v is .Undefined) {
+                fail broken(mut vm, code, "get", "trap returned a value that differs from the target's read-only value", key)
+            }
+        }
+    }
+    v
+}
+
+priv fn proxy_set(mut vm: Vm, code: Code, p: ObjId, key: Key, v: Value, recv: Value) -> SetResult needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_SET)?
+    if f is .Undefined { return try_set(mut vm, code, t, key, v, recv)? }
+    let k = key_value(mut vm.heap, key)
+    if !truthy(vm, call(mut vm, code, f, h, [.Object(t), k, v, recv])?) { return .Refused }
+    if get_own(mut vm, code, t, key)? is .Some(have) {
+        if !has(have.flags, CONFIGURABLE) {
+            if !has(have.flags, ACCESSOR) && !has(have.flags, WRITABLE) && !same_value(mut vm, v, have.value) || has(have.flags, ACCESSOR) && have.setter is .Undefined {
+                fail broken(mut vm, code, "set", "trap returned truish", key)
+            }
+        }
+    }
+    .Done
+}
+
+priv fn proxy_has(mut vm: Vm, code: Code, p: ObjId, key: Key) -> bool needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_HAS)?
+    if f is .Undefined { return has_prop(mut vm, code, t, key)? }
+    let k = key_value(mut vm.heap, key)
+    let r = truthy(vm, call(mut vm, code, f, h, [.Object(t), k])?)
+    if !r {
+        if get_own(mut vm, code, t, key)? is .Some(have) {
+            if !has(have.flags, CONFIGURABLE) || !extensible(mut vm, code, t)? { fail broken(mut vm, code, "has", "trap returned falsish", key) }
+        }
+    }
+    r
+}
+
+priv fn proxy_delete(mut vm: Vm, code: Code, p: ObjId, key: Key) -> bool needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_DELETE_PROPERTY)?
+    if f is .Undefined { return delete(mut vm, code, t, key)? }
+    let k = key_value(mut vm.heap, key)
+    if !truthy(vm, call(mut vm, code, f, h, [.Object(t), k])?) { return false }
+    if get_own(mut vm, code, t, key)? is .Some(have) {
+        if !has(have.flags, CONFIGURABLE) || !extensible(mut vm, code, t)? { fail broken(mut vm, code, "deleteProperty", "trap returned truish", key) }
+    }
+    true
+}
+
+priv fn proxy_get_own(mut vm: Vm, code: Code, p: ObjId, key: Key) -> Option<PropView> needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_GET_OWN_PROPERTY_DESCRIPTOR)?
+    if f is .Undefined { return get_own(mut vm, code, t, key)? }
+    let k = key_value(mut vm.heap, key)
+    let r = hold(mut vm, call(mut vm, code, f, h, [.Object(t), k])?)
+    let have = get_own(mut vm, code, t, key)?
+    if r is .Undefined {
+        if have is .Some(x) {
+            if !has(x.flags, CONFIGURABLE) || !extensible(mut vm, code, t)? { fail broken(mut vm, code, "getOwnPropertyDescriptor", "trap returned undefined", key) }
+        }
+        return .None
+    }
+    if !(r is .Object(_)) { fail broken(mut vm, code, "getOwnPropertyDescriptor", "trap returned neither object nor undefined", key) }
+    let d = to_desc(mut vm, code, r)?
+    let flags = merged(F_NONE, d)
+    if have is .None && !extensible(mut vm, code, t)? { fail broken(mut vm, code, "getOwnPropertyDescriptor", "trap returned descriptor", key) }
+    if !has(flags, CONFIGURABLE) && (have is .None || have is .Some(x) && has(x.flags, CONFIGURABLE)) {
+        fail broken(mut vm, code, "getOwnPropertyDescriptor", "trap reported non-configurability", key)
+    }
+    if d.getter is .Some(_) || d.setter is .Some(_) { flags = Flags { bits: flags.bits | ACCESSOR } }
+    .Some(PropView { value: d.value ?? .Undefined, getter: d.getter ?? .Undefined, setter: d.setter ?? .Undefined, flags })
+}
+
+priv fn proxy_define(mut vm: Vm, code: Code, p: ObjId, key: Key, d: Desc) -> bool needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_DEFINE_PROPERTY)?
+    if f is .Undefined { return define(mut vm, code, t, key, d)? }
+    let o = hold_obj(mut vm, new_object(mut vm))
+    for x in [(K_VALUE, d.value), (K_GET, d.getter), (K_SET, d.setter)] {
+        if x.1 is .Some(v) { add_prop(mut vm.heap, o, x.0, v, F_ALL) }
+    }
+    for x in [(K_WRITABLE, d.writable), (K_ENUMERABLE, d.enumerable), (K_CONFIGURABLE, d.configurable)] {
+        if x.1 is .Some(b) { add_prop(mut vm.heap, o, x.0, .Bool(b), F_ALL) }
+    }
+    let k = key_value(mut vm.heap, key)
+    if !truthy(vm, call(mut vm, code, f, h, [.Object(t), k, .Object(o)])?) { return false }
+    let have = get_own(mut vm, code, t, key)?
+    if have is .None && (!extensible(mut vm, code, t)? || d.configurable == .Some(false)) || have is .Some(x) && has(x.flags, CONFIGURABLE) && d.configurable == .Some(false) {
+        fail broken(mut vm, code, "defineProperty", "trap returned truish", key)
+    }
+    true
+}
+
+priv fn proxy_keys(mut vm: Vm, code: Code, p: ObjId) -> Vec<Key> needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_OWN_KEYS)?
+    if f is .Undefined { return own_keys(mut vm, code, t)? }
+    let r = call(mut vm, code, f, h, [.Object(t)])?
+    if !(r is .Object(_)) { fail type_error(mut vm, code, "CreateListFromArrayLike called on non-object") }
+    let _ = hold(mut vm, r)
+    let out: Vec<Key> = []
+    for v in list_from(mut vm, code, r)? {
+        if !(v is .Str(_) | .Symbol(_)) { fail type_error(mut vm, code, "${describe(vm, v)} is not a valid property name") }
+        let k = to_key(mut vm, code, v)?
+        if out.contains(k) { fail broken(mut vm, code, "ownKeys", "trap returned duplicate entries", k) }
+        out.push(k)
+    }
+    let open = extensible(mut vm, code, t)?
+    let have = own_keys(mut vm, code, t)?
+    for k in have {
+        if out.contains(k) { continue }
+        if !open || get_own(mut vm, code, t, k)? is .Some(x) && !has(x.flags, CONFIGURABLE) { fail broken(mut vm, code, "ownKeys", "trap result did not include the key", k) }
+    }
+    if !open && out.len() != have.len() { fail type_error(mut vm, code, "'ownKeys' on proxy: trap returned extra keys but proxy target is non-extensible") }
+    out
+}
+
+priv fn proxy_get_proto(mut vm: Vm, code: Code, p: ObjId) -> Option<ObjId> needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_GET_PROTOTYPE_OF)?
+    if f is .Undefined { return get_proto(mut vm, code, t)? }
+    let r: Option<ObjId> = match call(mut vm, code, f, h, [.Object(t)])? {
+        .Object(o) => .Some(o)
+        .Null => .None
+        _ => fail type_error(mut vm, code, "'getPrototypeOf' on proxy: trap returned neither object nor null")
+    }
+    if !extensible(mut vm, code, t)? && get_proto(mut vm, code, t)? != r { fail type_error(mut vm, code, "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype") }
+    r
+}
+
+priv fn proxy_set_proto(mut vm: Vm, code: Code, p: ObjId, to: Option<ObjId>) -> bool needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_SET_PROTOTYPE_OF)?
+    if f is .Undefined { return change_proto(mut vm, code, t, to)? }
+    if !truthy(vm, call(mut vm, code, f, h, [.Object(t), proto_value(to)])?) { return false }
+    if !extensible(mut vm, code, t)? && get_proto(mut vm, code, t)? != to { fail type_error(mut vm, code, "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target") }
+    true
+}
+
+priv fn proxy_extensible(mut vm: Vm, code: Code, p: ObjId) -> bool needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_IS_EXTENSIBLE)?
+    let have = extensible(mut vm, code, t)?
+    if f is .Undefined { return have }
+    if truthy(vm, call(mut vm, code, f, h, [.Object(t)])?) != have { fail type_error(mut vm, code, "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '$have')") }
+    have
+}
+
+priv fn proxy_prevent(mut vm: Vm, code: Code, p: ObjId) -> bool needs { Host } fails { Fault } {
+    let (t, h, f) = trap(mut vm, code, p, K_PREVENT_EXTENSIONS)?
+    if f is .Undefined {
+        if kind_of(vm.heap, t) is .Proxy { .. } { return proxy_prevent(mut vm, code, t)? }
+        restrict(mut vm, code, t, false, false)
+        return true
+    }
+    if !truthy(vm, call(mut vm, code, f, h, [.Object(t)])?) { return false }
+    if extensible(mut vm, code, t)? { fail type_error(mut vm, code, "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible") }
+    true
+}
+
+priv fn proxy_apply(mut vm: Vm, code: Code, p: ObjId, this: Value, move args: Vec<Value>) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let (t, h, f) = trap(mut vm, code, p, K_APPLY)?
+    let r: Value = .Undefined
+    if f is .Undefined { r = call(mut vm, code, .Object(t), this, args)? } else {
+        let list = new_array(mut vm, move args)
+        r = call(mut vm, code, f, h, [.Object(t), this, .Object(list)])?
+    }
+    vm.roots.truncate(floor)
+    r
+}
+
+priv fn proxy_construct(mut vm: Vm, code: Code, p: ObjId, move args: Vec<Value>, target: Value) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let (t, h, f) = trap(mut vm, code, p, K_CONSTRUCT)?
+    let r: Value = .Undefined
+    if f is .Undefined { r = construct(mut vm, code, .Object(t), args, if is_same_obj(target, .Object(p)) { .Object(t) } else { target })? } else {
+        let list = new_array(mut vm, move args)
+        r = call(mut vm, code, f, h, [.Object(t), .Object(list), target])?
+        if !(r is .Object(_)) { fail type_error(mut vm, code, "proxy [[Construct]] must return an object") }
+    }
+    vm.roots.truncate(floor)
+    r
+}

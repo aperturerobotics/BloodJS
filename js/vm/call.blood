@@ -1,0 +1,429 @@
+/// Calling: laying out frames, entering built-ins, constructing, and closures and classes.
+///
+/// A call finds its callee, `this` and arguments on the stack in that order. Calling a program
+/// function turns the arguments into the first slots of its frame, so nothing is copied.
+namespace js
+
+/// Where a built-in finds its arguments. They stay on the stack, and so alive, while it runs.
+@derive(Copy)
+priv struct Args {
+    base: u32
+    count: u32
+    /// The constructor `new` was applied to, or undefined for a plain call.
+    target: Value
+}
+
+@inline
+priv fn arg(vm: Vm, a: Args, i: u32) -> Value { if i < a.count { vm.stack[a.base + i] } else { .Undefined } }
+
+@inline priv fn this_of(vm: Vm, a: Args) -> Value { vm.stack[a.base - 1] }
+
+/// The `i`th value the running built-in closed over.
+@inline
+priv fn captured(vm: Vm, a: Args, i: u64) -> Value {
+    if vm.stack[a.base - 2] is .Object(f) { item(vm.heap, f, i + 2) } else { .Undefined }
+}
+
+/// The arguments from `from` on.
+priv fn args_from(vm: Vm, a: Args, from: u32) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for i in from..a.count { out.push(vm.stack[a.base + i]) }
+    out
+}
+
+/// ToString of argument `i`, which replaces it, so the string lives as long as the call.
+priv fn arg_str(mut vm: Vm, code: Code, a: Args, i: u32) -> StrId needs { Host } fails { Fault } {
+    let v = arg(vm, a, i)
+    if v is .Str(s) { return s }
+    let s = to_str(mut vm, code, v)?
+    if i < a.count { vm.stack[a.base + i] = .Str(s) } else { vm.roots.push(.Str(s)) }
+    s
+}
+
+@inline
+priv fn arg_num(mut vm: Vm, code: Code, a: Args, i: u32) -> f64 needs { Host } fails { Fault } {
+    let v = arg(vm, a, i)
+    if v is .Num(n) { return n }
+    to_number(mut vm, code, v)?
+}
+
+@inline
+priv fn arg_int(mut vm: Vm, code: Code, a: Args, i: u32) -> f64 needs { Host } fails { Fault } {
+    to_integer(arg_num(mut vm, code, a, i)?)
+}
+
+/// Argument `i` as a callback, for the built-in `name`.
+priv fn arg_fn(mut vm: Vm, code: Code, a: Args, i: u32, name: str) -> Value fails { Fault } {
+    let f = arg(vm, a, i)
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "$name expects a function callback.") }
+    f
+}
+
+// Entering calls.
+
+/// What starting a call came to.
+@derive(Copy, Eq)
+priv enum Entered {
+    /// A frame is on top, about to run its first instruction.
+    Frame
+    /// The call is over, and its result has replaced the callee and arguments.
+    Value
+}
+
+/// Starts the call of the callee under `argc` arguments.
+@inline
+priv fn enter_call(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host } fails { Fault } {
+    if vm.stack[vm.stack.len() - argc - 2] is .Object(f) {
+        if vm.heap.objs.get(f).kind is .Function(row) {
+            let p = vm.heap.closures.rows[row].proto
+            if code.protos[p].kind is .Constructor | .DerivedConstructor { fail class_call(mut vm, code, code.protos[p].name) }
+            push_frame(mut vm, code, p, row, argc, .Undefined)?
+            return .Frame
+        }
+    }
+    enter_other(mut vm, code, argc)?
+}
+
+@cold
+priv fn class_call(mut vm: Vm, code: Code, name: u32) -> Fault {
+    type_error(mut vm, code, "Class constructor ${key_show(vm.heap, code.names[name])} cannot be invoked without 'new'")
+}
+
+@inline(never)
+priv fn enter_other(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host } fails { Fault } {
+    let at = vm.stack.len() - argc - 2
+    let callee = vm.stack[at]
+    let .Object(f) = callee else { fail not_callable(mut vm, code) }
+    match kind_of(vm.heap, f) {
+        .Native(n) => {
+            enter_native(mut vm, code, n, argc, .Undefined)?
+            .Value
+        }
+        .Bound => {
+            unwrap_bound(mut vm, code, f, argc, false)?
+            enter_call(mut vm, code, vm.stack.len() - at - 2)?
+        }
+        .Proxy { callable, .. } if callable => {
+            let args = vm.stack.view_of()[at + 2..].to_vec()
+            let this = vm.stack[at + 1]
+            let r = proxy_apply(mut vm, code, f, this, move args)?
+            vm.stack.truncate(at)
+            push(mut vm, r)
+            .Value
+        }
+        _ => fail not_callable(mut vm, code)
+    }
+}
+
+/// Replaces a bound function on the stack by its target, `this` and leading arguments.
+priv fn unwrap_bound(mut vm: Vm, code: Code, f: ObjId, argc: u64, keep_this: bool) fails { Fault } {
+    let at = vm.stack.len() - argc - 2
+    let rest = vm.stack.view_of()[at + 2..].to_vec()
+    let hole = vm.stack[at + 1]
+    vm.stack.truncate(at)
+    if vm.stack.len() > MAX_STACK { fail too_deep(mut vm, code) }
+    let items = vm.heap.objs.get(f).items.clone()
+    vm.stack.push(items[0])
+    vm.stack.push(if keep_this { hole } else { items[1] })
+    for i in 2..items.len() { vm.stack.push(items[i]) }
+    vm.stack.append_copy(rest)
+}
+
+/// The most operands and slots on the stack at once.
+priv const MAX_STACK: u64 = 1 << 22
+
+/// The error for calling something that is not a function, named as the program wrote it.
+priv fn not_callable(mut vm: Vm, code: Code) -> Fault {
+    let n = callee_name(vm, code)
+    type_error(mut vm, code, "$n is not a function.")
+}
+
+priv fn callee_name(vm: Vm, code: Code) -> str {
+    let i = vm.frames.len()
+    if i == 0 || vm.pc == 0 { return "The called value" }
+    let p = code.protos[vm.frames[i - 1].proto]
+    let at = vm.pc - 1
+    let lo: u64 = 0
+    let hi = p.callees.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.callees[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < p.callees.len() && p.callees[lo].at == at { return p.callees[lo].name.clone() }
+    "The called value"
+}
+
+@cold
+priv fn too_deep(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "Maximum call stack size exceeded") }
+
+/// Lays out the frame of a program function over its arguments.
+@inline
+priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_target: Value) needs { Host } fails { Fault } {
+    tick(mut vm, code)?
+    if vm.frames.len() >= MAX_FRAMES { fail too_deep(mut vm, code) }
+    let p = code.protos[proto]
+    let base = vm.stack.len() - argc
+    let params = p.params.to_u64()
+    if p.arguments is .None && p.rest is .None {
+        if argc > params { vm.stack.truncate(base + params) }
+        for _ in argc..params { vm.stack.push(.Undefined) }
+        for i in 0..p.captures.len() { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
+        for _ in params + p.captures.len()..p.slots.to_u64() { vm.stack.push(.Undefined) }
+    } else {
+        let args = vm.stack.view_of()[base..].to_vec()
+        if argc > params { vm.stack.truncate(base + params) }
+        for _ in argc..params { vm.stack.push(.Undefined) }
+        for i in 0..p.captures.len() { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
+        for _ in params + p.captures.len()..p.slots.to_u64() { vm.stack.push(.Undefined) }
+        if p.rest is .Some(slot) {
+            let rest = if argc > params { args.view_of()[params..].to_vec() } else { [] }
+            let a = new_array(mut vm, move rest)
+            vm.stack[base + slot.to_u64()] = .Object(a)
+        }
+        if p.arguments is .Some(slot) {
+            let a = make_arguments(mut vm, move args)
+            vm.stack[base + slot.to_u64()] = .Object(a)
+        }
+    }
+    let n = vm.frames.len()
+    if n > 0 { vm.frames[n - 1].pc = vm.pc }
+    vm.frames.push(Frame { proto, pc: 0, base: base.to_u32(), tries: vm.tries.len().to_u32(), new_target, co: .None, entry: false })
+    vm.pc = 0
+}
+
+priv fn make_arguments(mut vm: Vm, move args: Vec<Value>) -> ObjId {
+    let o = add_obj(mut vm.heap, .Some(vm.realm.object), .Arguments)
+    let n = args.len()
+    set_items(mut vm.heap, o, move args)
+    add_prop(mut vm.heap, o, K_LENGTH, .Num(n.to_f64()), F_HIDDEN)
+    add_prop(mut vm.heap, o, S_ITERATOR, vm.realm.array_values, F_HIDDEN)
+    o
+}
+
+/// Runs a built-in on the arguments on the stack and leaves its result in their place.
+priv fn enter_native(mut vm: Vm, code: Code, n: Native, argc: u64, target: Value) needs { Host } fails { Fault } {
+    vm.heap.fuel -= 1
+    let base = vm.stack.len() - argc
+    let floor = vm.roots.len()
+    let r = call_native(mut vm, code, n, Args { base: base.to_u32(), count: argc.to_u32(), target })?
+    vm.roots.truncate(floor)
+    vm.stack.truncate(base - 2)
+    vm.stack.push(r)
+}
+
+/// Calls `f` from a built-in and waits for the result.
+priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Value needs { Host } fails { Fault } {
+    let at = vm.stack.len()
+    vm.stack.push(f)
+    vm.stack.push(this)
+    append(mut vm.stack, args)
+    let floor = vm.frames.len()
+    let r = try finish_call(mut vm, code, floor, args.len())
+    vm.stack.truncate(at)
+    r?
+}
+
+priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64) -> Value needs { Host } fails { Fault } {
+    if enter_call(mut vm, code, argc)? == .Frame { run_entry(mut vm, code, floor)? }
+    pop(mut vm)
+}
+
+priv fn finish_new(mut vm: Vm, code: Code, floor: u64, argc: u64, target: Value) -> Value needs { Host } fails { Fault } {
+    if enter_new(mut vm, code, argc, target)? == .Frame { run_entry(mut vm, code, floor)? }
+    pop(mut vm)
+}
+
+/// Runs the frame just pushed on frame `floor` until it returns, leaving its result on the stack.
+priv fn run_entry(mut vm: Vm, code: Code, floor: u64) needs { Host } fails { Fault } {
+    vm.frames[floor].entry = true
+    let _ = run(mut vm, code, floor, .None)?
+}
+
+// Constructing.
+
+priv fn is_constructor(vm: Vm, code: Code, v: Value) -> bool {
+    let .Object(o) = v else { return false }
+    match kind_of(vm.heap, o) {
+        .Function(row) => {
+            let p = code.protos[vm.heap.closures.rows[row].proto]
+            p.kind is .Constructor | .DerivedConstructor || (vm.limits.function_constructors && p.kind == .Normal && !p.is_async && !p.is_generator)
+        }
+        .Native(n) => native_constructs(n)
+        .Bound => is_constructor(vm, code, item(vm.heap, o, 0))
+        .Proxy { constructs, .. } => constructs
+        _ => false
+    }
+}
+
+priv fn not_constructor(mut vm: Vm, code: Code, f: Value) -> Fault {
+    let n = callee_name(vm, code)
+    if f is .Object(o) {
+        let k = kind_of(vm.heap, o)
+        if k is .Native(_) { return type_error(mut vm, code, "new $n(...) is not supported; call $n(...) without new instead.") }
+        if k is .Function(_) { return type_error(mut vm, code, "$n is not a constructor: only classes can be constructed with new. Use a class, or call it as a function that returns an object.") }
+    }
+    type_error(mut vm, code, "$n is not a constructor.")
+}
+
+/// Starts `new` of the callee under `argc` arguments, whose `this` place is free.
+priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered needs { Host } fails { Fault } {
+    let at = vm.stack.len() - argc - 2
+    let callee = vm.stack[at]
+    if !is_constructor(vm, code, callee) { fail not_constructor(mut vm, code, callee) }
+    let .Object(f) = callee else { fail not_callable(mut vm, code) }
+    match kind_of(vm.heap, f) {
+        .Function(row) => {
+            let p = vm.heap.closures.rows[row].proto
+            if code.protos[p].kind != .DerivedConstructor {
+                let usual = vm.realm.object
+                let proto = target_proto(mut vm, code, target, usual)?
+                let o = add_obj(mut vm.heap, .Some(proto), .Plain)
+                vm.stack[at + 1] = .Object(o)
+                if !vm.heap.objs.get(f).items.is_empty() { init_fields(mut vm, code, o, f)? }
+            }
+            push_frame(mut vm, code, p, row, argc, target)?
+            .Frame
+        }
+        .Native(n) => {
+            enter_native(mut vm, code, n, argc, target)?
+            .Value
+        }
+        .Bound => {
+            let inner = item(vm.heap, f, 0)
+            let to = if target is .Object(t) && t == f { inner } else { target }
+            unwrap_bound(mut vm, code, f, argc, true)?
+            enter_new(mut vm, code, vm.stack.len() - at - 2, to)?
+        }
+        _ => {
+            let args = vm.stack.view_of()[at + 2..].to_vec()
+            let r = proxy_construct(mut vm, code, f, move args, target)?
+            vm.stack.truncate(at)
+            push(mut vm, r)
+            .Value
+        }
+    }
+}
+
+/// The prototype for what `target` constructs: its own `prototype`, or `other` when that is no object.
+priv fn target_proto(mut vm: Vm, code: Code, target: Value, other: ObjId) -> ObjId needs { Host } fails { Fault } {
+    let .Object(t) = target else { return other }
+    if get(mut vm, code, target, t, K_PROTOTYPE)? is .Object(p) { p } else { other }
+}
+
+/// `new f(...args)` from a built-in.
+priv fn construct(mut vm: Vm, code: Code, f: Value, args: [Value], target: Value) -> Value needs { Host } fails { Fault } {
+    let at = vm.stack.len()
+    vm.stack.push(f)
+    vm.stack.push(.Hole)
+    append(mut vm.stack, args)
+    let floor = vm.frames.len()
+    let r = try finish_new(mut vm, code, floor, args.len(), target)
+    vm.stack.truncate(at)
+    r?
+}
+
+/// Defines the instance fields of class `f` on `o`, in order.
+priv fn init_fields(mut vm: Vm, code: Code, o: ObjId, f: ObjId) needs { Host } fails { Fault } {
+    let i: u64 = 0
+    while i < vm.heap.objs.get(f).items.len() {
+        let k = item(vm.heap, f, i)
+        let init = item(vm.heap, f, i + 1)
+        i += 2
+        let v: Value = .Undefined
+        if !(init is .Undefined) { v = call(mut vm, code, init, .Object(o), [])? }
+        let floor = vm.roots.len()
+        let _ = hold(mut vm, v)
+        let key = to_key(mut vm, code, k)?
+        define_field(mut vm, code, o, key, v)?
+        vm.roots.truncate(floor)
+    }
+}
+
+// Closures and classes.
+
+/// Creates the closure of `proto` over the running frame's cells.
+priv fn make_closure(mut vm: Vm, code: Code, proto: u32) -> ObjId {
+    let p = code.protos[proto]
+    let f = vm.frames[vm.frames.len() - 1]
+    let cells: Vec<CellId> = []
+    for slot in p.captures {
+        if vm.stack[f.base + slot] is .Cell(c) { cells.push(c) }
+    }
+    let home: Option<ObjId> = .None
+    if p.kind == .Arrow || p.kind == .FieldInit {
+        if vm.stack[f.base - 2] is .Object(me) {
+            if kind_of(vm.heap, me) is .Function(row) { home = vm.heap.closures.rows[row].home }
+        }
+    }
+    let row = vm.heap.closures.add(Closure { proto, cells: move cells, home })
+    let parent = if p.is_generator { if p.is_async { vm.realm.async_generator_function } else { vm.realm.generator_function } } else if p.is_async { vm.realm.async_function } else { vm.realm.function }
+    let o = add_obj(mut vm.heap, .Some(parent), .Function(row))
+    let at = vm.heap.objs.index(o)
+    vm.heap.objs.slots[at].value.flags |= O_LAZY
+    o
+}
+
+/// Makes `o` the object `super` starts from in function `f`.
+priv fn set_home(mut vm: Vm, f: Value, o: ObjId) {
+    if f is .Object(x) {
+        if kind_of(vm.heap, x) is .Function(row) { vm.heap.closures.rows[row].home = .Some(o) }
+    }
+}
+
+/// Names function `f` by key `k`, if it is an anonymous function or class.
+priv fn name_function(mut vm: Vm, code: Code, f: Value, k: Value) {
+    let .Object(o) = f else { return }
+    let .Function(row) = kind_of(vm.heap, o) else { return }
+    let p = code.protos[vm.heap.closures.rows[row].proto]
+    let n = key_show(vm.heap, code.names[p.name])
+    if n != "" && n != "get " && n != "set " { return }
+    if k is .Symbol(s) {
+        n.push(match vm.heap.symbols[s.at].text { .Some(t) => "[${t.to_utf8()}]", .None => "" })
+    } else if k is .Str(s) {
+        n.push(flat_text(mut vm, s).to_utf8())
+    } else if k is .Num(x) {
+        n.push(num_to_str(x))
+    }
+    make_lazy(mut vm, code, o)
+    let v = text_value(mut vm, Text.of(n))
+    let at = vm.heap.objs.index(o)
+    let shape = vm.heap.objs.slots[at].value.shape
+    if shape_find(vm.heap.shapes[shape], K_NAME) is .Some(i) {
+        // A static member called `name` is not there yet when a class is named, so this is ours.
+        vm.heap.objs.slots[at].value.slots[i] = v
+    }
+}
+
+/// `parent? constructor -> constructor prototype`
+priv fn make_class(mut vm: Vm, code: Code, extends: bool) needs { Host } fails { Fault } {
+    let .Object(f) = peek(vm, 0) else { return }
+    let proto_parent: Option<ObjId> = .Some(vm.realm.object)
+    if extends {
+        let parent = peek(vm, 1)
+        if parent is .Null {
+            proto_parent = .None
+        } else {
+            if !is_constructor(vm, code, parent) { fail type_error(mut vm, code, "Class extends value ${describe(vm, parent)} is not a constructor or null.") }
+            let .Object(x) = parent else { return }
+            let pp = get(mut vm, code, parent, x, K_PROTOTYPE)?
+            proto_parent = match pp {
+                .Object(y) => .Some(y)
+                .Null => .None
+                _ => fail type_error(mut vm, code, "Class extends value does not have valid prototype property ${describe(vm, pp)}")
+            }
+            set_proto(mut vm.heap, f, .Some(x))
+        }
+    }
+    let p = add_obj(mut vm.heap, proto_parent, .Plain)
+    add_prop(mut vm.heap, p, K_CONSTRUCTOR, .Object(f), F_HIDDEN)
+    make_lazy(mut vm, code, f)
+    add_prop(mut vm.heap, f, K_PROTOTYPE, .Object(p), F_NONE)
+    set_home(mut vm, .Object(f), p)
+    let n = vm.stack.len()
+    if extends {
+        vm.stack[n - 2] = .Object(f)
+        vm.stack[n - 1] = .Object(p)
+    } else {
+        push(mut vm, .Object(p))
+    }
+}

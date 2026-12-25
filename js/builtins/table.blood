@@ -4,8 +4,6 @@ namespace js
 /// An enumerable property as the console shows it. An accessor has a label in place of a value.
 priv struct Shown { key: Key, value: Value, label: str }
 
-priv struct Row { index: str, cells: Vec<Shown> }
-
 /// The own enumerable properties of `o` that are not symbols.
 priv fn shown_entries(mut vm: Vm, code: Code, o: ObjId) -> Vec<Shown> {
     let out: Vec<Shown> = []
@@ -36,6 +34,7 @@ priv fn shown_own(mut vm: Vm, code: Code, o: ObjId, k: Key, any: bool) -> Option
 priv fn shown_property(mut vm: Vm, code: Code, o: ObjId, k: Key) -> Option<Shown> {
     let at = o
     while true {
+        spend(mut vm.heap, 1)
         if kind_of(vm.heap, at) is .Proxy { .. } { return .None }
         if shown_own(mut vm, code, at, k, true) is .Some(p) { return .Some(p) }
         at = proto_of(vm.heap, at) ?? return .None
@@ -43,22 +42,73 @@ priv fn shown_property(mut vm: Vm, code: Code, o: ObjId, k: Key) -> Option<Shown
     .None
 }
 
-priv fn row_cells(mut vm: Vm, code: Code, v: Value, columns: Option<Vec<Key>>) -> Vec<Shown> {
-    let .Object(o) = v else { return [Shown { key: name(mut vm.heap, "Value"), value: v, label: "" }] }
-    if is_array(vm, v) { return [Shown { key: name(mut vm.heap, "Value"), value: v, label: "" }] }
-    let .Some(list) = columns else { return shown_entries(mut vm, code, o) }
-    let out: Vec<Shown> = []
-    for k in list { if shown_property(mut vm, code, o, k) is .Some(p) { out.push(move p) } }
-    out
+/// The columns of a table, whose keys are held.
+priv struct Columns {
+    keys: Vec<Key>
+    seen: Set<u64>
+    /// Whether the program listed them.
+    listed: bool
+    /// The key a cell that is no property stands under.
+    value: Key
+    /// How long the line with their names is.
+    size: u64
 }
 
-/// A cell's text: a string as itself, and nothing for undefined.
-priv fn cell_text(mut vm: Vm, code: Code, p: Shown) -> str {
-    if p.label != "" { return p.label.clone() }
-    if p.value is .Undefined | .Hole { "" } else { show(mut vm, code, p.value) }
+/// The object whose properties are the cells of row `p`, unless the row is one cell with the value itself.
+priv fn row_object(vm: Vm, p: Shown) -> Option<ObjId> { if p.label == "" && p.value is .Object(o) && !is_array(vm, p.value) { .Some(o) } else { .None } }
+
+/// Adds a column, unless the names of those there are already fill a line.
+priv fn add_column(mut vm: Vm, mut c: Columns, k: Key) {
+    if c.size > SHOW_MAX { return }
+    c.size += key_show(vm.heap, k).len() + 1
+    c.keys.push(hold_key(mut vm, k))
 }
 
-priv fn console_table(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } {
+/// Adds the columns row `p` has cells in and no row before it had.
+priv fn add_columns(mut vm: Vm, code: Code, mut c: Columns, p: Shown) needs { Host } fails { Fault } {
+    let .Some(o) = row_object(vm, p) else {
+        if c.seen.insert(c.value.bits) { add_column(mut vm, mut c, c.value) }
+        return
+    }
+    let keys = plain_keys(mut vm, code, o)
+    for k in keys {
+        tick(mut vm, code)?
+        if c.size > SHOW_MAX { return }
+        if is_symbol(k) || c.seen.contains(k.bits) { continue }
+        if shown_own(mut vm, code, o, k, false) is .None { continue }
+        let _ = c.seen.insert(k.bits)
+        add_column(mut vm, mut c, k)
+    }
+}
+
+/// The text of row `p` under `k`: a string as itself, and nothing for undefined.
+priv fn cell_text(mut vm: Vm, code: Code, c: Columns, p: Shown, k: Key) -> str {
+    let cell: Option<Shown> = match row_object(vm, p) {
+        .Some(o) => if c.listed { shown_property(mut vm, code, o, k) } else { shown_own(mut vm, code, o, k, false) }
+        .None => if k == c.value { .Some(Shown { key: k, value: p.value, label: p.label.clone() }) } else { .None }
+    }
+    let .Some(x) = cell else { return "" }
+    if x.label != "" { return x.label.clone() }
+    if x.value is .Undefined | .Hole { "" } else { show(mut vm, code, x.value) }
+}
+
+/// Appends the line of row `p` to `out`.
+priv fn push_row(mut vm: Vm, code: Code, mut out: str, c: Columns, index: str, p: Shown) needs { Host } fails { Fault } {
+    out.push("\n")
+    out.push(index)
+    for k in c.keys {
+        tick(mut vm, code)?
+        if out.len() > SHOW_MAX { return }
+        out.push("\t")
+        let s = cell_text(mut vm, code, c, p, k)
+        spend(mut vm.heap, s.len() / 8)
+        out.push(s)
+    }
+}
+
+/// Goes through the rows twice, for the columns and then for the text, so that it keeps no cell. A table is cut
+/// short at the length other values are.
+priv fn console_table(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let data = arg(vm, a, 0)
     let has_rows = match data {
         .Undefined => false
@@ -70,57 +120,42 @@ priv fn console_table(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } {
         console_push(vm, "", s)
         return .Undefined
     }
-
-    // The columns are those the program lists, or every key in the order it first comes up.
-    let columns: Option<Vec<Key>> = .None
-    if arg(vm, a, 1) is .Object(c) {
-        if kind_of(vm.heap, c) is .Array {
-            let list: Vec<Key> = []
-            for v in vm.heap.objs.get(c).items.clone() {
-                let t = show(mut vm, code, v)
-                list.push(name(mut vm.heap, t))
+    let rows: Vec<Key> = if data is .Object(o) { plain_keys(mut vm, code, o) } else { [] }
+    let c = Columns { keys: [], seen: Set.new(), listed: false, value: hold_key(mut vm, name(mut vm.heap, "Value")), size: 0 }
+    if arg(vm, a, 1) is .Object(list) {
+        if kind_of(vm.heap, list) is .Array {
+            c.listed = true
+            for i in 0..vm.heap.objs.get(list).items.len() {
+                tick(mut vm, code)?
+                if c.size > SHOW_MAX { break }
+                let s = show(mut vm, code, item(vm.heap, list, i))
+                spend(mut vm.heap, s.len() / 8)
+                add_column(mut vm, mut c, name(mut vm.heap, s))
             }
-            columns = .Some(move list)
         }
     }
-    let rows: Vec<Row> = []
-    let .Object(o) = data else {
-        rows.push(Row { index: "0", cells: row_cells(mut vm, code, data, columns) })
-        push_table(mut vm, code, rows, columns)
-        return .Undefined
+    let one = Shown { key: c.value, value: data, label: "" }
+    if !c.listed {
+        if !(data is .Object(_)) { add_columns(mut vm, code, mut c, one)? }
+        for k in rows {
+            tick(mut vm, code)?
+            if is_symbol(k) { continue }
+            if data is .Object(o) { if shown_own(mut vm, code, o, k, false) is .Some(p) { add_columns(mut vm, code, mut c, p)? } }
+        }
     }
-    for p in shown_entries(mut vm, code, o) {
-        let cells: Vec<Shown> = []
-        if p.label == "" { cells = row_cells(mut vm, code, p.value, columns) } else { cells.push(Shown { key: name(mut vm.heap, "Value"), value: .Undefined, label: p.label.clone() }) }
-        charge(mut vm.heap, cells.len() + 1)
-        rows.push(Row { index: key_show(vm.heap, p.key), cells: move cells })
-    }
-    push_table(mut vm, code, rows, columns)
-    .Undefined
-}
 
-priv fn push_table(mut vm: Vm, code: Code, rows: Vec<Row>, columns: Option<Vec<Key>>) needs { Host } {
-    let keys: Vec<Key> = []
-    if columns is .Some(list) { keys = list.clone() } else {
-        let seen: Set<u64> = Set.new()
-        for r in rows { for p in r.cells { if seen.insert(p.key.bits) { keys.push(p.key) } } }
-    }
     let out = "(index)"
-    for k in keys {
+    for k in c.keys {
         out.push("\t")
         out.push(key_show(vm.heap, k))
     }
-    for r in rows {
-        out.push("\n")
-        out.push(r.index)
-        let cells: Map<u64, u64> = Map.new()
-        for i in 0..r.cells.len() { let _ = cells.insert(r.cells[i].key.bits, i) }
-        for k in keys {
-            out.push("\t")
-            if cells.lookup(k.bits) is .Some(i) { out.push(cell_text(mut vm, code, r.cells[i])) }
-        }
-        charge(mut vm.heap, keys.len())
+    if !(data is .Object(_)) { push_row(mut vm, code, mut out, c, "0", one)? }
+    for k in rows {
+        tick(mut vm, code)?
         if out.len() > SHOW_MAX { break }
+        if is_symbol(k) { continue }
+        if data is .Object(o) { if shown_own(mut vm, code, o, k, false) is .Some(p) { push_row(mut vm, code, mut out, c, key_show(vm.heap, k), p)? } }
     }
     console_push(vm, "", out)
+    .Undefined
 }

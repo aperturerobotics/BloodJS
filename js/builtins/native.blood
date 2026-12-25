@@ -172,7 +172,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ConsoleGroup => console_group(mut vm, code, a)
         .ConsoleGroupEnd => console_group_end(mut vm, code, a)
         .ConsoleLog => console_log(mut vm, code, a)
-        .ConsoleTable => console_table(mut vm, code, a)
+        .ConsoleTable => console_table(mut vm, code, a)?
         .ConsoleTime => console_time(mut vm, code, a)?
         .ConsoleTimeEnd => console_time_end(mut vm, code, a)?
         .ConsoleTimeLog => console_time_log(mut vm, code, a)?

@@ -419,6 +419,17 @@ test "random values come 65,536 bytes at a time" {
     assert eval(ask, Limits {}) == "[[\"QuotaExceededError\",\"crypto.getRandomValues fills at most 65536 bytes at once, received 65537.\"],[\"QuotaExceededError\",\"crypto.getRandomValues fills at most 65536 bytes at once, received 65540.\"],[\"Error\",\"This host has no source of random bytes.\"]]"
 }
 
+test "a console table is bounded and spends steps" {
+    assert eval("const o = {}; for (let i = 0; i < 1000; i++) o['k' + i] = i; console.table(Array(100000).fill(o)); return 1", Limits { steps: .Some(1_000_000) }) == "halted HaltKind.Steps"
+    assert eval("const o = {}; for (let i = 0; i < 1000; i++) o['k' + i] = i; console.table(Array(100000).fill(o), ['none']); return 1", Limits { steps: .Some(100_000) }) == "halted HaltKind.Steps"
+    for source in ["console.table([{}], Array(500).fill('x'.repeat(1 << 20)))", "console.table(Array(500).fill('x'.repeat(1 << 20)))", "console.table([Object.fromEntries(Array.from({ length: 80 }, (_, i) => ['x'.repeat(1 << 20) + i, i]))])"] {
+        let lines: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        provide { Host.Recorder(lines) } { assert run_source(source, Limits {}) is .Returned(_) }
+        let all = std.sync.Channel.into_vec(move lines)
+        assert all.len() == 1 && all[0].len() < SHOW_MAX + (1 << 22)
+    }
+}
+
 test "what an argument's conversion does to an array" {
     check(r#"const make = f => { const a = [1, 2, 3, 4]; return [a, { valueOf() { f(a); return 0 } }] }; const t = (f, g) => { const [a, x] = make(f); try { return [g(a, x), a] } catch (e) { return [e.name, a] } }; const far = a => { a[2000000] = 9; delete a[2000000]; a.length = 6 }, attr = a => Object.defineProperty(a, 1, { value: 7, writable: false }); return [far, attr, Object.freeze].map(f => [t(f, (a, x) => a.splice(x, 1)), t(f, (a, x) => a.fill(0, x).length), t(f, (a, x) => a.copyWithin(x, 2).length)])"#, r#"[[[[1],[2,3,4]],[6,[0,0,0,0,null,null]],[6,[3,4,3,4,null,null]]],[["TypeError",[1,7,3,4]],["TypeError",[1,7,3,4]],["TypeError",[3,7,3,4]]],[["TypeError",[1,2,3,4]],["TypeError",[1,2,3,4]],["TypeError",[1,2,3,4]]]]"#)
     check(r#"const a = [1, 2, 3, 4]; try { a.splice({ valueOf() { a[4e9] = 9; return 0 } }, 1) } catch (e) { return [e.name, a.length, a[0], a[4e9]] }"#, r#"["RangeError",4000000001,1,9]"#)

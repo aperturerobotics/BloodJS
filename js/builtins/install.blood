@@ -24,6 +24,9 @@ priv struct Realm {
     helper: ObjId
     wrapper: ObjId
     async_from_sync: ObjId
+    /// The modules a program has imported, by name.
+    modules: ObjId
+    import_meta: Value
     generator: ObjId
     async_generator: ObjId
     generator_function: ObjId
@@ -57,7 +60,7 @@ priv fn blank_realm(o: ObjId) -> Realm {
     Realm {
         global: o, object: o, function: o, array: o, string: o, number: o, boolean: o, symbol: o, bigint: o
         errors: [o, o, o, o, o, o, o, o], iterator: o, async_iterator: o, array_iter: o, map_iter: o, set_iter: o
-        string_iter: o, regexp_iter: o, helper: o, wrapper: o, async_from_sync: o, generator: o, async_generator: o
+        string_iter: o, regexp_iter: o, helper: o, wrapper: o, async_from_sync: o, modules: o, import_meta: .Undefined, generator: o, async_generator: o
         generator_function: o, async_generator_function: o, async_function: o, promise: o, map: o, set: o
         weak_map: o, weak_set: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o
         typed_protos: [o, o, o, o, o, o, o, o, o, o, o, o], text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined
@@ -69,13 +72,13 @@ priv fn mark_realm(mut h: Heap, mut m: Marker, r: Realm) {
     for o in [
         r.global, r.object, r.function, r.array, r.string, r.number, r.boolean, r.symbol, r.bigint, r.iterator
         r.async_iterator, r.array_iter, r.map_iter, r.set_iter, r.string_iter, r.regexp_iter, r.helper, r.wrapper
-        r.async_from_sync, r.generator, r.async_generator, r.generator_function, r.async_generator_function
+        r.async_from_sync, r.modules, r.generator, r.async_generator, r.generator_function, r.async_generator_function
         r.async_function, r.promise, r.map, r.set, r.weak_map, r.weak_set, r.regexp, r.date, r.has_instance
         r.array_buffer, r.data_view, r.typed, r.text_encoder, r.text_decoder
     ] { mark_obj(mut h, mut m, o) }
     for o in r.errors { mark_obj(mut h, mut m, o) }
     for o in r.typed_protos { mark_obj(mut h, mut m, o) }
-    for v in [r.promise_ctor, r.array_values, r.array_to_string, r.regexp_exec, r.iter_next, r.generator_next] { mark(mut h, mut m, v) }
+    for v in [r.import_meta, r.promise_ctor, r.array_values, r.array_to_string, r.regexp_exec, r.iter_next, r.generator_next] { mark(mut h, mut m, v) }
 }
 
 /// A built-in function. Its first two items are its `name` and `length`; `captured` follows.
@@ -148,6 +151,7 @@ priv fn install(mut vm: Vm) {
     vm.realm.function = add_obj(mut vm.heap, .Some(object), .Native(.Nothing))
     set_items(mut vm.heap, vm.realm.function, [word(K_EMPTY), .Num(0.0)])
     vm.realm.global = proto_object(mut vm, object)
+    vm.realm.modules = add_obj(mut vm.heap, .None, .Plain)
     vm.realm.array = add_obj(mut vm.heap, .Some(object), .Array)
     vm.realm.string = add_obj(mut vm.heap, .Some(object), .String(key_str(K_EMPTY)))
     vm.realm.number = add_obj(mut vm.heap, .Some(object), .Number(0.0))

@@ -85,6 +85,9 @@ pub enum Expr {
     Paren(ExprId)
     Yield { arg: Option<ExprId>, delegate: bool }
     Await(ExprId)
+    /// `import(name, options)`
+    Import { name: ExprId, options: Option<ExprId> }
+    ImportMeta
     /// The parameter list of an arrow, seen before its `=>`.
     ArrowParams(Vec<ExprId>)
 }
@@ -97,8 +100,18 @@ pub struct Declarator { pub target: ExprId, pub init: Option<ExprId> }
 
 pub struct Case { pub cond: Option<ExprId>, pub body: Vec<StmtId> }
 
+/// What an import binds.
+@derive(Copy, Eq)
+pub enum ImportWhat { Default, Namespace, Named(TextId) }
+
+/// A name an `import` binds, as an `Ident`.
+@derive(Copy)
+pub struct ImportBinding { pub name: ExprId, pub what: ImportWhat }
+
 pub enum Stmt {
     Empty
+    /// Run before the rest of the program.
+    Import { from: TextId, bindings: Vec<ImportBinding> }
     Expr(ExprId)
     Decl { kind: DeclKind, list: Vec<Declarator> }
     Func(FuncId)

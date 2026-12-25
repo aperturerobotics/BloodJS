@@ -198,7 +198,7 @@ priv fn assign_ident(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, name: Nam
         return
     }
     let s = res.syms[sym.at]
-    if s.kind is .Const | .SelfName {
+    if s.kind is .Const | .SelfName | .Import {
         if res.checks[e.at] {
             load_sym(mut g, ast, res, sym, true)
             emit(mut g, .Pop)
@@ -364,6 +364,7 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
         }
     }
     if f.is_generator { emit(mut g, .GeneratorStart) }
+    if f.kind == .Program { gen_imports(mut g, ast, res, info.body, f.body) }
     for s in f.body { gen_stmt(mut g, ast, res, s) }
     if f.result is .Some(e) {
         let by_key = f.kind == .FieldInit && hint is .None && is_anonymous(ast, e)
@@ -383,6 +384,35 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
         ops: move b.ops, captures: [], rest, arguments, lines: move b.lines, callees: move b.callees, implicit: false, pos: f.pos, end: f.end
     })
     (g.out.protos.len() - 1).to_u32()
+}
+
+/// Runs the program's imports, in order.
+priv fn gen_imports(mut g: Gen, ast: Ast, res: Resolution, scope: ScopeId, body: [StmtId]) {
+    for id in body {
+        let .Import { from, bindings } = ast.stmt(id) else { continue }
+        g.body.pos = ast.stmt_pos[id.at]
+        let spec = text_const(mut g, ast.text(from))
+        if bindings.is_empty() {
+            emit(mut g, .Const(spec))
+            emit(mut g, .Import(.Bare))
+            emit(mut g, .Pop)
+        }
+        for b in bindings {
+            let .Ident(name) = ast.expr(b.name) else { continue }
+            let .Some(sym) = scope_sym(res, scope, name) else { continue }
+            emit(mut g, .Const(spec))
+            match b.what {
+                .Default => emit(mut g, .Import(.Default))
+                .Namespace => emit(mut g, .Import(.Namespace))
+                .Named(t) => {
+                    let c = text_const(mut g, ast.text(t))
+                    emit(mut g, .Const(c))
+                    emit(mut g, .Import(.Named))
+                }
+            }
+            init_sym(mut g, res, sym)
+        }
+    }
 }
 
 /// The constructor of a class that writes none: it only passes its arguments on to the parent.
@@ -452,7 +482,7 @@ priv fn gen_stmt(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
     g.body.pos = ast.stmt_pos[id.at]
     let labels = std.mem.take(mut g.body.labels)
     match ast.stmt(id) {
-        .Empty | .Func(_) => {}
+        .Empty | .Func(_) | .Import { .. } => {}
         .Expr(e) => gen_effect(mut g, ast, res, e)
         .Decl { kind, list } => {
             for d in list { gen_declarator(mut g, ast, res, kind, d) }
@@ -1113,6 +1143,15 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
             let b = text_const(mut g, ast.text(flags))
             emit(mut g, .Regex { pattern: a, flags: b })
         }
+        .Import { name, options } => {
+            gen_expr(mut g, ast, res, name)
+            if options is .Some(x) {
+                gen_expr(mut g, ast, res, x)
+                emit(mut g, .Pop)
+            }
+            emit(mut g, .Import(.Dynamic))
+        }
+        .ImportMeta => { emit(mut g, .ImportMeta) }
         .Template { quasis, parts } => gen_template(mut g, ast, res, quasis, parts)
         .Tagged { tag, quasis, parts } => {
             gen_callee(mut g, ast, res, tag, false)

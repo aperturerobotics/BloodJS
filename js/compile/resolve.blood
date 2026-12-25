@@ -11,6 +11,8 @@ priv enum SymKind {
     Var, Let, Const, Class, Param, Catch
     /// A function declared in a function's own scope, which a `var` may share.
     Function
+    /// Bound before the program's first statement runs, and never assigned.
+    Import
     /// A named function expression's own name, which cannot be assigned.
     SelfName
     /// `this`, `arguments` and the like, held in a slot because an arrow captures them.
@@ -174,6 +176,9 @@ priv fn declare_block(mut r: Resolver, ast: Ast, s: ScopeId, list: [StmtId]) fai
             .Func(f) => {
                 if ast.func(f).name is .Some(name) { declare(mut r, ast, s, name, if is_top { .Function } else { .Let }, ast.func(f).pos)? }
                 r.out.scopes[s.at].funcs.push(f)
+            }
+            .Import { bindings, .. } => {
+                for b in bindings { declare_pattern(mut r, ast, s, b.name, .Import)? }
             }
             .Class(c) => {
                 if ast.class(c).name is .Some(name) { declare(mut r, ast, s, name, .Class, ast.class(c).pos)? }
@@ -402,7 +407,7 @@ priv fn mark_ready(mut r: Resolver, ast: Ast, e: ExprId) {
 
 priv fn walk_stmt(mut r: Resolver, ast: Ast, id: StmtId) fails { SyntaxError } {
     match ast.stmt(id) {
-        .Empty | .Break(_) | .Continue(_) => {}
+        .Empty | .Break(_) | .Continue(_) | .Import { .. } => {}
         .Expr(e) => walk_expr(mut r, ast, e)?
         .Decl { kind, list } => {
             for d in list {
@@ -568,7 +573,11 @@ priv fn walk_expr(mut r: Resolver, ast: Ast, e: ExprId) fails { SyntaxError } {
 priv fn walk_inner(mut r: Resolver, ast: Ast, e: ExprId) fails { SyntaxError } {
     match ast.expr(e) {
         .Num(_) | .Str(_) | .BigInt(_) | .Null | .True | .False | .Hole => {}
-        .Regex { .. } => {}
+        .Regex { .. } | .ImportMeta => {}
+        .Import { name, options } => {
+            walk_expr(mut r, ast, name)?
+            if options is .Some(x) { walk_expr(mut r, ast, x)? }
+        }
         .Ident(name) => walk_ident(mut r, ast, e, name)
         .This => r.out.idents[e.at] = use_internal(mut r, ast, N_THIS)
         .NewTarget => r.out.idents[e.at] = use_internal(mut r, ast, N_NEW_TARGET)

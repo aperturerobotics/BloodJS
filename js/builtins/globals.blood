@@ -4,7 +4,7 @@ namespace js
 priv fn install_globals(mut vm: Vm) {
     for f in [
         ("encodeURI", Native.EncodeUri), ("encodeURIComponent", Native.EncodeUriComponent), ("decodeURI", Native.DecodeUri)
-        ("decodeURIComponent", Native.DecodeUriComponent), ("structuredClone", Native.StructuredClone), ("queueMicrotask", Native.QueueMicrotask)
+        ("decodeURIComponent", Native.DecodeUriComponent), ("structuredClone", Native.StructuredClone), ("queueMicrotask", Native.QueueMicrotask), ("require", Native.Require)
     ] {
         let x = native_fn(mut vm, f.0, 1, f.1, [])
         global(mut vm, f.0, .Object(x))

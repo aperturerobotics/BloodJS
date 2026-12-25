@@ -116,6 +116,8 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `super.x` works in every method, arrow and destructuring target.
 - Every program is strict code, so octal literals, `with` and names such as `yield` are refused.
 - `await` is always a keyword at the top level.
+- An `import` inside a block or function is refused when the program is parsed. IsoJS throws when it runs.
+- What an `import` binds cannot be assigned.
 - `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.
 - `Math.sumPrecise` rounds negative sums correctly. IsoJS copies its reference host's error of one last place.
 - Functions convert to text in arithmetic. IsoJS throws.
@@ -125,8 +127,9 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 ## Known gaps
 
-- No `import`, `export`, private members, static blocks, `using` or TypeScript.
-- No `Array.fromAsync`, and a `JSON.parse` reviver does not get the source text.
+- No `export`, private members, static blocks, `using` or TypeScript. An `import` finds only what the host already
+  provides: a global by its module name, or `url`, `util` and `buffer`.
+- No `Array.fromAsync`.
 - No `URL`, `Headers`, `Buffer` or `crypto`. An `ArrayBuffer` cannot be resized or transferred.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - Weak collections hold their keys strongly.
@@ -137,7 +140,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 1. **Core** (done): syntax, bytecode, machine, collector, objects, built-ins, promises, the ratchet.
 2. **ECMAScript parity**: private members, static blocks and sparse arrays. IsoJS refuses the first two.
-3. **Embedding**: host functions, sessions that keep bindings, modules.
+3. **Embedding**: host functions, sessions that keep bindings, modules a host supplies.
 4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
    data, so a snapshot is a write of the arenas and not a graph walk.
 5. **Web and Node library**: `URL`, `Headers`, `Buffer`, `Intl` data.

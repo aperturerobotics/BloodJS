@@ -1,5 +1,5 @@
 /// A recursive descent parser for strict-mode ECMAScript, from source to [[Ast]]. A program is a
-/// function body: it may `await` and `return` at its top level.
+/// function body: it may `await`, `return` and `import` at its top level.
 namespace js
 
 /// The deepest nesting of statements and expressions a program may have.
@@ -255,7 +255,11 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
             add_stmt(mut p, pos, .Empty)
         }
         .With => fail error_at(pos, "'with' statements are not allowed")
-        .Import | .Export => fail unexpected(p)
+        .Import => {
+            let next = peek_token(mut p)?
+            if next.kind == .LParen || next.kind == .Dot { parse_expr_statement(mut p, pos)? } else { parse_import(mut p, pos)? }
+        }
+        .Export => fail error_at(pos, "Exports aren't available. Return the result instead.")
         .Ident => {
             if at_word(p, N_LET) {
                 if !declares { fail error_at(pos, "Lexical declaration cannot appear in a single-statement context") }
@@ -276,6 +280,112 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
         }
         _ => parse_expr_statement(mut p, pos)?
     }
+}
+
+/// Whether the current token is the unescaped word `word`.
+priv fn at_text(p: Parser, word: str) -> bool { p.tok.kind == .Ident && !p.tok.escaped && p.lx.names.list[p.tok.name.at] == word }
+
+priv fn string_token(mut p: Parser, what: str) -> TextId fails { SyntaxError } {
+    if p.tok.kind != .Str { fail error_at(p.tok.start, "Expected $what") }
+    let t = p.tok.text
+    advance(mut p)?
+    t
+}
+
+/// Reads an import declaration from its keyword.
+priv fn parse_import(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
+    if p.depth > 1 { fail error_at(pos, "An import declaration may only appear at the top level of the program.") }
+    advance(mut p)?
+    let bindings: Vec<ImportBinding> = []
+    if p.tok.kind != .Str {
+        // `source` and `defer` are phases before what they apply to, and plain names before `from`.
+        let next = peek_token(mut p)?
+        let named = next.kind == .Ident && p.lx.names.list[next.name.at] != "from"
+        if at_text(p, "source") && named || at_text(p, "defer") && next.kind == .Star { fail error_at(pos, "This form of `import` is not supported") }
+        let more = true
+        if p.tok.kind == .Ident {
+            bindings.push(ImportBinding { name: parse_binding(mut p)?, what: .Default })
+            more = eat(mut p, .Comma)?
+        }
+        if more && eat(mut p, .Star)? {
+            if !at_text(p, "as") { fail unexpected(p) }
+            advance(mut p)?
+            bindings.push(ImportBinding { name: parse_binding(mut p)?, what: .Namespace })
+        } else if more {
+            expect(mut p, .LBrace, "{")?
+            while p.tok.kind != .RBrace {
+                bindings.push(parse_import_name(mut p)?)
+                if p.tok.kind != .RBrace { expect(mut p, .Comma, ",")? }
+            }
+            advance(mut p)?
+        }
+        if !at_text(p, "from") { fail unexpected(p) }
+        advance(mut p)?
+    }
+    let from = string_token(mut p, "a module name")?
+    if eat(mut p, .With)? {
+        expect(mut p, .LBrace, "{")?
+        while p.tok.kind != .RBrace {
+            if p.tok.kind == .Str { advance(mut p)? } else { let _ = property_name(mut p)? }
+            expect(mut p, .Colon, ":")?
+            let _ = string_token(mut p, "a string as an import attribute's value")?
+            if p.tok.kind != .RBrace { expect(mut p, .Comma, ",")? }
+        }
+        advance(mut p)?
+    }
+    semicolon(mut p)?
+    add_stmt(mut p, pos, .Import { from, bindings: move bindings })
+}
+
+/// Reads `a`, `a as b` or `"a" as b` in an import's braces.
+priv fn parse_import_name(mut p: Parser) -> ImportBinding fails { SyntaxError } {
+    let first = p.tok
+    let name = first.text
+    if first.kind == .Str {
+        advance(mut p)?
+        if !at_text(p, "as") { fail unexpected(p) }
+    } else {
+        let n = property_name(mut p)?
+        p.lx.texts.push(Text.of(p.lx.names.list[n.at]))
+        name = TextId { at: (p.lx.texts.len() - 1).to_u32() }
+    }
+    if at_text(p, "as") {
+        advance(mut p)?
+        return ImportBinding { name: parse_binding(mut p)?, what: .Named(name) }
+    }
+    if first.kind != .Ident {
+        p.tok = first
+        fail unexpected(p)
+    }
+    check_name(p, first.name, first.start)?
+    if first.name == N_EVAL || first.name == N_ARGUMENTS { fail error_at(first.start, "Cannot assign to '${p.lx.names.list[first.name.at]}' in strict mode") }
+    ImportBinding { name: add_expr(mut p, first.start, .Ident(first.name)), what: .Named(name) }
+}
+
+/// Reads `import(...)`, one of its phases, or `import.meta`.
+priv fn parse_import_expr(mut p: Parser) -> ExprId fails { SyntaxError } {
+    let pos = p.tok.start
+    advance(mut p)?
+    if eat(mut p, .Dot)? {
+        if at_text(p, "meta") {
+            advance(mut p)?
+            return add_expr(mut p, pos, .ImportMeta)
+        }
+        if !at_text(p, "source") && !at_text(p, "defer") { fail unexpected(p) }
+        advance(mut p)?
+    }
+    expect(mut p, .LParen, "(")?
+    let outer = p.ctx.no_in
+    p.ctx.no_in = false
+    let name = parse_assign(mut p)?
+    let options: Option<ExprId> = .None
+    if eat(mut p, .Comma)? && p.tok.kind != .RParen {
+        options = .Some(parse_assign(mut p)?)
+        let _ = eat(mut p, .Comma)?
+    }
+    p.ctx.no_in = outer
+    expect(mut p, .RParen, ")")?
+    add_expr(mut p, pos, .Import { name, options })
 }
 
 priv fn parse_expr_statement(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
@@ -928,6 +1038,7 @@ priv fn parse_new(mut p: Parser) -> ExprId fails { SyntaxError } {
         return add_expr(mut p, pos, .NewTarget)
     }
     let callee = if p.tok.kind == .New { parse_new(mut p)? } else { parse_primary(mut p)? }
+    if p.exprs[callee.at] is .Import { .. } { fail error_at(p.expr_pos[callee.at], "Cannot use new with import") }
     if p.exprs[callee.at] is .SuperCall(_) { fail error_at(p.expr_pos[callee.at], "'new super()' is not allowed") }
     while true {
         match p.tok.kind {
@@ -1097,7 +1208,7 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
         .LParen => parse_group(mut p)?
         .Super => parse_super(mut p)?
         .Hash => fail error_at(pos, "Private class members are not supported")
-        .Import => fail error_at(pos, "Import expressions are not supported")
+        .Import => parse_import_expr(mut p)?
         _ => fail unexpected(p)
     }
 }

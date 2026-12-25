@@ -746,6 +746,15 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     if for_in_next(mut vm, code, base + slot)? is .Some(v) { push(mut vm, v) } else { pc = to }
                 }
 
+                .Import(kind) => {
+                    let v = import_module(mut vm, code, kind)?
+                    push(mut vm, v)
+                }
+                .ImportMeta => {
+                    let v = import_meta(mut vm)
+                    push(mut vm, v)
+                }
+
                 .GeneratorStart => {
                     if start_generator(mut vm, code) { return .Return }
                     break

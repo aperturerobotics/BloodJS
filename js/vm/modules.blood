@@ -1,0 +1,135 @@
+/// Modules. Nothing is loaded from a file or a package: a module is a global, by its Node module name,
+/// or a few globals together, and importing any other name throws.
+namespace js
+
+/// Node's own modules, which a program may expect. Naming them all keeps the reason a missing one gives
+/// the same whatever the host provides.
+priv const CORE_MODULES: [str; 42] = [
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel",
+    "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process",
+    "punycode", "querystring", "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url",
+    "util", "v8", "vm", "wasi", "worker_threads", "zlib",
+]
+
+/// The globals that make up each module that is not one itself.
+priv const MODULE_PARTS: [(str, str); 7] = [
+    ("url", "URL"), ("url", "URLSearchParams"), ("util", "TextEncoder"), ("util", "TextDecoder"), ("buffer", "Buffer"), ("buffer", "atob"), ("buffer", "btoa")
+]
+
+/// Why `specifier` cannot be imported.
+priv fn cannot_import(specifier: str) -> str {
+    let why = "packages can't be installed here."
+    if specifier.starts_with(".") || specifier.starts_with("/") || specifier.starts_with("file:") {
+        why = "local files can't be imported."
+    } else {
+        let first = specifier.split("/")[0]
+        let provided = specifier.starts_with("node:") || specifier.starts_with("bun:") || specifier == "bun" || (specifier.starts_with("std:") && specifier.len() > 4)
+        for m in CORE_MODULES { if m == first { provided = true } }
+        if provided { why = "this runtime doesn't provide it." }
+    }
+    "Cannot import \"$specifier\": $why"
+}
+
+/// The global `key`, unless it is missing or undefined.
+priv fn module_global(mut vm: Vm, code: Code, key: Key) -> Option<Value> needs { Host } fails { Fault } {
+    let g = vm.realm.global
+    if own(mut vm, code, g, key) is .Missing { return .None }
+    let v = get(mut vm, code, .Object(g), g, key)?
+    if v is .Undefined { .None } else { .Some(v) }
+}
+
+/// The module `specifier` names. The realm keeps each one it finds as an array of the module and, once
+/// asked for, its namespace, so every import of it sees the same objects.
+priv fn load_module(mut vm: Vm, code: Code, specifier: str) -> ObjId needs { Host } fails { Fault } {
+    let short = if specifier.starts_with("node:") { specifier[5..].clone() } else { specifier.clone() }
+    let key = hold_key(mut vm, name(mut vm.heap, short))
+    if find_data(vm, vm.realm.modules, key) is .Some(.Object(m)) { return m }
+    let found = module_global(mut vm, code, key)?
+    if found is .None {
+        let o = hold_obj(mut vm, new_object(mut vm))
+        for part in MODULE_PARTS {
+            if part.0 != short { continue }
+            let k = name(mut vm.heap, part.1)
+            if module_global(mut vm, code, k)? is .Some(v) {
+                add_prop(mut vm.heap, o, k, v, F_ALL)
+                found = .Some(.Object(o))
+            }
+        }
+    }
+    let .Some(v) = found else { fail throw_error(mut vm, code, .Error, cannot_import(specifier)) }
+    let m = new_array(mut vm, [v, .Undefined])
+    add_prop(mut vm.heap, vm.realm.modules, key, .Object(m), F_ALL)
+    m
+}
+
+/// What `import *` and `import()` give: the module's own enumerable properties, with the module itself
+/// as `default`.
+priv fn module_namespace(mut vm: Vm, code: Code, specifier: str) -> ObjId needs { Host } fails { Fault } {
+    let m = load_module(mut vm, code, specifier)?
+    if item(vm.heap, m, 1) is .Object(ns) { return ns }
+    let v = item(vm.heap, m, 0)
+    let ns = hold_obj(mut vm, add_obj(mut vm.heap, .None, .Plain))
+    if v is .Object(o) {
+        for k in enumerable_keys(mut vm, code, o)? {
+            if k == K_DEFAULT { continue }
+            let x = get(mut vm, code, v, o, k)?
+            add_prop(mut vm.heap, ns, k, x, Flags { bits: ENUMERABLE })
+        }
+    }
+    add_prop(mut vm.heap, ns, K_DEFAULT, v, Flags { bits: ENUMERABLE })
+    tag(mut vm, ns, "Module")
+    let row = vm.heap.objs.index(ns)
+    vm.heap.objs.slots[row].value.flags &= ~O_EXTENSIBLE
+    set_items(mut vm.heap, m, [v, .Object(ns)])
+    ns
+}
+
+/// Runs `.Import(kind)` on its operands and gives what it binds.
+priv fn import_module(mut vm: Vm, code: Code, kind: ImportKind) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let named: Option<Key> = .None
+    if kind == .Named { named = .Some(to_key(mut vm, code, pop(mut vm))?) }
+    let v = hold(mut vm, pop(mut vm))
+    if kind == .Dynamic {
+        let p = hold_obj(mut vm, new_promise(mut vm))
+        let here = savepoint(vm)
+        try {
+            let ns = module_namespace(mut vm, code, to_text(mut vm, code, v)?.to_utf8())?
+            resolve_promise(mut vm, code, p, .Object(ns))?
+        } catch {
+            Fault.Throw(e) => reject_promise(mut vm, p, caught(mut vm, here, e))
+            Fault.Halt(k) => fail .Halt(k)
+        }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let specifier = to_text(mut vm, code, v)?.to_utf8()
+    let out: Value = .Undefined
+    if named is .Some(k) {
+        let ns = module_namespace(mut vm, code, specifier)?
+        let .Some(x) = find_data(vm, ns, k) else {
+            fail throw_error(mut vm, code, .SyntaxError, "\"$specifier\" has no export named \"${key_show(vm.heap, k)}\".")
+        }
+        out = x
+    } else if kind == .Namespace {
+        out = .Object(module_namespace(mut vm, code, specifier)?)
+    } else {
+        let m = load_module(mut vm, code, specifier)?
+        out = item(vm.heap, m, 0)
+    }
+    vm.roots.truncate(floor)
+    out
+}
+
+/// `import.meta`, an object of the program's own that starts empty.
+priv fn import_meta(mut vm: Vm) -> Value {
+    if vm.realm.import_meta is .Undefined { vm.realm.import_meta = .Object(add_obj(mut vm.heap, .None, .Plain)) }
+    vm.realm.import_meta
+}
+
+priv fn require(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    if !(v is .Str(_)) { fail type_error(mut vm, code, "require expects a module name string.") }
+    let m = load_module(mut vm, code, to_text(mut vm, code, v)?.to_utf8())?
+    item(vm.heap, m, 0)
+}

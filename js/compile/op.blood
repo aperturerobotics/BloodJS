@@ -11,6 +11,10 @@ pub enum MethodKind { Method, Get, Set }
 @derive(Copy, Eq, Show)
 pub enum ErrorKind { Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError, AggregateError }
 
+/// Which form of import an `Import` is for.
+@derive(Copy, Eq, Show)
+pub enum ImportKind { Default, Namespace, Named, Bare, Dynamic }
+
 /// One instruction. Each comment gives its effect on the operands, `before -> after`.
 @derive(Copy, Show)
 pub enum Op {
@@ -118,6 +122,11 @@ pub enum Op {
     /// `a b ->`, jumping when `a === b`.
     JumpIfSame(u32)
     JumpUnlessSame(u32)
+
+    /// `specifier -> value`, or `specifier name -> value` when it is `.Named`.
+    Import(ImportKind)
+    /// `-> import.meta`
+    ImportMeta
 
     /// Sends a throw to the instruction, with the operands cut back to now and the thrown value pushed.
     PushTry(u32)

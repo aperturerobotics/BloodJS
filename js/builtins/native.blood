@@ -52,7 +52,7 @@ pub enum Native {
     ParseFloat, ParseInt, PassOutcome, PromiseAll, PromiseAllSettled, PromiseAny, PromiseCatch
     PromiseConstructor, PromiseFinally, PromiseRace, PromiseReject, PromiseRejecter, PromiseResolve
     PromiseResolver, PromiseThen, PromiseTry, PromiseWithResolvers, ProxyConstructor, ProxyRevocable
-    ProxyRevoke, QueueMicrotask, ReflectApply, ReflectConstruct, ReflectDefineProperty
+    ProxyRevoke, QueueMicrotask, Require, ReflectApply, ReflectConstruct, ReflectDefineProperty
     ReflectDeleteProperty, ReflectGet, ReflectGetOwnPropertyDescriptor, ReflectGetPrototypeOf
     ReflectHas, ReflectIsExtensible, ReflectOwnKeys, ReflectPreventExtensions, ReflectSet
     ReflectSetPrototypeOf, RegExpConstructor, RegExpDotAll, RegExpEscape, RegExpExec, RegExpFlags
@@ -378,6 +378,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ProxyRevocable => proxy_revocable(mut vm, code, a)?
         .ProxyRevoke => proxy_revoke(mut vm, code, a)
         .QueueMicrotask => queue_microtask(mut vm, code, a)?
+        .Require => require(mut vm, code, a)?
         .ReflectApply => reflect_apply(mut vm, code, a)?
         .ReflectConstruct => reflect_construct(mut vm, code, a)?
         .ReflectDefineProperty => reflect_define_property(mut vm, code, a)?

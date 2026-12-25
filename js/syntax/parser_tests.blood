@@ -40,6 +40,8 @@ test "refuses what is not JavaScript" {
     assert !parses("if (a) let b = 1")
     assert !parses("async (a = await 1) => a") && !parses("function* g(a = yield) {}")
     assert !parses("let [...a,] = b") && !parses("({ ...a, } = b)") && !parses("({ set x(...a) {} })")
+    assert !parses("import { if } from 'a'") && !parses("{ import a from 'b' }") && !parses("import a, b from 'c'") && !parses("import * from 'a'")
+    assert !parses("export let a") && !parses("new import('a')") && !parses("import()") && !parses("import source a from 'b'")
     assert !parses("class A { x = () => arguments }") && !parses("class A extends B { constructor() { new super() } }")
 }
 

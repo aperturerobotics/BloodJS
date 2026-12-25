@@ -378,3 +378,32 @@ test "arrays from what comes later" {
     check(r#"const log = []; const it = { [Symbol.asyncIterator]() { return this }, next: async () => ({ value: 1, done: false }), async return() { log.push('closed'); throw new Error('lost') } }; for (const f of [() => { throw new Error('now') }, async () => { throw new Error('later') }]) await Array.fromAsync(it, f).catch(e => log.push(e.message)); function* g() { try { yield 1 } finally { log.push('done') } } await Array.fromAsync(g(), () => Promise.reject(new Error('sync'))).catch(e => log.push(e.message)); return log"#, r#"["closed","now","closed","later","done","sync"]"#)
     check(r#"const order = []; const p = Array.fromAsync([1]).then(() => order.push('a')); Promise.resolve().then(() => order.push('b')).then(() => order.push('c')).then(() => order.push('d')); await p; return [order, Array.fromAsync.length, Object.getOwnPropertyNames(Array).at(-1)]"#, r#"[["b","c","d","a"],1,"fromAsync"]"#)
 }
+
+/// Keeps what a program logs.
+priv layer Host.Recorder(lines: view std.sync.Channel<str>): Host {
+    fn log(line: str) { let _ = lines.try_send(line.clone()) }
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+}
+
+/// Whether the program logs one entry, which is `want`.
+priv fn logs(source: str, want: str) -> bool {
+    let lines: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    provide { Host.Recorder(lines) } { let _ = run_source(source, Limits {}) }
+    let all = std.sync.Channel.into_vec(move lines)
+    all.len() == 1 && all[0] == want
+}
+
+test "tables on the console" {
+    assert logs("console.table([{ a: 1, b: 'x' }, { a: 2, c: true }])", "(index)\ta\tb\tc\n0\t1\tx\t\n1\t2\t\ttrue")
+    assert logs("console.table({ r: { a: 1 }, s: 2 })", "(index)\ta\tValue\nr\t1\t\ns\t\t2")
+    assert logs("console.table([1, [2, 3]])", "(index)\tValue\n0\t1\n1\t[2,3]")
+    assert logs("console.table('x')", "(index)\tValue\n0\tx")
+    assert logs("console.table()", "undefined")
+    assert logs("console.table(() => 1)", "[opaque reference]")
+    assert logs("console.table([{ b: 1, a: 2 }, Object.create([5])], ['a', 'length', 0, 'a'])", "(index)\ta\tlength\t0\ta\n0\t2\t\t\t2\n1\t\t1\t5\t")
+    assert logs("console.table({ get g() { throw 1 }, o: { get h() { throw 1 } } })", "(index)\tValue\th\ng\t[Getter]\t\no\t\t[Getter]")
+    assert logs("console.log(new DataView(new ArrayBuffer(4), 1), new TextEncoder())", "DataView { byteLength: 3, byteOffset: 1 } {}")
+    assert !logs("console.log(1); console.log(1)", "1")
+}

@@ -253,7 +253,7 @@ priv fn console_push(vm: Vm, prefix: str, message: str) needs { Host } {
         return
     }
     let indent = "  ".repeat(std.num.min(vm.console.groups, GROUPS_SHOWN))
-    let body = message.replace("\n", "\n$indent")
+    let body = message.replace("\n", "\n$indent").replace("\r", "\r$indent")
     Host.log("$prefix$indent$body")
 }
 
@@ -380,13 +380,6 @@ priv fn console_time_end(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     .Undefined
 }
 
-/// `console.table` shows its value as `console.log` does.
-priv fn console_table(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } {
-    let s = show(mut vm, code, arg(vm, a, 0))
-    console_push(vm, "", s)
-    .Undefined
-}
-
 // Showing values. None of this runs program code: a getter shows as `[Getter]`.
 
 /// An object nested deeper than this shows as `...`.
@@ -471,25 +464,12 @@ priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<Ob
             if class != "" { out.push("$class ") }
             out.push("{")
             let first = true
-            for k in plain_keys(mut vm, code, o) {
-                if is_symbol(k) { continue }
-                let p = own(mut vm, code, o, k)
-                let v: Value = .Undefined
-                let label = ""
-                match p {
-                    .Slot { at, flags } => {
-                        if !has(flags, ENUMERABLE) { continue }
-                        v = slot_value(vm, o, at)
-                        if has(flags, ACCESSOR) { if v is .Object(pair) { label = accessor_label(vm, pair) } }
-                    }
-                    .Elem(i) => { v = item(vm.heap, o, i.to_u64()) }
-                    _ => continue
-                }
+            for p in shown_entries(mut vm, code, o) {
                 if !first { out.push(",") }
                 first = false
-                out.push(quoted(Text.of(key_show(vm.heap, k))))
+                out.push(quoted(Text.of(key_show(vm.heap, p.key))))
                 out.push(":")
-                if label != "" { out.push(label) } else { show_inner(mut vm, code, mut out, v, seen) }
+                if p.label != "" { out.push(p.label) } else { show_inner(mut vm, code, mut out, p.value, seen) }
             }
             out.push("}")
         }
@@ -524,6 +504,8 @@ priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<Ob
         .Number(n) => out.push(num_to_str(n))
         .String(s) => out.push(quoted(flat_text(mut vm, s)))
         .ArrayBuffer(row) => out.push("ArrayBuffer { byteLength: ${vm.heap.buffers.rows[row].bytes.len()} }")
+        .DataView(row) => out.push("DataView { byteLength: ${vm.heap.views.rows[row].len}, byteOffset: ${vm.heap.views.rows[row].from} }")
+        .TextEncoder => out.push("{}")
         .TypedArray(at) => {
             let w = vm.heap.views.rows[at]
             if is_buffer(vm, o) {

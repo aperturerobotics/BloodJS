@@ -604,7 +604,7 @@ priv const HEX: [u8; 16] = b"0123456789abcdef"
 
 /// Whether `o` is a plain object whose properties can be walked directly from its shape
 /// because no getter, symbol key or nested `toJSON` can run while writing it.
-priv fn plain_shape_direct(mut vm: Vm, code: Code, o: ObjId) -> bool {
+pub fn plain_shape_direct(mut vm: Vm, code: Code, o: ObjId) -> bool {
     let row = vm.heap.objs.index(o)
     if !(vm.heap.objs.slots[row].value.kind is .Plain) || vm.heap.objs.slots[row].value.flags & O_LAZY != 0 { return false }
     let shape = vm.heap.objs.slots[row].value.shape

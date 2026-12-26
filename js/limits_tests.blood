@@ -378,14 +378,31 @@ test "throwing map does not reserve unbounded memory" {
 test "JSON.stringify over large shared arrays stops on step limit" {
     let src = "const big = new Array(20000).fill(1); const rows = []; for (let i = 0; i < 500; i++) rows.push({ a: big }); return JSON.stringify(rows).length"
     assert eval(src, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+    let (base, _) = machine("const a = new Array(32).fill(1); const rows = []; for (let i = 0; i < 200; i++) rows.push({ a }); return rows.length")
+    let base_used = base.steps + std.num.max(base.ration - base.heap.fuel, 0).to_u64()
     let (m32, _) = machine("const a = new Array(32).fill(1); const rows = []; for (let i = 0; i < 200; i++) rows.push({ a }); return JSON.stringify(rows).length")
     let used32 = m32.steps + std.num.max(m32.ration - m32.heap.fuel, 0).to_u64()
-    assert used32 >= 200 * 64
+    assert used32 > base_used && used32 - base_used >= 200 * 32
     let src32 = "const a = new Array(32).fill(1); const rows = []; for (let i = 0; i < 200; i++) rows.push({ a }); return JSON.stringify(rows).length"
     assert eval(src32, Limits { steps: .Some(10_000) }) == "halted HaltKind.Steps"
     let src33 = "const a = new Array(33).fill(1); const rows = []; for (let i = 0; i < 200; i++) rows.push({ a }); return JSON.stringify(rows).length"
     assert eval(src33, Limits { steps: .Some(10_000) }) == "halted HaltKind.Steps"
     assert eval(src33, Limits {}) == "14801"
+    provide { Host.Null } {
+        let s32 = "return { a: new Array(32).fill(1) }"
+        let d32 = Vm.new(Limits {})
+        let .Ok(mod32) = (try compile(s32, 8_388_608)) else { assert false; return }
+        let c32 = link(mut d32, move mod32, s32)
+        let .Ok(.Object(o32)) = (try run_program(mut d32, c32)) else { assert false; return }
+        assert plain_shape_direct(mut d32, c32, o32)
+
+        let s33 = "return { a: new Array(33).fill(1) }"
+        let d33 = Vm.new(Limits {})
+        let .Ok(mod33) = (try compile(s33, 8_388_608)) else { assert false; return }
+        let c33 = link(mut d33, move mod33, s33)
+        let .Ok(.Object(o33)) = (try run_program(mut d33, c33)) else { assert false; return }
+        assert !plain_shape_direct(mut d33, c33, o33)
+    }
 }
 
 test "swept object slot reuse stays clean under gc stress" {

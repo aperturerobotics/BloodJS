@@ -77,7 +77,10 @@ priv fn this_array(mut vm: Vm, code: Code, a: Args, name: str, resize: bool) -> 
     let v = this_of(vm, a)
     if v is .Object(o) {
         if is_list(kind_of(vm.heap, o)) {
-            if obj_has(vm.heap, o, O_FROZEN) && name != "push" { fail type_error(mut vm, code, "Cannot assign to read only property '0'.") }
+            if obj_has(vm.heap, o, O_FROZEN) && !resize && writes_frozen(vm, o, name) {
+                let n = own_count(vm, o)
+                fail type_error(mut vm, code, if name == "pop" && n > 0.0 { "Cannot delete property '${num_to_str(n - 1.0)}'." } else { "Cannot assign to read only property '0'." })
+            }
             if resize && (obj_has(vm.heap, o, O_SEALED | O_FIXED_LENGTH) || !obj_has(vm.heap, o, O_EXTENSIBLE)) {
                 fail type_error(mut vm, code, "Cannot add property ${num_to_str(own_count(vm, o))}, object is not extensible.")
             }
@@ -91,6 +94,13 @@ priv fn this_array(mut vm: Vm, code: Code, a: Args, name: str, resize: bool) -> 
         }
     }
     fail type_error(mut vm, code, "Array.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+/// Whether `name` writes to frozen array `o`. Engines agree that there is nothing to put in order below two
+/// elements. `copyWithin` finds out when it writes, after it has converted its arguments.
+priv fn writes_frozen(vm: Vm, o: ObjId, name: str) -> bool {
+    if name == "copyWithin" { return false }
+    !(name == "reverse" || name == "sort") || own_count(vm, o) >= 2.0
 }
 
 /// Takes array `o`'s items to work on; [[put_items]] gives them back.

@@ -30,6 +30,9 @@ priv fn install_date(mut vm: Vm) {
         ("toDateString", 0, .DateToDateString), ("toTimeString", 0, .DateToTimeString), ("toLocaleString", 0, .DateToLocaleString)
         ("toLocaleDateString", 0, .DateToLocaleDateString), ("toLocaleTimeString", 0, .DateToLocaleTimeString)
     ])
+    let utc = name(mut vm.heap, "toUTCString")
+    let gmt = name(mut vm.heap, "toGMTString")
+    add_prop(mut vm.heap, p, gmt, find_data(vm, p, utc) ?? .Undefined, F_HIDDEN)
     let g = native_fn(mut vm, "[Symbol.toPrimitive]", 1, .DateToPrimitive, [])
     add_prop(mut vm.heap, p, S_TO_PRIMITIVE, .Object(g), F_CONFIGURABLE)
 }

@@ -94,6 +94,10 @@ pub enum Kind {
     Bound
     Error
     DomException
+    Event
+    EventTarget
+    AbortSignal
+    AbortController
     Boolean(bool)
     Number(f64)
     String(StrId)

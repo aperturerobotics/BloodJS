@@ -27,3 +27,68 @@ test "DOMException conforms to WebIDL names, legacy codes, and Error inheritance
     """
     assert eval(basic, Limits { stress: true }) == "[true,true,\"Error\",\"\",0,\"AbortError\",\"aborted!\",20,\"AbortError: aborted!\",\"TimeoutError\",23,\"CustomError\",0,true,true,8,20,25,1,\"[object DOMException]\",\"TypeError\",\"TypeError\"]"
 }
+
+test "Event and EventTarget dispatch, once, passive, handleEvent, and signal removal" {
+    let basic = """
+        const log = [];
+        const et = new EventTarget();
+        const fn1 = e => { log.push('fn1:' + e.type + ':' + (e.target === et) + ':' + e.eventPhase + ':' + e.composedPath().length); };
+        et.addEventListener('ping', fn1);
+        et.addEventListener('ping', fn1); // duplicate ignored
+        et.addEventListener('ping', { handleEvent(e) { log.push('obj:' + e.type); } }, { once: true });
+        const ac = new AbortController();
+        et.addEventListener('ping', () => log.push('sig'), { signal: ac.signal });
+        et.dispatchEvent(new Event('ping'));
+        ac.abort();
+        et.dispatchEvent(new Event('ping'));
+
+        // Cancelable vs passive preventDefault & stopImmediatePropagation.
+        const ev = new Event('go', { cancelable: true, bubbles: true, composed: true });
+        et.addEventListener('go', e => { e.preventDefault(); log.push('passive:' + e.defaultPrevented); }, { passive: true });
+        et.addEventListener('go', e => { e.preventDefault(); e.stopImmediatePropagation(); log.push('active:' + e.defaultPrevented); });
+        et.addEventListener('go', () => log.push('never'));
+        const ret = et.dispatchEvent(ev);
+
+        // Re-entrant dispatch of same event throws DOMException InvalidStateError.
+        let reErr = '';
+        const ev2 = new Event('re');
+        et.addEventListener('re', () => {
+            try { et.dispatchEvent(ev2); } catch (e) { reErr = e.name + ':' + e.code; }
+        });
+        et.dispatchEvent(ev2);
+        return [log, ret, ev.bubbles, ev.cancelable, ev.composed, ev.defaultPrevented, ev.currentTarget, ev.eventPhase, reErr];
+    """
+    assert eval(basic, Limits { stress: true }) == "[[\"fn1:ping:true:2:1\",\"obj:ping\",\"sig\",\"fn1:ping:true:2:1\",\"passive:false\",\"active:true\"],false,true,true,true,true,null,0,\"InvalidStateError:11\"]"
+}
+
+test "AbortController and AbortSignal abort, reason, throwIfAborted, onabort, and any" {
+    let basic = """
+        const log = [];
+        const ac = new AbortController();
+        const sig = ac.signal;
+        sig.onabort = e => log.push('onabort:' + e.type + ':' + sig.reason.name);
+        sig.addEventListener('abort', e => log.push('listener:' + e.type));
+        const before = [sig instanceof EventTarget, sig instanceof AbortSignal, sig.aborted, sig.reason];
+        sig.throwIfAborted(); // no-op before abort
+        ac.abort();
+        ac.abort('ignored'); // idempotent
+        let thrown = '';
+        try { sig.throwIfAborted(); } catch (e) { thrown = e.name + ':' + e.code; }
+
+        // Static AbortSignal.abort & AbortSignal.any (live and pre-aborted).
+        const pre = AbortSignal.abort('boom');
+        const c1 = new AbortController();
+        const c2 = new AbortController();
+        const combined = AbortSignal.any([c1.signal, c2.signal]);
+        combined.addEventListener('abort', () => log.push('any:' + combined.reason));
+        c2.abort('second');
+        const preAny = AbortSignal.any([c1.signal, pre]);
+
+        let illegal = '';
+        try { new AbortSignal(); } catch (e) { illegal = e.name; }
+        let badAny = '';
+        try { AbortSignal.any([{}]); } catch (e) { badAny = e.name; }
+        return [before, sig.aborted, thrown, pre.aborted, pre.reason, combined.aborted, combined.reason, preAny.aborted, preAny.reason, log, illegal, badAny];
+    """
+    assert eval(basic, Limits { stress: true }) == "[[true,true,false,null],true,\"AbortError:20\",true,\"boom\",true,\"second\",true,\"boom\",[\"onabort:abort:AbortError\",\"listener:abort\",\"any:second\"],\"TypeError\",\"TypeError\"]"
+}

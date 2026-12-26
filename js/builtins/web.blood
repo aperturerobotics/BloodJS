@@ -69,7 +69,8 @@ priv fn install_web(mut vm: Vm) {
     tag(mut vm, c, "Crypto")
     global(mut vm, "crypto", .Object(c))
 
-    install_dom_exception(mut vm)
+    let dom_exc = install_dom_exception(mut vm)
+    install_events(mut vm, dom_exc)
 }
 
 /// Makes `entries` what iterates an object that inherits from `o`.
@@ -824,7 +825,7 @@ priv fn dom_exception_code_for(name: str) -> f64 {
     0.0
 }
 
-priv fn install_dom_exception(mut vm: Vm) {
+priv fn install_dom_exception(mut vm: Vm) -> ObjId {
     let p = proto_object(mut vm, vm.realm.errors[0])
     let c = constructor(mut vm, "DOMException", 0, .DomExceptionConstructor, p)
     push_item(mut vm.heap, c, .Object(p))
@@ -838,6 +839,7 @@ priv fn install_dom_exception(mut vm: Vm) {
         add_prop(mut vm.heap, p, k, v, Flags { bits: ENUMERABLE })
     }
     tag(mut vm, p, "DOMException")
+    p
 }
 
 priv fn make_dom_exception(mut vm: Vm, code: Code, proto: ObjId, message: StrId, err_name: StrId) -> ObjId {
@@ -888,4 +890,581 @@ priv fn dom_exception_message(mut vm: Vm, code: Code, a: Args) -> Value fails { 
 
 priv fn dom_exception_code(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     item(vm.heap, this_dom_exception(mut vm, code, a, "code")?, 2)
+}
+
+
+// Event, EventTarget, AbortSignal, and AbortController.
+
+priv const EV_BUBBLES: u32 = 1
+priv const EV_CANCELABLE: u32 = 2
+priv const EV_COMPOSED: u32 = 4
+priv const EV_DEFAULT_PREVENTED: u32 = 8
+priv const EV_STOP_PROP: u32 = 16
+priv const EV_STOP_IMMEDIATE: u32 = 32
+priv const EV_DISPATCHING: u32 = 64
+priv const EV_IN_PASSIVE: u32 = 128
+
+priv const L_CAPTURE: u32 = 1
+priv const L_ONCE: u32 = 2
+priv const L_PASSIVE: u32 = 4
+priv const L_REMOVED: u32 = 8
+
+priv fn install_events(mut vm: Vm, dom_exc: ObjId) {
+    let object = vm.realm.object
+
+    // Event
+    let ep = proto_object(mut vm, object)
+    let ec = constructor(mut vm, "Event", 1, .EventConstructor, ep)
+    push_item(mut vm.heap, ec, .Object(ep))
+    for g in [
+        ("type", Native.EventType), ("bubbles", Native.EventBubbles), ("cancelable", Native.EventCancelable)
+        ("composed", Native.EventComposed), ("defaultPrevented", Native.EventDefaultPrevented)
+        ("target", Native.EventTargetProp), ("srcElement", Native.EventTargetProp)
+        ("currentTarget", Native.EventCurrentTarget), ("eventPhase", Native.EventPhase)
+        ("isTrusted", Native.EventIsTrusted), ("timeStamp", Native.EventTimeStamp)
+    ] {
+        getter(mut vm, ep, name(mut vm.heap, g.0), g.0, g.1)
+    }
+    for rw in [("cancelBubble", Native.EventCancelBubbleGet, Native.EventCancelBubbleSet), ("returnValue", Native.EventReturnValueGet, Native.EventReturnValueSet)] {
+        let gfn = native_fn(mut vm, "get ${rw.0}", 0, rw.1, [])
+        let sfn = native_fn(mut vm, "set ${rw.0}", 1, rw.2, [])
+        let pair = accessor_pair(mut vm, .Object(gfn), .Object(sfn))
+        add_prop(mut vm.heap, ep, name(mut vm.heap, rw.0), pair, Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+    }
+    methods(mut vm, ep, [
+        ("preventDefault", 0, .EventPreventDefault), ("stopPropagation", 0, .EventStopPropagation)
+        ("stopImmediatePropagation", 0, .EventStopImmediatePropagation), ("composedPath", 0, .EventComposedPath)
+    ])
+    for phase in [("NONE", 0.0f64), ("CAPTURING_PHASE", 1.0), ("AT_TARGET", 2.0), ("BUBBLING_PHASE", 3.0)] {
+        let k = name(mut vm.heap, phase.0)
+        add_prop(mut vm.heap, ec, k, .Num(phase.1), Flags { bits: ENUMERABLE })
+        add_prop(mut vm.heap, ep, k, .Num(phase.1), Flags { bits: ENUMERABLE })
+    }
+    tag(mut vm, ep, "Event")
+
+    // EventTarget
+    let tp = proto_object(mut vm, object)
+    let tc = constructor(mut vm, "EventTarget", 0, .EventTargetConstructor, tp)
+    push_item(mut vm.heap, tc, .Object(tp))
+    methods(mut vm, tp, [("addEventListener", 2, .EventTargetAdd), ("removeEventListener", 2, .EventTargetRemove)])
+    let disp = native_fn(mut vm, "dispatchEvent", 1, .EventTargetDispatch, [.Object(dom_exc)])
+    add_prop(mut vm.heap, tp, name(mut vm.heap, "dispatchEvent"), .Object(disp), F_HIDDEN)
+    tag(mut vm, tp, "EventTarget")
+
+    // AbortSignal (inherits from EventTarget.prototype)
+    let sp = proto_object(mut vm, tp)
+    let sc = constructor(mut vm, "AbortSignal", 0, .AbortSignalConstructor, sp)
+    getter(mut vm, sp, name(mut vm.heap, "aborted"), "aborted", .AbortSignalAborted)
+    getter(mut vm, sp, name(mut vm.heap, "reason"), "reason", .AbortSignalReason)
+    let oa_get = native_fn(mut vm, "get onabort", 0, .AbortSignalOnAbortGet, [])
+    let oa_set = native_fn(mut vm, "set onabort", 1, .AbortSignalOnAbortSet, [])
+    let oa_pair = accessor_pair(mut vm, .Object(oa_get), .Object(oa_set))
+    add_prop(mut vm.heap, sp, name(mut vm.heap, "onabort"), oa_pair, Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+    methods(mut vm, sp, [("throwIfAborted", 0, .AbortSignalThrowIfAborted)])
+    let s_abort = native_fn(mut vm, "abort", 0, .AbortSignalAbort, [.Object(sp), .Object(dom_exc), .Object(ep)])
+    add_prop(mut vm.heap, sc, name(mut vm.heap, "abort"), .Object(s_abort), F_HIDDEN)
+    let s_any = native_fn(mut vm, "any", 1, .AbortSignalAny, [.Object(sp), .Object(dom_exc), .Object(ep)])
+    add_prop(mut vm.heap, sc, name(mut vm.heap, "any"), .Object(s_any), F_HIDDEN)
+    tag(mut vm, sp, "AbortSignal")
+
+    // AbortController
+    let cp = proto_object(mut vm, object)
+    let cc = constructor(mut vm, "AbortController", 0, .AbortControllerConstructor, cp)
+    for v in [Value.Object(cp), .Object(sp), .Object(dom_exc), .Object(ep)] { push_item(mut vm.heap, cc, v) }
+    getter(mut vm, cp, name(mut vm.heap, "signal"), "signal", .AbortControllerSignal)
+    methods(mut vm, cp, [("abort", 0, .AbortControllerAbort)])
+    tag(mut vm, cp, "AbortController")
+}
+
+priv fn make_event(mut vm: Vm, proto: ObjId, kind: StrId, flags: u32) -> ObjId {
+    let o = add_obj(mut vm.heap, .Some(proto), .Event)
+    set_items(mut vm.heap, o, [.Str(kind), .Num(flags.to_f64()), .Null, .Null, .Num(0.0)])
+    o
+}
+
+priv fn this_event(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .Event { return o } }
+    fail type_error(mut vm, code, "Event.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn event_flags(vm: Vm, o: ObjId) -> u32 {
+    if item(vm.heap, o, 1) is .Num(n) { n.to_u32() } else { 0 }
+}
+
+priv fn set_event_flags(mut vm: Vm, o: ObjId, f: u32) {
+    set_item(mut vm.heap, o, 1, .Num(f.to_f64()))
+}
+
+priv fn event_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Event requires 'new'.") }
+    need_args(mut vm, code, a, "Event", 1)?
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let kind = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(kind))
+    let flags: u32 = 0
+    let init = arg(vm, a, 1)
+    if init is .Object(opts) {
+        if truthy(vm, get(mut vm, code, init, opts, name(mut vm.heap, "bubbles"))?) { flags |= EV_BUBBLES }
+        if truthy(vm, get(mut vm, code, init, opts, name(mut vm.heap, "cancelable"))?) { flags |= EV_CANCELABLE }
+        if truthy(vm, get(mut vm, code, init, opts, name(mut vm.heap, "composed"))?) { flags |= EV_COMPOSED }
+    } else if !is_nullish(init) {
+        fail type_error(mut vm, code, "Event init must be an object.")
+    }
+    .Object(make_event(mut vm, proto, kind, flags))
+}
+
+priv fn event_type(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_event(mut vm, code, a, "type")?, 0)
+}
+
+priv fn event_flag_get(mut vm: Vm, code: Code, a: Args, prop: str, bit: u32) -> Value fails { Fault } {
+    let o = this_event(mut vm, code, a, prop)?
+    .Bool(event_flags(vm, o) & bit != 0)
+}
+
+priv fn event_slot(mut vm: Vm, code: Code, a: Args, prop: str, at: u64) -> Value fails { Fault } {
+    item(vm.heap, this_event(mut vm, code, a, prop)?, at)
+}
+
+priv fn event_is_trusted(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let _ = this_event(mut vm, code, a, "isTrusted")?
+    .Bool(false)
+}
+
+priv fn event_time_stamp(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let _ = this_event(mut vm, code, a, "timeStamp")?
+    .Num(0.0)
+}
+
+priv fn event_cancel_bubble_set(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_event(mut vm, code, a, "cancelBubble")?
+    if truthy(vm, arg(vm, a, 0)) { set_event_flags(mut vm, o, event_flags(vm, o) | EV_STOP_PROP) }
+    .Undefined
+}
+
+priv fn event_return_value_get(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_event(mut vm, code, a, "returnValue")?
+    .Bool(event_flags(vm, o) & EV_DEFAULT_PREVENTED == 0)
+}
+
+priv fn event_return_value_set(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_event(mut vm, code, a, "returnValue")?
+    let f = event_flags(vm, o)
+    if !truthy(vm, arg(vm, a, 0)) && f & EV_CANCELABLE != 0 && f & EV_IN_PASSIVE == 0 {
+        set_event_flags(mut vm, o, f | EV_DEFAULT_PREVENTED)
+    }
+    .Undefined
+}
+
+priv fn event_prevent_default(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_event(mut vm, code, a, "preventDefault")?
+    let f = event_flags(vm, o)
+    if f & EV_CANCELABLE != 0 && f & EV_IN_PASSIVE == 0 { set_event_flags(mut vm, o, f | EV_DEFAULT_PREVENTED) }
+    .Undefined
+}
+
+priv fn event_stop_propagation(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_event(mut vm, code, a, "stopPropagation")?
+    set_event_flags(mut vm, o, event_flags(vm, o) | EV_STOP_PROP)
+    .Undefined
+}
+
+priv fn event_stop_immediate_propagation(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_event(mut vm, code, a, "stopImmediatePropagation")?
+    set_event_flags(mut vm, o, event_flags(vm, o) | EV_STOP_PROP | EV_STOP_IMMEDIATE)
+    .Undefined
+}
+
+priv fn event_composed_path(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_event(mut vm, code, a, "composedPath")?
+    let cur = item(vm.heap, o, 3)
+    if cur is .Object(_) { .Object(new_array(mut vm, [cur])) } else { .Object(new_array(mut vm, [])) }
+}
+
+// EventTarget.
+
+priv fn this_event_target(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .EventTarget | .AbortSignal { return o }
+    }
+    fail type_error(mut vm, code, "EventTarget.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn target_listeners(vm: Vm, target: ObjId) -> Option<ObjId> {
+    if item(vm.heap, target, 0) is .Object(list) { .Some(list) } else { .None }
+}
+
+priv fn event_target_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor EventTarget requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let list = hold_obj(mut vm, new_array(mut vm, []))
+    let o = add_obj(mut vm.heap, .Some(proto), .EventTarget)
+    set_items(mut vm.heap, o, [.Object(list)])
+    .Object(o)
+}
+
+priv fn listener_matches(mut vm: Vm, entry: ObjId, kind: StrId, cb: Value, capture: bool) -> bool {
+    let flags: u32 = if item(vm.heap, entry, 2) is .Num(n) { n.to_u32() } else { 0 }
+    if flags & L_REMOVED != 0 { return false }
+    if (flags & L_CAPTURE != 0) != capture { return false }
+    let .Str(es) = item(vm.heap, entry, 0) else { return false }
+    same_value(mut vm, .Str(es), .Str(kind)) && same_value(mut vm, item(vm.heap, entry, 1), cb)
+}
+
+priv fn remove_listener_entry(mut vm: Vm, target: ObjId, kind: StrId, cb: Value, capture: bool) {
+    let .Some(list) = target_listeners(vm, target) else { return }
+    let items = vm.heap.objs.get(list).items.clone()
+    let keep: Vec<Value> = []
+    for x in items {
+        if x is .Object(entry) && listener_matches(mut vm, entry, kind, cb, capture) {
+            let f: u32 = if item(vm.heap, entry, 2) is .Num(n) { n.to_u32() } else { 0 }
+            set_item(mut vm.heap, entry, 2, .Num((f | L_REMOVED).to_f64()))
+            continue
+        }
+        keep.push(x)
+    }
+    set_items(mut vm.heap, list, keep)
+}
+
+priv fn add_listener_raw(mut vm: Vm, target: ObjId, kind: StrId, cb: Value, flags: u32) {
+    let .Some(list) = target_listeners(vm, target) else { return }
+    let capture = flags & L_CAPTURE != 0
+    let items = vm.heap.objs.get(list).items.clone()
+    for x in items {
+        if x is .Object(entry) && listener_matches(mut vm, entry, kind, cb, capture) { return }
+    }
+    let entry = new_array(mut vm, [.Str(kind), cb, .Num(flags.to_f64())])
+    push_item(mut vm.heap, list, .Object(entry))
+    charge(mut vm.heap, 4)
+}
+
+priv fn event_target_add(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let target = this_event_target(mut vm, code, a, "addEventListener")?
+    need_args(mut vm, code, a, "EventTarget.prototype.addEventListener", 2)?
+    let floor = vm.roots.len()
+    let kind = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(kind))
+    let cb = arg(vm, a, 1)
+    if is_nullish(cb) {
+        vm.roots.truncate(floor)
+        return .Undefined
+    }
+    if !(cb is .Object(_)) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "EventTarget.prototype.addEventListener callback must be a function or object.")
+    }
+    let flags: u32 = 0
+    let sig_opt: Option<ObjId> = .None
+    let opts = arg(vm, a, 2)
+    if opts is .Object(o) {
+        if truthy(vm, get(mut vm, code, opts, o, name(mut vm.heap, "capture"))?) { flags |= L_CAPTURE }
+        if truthy(vm, get(mut vm, code, opts, o, name(mut vm.heap, "once"))?) { flags |= L_ONCE }
+        if truthy(vm, get(mut vm, code, opts, o, name(mut vm.heap, "passive"))?) { flags |= L_PASSIVE }
+        let sv = get(mut vm, code, opts, o, name(mut vm.heap, "signal"))?
+        if !(sv is .Undefined) {
+            if sv is .Object(so) && kind_of(vm.heap, so) is .AbortSignal {
+                if item(vm.heap, so, 1) is .Bool(true) {
+                    vm.roots.truncate(floor)
+                    return .Undefined
+                }
+                sig_opt = .Some(so)
+            } else {
+                vm.roots.truncate(floor)
+                fail type_error(mut vm, code, "EventTarget.prototype.addEventListener signal must be an AbortSignal.")
+            }
+        }
+    } else if truthy(vm, opts) {
+        flags |= L_CAPTURE
+    }
+    add_listener_raw(mut vm, target, kind, cb, flags)
+    if sig_opt is .Some(sig) {
+        let abort_str = if str_value(mut vm.heap, "abort") is .Str(s) { s } else { key_str(K_EMPTY) }
+        let remover = hold_obj(mut vm, native_fn(mut vm, "", 0, .EventTargetAbortRemove, [.Object(target), .Str(kind), cb, .Bool(flags & L_CAPTURE != 0)]))
+        add_listener_raw(mut vm, sig, abort_str, .Object(remover), L_ONCE)
+    }
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn event_target_abort_remove(mut vm: Vm, _code: Code, a: Args) -> Value {
+    let .Object(target) = captured(vm, a, 0) else { return .Undefined }
+    let .Str(kind) = captured(vm, a, 1) else { return .Undefined }
+    let cb = captured(vm, a, 2)
+    let capture = captured(vm, a, 3) is .Bool(true)
+    remove_listener_entry(mut vm, target, kind, cb, capture)
+    .Undefined
+}
+
+priv fn event_target_remove(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let target = this_event_target(mut vm, code, a, "removeEventListener")?
+    need_args(mut vm, code, a, "EventTarget.prototype.removeEventListener", 2)?
+    let kind = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(kind))
+    let cb = arg(vm, a, 1)
+    if is_nullish(cb) { return .Undefined }
+    let opts = arg(vm, a, 2)
+    let capture = if opts is .Object(o) {
+        truthy(vm, get(mut vm, code, opts, o, name(mut vm.heap, "capture"))?)
+    } else {
+        truthy(vm, opts)
+    }
+    remove_listener_entry(mut vm, target, kind, cb, capture)
+    .Undefined
+}
+
+priv fn dispatch_event_inner(mut vm: Vm, code: Code, target: ObjId, ev: ObjId, dom_exc: ObjId) -> bool needs { Host } fails { Fault } {
+    if event_flags(vm, ev) & EV_DISPATCHING != 0 {
+        let msg = if str_value(mut vm.heap, "The event is already being dispatched.") is .Str(s) { s } else { key_str(K_EMPTY) }
+        let nm = if str_value(mut vm.heap, "InvalidStateError") is .Str(s) { s } else { key_str(K_EMPTY) }
+        fail .Throw(.Object(make_dom_exception(mut vm, code, dom_exc, msg, nm)))
+    }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, target)
+    let _ = hold_obj(mut vm, ev)
+    let .Str(kind) = item(vm.heap, ev, 0) else { vm.roots.truncate(floor); return true }
+    let _ = hold(mut vm, .Str(kind))
+    let snap: Vec<Value> = []
+    if target_listeners(vm, target) is .Some(list) {
+        let items = vm.heap.objs.get(list).items.clone()
+        for x in items {
+            tick(mut vm, code)?
+            if x is .Object(entry) {
+                let ef: u32 = if item(vm.heap, entry, 2) is .Num(n) { n.to_u32() } else { 0 }
+                if ef & L_REMOVED == 0 {
+                    if item(vm.heap, entry, 0) is .Str(es) && same_value(mut vm, .Str(es), .Str(kind)) { snap.push(x) }
+                }
+            }
+        }
+    }
+    let snap_arr = hold_obj(mut vm, new_array(mut vm, snap))
+    let f0 = (event_flags(vm, ev) & ~(EV_STOP_PROP | EV_STOP_IMMEDIATE | EV_IN_PASSIVE)) | EV_DISPATCHING
+    set_event_flags(mut vm, ev, f0)
+    set_item(mut vm.heap, ev, 2, .Object(target))
+    set_item(mut vm.heap, ev, 3, .Object(target))
+    set_item(mut vm.heap, ev, 4, .Num(2.0))
+
+    let thrown: Option<Fault> = .None
+    let n = vm.heap.objs.get(snap_arr).items.len()
+    for i in 0..n {
+        if event_flags(vm, ev) & EV_STOP_IMMEDIATE != 0 { break }
+        tick(mut vm, code)?
+        let .Object(entry) = item(vm.heap, snap_arr, i) else { continue }
+        let ef: u32 = if item(vm.heap, entry, 2) is .Num(n) { n.to_u32() } else { 0 }
+        if ef & L_REMOVED != 0 { continue }
+        let cb = hold(mut vm, item(vm.heap, entry, 1))
+        if ef & L_ONCE != 0 { remove_listener_entry(mut vm, target, kind, cb, ef & L_CAPTURE != 0) }
+        if ef & L_PASSIVE != 0 { set_event_flags(mut vm, ev, event_flags(vm, ev) | EV_IN_PASSIVE) }
+        let here = savepoint(vm)
+        try {
+            if is_callable(vm, cb) {
+                let _ = call(mut vm, code, cb, .Object(target), [.Object(ev)])?
+            } else if cb is .Object(cbo) {
+                let he = get(mut vm, code, cb, cbo, name(mut vm.heap, "handleEvent"))?
+                if is_callable(vm, he) { let _ = call(mut vm, code, he, cb, [.Object(ev)])? }
+            }
+        } catch {
+            Fault.Throw(e) => {
+                thrown = .Some(.Throw(caught(mut vm, here, e)))
+                break
+            }
+            Fault.Halt(k) => {
+                thrown = .Some(.Halt(k))
+                break
+            }
+        }
+        set_event_flags(mut vm, ev, event_flags(vm, ev) & ~EV_IN_PASSIVE)
+    }
+    set_event_flags(mut vm, ev, event_flags(vm, ev) & ~(EV_DISPATCHING | EV_IN_PASSIVE))
+    set_item(mut vm.heap, ev, 3, .Null)
+    set_item(mut vm.heap, ev, 4, .Num(0.0))
+    let ok = event_flags(vm, ev) & EV_DEFAULT_PREVENTED == 0
+    vm.roots.truncate(floor)
+    if thrown is .Some(err) { fail err }
+    ok
+}
+
+priv fn event_target_dispatch(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let target = this_event_target(mut vm, code, a, "dispatchEvent")?
+    need_args(mut vm, code, a, "EventTarget.prototype.dispatchEvent", 1)?
+    let .Object(ev) = arg(vm, a, 0) else { fail type_error(mut vm, code, "EventTarget.prototype.dispatchEvent requires an Event.") }
+    if !(kind_of(vm.heap, ev) is .Event) { fail type_error(mut vm, code, "EventTarget.prototype.dispatchEvent requires an Event.") }
+    let dom_exc = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.errors[0] }
+    .Bool(dispatch_event_inner(mut vm, code, target, ev, dom_exc)?)
+}
+
+// AbortSignal and AbortController.
+
+priv fn make_abort_signal(mut vm: Vm, sig_proto: ObjId, dom_exc: ObjId, ev_proto: ObjId) -> ObjId {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, sig_proto)
+    let _ = hold_obj(mut vm, dom_exc)
+    let _ = hold_obj(mut vm, ev_proto)
+    let listeners = hold_obj(mut vm, new_array(mut vm, []))
+    let deps = hold_obj(mut vm, new_array(mut vm, []))
+    let sig = add_obj(mut vm.heap, .Some(sig_proto), .AbortSignal)
+    set_items(mut vm.heap, sig, [.Object(listeners), .Bool(false), .Undefined, .Null, .Object(deps), .Object(dom_exc), .Object(ev_proto)])
+    vm.roots.truncate(floor)
+    sig
+}
+
+priv fn default_abort_reason(mut vm: Vm, code: Code, dom_exc: ObjId) -> Value {
+    let msg = if str_value(mut vm.heap, "This operation was aborted") is .Str(s) { s } else { key_str(K_EMPTY) }
+    let nm = if str_value(mut vm.heap, "AbortError") is .Str(s) { s } else { key_str(K_EMPTY) }
+    .Object(make_dom_exception(mut vm, code, dom_exc, msg, nm))
+}
+
+priv fn abort_signal_run(mut vm: Vm, code: Code, root_sig: ObjId, raw_reason: Value) needs { Host } fails { Fault } {
+    if item(vm.heap, root_sig, 1) is .Bool(true) { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, root_sig)
+    let dom_exc = if item(vm.heap, root_sig, 5) is .Object(p) { p } else { vm.realm.errors[0] }
+    let reason = hold(mut vm, if raw_reason is .Undefined { default_abort_reason(mut vm, code, dom_exc) } else { raw_reason })
+    let queue = hold_obj(mut vm, new_array(mut vm, [.Object(root_sig)]))
+    let qi: u64 = 0
+    while qi < vm.heap.objs.get(queue).items.len() {
+        tick(mut vm, code)?
+        let .Object(sig) = item(vm.heap, queue, qi) else { qi += 1; continue }
+        qi += 1
+        if item(vm.heap, sig, 1) is .Bool(true) { continue }
+        set_item(mut vm.heap, sig, 1, .Bool(true))
+        set_item(mut vm.heap, sig, 2, reason)
+        if item(vm.heap, sig, 4) is .Object(deps) {
+            let drow = vm.heap.objs.index(deps)
+            let moved = std.mem.take(mut vm.heap.objs.slots[drow].value.items)
+            for d in moved {
+                if d is .Object(ds) && item(vm.heap, ds, 1) is .Bool(false) { push_item(mut vm.heap, queue, d) }
+            }
+        }
+        let s_dom = if item(vm.heap, sig, 5) is .Object(p) { p } else { vm.realm.errors[0] }
+        let s_ev = if item(vm.heap, sig, 6) is .Object(p) { p } else { vm.realm.object }
+        let abort_name = if str_value(mut vm.heap, "abort") is .Str(s) { s } else { key_str(K_EMPTY) }
+        let ev = hold_obj(mut vm, make_event(mut vm, s_ev, abort_name, 0))
+        let oa = item(vm.heap, sig, 3)
+        if is_callable(vm, oa) { let _ = call(mut vm, code, oa, .Object(sig), [.Object(ev)])? }
+        let _ = dispatch_event_inner(mut vm, code, sig, ev, s_dom)?
+    }
+    vm.roots.truncate(floor)
+}
+
+priv fn abort_signal_constructor(mut vm: Vm, code: Code, _a: Args) -> Value fails { Fault } {
+    fail type_error(mut vm, code, "Illegal constructor")
+}
+
+priv fn this_abort_signal(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .AbortSignal { return o } }
+    fail type_error(mut vm, code, "AbortSignal.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn abort_signal_aborted(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_abort_signal(mut vm, code, a, "aborted")?, 1)
+}
+
+priv fn abort_signal_reason(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_abort_signal(mut vm, code, a, "reason")?, 2)
+}
+
+priv fn abort_signal_onabort_get(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_abort_signal(mut vm, code, a, "onabort")?, 3)
+}
+
+priv fn abort_signal_onabort_set(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let sig = this_abort_signal(mut vm, code, a, "onabort")?
+    let v = arg(vm, a, 0)
+    set_item(mut vm.heap, sig, 3, if is_callable(vm, v) { v } else { .Null })
+    .Undefined
+}
+
+priv fn abort_signal_throw_if_aborted(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let sig = this_abort_signal(mut vm, code, a, "throwIfAborted")?
+    if item(vm.heap, sig, 1) is .Bool(true) { fail .Throw(item(vm.heap, sig, 2)) }
+    .Undefined
+}
+
+priv fn abort_signal_abort_static(mut vm: Vm, code: Code, a: Args) -> Value {
+    let sig_proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let dom_exc = if captured(vm, a, 1) is .Object(p) { p } else { vm.realm.errors[0] }
+    let ev_proto = if captured(vm, a, 2) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let sig = hold_obj(mut vm, make_abort_signal(mut vm, sig_proto, dom_exc, ev_proto))
+    let raw = arg(vm, a, 0)
+    let reason = if raw is .Undefined { default_abort_reason(mut vm, code, dom_exc) } else { raw }
+    set_item(mut vm.heap, sig, 1, .Bool(true))
+    set_item(mut vm.heap, sig, 2, reason)
+    vm.roots.truncate(floor)
+    .Object(sig)
+}
+
+priv fn abort_signal_any_static(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    need_args(mut vm, code, a, "AbortSignal.any", 1)?
+    let sig_proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let dom_exc = if captured(vm, a, 1) is .Object(p) { p } else { vm.realm.errors[0] }
+    let ev_proto = if captured(vm, a, 2) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let list = collect_values(mut vm, code, arg(vm, a, 0))?
+    let n = vm.heap.objs.get(list).items.len()
+    let aborted_reason: Option<Value> = .None
+    for i in 0..n {
+        tick(mut vm, code)?
+        let v = item(vm.heap, list, i)
+        if v is .Object(so) && kind_of(vm.heap, so) is .AbortSignal {
+            if aborted_reason is .None && item(vm.heap, so, 1) is .Bool(true) {
+                aborted_reason = .Some(item(vm.heap, so, 2))
+            }
+        } else {
+            vm.roots.truncate(floor)
+            fail type_error(mut vm, code, "AbortSignal.any expects an iterable of AbortSignal objects.")
+        }
+    }
+    let out = hold_obj(mut vm, make_abort_signal(mut vm, sig_proto, dom_exc, ev_proto))
+    if aborted_reason is .Some(r) {
+        set_item(mut vm.heap, out, 1, .Bool(true))
+        set_item(mut vm.heap, out, 2, r)
+    } else {
+        for i in 0..n {
+            if item(vm.heap, list, i) is .Object(so) {
+                if item(vm.heap, so, 4) is .Object(deps) {
+                    push_item(mut vm.heap, deps, .Object(out))
+                    charge(mut vm.heap, 1)
+                }
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn abort_controller_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor AbortController requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let sig_proto = if captured(vm, a, 1) is .Object(p) { p } else { vm.realm.object }
+    let dom_exc = if captured(vm, a, 2) is .Object(p) { p } else { vm.realm.errors[0] }
+    let ev_proto = if captured(vm, a, 3) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let sig = hold_obj(mut vm, make_abort_signal(mut vm, sig_proto, dom_exc, ev_proto))
+    let o = add_obj(mut vm.heap, .Some(proto), .AbortController)
+    set_items(mut vm.heap, o, [.Object(sig)])
+    vm.roots.truncate(floor)
+    .Object(o)
+}
+
+priv fn this_abort_controller(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .AbortController { return o } }
+    fail type_error(mut vm, code, "AbortController.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn abort_controller_signal(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_abort_controller(mut vm, code, a, "signal")?, 0)
+}
+
+priv fn abort_controller_abort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let ac = this_abort_controller(mut vm, code, a, "abort")?
+    if item(vm.heap, ac, 0) is .Object(sig) { abort_signal_run(mut vm, code, sig, arg(vm, a, 0))? }
+    .Undefined
 }

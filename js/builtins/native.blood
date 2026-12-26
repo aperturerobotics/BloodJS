@@ -89,6 +89,13 @@ pub enum Native {
     FormDataGet, FormDataGetAll, FormDataHas, FormDataKeys, FormDataSet, FormDataValues, FinalizationRegistryRegister, FinalizationRegistryUnregister, WrapResult
     WrapperNext, WrapperReturn
     UrlConstructor, UrlCanParse, UrlParse, UrlGet, UrlSet, UrlToString, ParamsConstructor, ParamsSize, ParamsAppend, ParamsDelete, ParamsGet, ParamsGetAll, ParamsHas, ParamsSet, ParamsSort, ParamsKeys, ParamsValues, ParamsEntries, ParamsToString, ParamsForEach, HeadersConstructor, HeadersAppend, HeadersDelete, HeadersGet, HeadersGetSetCookie, HeadersHas, HeadersSet, HeadersKeys, HeadersValues, HeadersEntries, HeadersForEach, CryptoRandomUuid, CryptoGetRandomValues, DomExceptionConstructor, DomExceptionName, DomExceptionMessage, DomExceptionCode
+    EventConstructor, EventType, EventBubbles, EventCancelable, EventComposed, EventDefaultPrevented
+    EventTargetProp, EventCurrentTarget, EventPhase, EventIsTrusted, EventTimeStamp, EventCancelBubbleGet, EventCancelBubbleSet
+    EventReturnValueGet, EventReturnValueSet, EventPreventDefault, EventStopPropagation, EventStopImmediatePropagation, EventComposedPath
+    EventTargetConstructor, EventTargetAdd, EventTargetRemove, EventTargetDispatch, EventTargetAbortRemove
+    AbortSignalConstructor, AbortSignalAborted, AbortSignalReason, AbortSignalOnAbortGet, AbortSignalOnAbortSet
+    AbortSignalThrowIfAborted, AbortSignalAbort, AbortSignalAny
+    AbortControllerConstructor, AbortControllerSignal, AbortControllerAbort
     BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
 }
 
@@ -590,6 +597,41 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .DomExceptionName => dom_exception_name(mut vm, code, a)?
         .DomExceptionMessage => dom_exception_message(mut vm, code, a)?
         .DomExceptionCode => dom_exception_code(mut vm, code, a)?
+        .EventConstructor => event_constructor(mut vm, code, a)?
+        .EventType => event_type(mut vm, code, a)?
+        .EventBubbles => event_flag_get(mut vm, code, a, "bubbles", EV_BUBBLES)?
+        .EventCancelable => event_flag_get(mut vm, code, a, "cancelable", EV_CANCELABLE)?
+        .EventComposed => event_flag_get(mut vm, code, a, "composed", EV_COMPOSED)?
+        .EventDefaultPrevented => event_flag_get(mut vm, code, a, "defaultPrevented", EV_DEFAULT_PREVENTED)?
+        .EventTargetProp => event_slot(mut vm, code, a, "target", 2)?
+        .EventCurrentTarget => event_slot(mut vm, code, a, "currentTarget", 3)?
+        .EventPhase => event_slot(mut vm, code, a, "eventPhase", 4)?
+        .EventIsTrusted => event_is_trusted(mut vm, code, a)?
+        .EventTimeStamp => event_time_stamp(mut vm, code, a)?
+        .EventCancelBubbleGet => event_flag_get(mut vm, code, a, "cancelBubble", EV_STOP_PROP)?
+        .EventCancelBubbleSet => event_cancel_bubble_set(mut vm, code, a)?
+        .EventReturnValueGet => event_return_value_get(mut vm, code, a)?
+        .EventReturnValueSet => event_return_value_set(mut vm, code, a)?
+        .EventPreventDefault => event_prevent_default(mut vm, code, a)?
+        .EventStopPropagation => event_stop_propagation(mut vm, code, a)?
+        .EventStopImmediatePropagation => event_stop_immediate_propagation(mut vm, code, a)?
+        .EventComposedPath => event_composed_path(mut vm, code, a)?
+        .EventTargetConstructor => event_target_constructor(mut vm, code, a)?
+        .EventTargetAdd => event_target_add(mut vm, code, a)?
+        .EventTargetRemove => event_target_remove(mut vm, code, a)?
+        .EventTargetDispatch => event_target_dispatch(mut vm, code, a)?
+        .EventTargetAbortRemove => event_target_abort_remove(mut vm, code, a)
+        .AbortSignalConstructor => abort_signal_constructor(mut vm, code, a)?
+        .AbortSignalAborted => abort_signal_aborted(mut vm, code, a)?
+        .AbortSignalReason => abort_signal_reason(mut vm, code, a)?
+        .AbortSignalOnAbortGet => abort_signal_onabort_get(mut vm, code, a)?
+        .AbortSignalOnAbortSet => abort_signal_onabort_set(mut vm, code, a)?
+        .AbortSignalThrowIfAborted => abort_signal_throw_if_aborted(mut vm, code, a)?
+        .AbortSignalAbort => abort_signal_abort_static(mut vm, code, a)
+        .AbortSignalAny => abort_signal_any_static(mut vm, code, a)?
+        .AbortControllerConstructor => abort_controller_constructor(mut vm, code, a)?
+        .AbortControllerSignal => abort_controller_signal(mut vm, code, a)?
+        .AbortControllerAbort => abort_controller_abort(mut vm, code, a)?
         .TextDecoderConstructor => text_decoder_constructor(mut vm, code, a)?
         .TextDecoderDecode => text_decoder_decode(mut vm, code, a)?
         .TextDecoderEncoding => text_decoder_encoding(mut vm, code, a)?
@@ -659,5 +701,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor
 }

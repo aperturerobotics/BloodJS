@@ -482,10 +482,27 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
         let n = walked_length(mut vm, code, o)?
         w.out.push_unit('[')
         let floor = vm.roots.len()
+        let no_rep = w.replacer is .Undefined
         for i in 0..n {
             tick(mut vm, code)?
             if i > 0 { w.out.push_unit(',') }
             new_line(mut w)
+            if no_rep && kind_of(vm.heap, o) is .Array {
+                let row = vm.heap.objs.index(o)
+                if i < vm.heap.objs.slots[row].value.items.len() {
+                    let v = vm.heap.objs.slots[row].value.items[i]
+                    if !(v is .Hole) {
+                        if v is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined {
+                            write_json(mut vm, code, mut w, v)?
+                            continue
+                        }
+                        if lacks_to_json(mut vm, code, v) {
+                            write_json(mut vm, code, mut w, v)?
+                            continue
+                        }
+                    }
+                }
+            }
             let v = get_index(mut vm, code, o, i)?
             let k = pos_key(mut vm, i)
             let x = json_value(mut vm, code, w, o, k, v)?
@@ -495,6 +512,30 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
         w.indent -= 1
         if n > 0 { new_line(mut w) }
         w.out.push_unit(']')
+    } else if w.allow is .None && w.replacer is .Undefined && plain_shape_direct(mut vm, code, o) {
+        let row = vm.heap.objs.index(o)
+        let shape = vm.heap.objs.slots[row].value.shape
+        let count = vm.heap.shapes[shape].props.len()
+        let any = false
+        w.out.push_unit('{')
+        for i in 0..count {
+            tick(mut vm, code)?
+            let prop = vm.heap.shapes[shape].props[i]
+            if !has(prop.flags, ENUMERABLE) { continue }
+            let cur_row = vm.heap.objs.index(o)
+            let v = vm.heap.objs.slots[cur_row].value.slots[i]
+            if v is .Undefined | .Symbol(_) | .Hole { continue }
+            if any { w.out.push_unit(',') }
+            new_line(mut w)
+            push_quoted(mut w.out, text_of(vm.heap, key_str(prop.key)))
+            w.out.push_unit(':')
+            if !w.gap.is_empty() { w.out.push_unit(' ') }
+            any = true
+            write_json(mut vm, code, mut w, v)?
+        }
+        w.indent -= 1
+        if any { new_line(mut w) }
+        w.out.push_unit('}')
     } else {
         let keys = match w.allow { .Some(list) => list.clone(), .None => enumerable_keys(mut vm, code, o)? }
         let any = false
@@ -559,3 +600,29 @@ priv fn push_quoted(mut out: TextBuilder, t: Text) {
 }
 
 priv const HEX: [u8; 16] = b"0123456789abcdef"
+
+/// Whether `o` is a plain object whose properties can be walked directly from its shape
+/// because no getter, symbol key or nested `toJSON` can run while writing it.
+priv fn plain_shape_direct(mut vm: Vm, code: Code, o: ObjId) -> bool {
+    let row = vm.heap.objs.index(o)
+    if !(vm.heap.objs.slots[row].value.kind is .Plain) || vm.heap.objs.slots[row].value.flags & O_LAZY != 0 { return false }
+    let shape = vm.heap.objs.slots[row].value.shape
+    if !vm.heap.shapes[shape].shared || vm.heap.shapes[shape].indexed { return false }
+    let n = vm.heap.shapes[shape].props.len()
+    for i in 0..n {
+        let p = vm.heap.shapes[shape].props[i]
+        if has(p.flags, ACCESSOR) || is_symbol(p.key) { return false }
+        if !has(p.flags, ENUMERABLE) { continue }
+        let v = vm.heap.objs.slots[row].value.slots[i]
+        if v is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined | .Symbol(_) | .Hole { continue }
+        if v is .Object(child) && kind_of(vm.heap, child) is .Array && lacks_to_json(mut vm, code, v) {
+            let crow = vm.heap.objs.index(child)
+            let ok = for item in vm.heap.objs.slots[crow].value.items {
+                if !(item is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined) { break false }
+            } else { true }
+            if ok { continue }
+        }
+        return false
+    }
+    true
+}

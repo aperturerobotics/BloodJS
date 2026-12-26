@@ -110,3 +110,329 @@ priv fn async_iterator_dispose(mut vm: Vm, code: Code, a: Args) -> Value needs {
     let r: Value = if f is .Undefined { .Undefined } else { hold(mut vm, call(mut vm, code, f, v, [])?) }
     .Object(promise_of(mut vm, code, r)?)
 }
+
+
+// DisposableStack and AsyncDisposableStack.
+
+priv fn install_disposable_stacks(mut vm: Vm) {
+    let object = vm.realm.object
+
+    let dp = proto_object(mut vm, object)
+    let dc = constructor(mut vm, "DisposableStack", 0, .DisposableStackConstructor, dp)
+    push_item(mut vm.heap, dc, .Object(dp))
+    getter(mut vm, dp, name(mut vm.heap, "disposed"), "disposed", .DisposableStackDisposed)
+    methods(mut vm, dp, [
+        ("adopt", 2, .DisposableStackAdopt), ("defer", 1, .DisposableStackDefer)
+        ("dispose", 0, .DisposableStackDispose), ("use", 1, .DisposableStackUse)
+    ])
+    let dmove = native_fn(mut vm, "move", 0, .DisposableStackMove, [.Object(dp)])
+    add_prop(mut vm.heap, dp, name(mut vm.heap, "move"), .Object(dmove), F_HIDDEN)
+    let ddisp = find_data(vm, dp, name(mut vm.heap, "dispose")) ?? .Undefined
+    add_prop(mut vm.heap, dp, S_DISPOSE, ddisp, F_HIDDEN)
+    tag(mut vm, dp, "DisposableStack")
+
+    let ap = proto_object(mut vm, object)
+    let ac = constructor(mut vm, "AsyncDisposableStack", 0, .AsyncDisposableStackConstructor, ap)
+    push_item(mut vm.heap, ac, .Object(ap))
+    getter(mut vm, ap, name(mut vm.heap, "disposed"), "disposed", .AsyncDisposableStackDisposed)
+    methods(mut vm, ap, [
+        ("adopt", 2, .AsyncDisposableStackAdopt), ("defer", 1, .AsyncDisposableStackDefer)
+        ("disposeAsync", 0, .AsyncDisposableStackDisposeAsync), ("use", 1, .AsyncDisposableStackUse)
+    ])
+    let amove = native_fn(mut vm, "move", 0, .AsyncDisposableStackMove, [.Object(ap)])
+    add_prop(mut vm.heap, ap, name(mut vm.heap, "move"), .Object(amove), F_HIDDEN)
+    let adisp = find_data(vm, ap, name(mut vm.heap, "disposeAsync")) ?? .Undefined
+    add_prop(mut vm.heap, ap, S_ASYNC_DISPOSE, adisp, F_HIDDEN)
+    tag(mut vm, ap, "AsyncDisposableStack")
+}
+
+priv fn captured_proto(vm: Vm, a: Args) -> ObjId {
+    if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+}
+
+priv fn this_disposable_stack(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, bool) fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .DisposableStack { disposed } { return (o, disposed) }
+    }
+    fail type_error(mut vm, code, "DisposableStack.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn this_async_disposable_stack(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, bool) fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .AsyncDisposableStack { disposed } { return (o, disposed) }
+    }
+    fail type_error(mut vm, code, "AsyncDisposableStack.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn disposable_stack_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor DisposableStack requires 'new'.") }
+    let usual = captured_proto(vm, a)
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    .Object(add_obj(mut vm.heap, .Some(proto), .DisposableStack { disposed: false }))
+}
+
+priv fn disposable_stack_disposed(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    .Bool(this_disposable_stack(mut vm, code, a, "disposed")?.1)
+}
+
+priv fn disposable_stack_use(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, disposed) = this_disposable_stack(mut vm, code, a, "use")?
+    if disposed { fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed DisposableStack.") }
+    let v = arg(vm, a, 0)
+    if is_nullish(v) { return v }
+    if !(v is .Object(_)) { fail type_error(mut vm, code, "DisposableStack.prototype.use requires an object, null or undefined, received ${describe(vm, v)}.") }
+    let f = get_method(mut vm, code, v, S_DISPOSE)?
+    if f is .Undefined { fail type_error(mut vm, code, "DisposableStack.prototype.use requires an object with a [Symbol.dispose] method.") }
+    if kind_of(vm.heap, o) is .DisposableStack { disposed: true } {
+        fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed DisposableStack.")
+    }
+    push_item(mut vm.heap, o, v)
+    push_item(mut vm.heap, o, f)
+    push_item(mut vm.heap, o, .Bool(false))
+    charge(mut vm.heap, 3)
+    v
+}
+
+priv fn disposable_stack_adopt(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (o, disposed) = this_disposable_stack(mut vm, code, a, "adopt")?
+    if disposed { fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed DisposableStack.") }
+    let v = arg(vm, a, 0)
+    let f = arg(vm, a, 1)
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "DisposableStack.prototype.adopt requires a callable callback.") }
+    push_item(mut vm.heap, o, v)
+    push_item(mut vm.heap, o, f)
+    push_item(mut vm.heap, o, .Bool(true))
+    charge(mut vm.heap, 3)
+    v
+}
+
+priv fn disposable_stack_defer(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (o, disposed) = this_disposable_stack(mut vm, code, a, "defer")?
+    if disposed { fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed DisposableStack.") }
+    let f = arg(vm, a, 0)
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "DisposableStack.prototype.defer requires a callable callback.") }
+    push_item(mut vm.heap, o, .Undefined)
+    push_item(mut vm.heap, o, f)
+    push_item(mut vm.heap, o, .Bool(false))
+    charge(mut vm.heap, 3)
+    .Undefined
+}
+
+priv fn disposable_stack_move(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (o, disposed) = this_disposable_stack(mut vm, code, a, "move")?
+    if disposed { fail throw_error(mut vm, code, .ReferenceError, "Cannot move an already disposed DisposableStack.") }
+    let proto = captured_proto(vm, a)
+    let row = vm.heap.objs.index(o)
+    let moved = std.mem.take(mut vm.heap.objs.slots[row].value.items)
+    set_kind(mut vm.heap, o, .DisposableStack { disposed: true })
+    let next = add_obj(mut vm.heap, .Some(proto), .DisposableStack { disposed: false })
+    set_items(mut vm.heap, next, moved)
+    .Object(next)
+}
+
+priv fn disposable_stack_dispose(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, disposed) = this_disposable_stack(mut vm, code, a, "dispose")?
+    if disposed { return .Undefined }
+    let row = vm.heap.objs.index(o)
+    let taken = std.mem.take(mut vm.heap.objs.slots[row].value.items)
+    set_kind(mut vm.heap, o, .DisposableStack { disposed: true })
+    let floor = vm.roots.len()
+    let entries = hold_obj(mut vm, new_array(mut vm, taken))
+    let err_box = hold_obj(mut vm, new_array(mut vm, [.Hole]))
+    while vm.heap.objs.get(entries).items.len() >= 3 {
+        tick(mut vm, code)?
+        let step_floor = vm.roots.len()
+        let erow = vm.heap.objs.index(entries)
+        let is_adopt = vm.heap.objs.slots[erow].value.items.try_pop() ?? .Bool(false)
+        let f = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
+        let v = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
+        let here = savepoint(vm)
+        try {
+            if is_adopt is .Bool(true) {
+                let _ = call(mut vm, code, f, .Undefined, [v])?
+            } else {
+                let _ = call(mut vm, code, f, v, [])?
+            }
+        } catch {
+            Fault.Throw(e) => record_dispose_error(mut vm, code, err_box, caught(mut vm, here, e))
+            Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+        }
+        vm.roots.truncate(step_floor)
+    }
+    let err = item(vm.heap, err_box, 0)
+    vm.roots.truncate(floor)
+    if !(err is .Hole) { fail .Throw(err) }
+    .Undefined
+}
+
+priv fn record_dispose_error(mut vm: Vm, code: Code, err_box: ObjId, e: Value) {
+    let have = item(vm.heap, err_box, 0)
+    let next: Value = if have is .Hole { e } else { .Object(suppressed_error(mut vm, code, e, have)) }
+    set_item(mut vm.heap, err_box, 0, next)
+}
+
+priv fn async_disposable_stack_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor AsyncDisposableStack requires 'new'.") }
+    let usual = captured_proto(vm, a)
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    .Object(add_obj(mut vm.heap, .Some(proto), .AsyncDisposableStack { disposed: false }))
+}
+
+priv fn async_disposable_stack_disposed(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    .Bool(this_async_disposable_stack(mut vm, code, a, "disposed")?.1)
+}
+
+priv fn async_disposable_stack_use(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, disposed) = this_async_disposable_stack(mut vm, code, a, "use")?
+    if disposed { fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed AsyncDisposableStack.") }
+    let v = arg(vm, a, 0)
+    let f: Value = .Undefined
+    if !is_nullish(v) {
+        if !(v is .Object(_)) { fail type_error(mut vm, code, "AsyncDisposableStack.prototype.use requires an object, null or undefined, received ${describe(vm, v)}.") }
+        f = get_method(mut vm, code, v, S_ASYNC_DISPOSE)?
+        if f is .Undefined { f = get_method(mut vm, code, v, S_DISPOSE)? }
+        if f is .Undefined { fail type_error(mut vm, code, "AsyncDisposableStack.prototype.use requires an object with a [Symbol.asyncDispose] or [Symbol.dispose] method.") }
+    }
+    if kind_of(vm.heap, o) is .AsyncDisposableStack { disposed: true } {
+        fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed AsyncDisposableStack.")
+    }
+    push_item(mut vm.heap, o, if is_nullish(v) { .Undefined } else { v })
+    push_item(mut vm.heap, o, f)
+    push_item(mut vm.heap, o, .Bool(false))
+    charge(mut vm.heap, 3)
+    v
+}
+
+priv fn async_disposable_stack_adopt(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (o, disposed) = this_async_disposable_stack(mut vm, code, a, "adopt")?
+    if disposed { fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed AsyncDisposableStack.") }
+    let v = arg(vm, a, 0)
+    let f = arg(vm, a, 1)
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "AsyncDisposableStack.prototype.adopt requires a callable callback.") }
+    push_item(mut vm.heap, o, v)
+    push_item(mut vm.heap, o, f)
+    push_item(mut vm.heap, o, .Bool(true))
+    charge(mut vm.heap, 3)
+    v
+}
+
+priv fn async_disposable_stack_defer(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (o, disposed) = this_async_disposable_stack(mut vm, code, a, "defer")?
+    if disposed { fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed AsyncDisposableStack.") }
+    let f = arg(vm, a, 0)
+    if !is_callable(vm, f) { fail type_error(mut vm, code, "AsyncDisposableStack.prototype.defer requires a callable callback.") }
+    push_item(mut vm.heap, o, .Undefined)
+    push_item(mut vm.heap, o, f)
+    push_item(mut vm.heap, o, .Bool(false))
+    charge(mut vm.heap, 3)
+    .Undefined
+}
+
+priv fn async_disposable_stack_move(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (o, disposed) = this_async_disposable_stack(mut vm, code, a, "move")?
+    if disposed { fail throw_error(mut vm, code, .ReferenceError, "Cannot move an already disposed AsyncDisposableStack.") }
+    let proto = captured_proto(vm, a)
+    let row = vm.heap.objs.index(o)
+    let moved = std.mem.take(mut vm.heap.objs.slots[row].value.items)
+    set_kind(mut vm.heap, o, .AsyncDisposableStack { disposed: true })
+    let next = add_obj(mut vm.heap, .Some(proto), .AsyncDisposableStack { disposed: false })
+    set_items(mut vm.heap, next, moved)
+    .Object(next)
+}
+
+priv fn async_disposable_stack_dispose_async(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let result = hold_obj(mut vm, new_promise(mut vm))
+    let here = savepoint(vm)
+    let (o, disposed) = this_async_disposable_stack(mut vm, code, a, "disposeAsync") catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, result, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(result)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    if disposed {
+        settle(mut vm, result, .Fulfilled, .Undefined)
+        vm.roots.truncate(floor)
+        return .Object(result)
+    }
+    let row = vm.heap.objs.index(o)
+    let taken = std.mem.take(mut vm.heap.objs.slots[row].value.items)
+    set_kind(mut vm.heap, o, .AsyncDisposableStack { disposed: true })
+    let entries = hold_obj(mut vm, new_array(mut vm, taken))
+    let err_box = hold_obj(mut vm, new_array(mut vm, [.Hole]))
+    async_dispose_drive(mut vm, code, result, entries, err_box)?
+    vm.roots.truncate(floor)
+    .Object(result)
+}
+
+priv fn async_dispose_drive(mut vm: Vm, code: Code, result: ObjId, entries: ObjId, err_box: ObjId) needs { Host } fails { Fault } {
+    while vm.heap.objs.get(entries).items.len() >= 3 {
+        tick(mut vm, code)?
+        let step_floor = vm.roots.len()
+        let erow = vm.heap.objs.index(entries)
+        let is_adopt = vm.heap.objs.slots[erow].value.items.try_pop() ?? .Bool(false)
+        let f = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
+        let v = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
+        let here = savepoint(vm)
+        let r: Value = .Undefined
+        let failed = false
+        try {
+            if !(f is .Undefined) {
+                r = if is_adopt is .Bool(true) {
+                    call(mut vm, code, f, .Undefined, [v])?
+                } else {
+                    call(mut vm, code, f, v, [])?
+                }
+            }
+        } catch {
+            Fault.Throw(e) => {
+                record_dispose_error(mut vm, code, err_box, caught(mut vm, here, e))
+                failed = true
+            }
+            Fault.Halt(k) => { vm.roots.truncate(step_floor); fail .Halt(k) }
+        }
+        if failed {
+            vm.roots.truncate(step_floor)
+            continue
+        }
+        let _ = hold(mut vm, r)
+        let p_here = savepoint(vm)
+        let p_opt: Option<ObjId> = .None
+        try { p_opt = .Some(promise_of(mut vm, code, r)?) } catch {
+            Fault.Throw(e) => record_dispose_error(mut vm, code, err_box, caught(mut vm, p_here, e))
+            Fault.Halt(k) => { vm.roots.truncate(step_floor); fail .Halt(k) }
+        }
+        if p_opt is .Some(p) {
+            let _ = hold_obj(mut vm, p)
+            let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .AsyncDisposeStep, [.Object(result), .Object(entries), .Object(err_box)]))
+            let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .AsyncDisposeCatch, [.Object(result), .Object(entries), .Object(err_box)]))
+            let _ = then(mut vm, p, .Object(ok), .Object(err))
+            vm.roots.truncate(step_floor)
+            return
+        }
+        vm.roots.truncate(step_floor)
+    }
+    let err = item(vm.heap, err_box, 0)
+    if err is .Hole { settle(mut vm, result, .Fulfilled, .Undefined) } else { reject_promise(mut vm, result, err) }
+}
+
+priv fn async_dispose_step(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(result) = captured(vm, a, 0) else { return .Undefined }
+    let .Object(entries) = captured(vm, a, 1) else { return .Undefined }
+    let .Object(err_box) = captured(vm, a, 2) else { return .Undefined }
+    async_dispose_drive(mut vm, code, result, entries, err_box)?
+    .Undefined
+}
+
+priv fn async_dispose_catch(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(result) = captured(vm, a, 0) else { return .Undefined }
+    let .Object(entries) = captured(vm, a, 1) else { return .Undefined }
+    let .Object(err_box) = captured(vm, a, 2) else { return .Undefined }
+    record_dispose_error(mut vm, code, err_box, arg(vm, a, 0))
+    async_dispose_drive(mut vm, code, result, entries, err_box)?
+    .Undefined
+}

@@ -150,6 +150,7 @@ priv fn install_collections(mut vm: Vm) {
     methods(mut vm, fr, [("register", 2, .FinalizationRegistryRegister), ("unregister", 1, .FinalizationRegistryUnregister)])
     tag(mut vm, fr, "FinalizationRegistry")
     let _ = constructor(mut vm, "FinalizationRegistry", 1, .FinalizationRegistryConstructor, fr)
+    install_disposable_stacks(mut vm)
 }
 
 /// Which collection a method belongs to.

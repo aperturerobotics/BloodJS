@@ -111,6 +111,8 @@ pub enum Kind {
     WeakRef(u32)
     /// A row of `registries`.
     FinalizationRegistry(u32)
+    DisposableStack { disposed: bool }
+    AsyncDisposableStack { disposed: bool }
     /// `items` holds what is iterated, or nothing once it is done.
     ArrayIter { at: u32, mode: IterMode }
     MapIter { at: u32, mode: IterMode }

@@ -46,3 +46,84 @@ test "JSON.rawJSON and JSON.isRawJSON conform to ES2025" {
     """
     assert eval(errs, Limits { stress: true }) == "[\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"TypeError\"]"
 }
+
+test "DisposableStack use, adopt, defer, move, SuppressedError, and using" {
+    let sync = """
+        const log = [];
+        const s = new DisposableStack();
+        const r1 = s.use({ name: 'r1', [Symbol.dispose]() { log.push('use:' + this.name); } });
+        const r2 = s.adopt(42, v => { log.push('adopt:' + v); });
+        s.defer(() => { log.push('defer'); });
+        const nul = s.use(null);
+        const und = s.use(undefined);
+        const before = [s.disposed, r1.name, r2, nul, und, s[Symbol.dispose] === s.dispose, Object.prototype.toString.call(s)];
+        // Move transfers resources and marks original disposed.
+        const s2 = s.move();
+        let afterMoveErr = '';
+        try { s.defer(() => {}); } catch (e) { afterMoveErr = e.name; }
+        let moveAgainErr = '';
+        try { s.move(); } catch (e) { moveAgainErr = e.name; }
+        s2.dispose();
+        s2.dispose(); // idempotent
+        // Works directly with `using` syntax.
+        {
+            using scoped = new DisposableStack();
+            scoped.defer(() => log.push('scoped'));
+        }
+        // SuppressedError chaining in LIFO order.
+        let sup = null;
+        try {
+            const se = new DisposableStack();
+            se.defer(() => { throw new Error('first'); });
+            se.defer(() => { throw new Error('second'); });
+            se.dispose();
+        } catch (e) {
+            sup = [e instanceof SuppressedError, e.error.message, e.suppressed.message];
+        }
+        return [before, s.disposed, s2.disposed, afterMoveErr, moveAgainErr, log, sup];
+    """
+    assert eval(sync, Limits { stress: true }) == "[[false,\"r1\",42,null,null,true,\"[object DisposableStack]\"],true,true,\"ReferenceError\",\"ReferenceError\",[\"defer\",\"adopt:42\",\"use:r1\",\"scoped\"],[true,\"first\",\"second\"]]"
+
+    // Step limit halts cleanly during large disposal.
+    let limit = "const s = new DisposableStack(); for (let i = 0; i < 5000; i++) s.defer(() => {}); s.dispose(); return s.disposed"
+    assert eval(limit, Limits { steps: .Some(5000) }) == "halted HaltKind.Steps"
+}
+
+test "AsyncDisposableStack async disposal, SuppressedError, move, and await using" {
+    let async_js = """
+        const log = [];
+        const s = new AsyncDisposableStack();
+        s.use({ [Symbol.asyncDispose]() { log.push('async1'); return Promise.resolve(); } });
+        s.use({ [Symbol.dispose]() { log.push('sync2'); } });
+        s.adopt('tok', async v => { await Promise.resolve(); log.push('adopt:' + v); });
+        s.defer(async () => { log.push('defer'); });
+        s.use(null);
+        const s2 = s.move();
+        const movedState = [s.disposed, s2.disposed, s2[Symbol.asyncDispose] === s2.disposeAsync, Object.prototype.toString.call(s2)];
+        await s2.disposeAsync();
+        await s2.disposeAsync(); // idempotent
+
+        // Works directly with `await using`.
+        {
+            await using scoped = new AsyncDisposableStack();
+            scoped.defer(async () => { await Promise.resolve(); log.push('await-using'); });
+        }
+
+        // Incompatible receiver rejects promise rather than throwing synchronously.
+        let badName = '';
+        try { await AsyncDisposableStack.prototype.disposeAsync.call({}); } catch (e) { badName = e.name; }
+
+        // SuppressedError chaining across sync throw and async rejection.
+        let sup = null;
+        try {
+            const se = new AsyncDisposableStack();
+            se.defer(() => Promise.reject(new Error('first')));
+            se.defer(() => { throw new Error('second'); });
+            await se.disposeAsync();
+        } catch (e) {
+            sup = [e instanceof SuppressedError, e.error.message, e.suppressed.message];
+        }
+        return [movedState, s2.disposed, badName, log, sup];
+    """
+    assert eval(async_js, Limits { stress: true }) == "[[true,false,true,\"[object AsyncDisposableStack]\"],true,\"TypeError\",[\"defer\",\"adopt:tok\",\"sync2\",\"async1\",\"await-using\"],[true,\"first\",\"second\"]]"
+}

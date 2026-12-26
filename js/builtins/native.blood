@@ -3,7 +3,9 @@ namespace js
 
 @derive(Copy, Eq)
 pub enum Native {
-    AggregateErrorConstructor, AsyncIteratorDispose, ArrayAt, ArrayBufferByteLength, ArrayBufferConstructor
+    AggregateErrorConstructor, AsyncDisposableStackAdopt, AsyncDisposableStackConstructor, AsyncDisposableStackDefer
+    AsyncDisposableStackDisposeAsync, AsyncDisposableStackDisposed, AsyncDisposableStackMove, AsyncDisposableStackUse
+    AsyncDisposeCatch, AsyncDisposeStep, AsyncIteratorDispose, ArrayAt, ArrayBufferByteLength, ArrayBufferConstructor
     ArrayBufferIsView, ArrayBufferSlice, ArrayConcat, ArrayConstructor, ArrayCopyWithin
     ArrayEntries, ArrayEvery, ArrayFill, ArrayFilter, ArrayFind, ArrayFindIndex, ArrayFindLast
     ArrayFindLastIndex, ArrayFlat, ArrayFlatMap, ArrayForEach, ArrayFrom, ArrayFromAsync, ArrayIncludes
@@ -28,7 +30,8 @@ pub enum Native {
     DateSetUtcFullYear, DateSetUtcHours, DateSetUtcMilliseconds, DateSetUtcMinutes, DateSetUtcMonth
     DateSetUtcSeconds, DateSetYear, DateToDateString, DateToIsoString, DateToJson, DateToLocaleDateString
     DateToLocaleString, DateToLocaleTimeString, DateToPrimitive, DateToString, DateToTimeString
-    DateToUtcString, DateUtc, DateValueOf, DecodeUri, DecodeUriComponent, EncodeUri
+    DateToUtcString, DateUtc, DateValueOf, DecodeUri, DecodeUriComponent, DisposableStackAdopt, DisposableStackConstructor
+    DisposableStackDefer, DisposableStackDispose, DisposableStackDisposed, DisposableStackMove, DisposableStackUse, EncodeUri
     EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString
     FinallyDone, FromAsyncStep, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, FunctionHasInstance
     FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
@@ -88,6 +91,15 @@ pub enum Native {
 priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs { Host } fails { Fault } {
     match n {
         .AggregateErrorConstructor => aggregate_error_constructor(mut vm, code, a)?
+        .AsyncDisposableStackAdopt => async_disposable_stack_adopt(mut vm, code, a)?
+        .AsyncDisposableStackConstructor => async_disposable_stack_constructor(mut vm, code, a)?
+        .AsyncDisposableStackDefer => async_disposable_stack_defer(mut vm, code, a)?
+        .AsyncDisposableStackDisposeAsync => async_disposable_stack_dispose_async(mut vm, code, a)?
+        .AsyncDisposableStackDisposed => async_disposable_stack_disposed(mut vm, code, a)?
+        .AsyncDisposableStackMove => async_disposable_stack_move(mut vm, code, a)?
+        .AsyncDisposableStackUse => async_disposable_stack_use(mut vm, code, a)?
+        .AsyncDisposeCatch => async_dispose_catch(mut vm, code, a)?
+        .AsyncDisposeStep => async_dispose_step(mut vm, code, a)?
         .AsyncIteratorDispose => async_iterator_dispose(mut vm, code, a)?
         .ArrayAt => array_at(mut vm, code, a)?
         .ArrayBufferByteLength => array_buffer_byte_length(mut vm, code, a)?
@@ -239,6 +251,13 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .DateValueOf => date_value_of(mut vm, code, a)?
         .DecodeUri => decode_uri(mut vm, code, a)?
         .DecodeUriComponent => decode_uri_component(mut vm, code, a)?
+        .DisposableStackAdopt => disposable_stack_adopt(mut vm, code, a)?
+        .DisposableStackConstructor => disposable_stack_constructor(mut vm, code, a)?
+        .DisposableStackDefer => disposable_stack_defer(mut vm, code, a)?
+        .DisposableStackDispose => disposable_stack_dispose(mut vm, code, a)?
+        .DisposableStackDisposed => disposable_stack_disposed(mut vm, code, a)?
+        .DisposableStackMove => disposable_stack_move(mut vm, code, a)?
+        .DisposableStackUse => disposable_stack_use(mut vm, code, a)?
         .EncodeUri => encode_uri(mut vm, code, a)?
         .EncodeUriComponent => encode_uri_component(mut vm, code, a)?
         .ErrorCaptureStackTrace => error_capture_stack_trace(mut vm, code, a)?
@@ -604,5 +623,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
 }

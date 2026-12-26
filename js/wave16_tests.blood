@@ -47,3 +47,8 @@ test "enumeration meters inspected plain keys, excluded rest keys, and shadowed 
     let step_shadowed = "let cur = {}; for (let i = 0; i < 60; i++) cur['k' + i] = i; for (let d = 0; d < 20; d++) { const next = Object.create(cur); for (let i = 0; i < 60; i++) next['k' + i] = d; cur = next } for (let r = 0; r < 80; r++) { for (const k in cur) break } return 1"
     assert eval(step_shadowed, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 }
+
+test "for in roots fresh proxy getPrototypeOf result before ticking under gc stress" {
+    let src = "const p = new Proxy({ own: 1 }, { getPrototypeOf() { const proto = Object.create(null); proto.freshA = 2; proto.freshB = 3; return proto }, has(t, k) { return k in t || k === 'freshA' || k === 'freshB' } }); const out = []; for (const k in p) out.push(k); return out"
+    assert eval(src, Limits { stress: true }) == "[\"own\",\"freshA\",\"freshB\"]"
+}

@@ -447,8 +447,8 @@ priv fn for_in_init(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Faul
         let seen: Set<u64> = Set.new()
         let floor = vm.roots.len()
         while from is .Some(x) {
-            tick(mut vm, code)?
             let _ = hold_obj(mut vm, x)
+            tick(mut vm, code)?
             let keys = own_keys(mut vm, code, x)?
             for k in keys {
                 tick(mut vm, code)?

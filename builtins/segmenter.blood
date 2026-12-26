@@ -188,6 +188,12 @@ priv fn is_combining_extend(cp: u32) -> bool {
     (cp >= 0xE0100 && cp <= 0xE01EF)
 }
 
+priv fn is_ext_pictographic(cp: u32) -> bool {
+    (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF) ||
+    (cp >= 0x231A && cp <= 0x231B) || (cp >= 0x23E9 && cp <= 0x23FA) ||
+    (cp >= 0x2B50 && cp <= 0x2B55) || cp == 0x203C || cp == 0x2049 || cp == 0x2122 || cp == 0x2139
+}
+
 priv fn is_regional_indicator(cp: u32) -> bool {
     cp >= 0x1F1E6 && cp <= 0x1F1FF
 }
@@ -238,6 +244,7 @@ priv fn next_segment_bound(mut vm: Vm, code: Code, t: Text, start: u64, gran: st
             let (cp1, w1) = cp_at(t, pos)
             if is_regional_indicator(cp1) { return (pos + w1, false) }
         }
+        let ext_pic = is_ext_pictographic(cp0)
         while pos < n {
             tick(mut vm, code)?
             let (cp, w) = cp_at(t, pos)
@@ -245,13 +252,12 @@ priv fn next_segment_bound(mut vm: Vm, code: Code, t: Text, start: u64, gran: st
                 pos += w
                 continue
             }
-            if cp == 0x200D {
-                pos += w
-                if pos < n {
-                    let (_, w2) = cp_at(t, pos)
-                    pos += w2
+            if cp == 0x200D && ext_pic && pos + w < n {
+                let (ncp, w2) = cp_at(t, pos + w)
+                if is_ext_pictographic(ncp) {
+                    pos += w + w2
+                    continue
                 }
-                continue
             }
             break
         }

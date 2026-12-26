@@ -176,12 +176,6 @@ priv fn message_port_drain(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
     if next_head < qlen { schedule_port_drain(mut vm, port) }
 
     let ev = hold_obj(mut vm, make_message_event(mut vm, payload))
-    let om = item(vm.heap, port, MP_ONMESSAGE)
-    if om is .Object(_) {
-        let _ = hold(mut vm, om)
-        let _ = call(mut vm, code, om, .Object(port), [.Object(ev)])?
-    }
-
     if item(vm.heap, port, MP_LISTENERS) is .Object(list) {
         let snap_n = vm.heap.objs.get(list).items.len()
         let snap: Vec<Value> = []
@@ -201,7 +195,13 @@ priv fn message_port_drain(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
                         set_item(mut vm.heap, eo, 3, .Bool(true))
                         remove_port_listener_entry(mut vm, code, port, eo)?
                     }
-                    let _ = call(mut vm, code, cb, .Object(port), [.Object(ev)])?
+                    let here = savepoint(vm)
+                    try {
+                        let _ = call(mut vm, code, cb, .Object(port), [.Object(ev)])?
+                    } catch {
+                        Fault.Throw(err) => { let _ = caught(mut vm, here, err) }
+                        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+                    }
                 }
             }
         }
@@ -216,6 +216,42 @@ priv fn message_port_post_message(mut vm: Vm, code: Code, a: Args) -> Value need
     if a.count == 0 { fail type_error(mut vm, code, "MessagePort.prototype.postMessage requires 1 argument.") }
     let floor = vm.roots.len()
     let _ = hold_obj(mut vm, port)
+    let xfer_arg = arg(vm, a, 1)
+    if !(xfer_arg is .Undefined) {
+        let xfer_list: Value = if xfer_arg is .Object(xo) && !(kind_of(vm.heap, xo) is .Array) {
+            let tv = get(mut vm, code, xfer_arg, xo, name(mut vm.heap, "transfer"))?
+            if tv is .Undefined { .Undefined } else { tv }
+        } else { xfer_arg }
+        if !(xfer_list is .Undefined) {
+            let at = iter_operands(mut vm, code, xfer_list)?
+            let seen_ids: Set<u64> = Set.new()
+            while iter_next(mut vm, code, at)? is .Some(raw) {
+                tick(mut vm, code)?
+                let .Object(to) = raw else {
+                    iter_close_quiet(mut vm, code, at)?
+                    drop_values(mut vm, 2)
+                    vm.roots.truncate(floor)
+                    fail type_error(mut vm, code, "DataCloneError: transfer list element is not transferable.")
+                }
+                let ok_xfer = kind_of(vm.heap, to) is .ArrayBuffer(_) | .MessagePort
+                if !ok_xfer || to == port {
+                    iter_close_quiet(mut vm, code, at)?
+                    drop_values(mut vm, 2)
+                    vm.roots.truncate(floor)
+                    fail type_error(mut vm, code, "DataCloneError: object cannot be transferred.")
+                }
+                let tid = to.gen.to_u64() << 32 | to.slot.to_u64()
+                if seen_ids.contains(tid) {
+                    iter_close_quiet(mut vm, code, at)?
+                    drop_values(mut vm, 2)
+                    vm.roots.truncate(floor)
+                    fail type_error(mut vm, code, "DataCloneError: duplicate transferable in transfer list.")
+                }
+                seen_ids.insert(tid)
+            }
+            drop_values(mut vm, 2)
+        }
+    }
     let c = Cloner { seen: Map.new() }
     let cloned = hold(mut vm, clone_value(mut vm, code, mut c, arg(vm, a, 0))?)
     if item(vm.heap, port, MP_CLOSED) is .Bool(true) {
@@ -262,19 +298,44 @@ priv fn message_port_get_onmessage(mut vm: Vm, code: Code, a: Args) -> Value fai
     item(vm.heap, port, slot)
 }
 
-priv fn message_port_set_onmessage(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn message_port_set_onmessage(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let slot: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { MP_ONMESSAGE }
     let port = this_message_port(mut vm, code, a, if slot == MP_ONMESSAGE { "onmessage" } else { "onmessageerror" })?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, port)
     let v = arg(vm, a, 0)
-    if is_callable(vm, v) {
-        set_item(mut vm.heap, port, slot, v)
-    } else {
-        set_item(mut vm.heap, port, slot, .Null)
+    let callable = is_callable(vm, v)
+    if callable { set_item(mut vm.heap, port, slot, v) } else { set_item(mut vm.heap, port, slot, .Null) }
+    if slot == MP_ONMESSAGE {
+        if item(vm.heap, port, MP_LISTENERS) is .Object(list) {
+            let n = vm.heap.objs.get(list).items.len()
+            let found_entry: Option<ObjId> = .None
+            for i in 0..n {
+                tick(mut vm, code)?
+                if item(vm.heap, list, i) is .Object(eo) && item(vm.heap, eo, 4) is .Bool(true) {
+                    found_entry = .Some(eo)
+                    break
+                }
+            }
+            if callable {
+                if found_entry is .Some(eo) {
+                    set_item(mut vm.heap, eo, 1, v)
+                } else {
+                    let msg_k = hold(mut vm, str_value(mut vm.heap, "message"))
+                    let entry = hold_obj(mut vm, new_array(mut vm, [msg_k, v, .Bool(false), .Bool(false), .Bool(true)]))
+                    append_item(mut vm, code, list, .Object(entry))?
+                }
+            } else if found_entry is .Some(eo) {
+                set_item(mut vm.heap, eo, 3, .Bool(true))
+                remove_port_listener_entry(mut vm, code, port, eo)?
+            }
+        }
+        if !(item(vm.heap, port, MP_STARTED) is .Bool(true)) {
+            set_item(mut vm.heap, port, MP_STARTED, .Bool(true))
+            schedule_port_drain(mut vm, port)
+        }
     }
-    if slot == MP_ONMESSAGE && !(item(vm.heap, port, MP_STARTED) is .Bool(true)) {
-        set_item(mut vm.heap, port, MP_STARTED, .Bool(true))
-        schedule_port_drain(mut vm, port)
-    }
+    vm.roots.truncate(floor)
     .Undefined
 }
 
@@ -319,13 +380,13 @@ priv fn message_port_add_listener(mut vm: Vm, code: Code, a: Args) -> Value need
         for i in 0..n {
             tick(mut vm, code)?
             if item(vm.heap, list, i) is .Object(eo) {
-                if same_value(mut vm, item(vm.heap, eo, 0), .Str(kind)) && same_value(mut vm, item(vm.heap, eo, 1), cb) {
+                if !(item(vm.heap, eo, 4) is .Bool(true)) && same_value(mut vm, item(vm.heap, eo, 0), .Str(kind)) && same_value(mut vm, item(vm.heap, eo, 1), cb) {
                     vm.roots.truncate(floor)
                     return .Undefined
                 }
             }
         }
-        let entry = hold_obj(mut vm, new_array(mut vm, [.Str(kind), cb, .Bool(once), .Bool(false)]))
+        let entry = hold_obj(mut vm, new_array(mut vm, [.Str(kind), cb, .Bool(once), .Bool(false), .Bool(false)]))
         append_item(mut vm, code, list, .Object(entry))?
     }
     vm.roots.truncate(floor)
@@ -346,7 +407,7 @@ priv fn message_port_remove_listener(mut vm: Vm, code: Code, a: Args) -> Value n
         for i in 0..n {
             tick(mut vm, code)?
             let x = item(vm.heap, list, i)
-            if x is .Object(eo) && same_value(mut vm, item(vm.heap, eo, 0), .Str(kind)) && same_value(mut vm, item(vm.heap, eo, 1), cb) {
+            if x is .Object(eo) && !(item(vm.heap, eo, 4) is .Bool(true)) && same_value(mut vm, item(vm.heap, eo, 0), .Str(kind)) && same_value(mut vm, item(vm.heap, eo, 1), cb) {
                 set_item(mut vm.heap, eo, 3, .Bool(true))
                 continue
             }

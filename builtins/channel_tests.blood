@@ -26,7 +26,7 @@ test "MessageChannel and MessagePort cloning, queuing, start, onmessage, addEven
         await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
-        if (received.join("|") !== 'O:{"items":[1,2]}|L:{"items":[1,2]}|O:"second"|L:"second"') {
+        if (received.join("|") !== 'L:{"items":[1,2]}|O:{"items":[1,2]}|L:"second"|O:"second"') {
             throw new Error("order: " + received.join("|"));
         }
 
@@ -55,6 +55,35 @@ test "MessageChannel and MessagePort cloning, queuing, start, onmessage, addEven
         await Promise.resolve();
         await Promise.resolve();
         if (afterClose !== 0) throw new Error("afterClose: " + afterClose);
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}
+
+test "MessagePort isolates its listeners and checks transfer lists" {
+    let r = eval("""
+        // Exception in first listener does not block second listener; newly added listener skipped for current event
+        let ch = new MessageChannel();
+        let seen = [];
+        ch.port2.addEventListener("message", () => {
+            ch.port2.addEventListener("message", () => { seen.push("late"); });
+            seen.push("first");
+            throw new Error("boom");
+        });
+        ch.port2.onmessage = () => { seen.push("second"); };
+        ch.port1.postMessage("hi");
+        await Promise.resolve();
+        await Promise.resolve();
+        if (seen.join(",") !== "first,second") throw new Error("isolation: " + seen.join(","));
+
+        // Transfer list validation rejects non-transferable, self-transfer, and duplicates
+        let badXfer = false, dupXfer = false, selfXfer = false;
+        try { ch.port1.postMessage("x", [{}]); } catch (e) { badXfer = e instanceof TypeError; }
+        let ab = new ArrayBuffer(4);
+        try { ch.port1.postMessage("x", [ab, ab]); } catch (e) { dupXfer = e instanceof TypeError; }
+        try { ch.port1.postMessage("x", [ch.port1]); } catch (e) { selfXfer = e instanceof TypeError; }
+        if (!badXfer || !dupXfer || !selfXfer) throw new Error("xfer: " + badXfer + "," + dupXfer + "," + selfXfer);
 
         return "ok";
     """, Limits { stress: true })

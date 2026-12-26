@@ -43,3 +43,17 @@ test "Intl.Segmenter grapheme, word, sentence, containing, resolvedOptions, and 
     """, Limits { stress: true })
     assert r == "\"ok\""
 }
+
+test "Intl.Segmenter joins only emoji over a ZWJ" {
+    let r = eval("""
+        // GB11: a+ZWJ+b must NOT join into one grapheme, while emoji ZWJ does
+        let seg = new Intl.Segmenter("en", { granularity: "grapheme" });
+        let nonEmoji = [...seg.segment("a\\u200Db")].map(x => x.segment);
+        if (nonEmoji.length !== 3) throw new Error("non-emoji ZWJ joined: " + nonEmoji.length);
+        let emojiZwj = [...seg.segment("\\u{1F469}\\u200D\\u{1F52C}")].map(x => x.segment);
+        if (emojiZwj.length !== 1) throw new Error("emoji ZWJ split: " + emojiZwj.length);
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

@@ -249,10 +249,12 @@ priv fn helper_deeper(mut vm: Vm, code: Code, h: ObjId, op: HelperOp, count: u32
 priv fn iterator_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let total = 3 + a.count.to_u64() * 2
     take_room(mut vm, total)?
-    let items: Vec<Value> = Vec.with_capacity(total)
-    items.push(.Undefined)
-    items.push(.Undefined)
-    items.push(.Num(0.0))
+    let h = hold_obj(mut vm, add_obj(mut vm.heap, .Some(vm.realm.helper), .IterHelper { op: .Concat, running: false, count: 0 }))
+    let init: Vec<Value> = Vec.with_capacity(3)
+    init.push(.Undefined)
+    init.push(.Undefined)
+    init.push(.Num(0.0))
+    set_items(mut vm.heap, h, move init)
     let i: u32 = 0
     while i < a.count {
         tick(mut vm, code)?
@@ -262,12 +264,11 @@ priv fn iterator_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
         let m = get_method(mut vm, code, v, S_ITERATOR)?
         if m is .Undefined { fail type_error(mut vm, code, "Iterator.concat expects iterable objects with a [Symbol.iterator] method.") }
         let _ = hold(mut vm, m)
-        items.push(v)
-        items.push(m)
+        take_room(mut vm, 2)?
+        push_item(mut vm.heap, h, v)
+        push_item(mut vm.heap, h, m)
         i += 1
     }
-    let h = add_obj(mut vm.heap, .Some(vm.realm.helper), .IterHelper { op: .Concat, running: false, count: 0 })
-    set_items(mut vm.heap, h, move items)
     .Object(h)
 }
 

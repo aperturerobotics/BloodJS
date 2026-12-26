@@ -99,9 +99,15 @@ test "wave7 audit Iterator.concat meters memory and steps" {
         Limits { steps: .Some(1_000_000), memory: 128 * 1024 }
     ) == "halted HaltKind.Memory"
 
+    // Control: argument preparation succeeds within the step budget, while Iterator.concat exhausts it.
+    let step_budget = Limits { steps: .Some(10_000), memory: 4 * 1024 * 1024 }
     assert eval(
-        r#"const args = []; const it = [1]; for (let i = 0; i < 2000; i++) args.push(it); const c = Iterator.concat(...args); return c.next().value"#,
-        Limits { steps: .Some(5_000), memory: 4 * 1024 * 1024 }
+        r#"const args = Array(4000).fill([1]); return args.length"#,
+        step_budget.clone()
+    ) == "4000"
+    assert eval(
+        r#"const args = Array(4000).fill([1]); const c = Iterator.concat(...args); return c.next().value"#,
+        step_budget
     ) == "halted HaltKind.Steps"
 }
 

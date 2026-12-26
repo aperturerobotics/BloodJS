@@ -55,7 +55,8 @@ folded across.
 
 **Functions that wait keep their frame on the heap.** Generators, async functions and async
 generators are one mechanism, the `Coroutine`: its frame, operands and handlers move off the stack at a
-`yield` or `await` and back on resumption.
+`yield` or `await` and back on resumption. A `for`-`of` over a generator enters its frame like that of a call, in
+the same `exec` loop.
 
 **The collector is mark and sweep, at known points.** It runs only when the machine spends fuel, at a
 call or a backward jump, or before it makes an `ArrayBuffer`. At those points every live value is on

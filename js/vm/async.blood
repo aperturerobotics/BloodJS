@@ -205,28 +205,35 @@ priv fn finish_coroutine(mut vm: Vm, co: ObjId) -> ObjId {
 
 /// Puts `co` back on the stack and runs it until it suspends or ends, leaving a value on top.
 priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outcome needs { Host } fails { Fault } {
-    tick(mut vm, code)?
-    if vm.frames.len() >= MAX_FRAMES { fail too_deep(mut vm, code) }
-    let row = co_row(vm, co)
-    let .Some(f) = vm.heap.coroutines.rows[row].frame else {
+    let .Some(f) = vm.heap.coroutines.rows[co_row(vm, co)].frame else {
         push(mut vm, .Undefined)
         return .Return
     }
     descend(mut vm, code)?
+    let floor = vm.frames.len()
+    let thrown = wake(mut vm, code, co, Frame { entry: true, ..f }, how, v)?
+    ascend(mut vm, vm.roots.len(), run(mut vm, code, floor, thrown)?)
+}
+
+/// Puts `co`, whose frame is `f`, back on the stack to go on as `how` says, or to throw what it gives.
+priv fn wake(mut vm: Vm, code: Code, co: ObjId, f: Frame, how: Resume, v: Value) -> Option<Value> needs { Host } fails { Fault } {
+    tick(mut vm, code)?
+    let row = co_row(vm, co)
+    if vm.frames.len() >= MAX_FRAMES || vm.stack.len() + vm.heap.coroutines.rows[row].stack.len() > MAX_STACK { fail too_deep(mut vm, code) }
     let fresh = vm.heap.coroutines.rows[row].phase == .Start
     vm.heap.coroutines.rows[row].phase = .Running
-    let floor = vm.frames.len()
-    if floor > 0 { vm.frames[floor - 1].pc = vm.pc }
+    let below = vm.frames.len()
+    if below > 0 { vm.frames[below - 1].pc = vm.pc }
     let base = vm.stack.len() + 2
     vm.stack.append_copy(vm.heap.coroutines.rows[row].stack)
     vm.heap.coroutines.rows[row].stack.clear()
     let tries = vm.tries.len()
     vm.tries.append_copy(vm.heap.coroutines.rows[row].tries)
     vm.heap.coroutines.rows[row].tries.clear()
-    vm.frames.push(Frame { base: base.to_u32(), tries: tries.to_u32(), entry: true, ..f })
+    vm.frames.push(Frame { base: base.to_u32(), tries: tries.to_u32(), ..f })
     let pc = vm.heap.coroutines.rows[row].pc
     vm.pc = pc
-    if fresh { return ascend(mut vm, vm.roots.len(), run(mut vm, code, floor, .None)?) }
+    if fresh { return .None }
 
     match code.protos[f.proto].ops[pc - 1] {
         .DelegateYield(slot) => {
@@ -238,11 +245,11 @@ priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outc
             push(mut vm, v)
         }
         _ => {
-            if how == .Throw { return ascend(mut vm, vm.roots.len(), run(mut vm, code, floor, .Some(v))?) }
+            if how == .Throw { return .Some(v) }
             push(mut vm, v)
         }
     }
-    ascend(mut vm, vm.roots.len(), run(mut vm, code, floor, .None)?)
+    .None
 }
 
 /// Suspends the running function until the value on top of the stack settles; whether that left an
@@ -318,6 +325,38 @@ priv fn gen_resume(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Value) -> (
     let r = pop(mut vm)
     let _ = pop(mut vm)
     (r, out != .Yield)
+}
+
+// A `for`-`of` over a generator runs it in the loop's own [[exec]]: `IterNext` enters its frame like that of a
+// call, which is no entry frame, and the generator's `Yield` or `Return` goes back to the instruction after.
+// Meanwhile the iterator's slot is undefined, as an iterator that throws is done, and the generator is an operand.
+
+/// Enters the generator in slot `at`; whether there is one that can go on.
+priv fn enter_step(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fails { Fault } {
+    let .Object(g) = vm.stack[at] else { return false }
+    let .Generator(row) = kind_of(vm.heap, g) else { return false }
+    if !(vm.heap.coroutines.rows[row].phase is .Start | .Suspended) { return false }
+    let f = vm.heap.coroutines.rows[row].frame ?? return false
+    push(mut vm, .Object(g))
+    vm.stack[at] = .Undefined
+    let _ = wake(mut vm, code, g, f, .Next, .Undefined)?
+    true
+}
+
+/// Gives `v`, which the generator on top yielded, to the loop that stepped it.
+priv fn yield_step(mut vm: Vm, code: Code, v: Value) {
+    let f = vm.frames.len() - 1
+    if code.protos[vm.frames[f].proto].ops[vm.pc - 1] is .IterNext { slot, .. } {
+        move_value(mut vm, vm.stack.len() - 1, (vm.frames[f].base + slot).to_u64())
+        set_top(mut vm, v)
+    }
+}
+
+/// Ends the loop that stepped the generator which has just returned: its result and itself are on top.
+priv fn end_step(mut vm: Vm, code: Code) {
+    let f = vm.frames.len() - 1
+    if code.protos[vm.frames[f].proto].ops[vm.pc - 1] is .IterNext { to, .. } { vm.pc = to }
+    drop_values(mut vm, 2)
 }
 
 /// Queues a call of async generator `g`'s `next`, `throw` or `return`, giving its promise.

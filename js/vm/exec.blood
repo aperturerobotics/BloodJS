@@ -830,6 +830,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .PatternInit(slot) => iter_init(mut vm, code, base + slot, .Pattern)?
                 .DelegateInit(slot) => iter_init(mut vm, code, base + slot, .Delegate)?
                 .IterNext { slot, to } => {
+                    if vm.stack[base + slot + 1] is .Hole && enter_step(mut vm, code, base + slot)? { break }
                     if !push_next(mut vm, code, base + slot)? { pc = to }
                 }
                 .IterStep(slot) => {
@@ -872,7 +873,12 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .Yield(_) | .DelegateYield(_) => {
                     let v = pop(mut vm)
+                    let entry = vm.frames[top].entry
                     if vm.frames[top].co is .Some(co) { suspend(mut vm, co, .Suspended) }
+                    if !entry {
+                        yield_step(mut vm, code, v)
+                        break
+                    }
                     push(mut vm, v)
                     return .Yield
                 }
@@ -1493,6 +1499,7 @@ priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault
         let r = leave_special(mut vm, code, f, p.is_async && !p.is_generator, v)?
         vm.stack.truncate(to)
         push(mut vm, r)
+        if f.co is .Some(_) && !f.entry { end_step(mut vm, code) }
         return f.entry
     }
     let entry = vm.frames[n].entry

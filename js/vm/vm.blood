@@ -73,7 +73,8 @@ priv struct Frame {
     new_target: Value
     /// The suspended function this frame is the running half of.
     co: Option<ObjId>
-    /// Whether leaving the frame goes back to a built-in rather than to the frame below.
+    /// Whether leaving the frame goes back to a built-in rather than to the frame below. A suspended function that
+    /// goes on without is a generator that a loop steps: see [[enter_step]].
     entry: bool
 }
 

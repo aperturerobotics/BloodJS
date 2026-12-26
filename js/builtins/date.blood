@@ -301,7 +301,7 @@ priv fn date_to_primitive(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     let v = this_of(vm, a)
     if !(v is .Object(_)) { fail type_error(mut vm, code, "Date.prototype[Symbol.toPrimitive] called on incompatible receiver ${describe(vm, v)}.") }
     let hint = arg_str(mut vm, code, a, 0)?
-    let order = if flat_text(mut vm, hint).to_utf8() == "number" { [K_VALUE_OF, K_TO_STRING] } else { [K_TO_STRING, K_VALUE_OF] }
+    let order = if taken_text(mut vm, hint).to_utf8() == "number" { [K_VALUE_OF, K_TO_STRING] } else { [K_TO_STRING, K_VALUE_OF] }
     for k in order {
         let f = get_value(mut vm, code, v, k)?
         if is_callable(vm, f) {

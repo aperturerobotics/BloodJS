@@ -281,7 +281,7 @@ priv fn buffer_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
                 let kind = hold(mut vm, get(mut vm, code, v, o, k)?)
                 let k2 = name(mut vm.heap, "data")
                 let data = hold(mut vm, get(mut vm, code, v, o, k2)?)
-                if kind is .Str(s) && flat_text(mut vm, s).to_utf8() == "Buffer" && data is .Object(d) && is_array(vm, data) {
+                if kind is .Str(s) && taken_text(mut vm, s).to_utf8() == "Buffer" && data is .Object(d) && is_array(vm, data) {
                     list = .Some(d)
                 } else if get(mut vm, code, v, o, K_LENGTH)? is .Num(_) {
                     list = .Some(o)
@@ -375,7 +375,7 @@ priv fn buffer_byte_length(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
         if kind_of(vm.heap, o) is .ArrayBuffer(row) { return .Num(vm.heap.buffers.rows[row].bytes.len().to_f64()) }
     }
     let t = to_text(mut vm, code, v)?
-    let e: Option<Encoding> = if arg(vm, a, 1) is .Str(s) { encoding_named(flat_text(mut vm, s).to_utf8()) } else { .None }
+    let e: Option<Encoding> = if arg(vm, a, 1) is .Str(s) { encoding_named(taken_text(mut vm, s).to_utf8()) } else { .None }
     spend(mut vm.heap, t.len() / 16)
     let n = t.len()
     .Num((match e ?? .Utf8 {
@@ -418,7 +418,7 @@ priv fn buffer_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
 
 priv fn buffer_is_buffer(vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Object(o) && is_buffer(vm, o)) }
 
-priv fn buffer_is_encoding(mut vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Str(s) && encoding_named(flat_text(mut vm, s).to_utf8()) is .Some(_)) }
+priv fn buffer_is_encoding(mut vm: Vm, _code: Code, a: Args) -> Value { .Bool(arg(vm, a, 0) is .Str(s) && encoding_named(taken_text(mut vm, s).to_utf8()) is .Some(_)) }
 
 priv fn order_value(o: Ordering) -> Value { .Num(match o { .Less => -1.0, .Equal => 0.0, .Greater => 1.0 }) }
 

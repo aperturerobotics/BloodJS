@@ -40,7 +40,7 @@ priv fn make_regexp(mut vm: Vm, code: Code, proto: ObjId, pattern: Value, flags:
     if !(pattern is .Undefined) { source = to_text(mut vm, code, pattern)? }
     let fl = ""
     if flags is .Str(s) {
-        fl = flat_text(mut vm, s).to_utf8()
+        fl = taken_text(mut vm, s).to_utf8()
     } else if !(flags is .Undefined) {
         fail throw_error(mut vm, code, .SyntaxError, "RegExp flags must be a string of flag characters (e.g. \"g\", \"gi\"), not ${if flags is .Null { "null" } else { key_show(vm.heap, type_name(vm, flags)) }}.")
     }

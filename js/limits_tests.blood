@@ -307,11 +307,16 @@ test "text that is refused spends what it took" {
         ("const o = { s }; o.o = o;", "JSON.stringify(o)"), ("", "JSON.stringify([s, { toJSON() { throw 1 } }])")
         ("const w = '\\ud800' + s;", "encodeURIComponent(w)"), ("const w = '%' + s;", "decodeURIComponent(w)"), ("const w = '%' + s;", "atob(w)"), ("const w = '%' + s;", "Uint8Array.fromBase64(w)")
         ("", "if (isNaN(Date.parse(s))) throw 1"), ("", "if (!(s < 1n)) throw 1"), ("", "if (s != 1n) throw 1")
+        ("", "Uint8Array.fromBase64('', { alphabet: s })"), ("", "Buffer.from({ type: s })"), ("", "if (Buffer.byteLength('', s) === 0) throw 1")
+        ("", "if (!Buffer.isEncoding(s)) throw 1"), ("const d = new Date(0);", "if (d[Symbol.toPrimitive](s)) throw 1")
     ] {
         let got = eval("$s $setup for (let i = 0; i < 24; i++) try { $x; return 0 } catch {} return 1", Limits { steps: .Some(5_000_000) })
         if got != "halted HaltKind.Steps" { out.push("$x gave $got\n") }
     }
     assert out == ""
+
+    // Flags that are refused are copied, and copied again into the message that quotes them.
+    assert eval("$s for (let i = 0; i < 24; i++) try { new RegExp('', s) } catch {} return 1", Limits { steps: .Some(15_000_000) }) == "halted HaltKind.Steps"
 }
 
 test "comparing texts stops for the limits and takes little room" {

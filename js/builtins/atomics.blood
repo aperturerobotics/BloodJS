@@ -102,8 +102,13 @@ priv fn atomics_notify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     .Num(0.0)
 }
 
-priv fn atomics_wait(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let (_, _) = atomic_view_and_index(mut vm, code, a, "wait", true)?
+priv fn atomics_wait(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let v = arg(vm, a, 0)
+    let .Object(o) = v else { fail type_error(mut vm, code, "Atomics.wait requires an Int32Array or BigInt64Array.") }
+    let .Some(w) = typed_view(vm.heap, o) else { fail type_error(mut vm, code, "Atomics.wait requires an Int32Array or BigInt64Array.") }
+    if !(w.elem is .Int32 | .BigInt64) {
+        fail type_error(mut vm, code, "Atomics.wait requires an Int32Array or BigInt64Array.")
+    }
     fail type_error(mut vm, code, "Atomics.wait cannot be called on a non-shared ArrayBuffer.")
 }
 

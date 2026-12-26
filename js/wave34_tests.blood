@@ -125,3 +125,23 @@ test "URLPattern string, baseURL, dict init, groups, regex groups, ignoreCase, t
     """, Limits { stress: true })
     assert r == "\"ok\""
 }
+
+test "URLPattern multibyte UTF-8 literals and Atomics.wait shared check before index coercion" {
+    let r = eval("""
+        // 1. URLPattern with multibyte UTF-8 literal characters
+        let p = new URLPattern({ pathname: "/café/:item" });
+        let m = p.exec({ pathname: "/café/latté" });
+        if (!m || m.pathname.groups.item !== "latté") throw new Error("utf8 match");
+
+        // 2. Atomics.wait throws TypeError for non-shared buffer BEFORE coercing index
+        let coerced = false;
+        let waitErr = false;
+        try {
+            Atomics.wait(new Int32Array(4), { valueOf() { coerced = true; return 0; } }, 0);
+        } catch (e) { waitErr = e instanceof TypeError; }
+        if (!waitErr || coerced) throw new Error("wait order: " + waitErr + "," + coerced);
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

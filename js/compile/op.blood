@@ -100,11 +100,17 @@ pub enum Op {
     Concat(u32)
     /// Adds `by` to the numeric value of a slot that is not captured, as `++` and `--` do.
     Step { slot: u32, by: i32 }
+    /// `Step` followed by `Jump(to)`.
+    StepJump { slot: u32, by: i32, to: u32 }
 
     // An operator, comparison or read with the slots or the number it works on, which [[fuse]] makes of the
     // instructions that would push them first. `op` is never `In` or `InstanceOf`.
     /// `a -> a op by`
     WithNum { op: BinaryOp, by: f64 }
+    /// `a ->`, storing `a op by` in `slot`.
+    SetWithNum { op: BinaryOp, slot: u32, by: f64 }
+    /// `a b ->`, storing `a + b` in `slot`.
+    SetAdd(u32)
     /// `a -> a op slot`
     WithSlot { op: BinaryOp, slot: u32 }
     /// `-> slot op by`

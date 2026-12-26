@@ -385,10 +385,47 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                         vm.stack[base + slot] = r
                     }
                 }
+                .StepJump { slot, by, to } => {
+                    if vm.stack[base + slot] is .Num(x) { vm.stack[base + slot] = .Num(x + by.to_f64()) } else {
+                        let v = vm.stack[base + slot]
+                        push(mut vm, v)
+                        step_slow(mut vm, code, by.to_i64())?
+                        let r = pop(mut vm)
+                        vm.stack[base + slot] = r
+                    }
+                    if to < pc { go_round(mut vm, code, roots)? }
+                    pc = to
+                }
 
                 .WithNum { op: by, by: y } => {
                     let n = vm.stack.len() - 1
                     if vm.stack[n] is .Num(x) { vm.stack[n] = num_result(by, x, y) } else { operate(mut vm, code, by, .Num(y))? }
+                }
+                .SetWithNum { op: by, slot, by: y } => {
+                    let n = vm.stack.len() - 1
+                    if vm.stack[n] is .Num(x) {
+                        vm.stack[base + slot] = num_result(by, x, y)
+                        vm.stack.truncate(n)
+                    } else {
+                        operate(mut vm, code, by, .Num(y))?
+                        let top_at = vm.stack.len() - 1
+                        move_value(mut vm, top_at, (base + slot).to_u64())
+                        vm.stack.truncate(top_at)
+                    }
+                }
+                .SetAdd(slot) => {
+                    let n = vm.stack.len()
+                    if vm.stack[n - 2] is .Num(x) {
+                        if vm.stack[n - 1] is .Num(y) {
+                            vm.stack[base + slot] = .Num(x + y)
+                            vm.stack.truncate(n - 2)
+                            continue
+                        }
+                    }
+                    add_slow(mut vm, code)?
+                    let top_at = vm.stack.len() - 1
+                    move_value(mut vm, top_at, (base + slot).to_u64())
+                    vm.stack.truncate(top_at)
                 }
                 .WithSlot { op: by, slot } => {
                     let n = vm.stack.len() - 1

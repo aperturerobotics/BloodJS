@@ -181,6 +181,24 @@ priv fn fuse(mut g: Gen, op: Op) -> Op {
             take_back(mut g, 1)
             .GetElemSlot(key)
         }
+        .Jump(to) => {
+            if latest(g, 1) is .Some(.Step { slot, by }) {
+                take_back(mut g, 1)
+                return .StepJump { slot, by, to }
+            }
+            op
+        }
+        .Set(dst) => match latest(g, 1) {
+            .Some(.WithNum { op: by, by: x }) => {
+                take_back(mut g, 1)
+                .SetWithNum { op: by, slot: dst, by: x }
+            }
+            .Some(.Add) => {
+                take_back(mut g, 1)
+                .SetAdd(dst)
+            }
+            _ => op
+        }
         _ => op
     }
 }
@@ -232,6 +250,7 @@ priv fn small_whole(x: f64) -> Option<i32> {
 priv fn patch_to(mut g: Gen, at: u64, to: u32) {
     let op: Op = match g.body.ops[at] {
         .Jump(_) => .Jump(to)
+        .StepJump { slot, by, .. } => .StepJump { slot, by, to }
         .JumpIfFalse(_) => .JumpIfFalse(to)
         .JumpIfTrue(_) => .JumpIfTrue(to)
         .JumpIfFalseKeep(_) => .JumpIfFalseKeep(to)

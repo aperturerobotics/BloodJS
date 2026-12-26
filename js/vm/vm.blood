@@ -142,6 +142,8 @@ pub struct Vm {
     priv append_epoch: u32
     /// The room regular expressions match in, between searches.
     priv matcher: Matcher
+    /// The heap's epoch when the prototypes of arrays and plain objects were last seen to have no `toJSON`.
+    priv json_epoch: u32
     priv console: ConsoleState
     priv tables: TextTables
     /// What the heap held before the program ran, which its limit leaves out.
@@ -168,7 +170,7 @@ pub fn Vm.new(move limits: Limits) -> Vm {
         max_depth: levels.to_u32()
         heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new()
         realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, work: 0 }
+        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
     }
     install(mut vm)

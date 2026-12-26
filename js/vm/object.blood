@@ -171,6 +171,20 @@ priv fn get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key) -> Value ne
     .Undefined
 }
 
+/// `o[key]`, looking first in slot `i`, where an ordinary object's `i`th key is.
+@inline
+priv fn get_likely(mut vm: Vm, code: Code, o: ObjId, key: Key, i: u64) -> Value needs { Host } fails { Fault } {
+    let row = vm.heap.objs.index(o)
+    if vm.heap.objs.slots[row].value.kind is .Plain {
+        let shape = vm.heap.objs.slots[row].value.shape
+        if i < vm.heap.shapes[shape].props.len() {
+            let p = vm.heap.shapes[shape].props[i]
+            if p.key == key && !has(p.flags, ACCESSOR) { return vm.heap.objs.slots[row].value.slots[i] }
+        }
+    }
+    get(mut vm, code, .Object(o), o, key)?
+}
+
 /// `v[key]` for any value.
 @inline(never)
 priv fn get_value(mut vm: Vm, code: Code, v: Value, key: Key) -> Value needs { Host } fails { Fault } {
@@ -701,8 +715,23 @@ priv fn plain_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> {
     out
 }
 
+/// What [[enumerable_keys]] gives for a plain object that never had an index key: its shape has them in order.
+priv fn plain_names(mut vm: Vm, o: ObjId) -> Option<Vec<Key>> {
+    let row = vm.heap.objs.index(o)
+    if !(vm.heap.objs.slots[row].value.kind is .Plain) { return .None }
+    let shape = vm.heap.objs.slots[row].value.shape
+    if vm.heap.shapes[shape].indexed { return .None }
+    let out: Vec<Key> = Vec.with_capacity(vm.heap.shapes[shape].props.len())
+    for i in 0..vm.heap.shapes[shape].props.len() {
+        let p = vm.heap.shapes[shape].props[i]
+        if is_name(p.key) && has(p.flags, ENUMERABLE) { out.push(hold_key(mut vm, p.key)) }
+    }
+    .Some(out)
+}
+
 /// The own enumerable string keys of `o`, as `Object.keys` lists them. The names are held.
 priv fn enumerable_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Host } fails { Fault } {
+    if plain_names(mut vm, o) is .Some(list) { return list }
     let keys = own_keys(mut vm, code, o)?
     let out: Vec<Key> = []
     for k in keys {

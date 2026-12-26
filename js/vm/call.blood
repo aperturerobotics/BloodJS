@@ -124,6 +124,22 @@ priv fn unwrap_bound(mut vm: Vm, code: Code, argc: u64, target: Option<Value>) -
     let callee = vm.stack[at]
     let this = vm.stack[at + 1]
     let to = target ?? .Undefined
+    // Fast path: single bound function with no bound arguments updates stack slots in place.
+    if callee is .Object(f) && kind_of(vm.heap, f) is .Bound {
+        let row = vm.heap.objs.index(f)
+        if vm.heap.objs.slots[row].value.items.len() == 2 {
+            let inner = vm.heap.objs.slots[row].value.items[0]
+            if !(inner is .Object(next) && kind_of(vm.heap, next) is .Bound) {
+                let bound_this = vm.heap.objs.slots[row].value.items[1]
+                spend(mut vm.heap, (argc + 2) / 16)
+                tick(mut vm, code)?
+                if target is .None { vm.stack[at + 1] = bound_this }
+                if is_same_obj(to, .Object(f)) { to = inner }
+                vm.stack[at] = inner
+                return to
+            }
+        }
+    }
     let chain: Vec<ObjId> = []
     let room = vm.stack.len()
     while callee is .Object(f) && kind_of(vm.heap, f) is .Bound {
@@ -136,6 +152,8 @@ priv fn unwrap_bound(mut vm: Vm, code: Code, argc: u64, target: Option<Value>) -
         room += vm.heap.objs.get(f).items.len() - 2
         if room > MAX_STACK { fail too_deep(mut vm, code) }
     }
+    spend(mut vm.heap, (room - at) / 16)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     let rest = vm.stack.view_of()[at + 2..].to_vec()
     vm.stack.truncate(at)
     vm.stack.push(callee)
@@ -145,7 +163,6 @@ priv fn unwrap_bound(mut vm: Vm, code: Code, argc: u64, target: Option<Value>) -
         for k in 2..vm.heap.objs.slots[row].value.items.len() { vm.stack.push(vm.heap.objs.slots[row].value.items[k]) }
     }
     vm.stack.append_copy(rest)
-    vm.heap.fuel -= ((room - at) / 16).to_i64()
     to
 }
 
@@ -227,6 +244,7 @@ priv fn push_frame_extra(mut vm: Vm, p: Proto, row: u32, base: u64, argc: u64) {
 priv fn make_arguments(mut vm: Vm, move args: Vec<Value>) -> ObjId {
     let o = add_obj(mut vm.heap, .Some(vm.realm.object), .Arguments)
     let n = args.len()
+    charge(mut vm.heap, n)
     set_items(mut vm.heap, o, move args)
     add_prop(mut vm.heap, o, K_LENGTH, .Num(n.to_f64()), F_HIDDEN)
     add_prop(mut vm.heap, o, S_ITERATOR, vm.realm.array_values, F_HIDDEN)

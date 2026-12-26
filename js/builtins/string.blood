@@ -358,9 +358,9 @@ priv fn string_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     let count: u64 = 0
     let from: u64 = 0
     while count < limit {
-        let .Some(i) = text_of(vm.heap, s).find(text_of(vm.heap, m), from) else { break }
+        let .Some(i) = find_metered(mut vm, code, s, m, from)? else { break }
         tick(mut vm, code)?
-        check_length(mut vm, code, count + 2)?
+        check_length(mut vm, code, count + 1)?
         charge(mut vm.heap, 1)
         let part = sub_value(mut vm, s, from, i)
         push_item(mut vm.heap, out, part)
@@ -368,11 +368,54 @@ priv fn string_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
         from = i + k
     }
     if count < limit {
+        check_length(mut vm, code, count + 1)?
         charge(mut vm.heap, 1)
         let part = sub_value(mut vm, s, from, n)
         push_item(mut vm.heap, out, part)
     }
     .Object(out)
+}
+
+
+/// Searches for m in s starting at from, charging fuel proportional to scanned units and prefix comparisons.
+priv fn find_metered(mut vm: Vm, code: Code, s: StrId, m: StrId, from: u64) -> Option<u64> needs { Host } fails { Fault } {
+    let n = str_len(vm.heap, s)
+    let k = str_len(vm.heap, m)
+    if k == 0 { return .Some(from) }
+    if from + k > n { return .None }
+    let hay = text_of(vm.heap, s)
+    let pat = text_of(vm.heap, m)
+    let first = pat.unit(0)
+    let last = n - k
+    let pos = from
+    let budget: u64 = 0
+    while pos <= last {
+        if hay.unit(pos) == first {
+            let j: u64 = 1
+            while j < k && hay.unit(pos + j) == pat.unit(j) { j += 1 }
+            budget += j
+            if j == k {
+                spend(mut vm.heap, budget / 16)
+                if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                return .Some(pos)
+            }
+        } else {
+            budget += 1
+        }
+        if budget >= 1024 {
+            spend(mut vm.heap, budget / 16)
+            budget = 0
+            if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+            hay = text_of(vm.heap, s)
+            pat = text_of(vm.heap, m)
+        }
+        pos += 1
+    }
+    if budget > 0 {
+        spend(mut vm.heap, budget / 16)
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    }
+    .None
 }
 
 // Building.

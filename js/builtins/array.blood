@@ -254,6 +254,23 @@ priv fn array_reverse(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } 
     .Object(o)
 }
 
+
+/// True when any prototype above `o` may intercept an indexed write (proxy, exotic elements, or own array index).
+priv fn proto_has_indices(h: Heap, o: ObjId) -> bool {
+    let cur = proto_of(h, o)
+    while cur is .Some(p) {
+        if kind_of(h, p) is .Proxy { .. } | .TypedArray(_) | .String(_) { return true }
+        let row = h.objs.index(p)
+        if h.objs.slots[row].value.items.len() > 0 { return true }
+        let shape = h.objs.slots[row].value.shape
+        for i in 0..h.shapes[shape].props.len() {
+            if key_index(h.shapes[shape].props[i].key) is .Some(_) { return true }
+        }
+        cur = proto_of(h, p)
+    }
+    false
+}
+
 priv fn array_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_array(mut vm, code, a, "fill", false)?
     let n = length_of(mut vm, code, o)?
@@ -264,11 +281,24 @@ priv fn array_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let _ = this_array(mut vm, code, a, "fill", false)?
     let v = arg(vm, a, 0)
     let row = vm.heap.objs.index(o)
-    let end = std.num.min(to, vm.heap.objs.slots[row].value.items.len())
-    if end > from {
-        spend(mut vm.heap, (end - from) / 16)
-        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
-        for i in from..end { vm.heap.objs.slots[row].value.items[i] = v }
+    let len_items = vm.heap.objs.slots[row].value.items.len()
+    let end = std.num.min(to, len_items)
+    let cost = if end > from { std.num.max(n.to_u64() / 64, (end - from) / 16) } else { n.to_u64() / 64 }
+    spend(mut vm.heap, cost)
+    tick(mut vm, code)?
+    if to > from {
+        let plain = !obj_has(vm.heap, o, O_SEALED) && to <= len_items
+        if plain && (!obj_has(vm.heap, o, O_EXTENSIBLE) || proto_has_indices(vm.heap, o)) {
+            for i in from..to { if vm.heap.objs.slots[row].value.items[i] is .Hole { plain = false } }
+        }
+        if plain {
+            for i in from..to { vm.heap.objs.slots[row].value.items[i] = v }
+        } else {
+            for i in from..to {
+                tick(mut vm, code)?
+                set(mut vm, code, o, pos_key(mut vm, i), v)?
+            }
+        }
     }
     .Object(o)
 }
@@ -289,6 +319,9 @@ priv fn array_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
         spend(mut vm.heap, count / 16)
         if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
         for i in from..from + count { if vm.heap.objs.slots[row].value.items[i] is .Hole { plain = false } }
+        if plain && (!obj_has(vm.heap, o, O_EXTENSIBLE) || proto_has_indices(vm.heap, o)) {
+            for i in to..to + count { if vm.heap.objs.slots[row].value.items[i] is .Hole { plain = false } }
+        }
     }
     if plain {
         if to < from {

@@ -17,7 +17,7 @@ line and column, or the limit that stopped the run.
 
 ## Decisions
 
-**The package has no capabilities.** `js/package.blood` declares `caps: []`, so the Blood compiler
+**The package has no capabilities.** `package.blood` declares `caps: []`, so the Blood compiler
 refuses any file, socket, clock or random source in the engine. A program sees the outside only
 through the `js.Host` service: `log`, `now_ms`, `random` and `random_bytes`. The embedder provides a layer for it, and
 functions that can reach the host say so with `needs { Host }`.
@@ -40,7 +40,7 @@ deleting every key takes linear time.
 Arrays, typed arrays and functions find some names outside their slots, so each of these starts from an
 empty shape of its own even when a program gives them all one prototype. Array elements live in a dense vector beside the slots.
 An array whose elements lie far apart, or have attributes of their own, keeps them in slots under index
-keys instead, and built-ins pass over its gaps. `js/vm/sparse.blood` moves elements between the two.
+keys instead, and built-ins pass over its gaps. `vm/sparse.blood` moves elements between the two.
 
 **One stack, no native recursion for program calls.** A call lays the callee's frame over its
 arguments. Program functions calling program functions stay inside one `exec` loop. Only a built-in
@@ -49,7 +49,7 @@ The parser, the resolver and built-ins count their depth against it and fail wit
 input cannot crash the process.
 
 **Instructions take their operands with them.** Most operands are locals and small numbers, so `fuse` in
-`js/compile/codegen.blood` folds the instruction that would push one into the operator, comparison, jump or
+`compile/codegen.blood` folds the instruction that would push one into the operator, comparison, jump or
 property read that pops it. Every jump target goes through `here`, which sets a fence that nothing is
 folded across.
 
@@ -86,22 +86,22 @@ a write far past the end of an array that would not fit makes the array sparse.
 
 | BloodJS | What it does | IsoJS packages |
 | --- | --- | --- |
-| `js/syntax` | text, numbers, lexer, parser, AST | `syntax`, `strings`, parts of `compiler` |
-| `js/compile` | scopes and captures, bytecode | `compiler`, `bytecode` |
-| `js/regexp` | pattern compiler, backtracking matcher | `regex` |
-| `js/unicode` | character sets, case, normalization, the order of text, and the tables behind them | `strings`, `regex` |
-| `js/heap` | arenas, values, shapes, tables, buffers, collector | `value`, `collector`, `internal/table` |
-| `js/vm` | interpreter, calls, properties, conversion, iteration, coroutines, jobs | `vm`, `exec`, `runtime` |
-| `js/web` | the URL parser, host names, form encoding | `builtins/web` |
-| `js/builtins` | the standard library | `builtins/*` |
-| `js/engine.blood` | public API, results as JSON | `core`, `engine`, `isojs.go` |
+| `syntax` | text, numbers, lexer, parser, AST | `syntax`, `strings`, parts of `compiler` |
+| `compile` | scopes and captures, bytecode | `compiler`, `bytecode` |
+| `regexp` | pattern compiler, backtracking matcher | `regex` |
+| `unicode` | character sets, case, normalization, the order of text, and the tables behind them | `strings`, `regex` |
+| `heap` | arenas, values, shapes, tables, buffers, collector | `value`, `collector`, `internal/table` |
+| `vm` | interpreter, calls, properties, conversion, iteration, coroutines, jobs | `vm`, `exec`, `runtime` |
+| `web` | the URL parser, host names, form encoding | `builtins/web` |
+| `builtins` | the standard library | `builtins/*` |
+| `engine.blood` | public API, results as JSON | `core`, `engine`, `isojs.go` |
 | `cmd/bloodjs` | the command | `cmd/isojs` |
 | `conformance` | IsoJS's recorded cases, as a ratchet | `conformance` |
 
 IsoJS's `sessions`, `snapshot`, `hostfunc`, `foundation` and `std` have no counterpart yet. Its `gpu`,
 `mobile`, `mobilegpu` and `live` packages are outside this rewrite.
 
-`perl tools/unicode.pl > js/unicode/tables.blood` writes the Unicode tables from the data that comes with
+`perl tools/unicode.pl > unicode/tables.blood` writes the Unicode tables from the data that comes with
 Perl. They are at Unicode 17.0.0.
 
 ## Tests

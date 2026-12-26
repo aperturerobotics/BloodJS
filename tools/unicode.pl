@@ -1,7 +1,7 @@
 #!/usr/bin/env perl
-# Writes js/unicode/tables.blood from the Unicode database that ships with Perl:
+# Writes unicode/tables.blood from the Unicode database that ships with Perl:
 #
-#   perl tools/unicode.pl > js/unicode/tables.blood
+#   perl tools/unicode.pl > unicode/tables.blood
 use strict;
 use warnings;
 use Unicode::UCD qw(prop_invlist prop_invmap prop_aliases prop_value_aliases prop_values);

@@ -20,6 +20,7 @@ priv fn use_step(mut vm: Vm, code: Code, op: UseOp) needs { Host } fails { Fault
             set_top(mut vm, .Bool(n > 1))
         }
         .Call => {
+            tick(mut vm, code)?
             let .Object(list) = peek(vm, 0) else { return }
             let row = vm.heap.objs.index(list)
             let waits = vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
@@ -78,6 +79,7 @@ priv fn add_resource(mut vm: Vm, code: Code, waits: bool) needs { Host } fails {
 }
 
 priv fn suppressed_error(mut vm: Vm, code: Code, e: Value, before: Value) -> ObjId {
+    charge(mut vm.heap, 4)
     let proto = vm.realm.errors[8]
     let o = make_error(mut vm, code, proto, .Some(str_value(mut vm.heap, "An error was suppressed during disposal.")))
     add_prop(mut vm.heap, o, K_ERROR, e, F_HIDDEN)

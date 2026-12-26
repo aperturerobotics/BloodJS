@@ -1,0 +1,29 @@
+/// Wave 17 regression tests for iterator drop/toArray/reduce metering, bound call fast path, and using disposal.
+namespace js
+
+test "Iterator.prototype.drop, toArray, and reduce stay exact under gc stress and step limits" {
+    let ok = "const out = [1, 2, 3, 4, 5].values().drop(2).map(x => x * 10).toArray(); const sum = [1, 2, 3, 4].values().reduce((a, b) => a + b, 0); return [out, sum]"
+    assert eval(ok, Limits { stress: true }) == "[[30,40,50],10]"
+
+    let custom_gc = "function makeIter(n) { let i = 0; return Iterator.from({ next() { if (i >= n) return { done: true }; const k = i++; return { value: { k, tag: 'v' + k }, done: false } } }) } const arr = makeIter(20).toArray(); const total = makeIter(20).reduce((acc, o) => acc + o.k + (o.tag === 'v' + o.k ? 1 : 0), 0); return [arr.length, arr[0].tag, arr[19].tag, total]"
+    assert eval(custom_gc, Limits { stress: true }) == "[20,\"v0\",\"v19\",210]"
+
+    let step_drop = "const a = new Array(100000).fill(1); return a.values().drop(99999).next().value"
+    assert eval(step_drop, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let step_to_arr = "const a = new Array(100000).fill(1); return a.values().toArray().length"
+    assert eval(step_to_arr, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "zero arg bound function fast path, chained bind, and arguments stay exact under gc stress" {
+    let ok = "function f(a, b) { return [this.x, a, b, arguments.length] } const g = f.bind({ x: 7 }); const h = g.bind({ x: 99 }, 10); class C { constructor(v) { this.v = v } } const BC = C.bind({ ignored: 1 }); return [g(1, 2), h(20), new BC(5).v]"
+    assert eval(ok, Limits { stress: true }) == "[[7,1,2,2],[7,10,20,2],5]"
+
+    let step_bound = "function f() { return arguments.length } const g = f.bind(null); const args = new Array(4096).fill(1); let n = 0; for (let i = 0; i < 1000; i++) n += g(...args); return n"
+    assert eval(step_bound, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "using disposal runs in LIFO order and chains SuppressedError under gc stress" {
+    let ok = "const log = []; try { { using a = { [Symbol.dispose]() { log.push('a'); throw new Error('ea') } }; using b = { [Symbol.dispose]() { log.push('b'); throw new Error('eb') } }; throw new Error('body') } } catch (e) { return [log, e instanceof SuppressedError, e.error.message, e.suppressed instanceof SuppressedError, e.suppressed.error.message, e.suppressed.suppressed.message] }"
+    assert eval(ok, Limits { stress: true }) == "[[\"b\",\"a\"],true,\"ea\",true,\"eb\",\"body\"]"
+}

@@ -423,9 +423,20 @@ priv fn set_like(mut vm: Vm, code: Code, v: Value, name: str) -> SetLike needs {
     if !is_callable(vm, h) || !is_callable(vm, k) { fail type_error(mut vm, code, "Set.$name expects callable 'has' and 'keys' methods.") }
     let native_row: Option<u32> = if kind_of(vm.heap, o) is .Set(row) { .Some(row) } else { .None }
     let native_has = native_row is .Some(_) && is_same_obj(h, vm.realm.set_has)
-    let native_keys = native_row is .Some(_) && is_same_obj(k, vm.realm.set_values)
-        && is_same_obj(find_data(vm, vm.realm.set_iter, K_NEXT) ?? .Undefined, vm.realm.iter_next)
+    let native_keys = native_row is .Some(_) && is_same_obj(k, vm.realm.set_values) && set_iter_plain(vm)
     SetLike { value: v, size: to_integer(n), has: h, keys: k, native_row, native_has, native_keys }
+}
+
+/// Whether `%SetIteratorPrototype%` uses the native `next` and has no `return` or proxy on its chain.
+priv fn set_iter_plain(vm: Vm) -> bool {
+    if !is_same_obj(find_data(vm, vm.realm.set_iter, K_NEXT) ?? .Undefined, vm.realm.iter_next) { return false }
+    let at: Option<ObjId> = .Some(vm.realm.set_iter)
+    while at is .Some(p) {
+        if kind_of(vm.heap, p) is .Proxy { .. } { return false }
+        if shape_find(vm.heap.shapes[vm.heap.objs.get(p).shape], K_RETURN) is .Some(_) { return false }
+        at = proto_of(vm.heap, p)
+    }
+    true
 }
 
 /// Whether `s` has a key that is in table `row`, or that is not when `member` is false. It reads no

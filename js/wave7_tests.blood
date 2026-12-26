@@ -73,3 +73,46 @@ test "Iterator.concat lazy opening, chaining and close" {
     check(r#"try { Iterator.concat([1], 42); return 'ok' } catch (e) { return e.name }"#, r#""TypeError""#)
     check(r#"try { Iterator.concat({ [Symbol.iterator]: null }); return 'ok' } catch (e) { return e.name }"#, r#""TypeError""#)
 }
+
+test "wave7 audit Set early exit calls IteratorClose when return is defined" {
+    check(r#"const proto = Object.getPrototypeOf(new Set().values());
+    let closed = 0;
+    proto.return = function() { closed++; return { done: true }; };
+    const a = new Set([1, 2, 3, 4]);
+    const r1 = a.isSupersetOf(new Set([1, 99, 2]));
+    const r2 = a.isDisjointFrom(new Set([2, 5]));
+    return [r1, r2, closed]"#, r#"[false,false,2]"#)
+
+    check(r#"const proto = Object.getPrototypeOf(new Set().values());
+    proto.return = function() { throw new Error('close boom'); };
+    const hit = fn => { try { fn(); return 'ok'; } catch (e) { return e.message; } };
+    const a = new Set([1, 2, 3, 4]);
+    return [
+        hit(() => a.isSupersetOf(new Set([1, 99, 2]))),
+        hit(() => a.isDisjointFrom(new Set([2, 5])))
+    ]"#, r#"["close boom","close boom"]"#)
+}
+
+test "wave7 audit Iterator.concat meters memory and steps" {
+    assert eval(
+        r#"const args = []; const it = [1]; for (let i = 0; i < 5000; i++) args.push(it); const c = Iterator.concat(...args); return c.next().value"#,
+        Limits { steps: .Some(1_000_000), memory: 128 * 1024 }
+    ) == "halted HaltKind.Memory"
+
+    assert eval(
+        r#"const args = []; const it = [1]; for (let i = 0; i < 2000; i++) args.push(it); const c = Iterator.concat(...args); return c.next().value"#,
+        Limits { steps: .Some(5_000), memory: 4 * 1024 * 1024 }
+    ) == "halted HaltKind.Steps"
+}
+
+test "wave7 audit wide string padStart and padEnd respect memory limit" {
+    assert eval(
+        r#"return 'a'.padStart(200000, '😀').length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+
+    assert eval(
+        r#"return '😀'.padEnd(200000, 'x').length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

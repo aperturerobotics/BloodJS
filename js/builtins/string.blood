@@ -385,7 +385,10 @@ priv fn padded(mut vm: Vm, code: Code, a: Args, start: bool, name: str) -> Value
     if to <= len.to_f64() || fill.is_empty() { return .Str(s) }
     if to > MAX_STRING.to_f64() { fail text_refused(mut vm, code, MAX_STRING) }
     let need = to.to_u64() - len
-    spend(mut vm.heap, to.to_u64() / 16)
+    let wide = text_of(vm.heap, s) is .Wide(_) || fill is .Wide(_)
+    let bytes = to.to_u64() * (if wide { 2 } else { 1 })
+    if !has_room(vm, (bytes * 2 + 15) / 16) { fail .Halt(.Memory) }
+    spend(mut vm.heap, (bytes + 15) / 16)
     tick(mut vm, code)?
     let full = need / fill.len()
     let rem = need % fill.len()

@@ -247,9 +247,15 @@ priv fn helper_deeper(mut vm: Vm, code: Code, h: ObjId, op: HelperOp, count: u32
 
 /// The next value of helper `h`. Nothing else touches its items while it is marked as running.
 priv fn iterator_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let items: Vec<Value> = [.Undefined, .Undefined, .Num(0.0)]
+    let total = 3 + a.count.to_u64() * 2
+    take_room(mut vm, total)?
+    let items: Vec<Value> = Vec.with_capacity(total)
+    items.push(.Undefined)
+    items.push(.Undefined)
+    items.push(.Num(0.0))
     let i: u32 = 0
     while i < a.count {
+        tick(mut vm, code)?
         let v = arg(vm, a, i)
         if !(v is .Object(_)) { fail type_error(mut vm, code, "Iterator.concat expects iterable objects, received ${describe(vm, v)}.") }
         let _ = hold(mut vm, v)

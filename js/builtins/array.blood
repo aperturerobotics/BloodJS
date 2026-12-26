@@ -264,8 +264,12 @@ priv fn array_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let _ = this_array(mut vm, code, a, "fill", false)?
     let v = arg(vm, a, 0)
     let row = vm.heap.objs.index(o)
-    vm.heap.fuel -= (n / 64.0).to_i64()
-    for i in from..std.num.min(to, vm.heap.objs.slots[row].value.items.len()) { vm.heap.objs.slots[row].value.items[i] = v }
+    let end = std.num.min(to, vm.heap.objs.slots[row].value.items.len())
+    if end > from {
+        spend(mut vm.heap, (end - from) / 16)
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+        for i in from..end { vm.heap.objs.slots[row].value.items[i] = v }
+    }
     .Object(o)
 }
 
@@ -282,12 +286,23 @@ priv fn array_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     // Converting the arguments may have resized the array, and a hole reads through to the prototype.
     let plain = !obj_has(vm.heap, o, O_SEALED) && std.num.max(from, to) + count <= vm.heap.objs.slots[row].value.items.len()
     if plain {
-        vm.heap.fuel -= (count / 64).to_i64()
+        spend(mut vm.heap, count / 16)
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
         for i in from..from + count { if vm.heap.objs.slots[row].value.items[i] is .Hole { plain = false } }
     }
     if plain {
-        let part = vm.heap.objs.slots[row].value.items.view_of()[from..from + count].to_vec()
-        for i in 0..count { vm.heap.objs.slots[row].value.items[to + i] = part[i] }
+        if to < from {
+            for i in 0..count {
+                let v = vm.heap.objs.slots[row].value.items[from + i]
+                vm.heap.objs.slots[row].value.items[to + i] = v
+            }
+        } else if to > from {
+            for k in 0..count {
+                let i = count - 1 - k
+                let v = vm.heap.objs.slots[row].value.items[from + i]
+                vm.heap.objs.slots[row].value.items[to + i] = v
+            }
+        }
         return .Object(o)
     }
     let back = from < to && to < from + count

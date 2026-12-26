@@ -269,7 +269,7 @@ priv fn compute_hmac(mut vm: Vm, code: Code, alg: HashAlg, key: [u8], data: [u8]
     } else {
         for i in 0..key.len() { kblock[i] = key[i] }
     }
-    check_crypto_mem(vm, bsize + data.len())?
+    check_crypto_mem(vm, (bsize + data.len()) * 2 + 144)?
     let inner: Vec<u8> = Vec.with_capacity(bsize + data.len())
     for i in 0..bsize { inner.push(kblock[i] ^ 0x36) }
     for b in data { inner.push(b) }

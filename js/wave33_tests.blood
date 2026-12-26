@@ -120,3 +120,15 @@ test "HMAC importKey length validation, Locale variants/extensions, PluralRules 
     """, Limits { stress: true })
     assert r == "\"ok\""
 }
+
+test "Intl.Locale preserves variants and private-use extensions across round-trip" {
+    let r = eval("""
+        let loc = new Intl.Locale("en-US-POSIX-u-ca-gregory-x-priv");
+        if (loc.baseName !== "en-US-posix") throw new Error("baseName: " + loc.baseName);
+        if (loc.toString() !== "en-US-posix-u-ca-gregory-x-priv") throw new Error("toString: " + loc.toString());
+        let loc2 = new Intl.Locale(loc, { hourCycle: "h23" });
+        if (loc2.toString() !== "en-US-posix-u-ca-gregory-hc-h23-x-priv") throw new Error("roundtrip: " + loc2.toString());
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

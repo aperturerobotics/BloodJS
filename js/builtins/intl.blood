@@ -254,6 +254,8 @@ priv struct LocaleFields {
     hc: str
     kf: str
     numeric: bool
+    variants: str
+    priv_use: str
 }
 
 priv fn make_intl_locale(mut vm: Vm, proto: ObjId, f: LocaleFields) -> ObjId {
@@ -267,8 +269,10 @@ priv fn make_intl_locale(mut vm: Vm, proto: ObjId, f: LocaleFields) -> ObjId {
     let v5 = hold(mut vm, if f.col.is_empty() { .Undefined } else { str_value(mut vm.heap, f.col) })
     let v6 = hold(mut vm, if f.hc.is_empty() { .Undefined } else { str_value(mut vm.heap, f.hc) })
     let v7 = hold(mut vm, if f.kf.is_empty() { .Undefined } else { str_value(mut vm.heap, f.kf) })
+    let v9 = hold(mut vm, if f.variants.is_empty() { .Undefined } else { str_value(mut vm.heap, f.variants) })
+    let v10 = hold(mut vm, if f.priv_use.is_empty() { .Undefined } else { str_value(mut vm.heap, f.priv_use) })
     let o = add_obj(mut vm.heap, .Some(proto), .IntlLocale)
-    set_items(mut vm.heap, o, [v0, v1, v2, v3, v4, v5, v6, v7, .Bool(f.numeric)])
+    set_items(mut vm.heap, o, [v0, v1, v2, v3, v4, v5, v6, v7, .Bool(f.numeric), v9, v10])
     vm.roots.truncate(floor)
     o
 }
@@ -277,6 +281,7 @@ priv fn locale_base_name_str(mut vm: Vm, o: ObjId) -> str {
     let out = if item(vm.heap, o, 0) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "und" }
     if item(vm.heap, o, 1) is .Str(s) { out.push("-"); out.push(flat_text(mut vm, s).to_utf8()) }
     if item(vm.heap, o, 2) is .Str(s) { out.push("-"); out.push(flat_text(mut vm, s).to_utf8()) }
+    if item(vm.heap, o, 9) is .Str(s) { out.push("-"); out.push(flat_text(mut vm, s).to_utf8()) }
     out
 }
 
@@ -297,6 +302,7 @@ priv fn locale_full_tag_str(mut vm: Vm, o: ObjId) -> str {
         if num { out.push("-kn") }
         if !nu.is_empty() { out.push("-nu-"); out.push(nu) }
     }
+    if item(vm.heap, o, 10) is .Str(s) { out.push("-"); out.push(flat_text(mut vm, s).to_utf8()) }
     out
 }
 
@@ -376,7 +382,12 @@ priv fn intl_locale_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs 
         fail type_error(mut vm, code, "Intl.Locale options must be an object.")
     }
 
-    let out = make_intl_locale(mut vm, proto, LocaleFields { lang, script, area, cal, numsys, col, hc, kf, numeric })
+    let var_str = ""
+    for v in extras.variants {
+        if !var_str.is_empty() { var_str.push("-") }
+        var_str.push(v)
+    }
+    let out = make_intl_locale(mut vm, proto, LocaleFields { lang, script, area, cal, numsys, col, hc, kf, numeric, variants: var_str, priv_use: extras.priv_use })
     vm.roots.truncate(floor)
     .Object(out)
 }
@@ -415,7 +426,7 @@ priv fn intl_locale_maximize(mut vm: Vm, code: Code, a: Args) -> Value fails { F
     let hc = if item(vm.heap, o, 6) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
     let kf = if item(vm.heap, o, 7) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
     let num = item(vm.heap, o, 8) is .Bool(true)
-    .Object(make_intl_locale(mut vm, proto, LocaleFields { lang, script: sc, area: reg, cal, numsys: nu, col, hc, kf, numeric: num }))
+    .Object(make_intl_locale(mut vm, proto, LocaleFields { lang, script: sc, area: reg, cal, numsys: nu, col, hc, kf, numeric: num, variants: if item(vm.heap, o, 9) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }, priv_use: if item(vm.heap, o, 10) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" } }))
 }
 
 priv fn intl_locale_minimize(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
@@ -433,7 +444,7 @@ priv fn intl_locale_minimize(mut vm: Vm, code: Code, a: Args) -> Value fails { F
     let hc = if item(vm.heap, o, 6) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
     let kf = if item(vm.heap, o, 7) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
     let num = item(vm.heap, o, 8) is .Bool(true)
-    .Object(make_intl_locale(mut vm, proto, LocaleFields { lang, script: sc, area: reg, cal, numsys: nu, col, hc, kf, numeric: num }))
+    .Object(make_intl_locale(mut vm, proto, LocaleFields { lang, script: sc, area: reg, cal, numsys: nu, col, hc, kf, numeric: num, variants: if item(vm.heap, o, 9) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }, priv_use: if item(vm.heap, o, 10) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" } }))
 }
 
 // Intl.PluralRules.

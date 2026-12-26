@@ -169,7 +169,8 @@ generator functions, classes, `using`, and top-level `await` and `return`. Its b
   `Intl.getCanonicalLocales`
 - **Web and Node**: `URL`, `URLSearchParams`, `URLPattern`, `Headers`, `Request`, `Response`, `Blob`,
   `File`, `FormData`, `EventTarget`, `AbortController`, `performance`, `crypto`, `TextEncoder`,
-  `TextDecoder`, `structuredClone`, `console`, and `Buffer`
+  `TextDecoder`, `structuredClone`, `console`, and `Buffer`, plus `ReadableStream`,
+  `WritableStream`, and `TransformStream`
 
 BloodJS does not support `export`, private class members, class static blocks, or TypeScript.
 `import` finds only names the engine already provides, such as `url` and `buffer`.

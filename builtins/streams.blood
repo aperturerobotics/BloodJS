@@ -1,0 +1,1985 @@
+/// WHATWG Streams: `CountQueuingStrategy`, `ByteLengthQueuingStrategy`, `ReadableStream`,
+/// `ReadableStreamDefaultController`, and `ReadableStreamDefaultReader`.
+namespace js
+
+priv const RS_READABLE: f64 = 0.0
+priv const RS_CLOSED: f64 = 1.0
+priv const RS_ERRORED: f64 = 2.0
+
+priv fn install_streams(mut vm: Vm) {
+    let object = vm.realm.object
+
+    // CountQueuingStrategy
+    let cqp = proto_object(mut vm, object)
+    let cqc = constructor(mut vm, "CountQueuingStrategy", 1, .CountQueuingStrategyConstructor, cqp)
+    push_item(mut vm.heap, cqc, .Object(cqp))
+    getter(mut vm, cqp, name(mut vm.heap, "highWaterMark"), "highWaterMark", .QueuingStrategyHwm)
+    methods(mut vm, cqp, [("size", 0, .CountQueuingStrategySize)])
+    tag(mut vm, cqp, "CountQueuingStrategy")
+
+    // ByteLengthQueuingStrategy
+    let bqp = proto_object(mut vm, object)
+    let bqc = constructor(mut vm, "ByteLengthQueuingStrategy", 1, .ByteLengthQueuingStrategyConstructor, bqp)
+    push_item(mut vm.heap, bqc, .Object(bqp))
+    getter(mut vm, bqp, name(mut vm.heap, "highWaterMark"), "highWaterMark", .QueuingStrategyHwm)
+    methods(mut vm, bqp, [("size", 1, .ByteLengthQueuingStrategySize)])
+    tag(mut vm, bqp, "ByteLengthQueuingStrategy")
+
+    // ReadableStreamDefaultController
+    let rcp = proto_object(mut vm, object)
+    let _ = constructor(mut vm, "ReadableStreamDefaultController", 0, .StreamIllegalConstructor, rcp)
+    getter(mut vm, rcp, name(mut vm.heap, "desiredSize"), "desiredSize", .ReadableControllerDesiredSize)
+    methods(mut vm, rcp, [
+        ("enqueue", 0, .ReadableControllerEnqueue), ("close", 0, .ReadableControllerClose)
+        ("error", 0, .ReadableControllerError)
+    ])
+    tag(mut vm, rcp, "ReadableStreamDefaultController")
+
+    // ReadableStreamDefaultReader
+    let rrp = proto_object(mut vm, object)
+    let rrc = constructor(mut vm, "ReadableStreamDefaultReader", 1, .ReadableReaderConstructor, rrp)
+    push_item(mut vm.heap, rrc, .Object(rrp))
+    getter(mut vm, rrp, name(mut vm.heap, "closed"), "closed", .ReadableReaderClosed)
+    methods(mut vm, rrp, [
+        ("read", 0, .ReadableReaderRead), ("cancel", 0, .ReadableReaderCancel)
+        ("releaseLock", 0, .ReadableReaderReleaseLock)
+    ])
+    tag(mut vm, rrp, "ReadableStreamDefaultReader")
+
+    // ReadableStream async iterator prototype
+    let rip = proto_object(mut vm, vm.realm.async_iterator)
+    methods(mut vm, rip, [("next", 0, .ReadableIterNext), ("return", 0, .ReadableIterReturn)])
+    tag(mut vm, rip, "ReadableStreamAsyncIterator")
+
+    // ReadableStream
+    let rsp = proto_object(mut vm, object)
+    let rsc = constructor(mut vm, "ReadableStream", 0, .ReadableStreamConstructor, rsp)
+    for v in [Value.Object(rsp), .Object(rcp), .Object(rrp)] { push_item(mut vm.heap, rsc, v) }
+    getter(mut vm, rsp, name(mut vm.heap, "locked"), "locked", .ReadableStreamLocked)
+    methods(mut vm, rsp, [
+        ("getReader", 0, .ReadableStreamGetReader), ("cancel", 0, .ReadableStreamCancel)
+        ("tee", 0, .ReadableStreamTee), ("pipeTo", 1, .ReadableStreamPipeTo)
+        ("pipeThrough", 1, .ReadableStreamPipeThrough)
+    ])
+    let vals = native_fn(mut vm, "values", 0, .ReadableStreamValues, [.Object(rip)])
+    add_prop(mut vm.heap, rsp, name(mut vm.heap, "values"), .Object(vals), F_HIDDEN)
+    add_prop(mut vm.heap, rsp, S_ASYNC_ITERATOR, .Object(vals), F_HIDDEN)
+    tag(mut vm, rsp, "ReadableStream")
+
+    // WritableStreamDefaultController
+    let wcp = proto_object(mut vm, object)
+    let _ = constructor(mut vm, "WritableStreamDefaultController", 0, .StreamIllegalConstructor, wcp)
+    methods(mut vm, wcp, [("error", 0, .WritableControllerError)])
+    tag(mut vm, wcp, "WritableStreamDefaultController")
+
+    // WritableStreamDefaultWriter
+    let wwp = proto_object(mut vm, object)
+    let wwc = constructor(mut vm, "WritableStreamDefaultWriter", 1, .WritableWriterConstructor, wwp)
+    push_item(mut vm.heap, wwc, .Object(wwp))
+    for g in [("closed", Native.WritableWriterClosed), ("ready", Native.WritableWriterReady), ("desiredSize", Native.WritableWriterDesiredSize)] {
+        getter(mut vm, wwp, name(mut vm.heap, g.0), g.0, g.1)
+    }
+    methods(mut vm, wwp, [
+        ("write", 0, .WritableWriterWrite), ("close", 0, .WritableWriterClose)
+        ("abort", 0, .WritableWriterAbort), ("releaseLock", 0, .WritableWriterReleaseLock)
+    ])
+    tag(mut vm, wwp, "WritableStreamDefaultWriter")
+
+    // WritableStream
+    let wsp = proto_object(mut vm, object)
+    let wsc = constructor(mut vm, "WritableStream", 0, .WritableStreamConstructor, wsp)
+    for v in [Value.Object(wsp), .Object(wcp), .Object(wwp)] { push_item(mut vm.heap, wsc, v) }
+    getter(mut vm, wsp, name(mut vm.heap, "locked"), "locked", .WritableStreamLocked)
+    methods(mut vm, wsp, [
+        ("getWriter", 0, .WritableStreamGetWriter), ("abort", 0, .WritableStreamAbort)
+        ("close", 0, .WritableStreamClose)
+    ])
+    tag(mut vm, wsp, "WritableStream")
+
+    // TransformStreamDefaultController
+    let tcp = proto_object(mut vm, object)
+    let _ = constructor(mut vm, "TransformStreamDefaultController", 0, .StreamIllegalConstructor, tcp)
+    getter(mut vm, tcp, name(mut vm.heap, "desiredSize"), "desiredSize", .TransformControllerDesiredSize)
+    methods(mut vm, tcp, [
+        ("enqueue", 0, .TransformControllerEnqueue), ("error", 0, .TransformControllerError)
+        ("terminate", 0, .TransformControllerTerminate)
+    ])
+    tag(mut vm, tcp, "TransformStreamDefaultController")
+
+    // TransformStream
+    let tsp = proto_object(mut vm, object)
+    let tsc = constructor(mut vm, "TransformStream", 0, .TransformStreamConstructor, tsp)
+    for v in [Value.Object(tsp), .Object(tcp), .Object(rsp), .Object(rcp), .Object(rrp), .Object(wsp), .Object(wcp), .Object(wwp)] {
+        push_item(mut vm.heap, tsc, v)
+    }
+    getter(mut vm, tsp, name(mut vm.heap, "readable"), "readable", .TransformStreamReadable)
+    getter(mut vm, tsp, name(mut vm.heap, "writable"), "writable", .TransformStreamWritable)
+    tag(mut vm, tsp, "TransformStream")
+}
+
+priv fn stream_illegal_constructor(mut vm: Vm, code: Code, _a: Args) -> Value fails { Fault } {
+    fail type_error(mut vm, code, "Illegal constructor")
+}
+
+// Queuing strategies.
+
+priv fn queuing_strategy_ctor(mut vm: Vm, code: Code, a: Args, name_str: str, is_byte: bool) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor $name_str requires 'new'.") }
+    need_args(mut vm, code, a, name_str, 1)?
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let init = arg(vm, a, 0)
+    let .Object(oo) = init else {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "$name_str requires an init object with highWaterMark.")
+    }
+    let hv = get(mut vm, code, init, oo, name(mut vm.heap, "highWaterMark"))?
+    if hv is .Undefined {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "$name_str requires highWaterMark.")
+    }
+    let hwm = to_number(mut vm, code, hv)?
+    let o = add_obj(mut vm.heap, .Some(proto), .QueuingStrategy)
+    set_items(mut vm.heap, o, [.Num(hwm), .Bool(is_byte)])
+    vm.roots.truncate(floor)
+    .Object(o)
+}
+
+priv fn queuing_strategy_hwm(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .QueuingStrategy { return item(vm.heap, o, 0) } }
+    fail type_error(mut vm, code, "QueuingStrategy.prototype.highWaterMark called on incompatible receiver.")
+}
+
+priv fn count_queuing_strategy_size(_vm: Vm, _code: Code, _a: Args) -> Value { .Num(1.0) }
+
+priv fn byte_length_queuing_strategy_size(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let chunk = arg(vm, a, 0)
+    get_value(mut vm, code, chunk, name(mut vm.heap, "byteLength"))?
+}
+
+// ReadableStream helpers.
+
+priv fn this_readable_stream(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .ReadableStream { return o } }
+    fail type_error(mut vm, code, "ReadableStream.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn this_readable_ctrl(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .ReadableController { return o } }
+    fail type_error(mut vm, code, "ReadableStreamDefaultController.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn this_readable_reader(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .ReadableReader { return o } }
+    fail type_error(mut vm, code, "ReadableStreamDefaultReader.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn extract_strategy(mut vm: Vm, code: Code, v: Value, default_hwm: f64) -> (f64, Value) needs { Host } fails { Fault } {
+    if is_nullish(v) { return (default_hwm, .Undefined) }
+    let .Object(oo) = v else { fail type_error(mut vm, code, "Queuing strategy must be an object.") }
+    let size_fn = hold(mut vm, get(mut vm, code, v, oo, name(mut vm.heap, "size"))?)
+    if !(size_fn is .Undefined) && !is_callable(vm, size_fn) {
+        fail type_error(mut vm, code, "Queuing strategy size must be callable.")
+    }
+    let hv = get(mut vm, code, v, oo, name(mut vm.heap, "highWaterMark"))?
+    let hwm = if hv is .Undefined { default_hwm } else { to_number(mut vm, code, hv)? }
+    if hwm.is_nan() || hwm < 0.0 { fail range_error(mut vm, code, "highWaterMark must be a non-negative number.") }
+    (hwm, size_fn)
+}
+
+priv fn make_readable_stream(mut vm: Vm, stream_proto: ObjId, ctrl_proto: ObjId, reader_proto: ObjId, source: Value, pull_fn: Value, cancel_fn: Value, hwm: f64, size_fn: Value) -> (ObjId, ObjId) {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream_proto)
+    let _ = hold_obj(mut vm, ctrl_proto)
+    let _ = hold_obj(mut vm, reader_proto)
+    let _ = hold(mut vm, source)
+    let _ = hold(mut vm, pull_fn)
+    let _ = hold(mut vm, cancel_fn)
+    let _ = hold(mut vm, size_fn)
+    let queue = hold_obj(mut vm, new_array(mut vm, []))
+    let stream = hold_obj(mut vm, add_obj(mut vm.heap, .Some(stream_proto), .ReadableStream))
+    let ctrl = hold_obj(mut vm, add_obj(mut vm.heap, .Some(ctrl_proto), .ReadableController))
+    set_items(mut vm.heap, ctrl, [
+        .Object(stream), source, pull_fn, cancel_fn, .Num(hwm), size_fn
+        .Object(queue), .Num(0.0), .Bool(false), .Bool(false), .Bool(false)
+    ])
+    set_items(mut vm.heap, stream, [
+        .Num(RS_READABLE), .Undefined, .Object(ctrl), .Null
+        .Object(reader_proto), .Object(stream_proto), .Object(ctrl_proto)
+    ])
+    vm.roots.truncate(floor)
+    (stream, ctrl)
+}
+
+priv fn readable_stream_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor ReadableStream requires 'new'.") }
+    let sp = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let cp = if captured(vm, a, 1) is .Object(p) { p } else { vm.realm.object }
+    let rp = if captured(vm, a, 2) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, sp)?)
+    let src = arg(vm, a, 0)
+    let start_fn: Value = .Undefined
+    let pull_fn: Value = .Undefined
+    let cancel_fn: Value = .Undefined
+    if src is .Object(so) {
+        start_fn = hold(mut vm, get(mut vm, code, src, so, name(mut vm.heap, "start"))?)
+        if !(start_fn is .Undefined) && !is_callable(vm, start_fn) { fail type_error(mut vm, code, "ReadableStream start must be callable.") }
+        pull_fn = hold(mut vm, get(mut vm, code, src, so, name(mut vm.heap, "pull"))?)
+        if !(pull_fn is .Undefined) && !is_callable(vm, pull_fn) { fail type_error(mut vm, code, "ReadableStream pull must be callable.") }
+        cancel_fn = hold(mut vm, get(mut vm, code, src, so, name(mut vm.heap, "cancel"))?)
+        if !(cancel_fn is .Undefined) && !is_callable(vm, cancel_fn) { fail type_error(mut vm, code, "ReadableStream cancel must be callable.") }
+    } else if !is_nullish(src) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "ReadableStream underlyingSource must be an object.")
+    }
+    let (hwm, size_fn) = extract_strategy(mut vm, code, arg(vm, a, 1), 1.0)?
+    let _ = hold(mut vm, size_fn)
+    let (stream, ctrl) = make_readable_stream(mut vm, proto, cp, rp, src, pull_fn, cancel_fn, hwm, size_fn)
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold_obj(mut vm, ctrl)
+    if !(start_fn is .Undefined) {
+        let start_ret = hold(mut vm, call(mut vm, code, start_fn, src, [.Object(ctrl)])?)
+        if start_ret is .Object(po) && kind_of(vm.heap, po) is .Promise(_) {
+            let on_err = hold_obj(mut vm, native_fn(mut vm, "", 1, .ReadablePullCatch, [.Object(ctrl)]))
+            let _ = then(mut vm, po, .Undefined, .Object(on_err))
+        }
+    }
+    vm.roots.truncate(floor)
+    .Object(stream)
+}
+
+priv fn readable_desired_size(vm: Vm, ctrl: ObjId) -> Value {
+    let .Object(stream) = item(vm.heap, ctrl, 0) else { return .Null }
+    let st = if item(vm.heap, stream, 0) is .Num(n) { n } else { RS_ERRORED }
+    if st == RS_ERRORED { return .Null }
+    if st == RS_CLOSED { return .Num(0.0) }
+    let hwm = if item(vm.heap, ctrl, 4) is .Num(n) { n } else { 1.0 }
+    let qsize = if item(vm.heap, ctrl, 7) is .Num(n) { n } else { 0.0 }
+    .Num(hwm - qsize)
+}
+
+priv fn readable_ctrl_desired_size(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    readable_desired_size(vm, this_readable_ctrl(mut vm, code, a, "desiredSize")?)
+}
+
+priv fn readable_error_inner(mut vm: Vm, code: Code, stream: ObjId, ctrl: ObjId, err: Value) needs { Host } fails { Fault } {
+    if !(item(vm.heap, stream, 0) is .Num(n) && n == RS_READABLE) { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold_obj(mut vm, ctrl)
+    let _ = hold(mut vm, err)
+    set_item(mut vm.heap, stream, 0, .Num(RS_ERRORED))
+    set_item(mut vm.heap, stream, 1, err)
+    if item(vm.heap, ctrl, 6) is .Object(q) { set_items(mut vm.heap, q, []) }
+    set_item(mut vm.heap, ctrl, 7, .Num(0.0))
+    if item(vm.heap, stream, 3) is .Object(reader) {
+        if item(vm.heap, reader, 1) is .Object(cp) { reject_promise(mut vm, cp, err) }
+        if item(vm.heap, reader, 2) is .Object(reqs) {
+            let rrow = vm.heap.objs.index(reqs)
+            let pending = hold_obj(mut vm, new_array(mut vm, std.mem.take(mut vm.heap.objs.slots[rrow].value.items)))
+            let pn = vm.heap.objs.get(pending).items.len()
+            for pi in 0..pn {
+                tick(mut vm, code)?
+                if item(vm.heap, pending, pi) is .Object(rp) { reject_promise(mut vm, rp, err) }
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+}
+
+priv fn readable_close_inner(mut vm: Vm, code: Code, stream: ObjId, ctrl: ObjId) needs { Host } fails { Fault } {
+    if !(item(vm.heap, stream, 0) is .Num(n) && n == RS_READABLE) { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold_obj(mut vm, ctrl)
+    set_item(mut vm.heap, stream, 0, .Num(RS_CLOSED))
+    if item(vm.heap, stream, 3) is .Object(reader) {
+        if item(vm.heap, reader, 1) is .Object(cp) { settle(mut vm, cp, .Fulfilled, .Undefined) }
+        if item(vm.heap, reader, 2) is .Object(reqs) {
+            let rrow = vm.heap.objs.index(reqs)
+            let pending = hold_obj(mut vm, new_array(mut vm, std.mem.take(mut vm.heap.objs.slots[rrow].value.items)))
+            let pn = vm.heap.objs.get(pending).items.len()
+            for pi in 0..pn {
+                tick(mut vm, code)?
+                if item(vm.heap, pending, pi) is .Object(rp) {
+                    let res = iter_result(mut vm, .Undefined, true)
+                    settle(mut vm, rp, .Fulfilled, res)
+                }
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+}
+
+priv fn readable_enqueue_inner(mut vm: Vm, code: Code, ctrl: ObjId, chunk: Value) needs { Host } fails { Fault } {
+    let .Object(stream) = item(vm.heap, ctrl, 0) else { return }
+    if !(item(vm.heap, stream, 0) is .Num(n) && n == RS_READABLE) || item(vm.heap, ctrl, 8) is .Bool(true) {
+        fail type_error(mut vm, code, "Cannot enqueue into a closed or errored ReadableStream.")
+    }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold_obj(mut vm, ctrl)
+    let _ = hold(mut vm, chunk)
+    tick(mut vm, code)?
+
+    // If a reader has a pending read request, fulfill it directly without queueing.
+    if item(vm.heap, stream, 3) is .Object(reader) {
+        if item(vm.heap, reader, 2) is .Object(reqs) {
+            let rlen = vm.heap.objs.get(reqs).items.len()
+            if rlen > 0 {
+                for _ in 0..(rlen / 64) { tick(mut vm, code)? }
+                spend(mut vm.heap, rlen / 8)
+                let first = item(vm.heap, reqs, 0)
+                let rest = vm.heap.objs.get(reqs).items.view_of()[1..rlen].to_vec()
+                set_items(mut vm.heap, reqs, rest)
+                if first is .Object(rp) {
+                    let res = iter_result(mut vm, chunk, false)
+                    settle(mut vm, rp, .Fulfilled, res)
+                }
+                vm.roots.truncate(floor)
+                return
+            }
+        }
+    }
+
+    let size: f64 = 1.0
+    let size_fn = item(vm.heap, ctrl, 5)
+    if !(size_fn is .Undefined) {
+        let here = savepoint(vm)
+        try {
+            let sv = call(mut vm, code, size_fn, .Undefined, [chunk])?
+            size = to_number(mut vm, code, sv)?
+            if size.is_nan() || size < 0.0 || !size.is_finite() {
+                fail range_error(mut vm, code, "Chunk size must be a non-negative finite number.")
+            }
+        } catch {
+            Fault.Throw(e) => {
+                let ce = caught(mut vm, here, e)
+                readable_error_inner(mut vm, code, stream, ctrl, ce)?
+                vm.roots.truncate(floor)
+                fail .Throw(ce)
+            }
+            Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+        }
+    }
+
+    if item(vm.heap, ctrl, 6) is .Object(q) {
+        if vm.limits.stress || !has_room(vm, 2) {
+            collect(mut vm, code)
+            if !has_room(vm, 2) { vm.roots.truncate(floor); fail .Halt(.Memory) }
+        }
+        push_item(mut vm.heap, q, chunk)
+        push_item(mut vm.heap, q, .Num(size))
+        charge(mut vm.heap, 2)
+        let cur = if item(vm.heap, ctrl, 7) is .Num(n) { n } else { 0.0 }
+        set_item(mut vm.heap, ctrl, 7, .Num(cur + size))
+    }
+    vm.roots.truncate(floor)
+}
+
+priv fn readable_ctrl_enqueue(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let ctrl = this_readable_ctrl(mut vm, code, a, "enqueue")?
+    readable_enqueue_inner(mut vm, code, ctrl, arg(vm, a, 0))?
+    .Undefined
+}
+
+priv fn readable_ctrl_close(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let ctrl = this_readable_ctrl(mut vm, code, a, "close")?
+    let .Object(stream) = item(vm.heap, ctrl, 0) else { return .Undefined }
+    if !(item(vm.heap, stream, 0) is .Num(n) && n == RS_READABLE) || item(vm.heap, ctrl, 8) is .Bool(true) {
+        fail type_error(mut vm, code, "Cannot close a ReadableStream that is already closed or errored.")
+    }
+    set_item(mut vm.heap, ctrl, 8, .Bool(true))
+    let empty = if item(vm.heap, ctrl, 6) is .Object(q) { vm.heap.objs.get(q).items.is_empty() } else { true }
+    if empty { readable_close_inner(mut vm, code, stream, ctrl)? }
+    .Undefined
+}
+
+priv fn readable_ctrl_error(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let ctrl = this_readable_ctrl(mut vm, code, a, "error")?
+    let .Object(stream) = item(vm.heap, ctrl, 0) else { return .Undefined }
+    readable_error_inner(mut vm, code, stream, ctrl, arg(vm, a, 0))?
+    .Undefined
+}
+
+priv fn readable_maybe_pull(mut vm: Vm, code: Code, ctrl: ObjId) needs { Host } fails { Fault } {
+    let .Object(stream) = item(vm.heap, ctrl, 0) else { return }
+    if !(item(vm.heap, stream, 0) is .Num(n) && n == RS_READABLE) { return }
+    if item(vm.heap, ctrl, 8) is .Bool(true) { return }
+    let pull_fn = item(vm.heap, ctrl, 2)
+    if pull_fn is .Undefined { return }
+    let desired = if readable_desired_size(vm, ctrl) is .Num(d) { d } else { 0.0 }
+    let has_reqs = if item(vm.heap, stream, 3) is .Object(r) {
+        if item(vm.heap, r, 2) is .Object(reqs) { !vm.heap.objs.get(reqs).items.is_empty() } else { false }
+    } else { false }
+    if desired <= 0.0 && !has_reqs { return }
+    if item(vm.heap, ctrl, 9) is .Bool(true) {
+        set_item(mut vm.heap, ctrl, 10, .Bool(true))
+        return
+    }
+    set_item(mut vm.heap, ctrl, 9, .Bool(true))
+    set_item(mut vm.heap, ctrl, 10, .Bool(false))
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold_obj(mut vm, ctrl)
+    let src = item(vm.heap, ctrl, 1)
+    let here = savepoint(vm)
+    let r: Value = .Undefined
+    try { r = call(mut vm, code, pull_fn, src, [.Object(ctrl)])? } catch {
+        Fault.Throw(e) => {
+            set_item(mut vm.heap, ctrl, 9, .Bool(false))
+            readable_error_inner(mut vm, code, stream, ctrl, caught(mut vm, here, e))?
+            vm.roots.truncate(floor)
+            return
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let _ = hold(mut vm, r)
+    let p_here = savepoint(vm)
+    let p_opt: Option<ObjId> = .None
+    try { p_opt = .Some(promise_of(mut vm, code, r)?) } catch {
+        Fault.Throw(e) => {
+            set_item(mut vm.heap, ctrl, 9, .Bool(false))
+            readable_error_inner(mut vm, code, stream, ctrl, caught(mut vm, p_here, e))?
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    if p_opt is .Some(p) {
+        let _ = hold_obj(mut vm, p)
+        let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .ReadablePullDone, [.Object(ctrl)]))
+        let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .ReadablePullCatch, [.Object(ctrl)]))
+        let _ = then(mut vm, p, .Object(ok), .Object(err))
+    }
+    vm.roots.truncate(floor)
+}
+
+priv fn readable_pull_done(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(ctrl) = captured(vm, a, 0) else { return .Undefined }
+    set_item(mut vm.heap, ctrl, 9, .Bool(false))
+    if item(vm.heap, ctrl, 10) is .Bool(true) {
+        set_item(mut vm.heap, ctrl, 10, .Bool(false))
+        readable_maybe_pull(mut vm, code, ctrl)?
+    }
+    .Undefined
+}
+
+priv fn readable_pull_catch(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(ctrl) = captured(vm, a, 0) else { return .Undefined }
+    set_item(mut vm.heap, ctrl, 9, .Bool(false))
+    if item(vm.heap, ctrl, 0) is .Object(stream) {
+        readable_error_inner(mut vm, code, stream, ctrl, arg(vm, a, 0))?
+    }
+    .Undefined
+}
+
+priv fn readable_cancel_inner(mut vm: Vm, code: Code, stream: ObjId, reason: Value) -> ObjId needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold(mut vm, reason)
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let st = if item(vm.heap, stream, 0) is .Num(n) { n } else { RS_ERRORED }
+    if st == RS_CLOSED {
+        settle(mut vm, p, .Fulfilled, .Undefined)
+        vm.roots.truncate(floor)
+        return p
+    }
+    if st == RS_ERRORED {
+        reject_promise(mut vm, p, item(vm.heap, stream, 1))
+        vm.roots.truncate(floor)
+        return p
+    }
+    let .Object(ctrl) = item(vm.heap, stream, 2) else {
+        settle(mut vm, p, .Fulfilled, .Undefined)
+        vm.roots.truncate(floor)
+        return p
+    }
+    let _ = hold_obj(mut vm, ctrl)
+    if item(vm.heap, ctrl, 6) is .Object(q) { set_items(mut vm.heap, q, []) }
+    set_item(mut vm.heap, ctrl, 7, .Num(0.0))
+    readable_close_inner(mut vm, code, stream, ctrl)?
+    let cancel_fn = item(vm.heap, ctrl, 3)
+    if cancel_fn is .Undefined {
+        settle(mut vm, p, .Fulfilled, .Undefined)
+    } else {
+        let src = item(vm.heap, ctrl, 1)
+        let here = savepoint(vm)
+        try {
+            let r = hold(mut vm, call(mut vm, code, cancel_fn, src, [reason])?)
+            let rp = promise_of(mut vm, code, r)?
+            let _ = hold_obj(mut vm, rp)
+            let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .StreamResolveUndef, [.Object(p)]))
+            let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .StreamRejectWith, [.Object(p)]))
+            let _ = then(mut vm, rp, .Object(ok), .Object(err))
+        } catch {
+            Fault.Throw(e) => reject_promise(mut vm, p, caught(mut vm, here, e))
+            Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+        }
+    }
+    vm.roots.truncate(floor)
+    p
+}
+
+priv fn stream_resolve_undef(mut vm: Vm, _code: Code, a: Args) -> Value {
+    if captured(vm, a, 0) is .Object(p) { settle(mut vm, p, .Fulfilled, .Undefined) }
+    .Undefined
+}
+
+priv fn stream_reject_with(mut vm: Vm, _code: Code, a: Args) -> Value {
+    if captured(vm, a, 0) is .Object(p) { reject_promise(mut vm, p, arg(vm, a, 0)) }
+    .Undefined
+}
+
+// ReadableStream prototype methods.
+
+priv fn readable_stream_locked(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let s = this_readable_stream(mut vm, code, a, "locked")?
+    .Bool(item(vm.heap, s, 3) is .Object(_))
+}
+
+priv fn make_reader(mut vm: Vm, code: Code, stream: ObjId, proto: ObjId) -> ObjId fails { Fault } {
+    if item(vm.heap, stream, 3) is .Object(_) {
+        fail type_error(mut vm, code, "ReadableStream is already locked to a reader.")
+    }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold_obj(mut vm, proto)
+    let closed = hold_obj(mut vm, new_promise(mut vm))
+    let st = if item(vm.heap, stream, 0) is .Num(n) { n } else { RS_ERRORED }
+    if st == RS_CLOSED {
+        settle(mut vm, closed, .Fulfilled, .Undefined)
+    } else if st == RS_ERRORED {
+        reject_promise(mut vm, closed, item(vm.heap, stream, 1))
+    }
+    let reqs = hold_obj(mut vm, new_array(mut vm, []))
+    let reader = add_obj(mut vm.heap, .Some(proto), .ReadableReader)
+    set_items(mut vm.heap, reader, [.Object(stream), .Object(closed), .Object(reqs)])
+    set_item(mut vm.heap, stream, 3, .Object(reader))
+    vm.roots.truncate(floor)
+    reader
+}
+
+priv fn readable_stream_get_reader(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let s = this_readable_stream(mut vm, code, a, "getReader")?
+    let rp = if item(vm.heap, s, 4) is .Object(p) { p } else { vm.realm.object }
+    .Object(make_reader(mut vm, code, s, rp)?)
+}
+
+priv fn readable_stream_cancel(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let here = savepoint(vm)
+    let s = this_readable_stream(mut vm, code, a, "cancel") catch {
+        Fault.Throw(e) => {
+            let p = new_promise(mut vm)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    if item(vm.heap, s, 3) is .Object(_) {
+        let p = new_promise(mut vm)
+        if type_error(mut vm, code, "Cannot cancel a locked ReadableStream.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let p = readable_cancel_inner(mut vm, code, s, arg(vm, a, 0))?
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+// ReadableStreamDefaultReader.
+
+priv fn readable_reader_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor ReadableStreamDefaultReader requires 'new'.") }
+    need_args(mut vm, code, a, "ReadableStreamDefaultReader", 1)?
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let .Object(s) = arg(vm, a, 0) else { fail type_error(mut vm, code, "ReadableStreamDefaultReader requires a ReadableStream.") }
+    if !(kind_of(vm.heap, s) is .ReadableStream) { fail type_error(mut vm, code, "ReadableStreamDefaultReader requires a ReadableStream.") }
+    .Object(make_reader(mut vm, code, s, proto)?)
+}
+
+priv fn readable_reader_closed(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let r = this_readable_reader(mut vm, code, a, "closed")?
+    item(vm.heap, r, 1)
+}
+
+priv fn reader_read_inner(mut vm: Vm, code: Code, reader: ObjId) -> ObjId needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, reader)
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let .Object(stream) = item(vm.heap, reader, 0) else {
+        if type_error(mut vm, code, "Cannot read from a released ReadableStreamDefaultReader.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return p
+    }
+    let _ = hold_obj(mut vm, stream)
+    let st = if item(vm.heap, stream, 0) is .Num(n) { n } else { RS_ERRORED }
+    if st == RS_CLOSED {
+        let res = iter_result(mut vm, .Undefined, true)
+        settle(mut vm, p, .Fulfilled, res)
+        vm.roots.truncate(floor)
+        return p
+    }
+    if st == RS_ERRORED {
+        reject_promise(mut vm, p, item(vm.heap, stream, 1))
+        vm.roots.truncate(floor)
+        return p
+    }
+    let .Object(ctrl) = item(vm.heap, stream, 2) else {
+        vm.roots.truncate(floor)
+        return p
+    }
+    let _ = hold_obj(mut vm, ctrl)
+    if item(vm.heap, ctrl, 6) is .Object(q) {
+        let qlen = vm.heap.objs.get(q).items.len()
+        if qlen >= 2 {
+            for _ in 0..(qlen / 64) { tick(mut vm, code)? }
+            spend(mut vm.heap, qlen / 8)
+            let chunk = hold(mut vm, item(vm.heap, q, 0))
+            let sz = if item(vm.heap, q, 1) is .Num(n) { n } else { 0.0 }
+            let rest = vm.heap.objs.get(q).items.view_of()[2..qlen].to_vec()
+            let rest_empty = rest.is_empty()
+            set_items(mut vm.heap, q, rest)
+            let cur = if item(vm.heap, ctrl, 7) is .Num(n) { n } else { 0.0 }
+            set_item(mut vm.heap, ctrl, 7, .Num(std.f64.max(0.0, cur - sz)))
+            let res = iter_result(mut vm, chunk, false)
+            settle(mut vm, p, .Fulfilled, res)
+            if rest_empty && item(vm.heap, ctrl, 8) is .Bool(true) {
+                readable_close_inner(mut vm, code, stream, ctrl)?
+            } else {
+                readable_maybe_pull(mut vm, code, ctrl)?
+            }
+            vm.roots.truncate(floor)
+            return p
+        }
+    }
+    if item(vm.heap, reader, 2) is .Object(reqs) {
+        push_item(mut vm.heap, reqs, .Object(p))
+        charge(mut vm.heap, 1)
+    }
+    readable_maybe_pull(mut vm, code, ctrl)?
+    vm.roots.truncate(floor)
+    p
+}
+
+priv fn readable_reader_read(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let here = savepoint(vm)
+    let r = this_readable_reader(mut vm, code, a, "read") catch {
+        Fault.Throw(e) => {
+            let p = new_promise(mut vm)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let p = reader_read_inner(mut vm, code, r)?
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn readable_reader_cancel(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let here = savepoint(vm)
+    let r = this_readable_reader(mut vm, code, a, "cancel") catch {
+        Fault.Throw(e) => {
+            let p = new_promise(mut vm)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let .Object(stream) = item(vm.heap, r, 0) else {
+        let p = new_promise(mut vm)
+        if type_error(mut vm, code, "Cannot cancel a released ReadableStreamDefaultReader.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let p = readable_cancel_inner(mut vm, code, stream, arg(vm, a, 0))?
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn reader_release_inner(mut vm: Vm, code: Code, r: ObjId) fails { Fault } {
+    let .Object(stream) = item(vm.heap, r, 0) else { return }
+    if item(vm.heap, r, 2) is .Object(reqs) {
+        if !vm.heap.objs.get(reqs).items.is_empty() {
+            fail type_error(mut vm, code, "Cannot release a reader lock while read requests are pending.")
+        }
+    }
+    set_item(mut vm.heap, stream, 3, .Null)
+    set_item(mut vm.heap, r, 0, .Null)
+    let closed = new_promise(mut vm)
+    if type_error(mut vm, code, "Reader lock has been released.") is .Throw(e) { reject_promise(mut vm, closed, e) }
+    set_item(mut vm.heap, r, 1, .Object(closed))
+}
+
+priv fn readable_reader_release_lock(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let r = this_readable_reader(mut vm, code, a, "releaseLock")?
+    reader_release_inner(mut vm, code, r)?
+    .Undefined
+}
+
+// ReadableStream.prototype.tee().
+// Shared state array: [0: reader, 1: ctrl1, 2: ctrl2, 3: canceled1, 4: canceled2, 5: closed1, 6: closed2, 7: reading]
+
+priv fn readable_stream_tee(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let s = this_readable_stream(mut vm, code, a, "tee")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, s)
+    let rp = if item(vm.heap, s, 4) is .Object(p) { p } else { vm.realm.object }
+    let sp = if item(vm.heap, s, 5) is .Object(p) { p } else { vm.realm.object }
+    let cp = if item(vm.heap, s, 6) is .Object(p) { p } else { vm.realm.object }
+    let reader = hold_obj(mut vm, make_reader(mut vm, code, s, rp)?)
+    let cancel_p = hold_obj(mut vm, new_promise(mut vm))
+    let state = hold_obj(mut vm, new_array(mut vm, [.Object(reader), .Null, .Null, .Bool(false), .Bool(false), .Bool(false), .Bool(false), .Bool(false), .Undefined, .Undefined, .Object(cancel_p)]))
+    let pull = hold_obj(mut vm, native_fn(mut vm, "", 0, .ReadableTeePull, [.Object(state)]))
+    let c1 = hold_obj(mut vm, native_fn(mut vm, "", 1, .ReadableTeeCancel, [.Object(state), .Num(1.0)]))
+    let c2 = hold_obj(mut vm, native_fn(mut vm, "", 1, .ReadableTeeCancel, [.Object(state), .Num(2.0)]))
+    let (b1, ctrl1) = make_readable_stream(mut vm, sp, cp, rp, .Undefined, .Object(pull), .Object(c1), 1.0, .Undefined)
+    let _ = hold_obj(mut vm, b1)
+    let _ = hold_obj(mut vm, ctrl1)
+    let (b2, ctrl2) = make_readable_stream(mut vm, sp, cp, rp, .Undefined, .Object(pull), .Object(c2), 1.0, .Undefined)
+    let _ = hold_obj(mut vm, b2)
+    let _ = hold_obj(mut vm, ctrl2)
+    set_item(mut vm.heap, state, 1, .Object(ctrl1))
+    set_item(mut vm.heap, state, 2, .Object(ctrl2))
+    let out = new_array(mut vm, [.Object(b1), .Object(b2)])
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn readable_tee_pull(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    if item(vm.heap, state, 7) is .Bool(true) { return .Undefined }
+    let .Object(reader) = item(vm.heap, state, 0) else { return .Undefined }
+    set_item(mut vm.heap, state, 7, .Bool(true))
+    let floor = vm.roots.len()
+    let p = hold_obj(mut vm, reader_read_inner(mut vm, code, reader)?)
+    let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .ReadableTeeReadDone, [.Object(state)]))
+    let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .ReadableTeeReadCatch, [.Object(state)]))
+    let _ = then(mut vm, p, .Object(ok), .Object(err))
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn readable_tee_read_done(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    set_item(mut vm.heap, state, 7, .Bool(false))
+    let res = arg(vm, a, 0)
+    let .Object(ro) = res else { return .Undefined }
+    let done = truthy(vm, get(mut vm, code, res, ro, K_DONE)?)
+    if done {
+        for idx in [1u64, 2u64] {
+            let closed_at = idx + 4
+            let canceled_at = idx + 2
+            if item(vm.heap, state, closed_at) is .Bool(false) && item(vm.heap, state, canceled_at) is .Bool(false) {
+                set_item(mut vm.heap, state, closed_at, .Bool(true))
+                if item(vm.heap, state, idx) is .Object(ctrl) {
+                    if item(vm.heap, ctrl, 0) is .Object(stream) {
+                        set_item(mut vm.heap, ctrl, 8, .Bool(true))
+                        let empty = if item(vm.heap, ctrl, 6) is .Object(q) { vm.heap.objs.get(q).items.is_empty() } else { true }
+                        if empty { readable_close_inner(mut vm, code, stream, ctrl)? }
+                    }
+                }
+            }
+        }
+        if item(vm.heap, state, 10) is .Object(cp) { settle(mut vm, cp, .Fulfilled, .Undefined) }
+        return .Undefined
+    }
+    let val = hold(mut vm, get(mut vm, code, res, ro, K_VALUE)?)
+    for idx in [1u64, 2u64] {
+        let canceled_at = idx + 2
+        if item(vm.heap, state, canceled_at) is .Bool(false) {
+            if item(vm.heap, state, idx) is .Object(ctrl) { readable_enqueue_inner(mut vm, code, ctrl, val)? }
+        }
+    }
+    .Undefined
+}
+
+priv fn readable_tee_read_catch(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    set_item(mut vm.heap, state, 7, .Bool(false))
+    let err = arg(vm, a, 0)
+    for idx in [1u64, 2u64] {
+        if item(vm.heap, state, idx) is .Object(ctrl) {
+            if item(vm.heap, ctrl, 0) is .Object(stream) { readable_error_inner(mut vm, code, stream, ctrl, err)? }
+        }
+    }
+    if item(vm.heap, state, 10) is .Object(cp) { settle(mut vm, cp, .Fulfilled, .Undefined) }
+    .Undefined
+}
+
+priv fn readable_tee_cancel(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    let which = if captured(vm, a, 1) is .Num(n) { n.to_u64() } else { 1 }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, state)
+    let reason = hold(mut vm, arg(vm, a, 0))
+    set_item(mut vm.heap, state, which + 2, .Bool(true))
+    set_item(mut vm.heap, state, which + 7, reason)
+    let cp_val = item(vm.heap, state, 10)
+    if item(vm.heap, state, 3) is .Bool(true) && item(vm.heap, state, 4) is .Bool(true) {
+        if item(vm.heap, state, 0) is .Object(reader) {
+            if item(vm.heap, reader, 0) is .Object(stream) {
+                let reasons = hold_obj(mut vm, new_array(mut vm, [item(vm.heap, state, 8), item(vm.heap, state, 9)]))
+                let up = hold_obj(mut vm, readable_cancel_inner(mut vm, code, stream, .Object(reasons))?)
+                if cp_val is .Object(cp) {
+                    let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .StreamResolveUndef, [.Object(cp)]))
+                    let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .StreamRejectWith, [.Object(cp)]))
+                    let _ = then(mut vm, up, .Object(ok), .Object(err))
+                }
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+    cp_val
+}
+
+// Async iteration over ReadableStream (`values()` and `[Symbol.asyncIterator]()`).
+
+priv fn readable_stream_values(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_readable_stream(mut vm, code, a, "values")?
+    let iter_p = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.async_iterator }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, s)
+    let _ = hold_obj(mut vm, iter_p)
+    let prevent = false
+    let opts = arg(vm, a, 0)
+    if opts is .Object(oo) {
+        prevent = truthy(vm, get(mut vm, code, opts, oo, name(mut vm.heap, "preventCancel"))?)
+    }
+    let rp = if item(vm.heap, s, 4) is .Object(p) { p } else { vm.realm.object }
+    let reader = hold_obj(mut vm, make_reader(mut vm, code, s, rp)?)
+    let it = add_obj(mut vm.heap, .Some(iter_p), .ReadableAsyncIter)
+    set_items(mut vm.heap, it, [.Object(reader), .Bool(prevent)])
+    vm.roots.truncate(floor)
+    .Object(it)
+}
+
+priv fn readable_iter_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let .Object(it) = v else { fail type_error(mut vm, code, "ReadableStreamAsyncIterator.next called on incompatible receiver.") }
+    if !(kind_of(vm.heap, it) is .ReadableAsyncIter) { fail type_error(mut vm, code, "ReadableStreamAsyncIterator.next called on incompatible receiver.") }
+    let .Object(reader) = item(vm.heap, it, 0) else {
+        let p = new_promise(mut vm)
+        let res = iter_result(mut vm, .Undefined, true)
+        settle(mut vm, p, .Fulfilled, res)
+        return .Object(p)
+    }
+    let floor = vm.roots.len()
+    let p = hold_obj(mut vm, reader_read_inner(mut vm, code, reader)?)
+    let out = hold_obj(mut vm, new_promise(mut vm))
+    let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .ReadableIterNextDone, [.Object(it), .Object(out)]))
+    let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .StreamRejectWith, [.Object(out)]))
+    let _ = then(mut vm, p, .Object(ok), .Object(err))
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn readable_iter_next_done(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(it) = captured(vm, a, 0) else { return .Undefined }
+    let .Object(out) = captured(vm, a, 1) else { return .Undefined }
+    let res = arg(vm, a, 0)
+    if res is .Object(ro) && truthy(vm, get(mut vm, code, res, ro, K_DONE)?) {
+        if item(vm.heap, it, 0) is .Object(reader) {
+            let rel_here = savepoint(vm)
+            try { reader_release_inner(mut vm, code, reader)? } catch {
+                Fault.Throw(e) => { let _ = caught(mut vm, rel_here, e) }
+                Fault.Halt(k) => fail .Halt(k)
+            }
+            set_item(mut vm.heap, it, 0, .Null)
+        }
+    }
+    settle(mut vm, out, .Fulfilled, res)
+    .Undefined
+}
+
+priv fn readable_iter_return(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let .Object(it) = v else { fail type_error(mut vm, code, "ReadableStreamAsyncIterator.return called on incompatible receiver.") }
+    if !(kind_of(vm.heap, it) is .ReadableAsyncIter) { fail type_error(mut vm, code, "ReadableStreamAsyncIterator.return called on incompatible receiver.") }
+    let ret_val = arg(vm, a, 0)
+    let floor = vm.roots.len()
+    let _ = hold(mut vm, ret_val)
+    let out = hold_obj(mut vm, new_promise(mut vm))
+    if item(vm.heap, it, 0) is .Object(reader) {
+        let prevent = item(vm.heap, it, 1) is .Bool(true)
+        set_item(mut vm.heap, it, 0, .Null)
+        if !prevent {
+            if item(vm.heap, reader, 0) is .Object(stream) {
+                let _ = readable_cancel_inner(mut vm, code, stream, ret_val)?
+            }
+        }
+        let rel_here = savepoint(vm)
+            try { reader_release_inner(mut vm, code, reader)? } catch {
+                Fault.Throw(e) => { let _ = caught(mut vm, rel_here, e) }
+                Fault.Halt(k) => fail .Halt(k)
+            }
+    }
+    let res = iter_result(mut vm, ret_val, true)
+    settle(mut vm, out, .Fulfilled, res)
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+
+// WritableStream, WritableStreamDefaultController, and WritableStreamDefaultWriter.
+
+priv const WS_WRITABLE: f64 = 0.0
+priv const WS_CLOSED: f64 = 1.0
+priv const WS_ERRORED: f64 = 2.0
+
+priv fn this_writable_stream(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .WritableStream { return o } }
+    fail type_error(mut vm, code, "WritableStream.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn this_writable_ctrl(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .WritableController { return o } }
+    fail type_error(mut vm, code, "WritableStreamDefaultController.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn this_writable_writer(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .WritableWriter { return o } }
+    fail type_error(mut vm, code, "WritableStreamDefaultWriter.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn make_writable_stream(mut vm: Vm, ws_proto: ObjId, ctrl_proto: ObjId, writer_proto: ObjId, sink: Value, write_fn: Value, close_fn: Value, abort_fn: Value, hwm: f64, size_fn: Value) -> (ObjId, ObjId) {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, ws_proto)
+    let _ = hold_obj(mut vm, ctrl_proto)
+    let _ = hold_obj(mut vm, writer_proto)
+    let _ = hold(mut vm, sink)
+    let _ = hold(mut vm, write_fn)
+    let _ = hold(mut vm, close_fn)
+    let _ = hold(mut vm, abort_fn)
+    let _ = hold(mut vm, size_fn)
+    let stream = hold_obj(mut vm, add_obj(mut vm.heap, .Some(ws_proto), .WritableStream))
+    let ctrl = hold_obj(mut vm, add_obj(mut vm.heap, .Some(ctrl_proto), .WritableController))
+    let wq = hold_obj(mut vm, new_array(mut vm, []))
+    set_items(mut vm.heap, ctrl, [.Object(stream), sink, write_fn, close_fn, abort_fn, .Num(hwm), size_fn, .Object(wq), .Num(0.0), .Bool(true), .Bool(false), .Bool(false), .Bool(false)])
+    set_items(mut vm.heap, stream, [.Num(WS_WRITABLE), .Undefined, .Object(ctrl), .Null, .Object(writer_proto)])
+    vm.roots.truncate(floor)
+    (stream, ctrl)
+}
+
+priv fn writable_desired_size(vm: Vm, ctrl: ObjId) -> f64 {
+    let hwm = if item(vm.heap, ctrl, 5) is .Num(n) { n } else { 1.0 }
+    let qsz = if item(vm.heap, ctrl, 8) is .Num(n) { n } else { 0.0 }
+    hwm - qsz
+}
+
+priv fn writable_update_backpressure(mut vm: Vm, stream: ObjId, ctrl: ObjId) {
+    if !(item(vm.heap, stream, 0) is .Num(n) && n == WS_WRITABLE) { return }
+    let started = item(vm.heap, ctrl, 9) is .Bool(true)
+    let want_bp = !started || writable_desired_size(vm, ctrl) <= 0.0
+    let was_bp = item(vm.heap, ctrl, 11) is .Bool(true)
+    set_item(mut vm.heap, ctrl, 11, .Bool(want_bp))
+    if item(vm.heap, stream, 3) is .Object(writer) {
+        if want_bp && !was_bp {
+            let rp = new_promise(mut vm)
+            set_item(mut vm.heap, writer, 2, .Object(rp))
+        } else if !want_bp {
+            if item(vm.heap, writer, 2) is .Object(rp) { settle(mut vm, rp, .Fulfilled, .Undefined) }
+        }
+    }
+}
+
+priv fn writable_error_inner(mut vm: Vm, code: Code, stream: ObjId, err: Value) needs { Host } fails { Fault } {
+    if !(item(vm.heap, stream, 0) is .Num(n) && n == WS_WRITABLE) { return }
+    set_item(mut vm.heap, stream, 0, .Num(WS_ERRORED))
+    set_item(mut vm.heap, stream, 1, err)
+    if item(vm.heap, stream, 2) is .Object(ctrl) {
+        set_item(mut vm.heap, ctrl, 10, .Bool(false))
+        if item(vm.heap, ctrl, 7) is .Object(wq) {
+            let n = vm.heap.objs.get(wq).items.len()
+            spend(mut vm.heap, n / 4)
+            let i: u64 = 0
+            while i + 3 < n {
+                tick(mut vm, code)?
+                if item(vm.heap, wq, i + 3) is .Object(op) { reject_promise(mut vm, op, err) }
+                i += 4
+            }
+            set_items(mut vm.heap, wq, [])
+            set_item(mut vm.heap, ctrl, 8, .Num(0.0))
+        }
+    }
+    if item(vm.heap, stream, 3) is .Object(writer) {
+        if item(vm.heap, writer, 1) is .Object(cp) { reject_promise(mut vm, cp, err) }
+        if item(vm.heap, writer, 2) is .Object(rp) { reject_promise(mut vm, rp, err) }
+    }
+}
+
+priv fn writable_stream_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor WritableStream requires 'new'.") }
+    let wp = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let cp = if captured(vm, a, 1) is .Object(p) { p } else { vm.realm.object }
+    let wrp = if captured(vm, a, 2) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, wp)?)
+    let sink = arg(vm, a, 0)
+    let start_fn: Value = .Undefined
+    let write_fn: Value = .Undefined
+    let close_fn: Value = .Undefined
+    let abort_fn: Value = .Undefined
+    if sink is .Object(so) {
+        start_fn = hold(mut vm, get(mut vm, code, sink, so, name(mut vm.heap, "start"))?)
+        if !(start_fn is .Undefined) && !is_callable(vm, start_fn) { fail type_error(mut vm, code, "WritableStream start must be callable.") }
+        write_fn = hold(mut vm, get(mut vm, code, sink, so, name(mut vm.heap, "write"))?)
+        if !(write_fn is .Undefined) && !is_callable(vm, write_fn) { fail type_error(mut vm, code, "WritableStream write must be callable.") }
+        close_fn = hold(mut vm, get(mut vm, code, sink, so, name(mut vm.heap, "close"))?)
+        if !(close_fn is .Undefined) && !is_callable(vm, close_fn) { fail type_error(mut vm, code, "WritableStream close must be callable.") }
+        abort_fn = hold(mut vm, get(mut vm, code, sink, so, name(mut vm.heap, "abort"))?)
+        if !(abort_fn is .Undefined) && !is_callable(vm, abort_fn) { fail type_error(mut vm, code, "WritableStream abort must be callable.") }
+    } else if !is_nullish(sink) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "WritableStream underlyingSink must be an object.")
+    }
+    let (hwm, size_fn) = extract_strategy(mut vm, code, arg(vm, a, 1), 1.0)?
+    let _ = hold(mut vm, size_fn)
+    let (stream, ctrl) = make_writable_stream(mut vm, proto, cp, wrp, sink, write_fn, close_fn, abort_fn, hwm, size_fn)
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold_obj(mut vm, ctrl)
+    if !(start_fn is .Undefined) {
+        set_item(mut vm.heap, ctrl, 9, .Bool(false))
+        set_item(mut vm.heap, ctrl, 11, .Bool(true))
+        let r = hold(mut vm, call(mut vm, code, start_fn, sink, [.Object(ctrl)])?)
+        let sp = hold_obj(mut vm, promise_of(mut vm, code, r)?)
+        let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .WritableStartOk, [.Object(stream), .Object(ctrl)]))
+        let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .WritableStartErr, [.Object(stream)]))
+        let _ = then(mut vm, sp, .Object(ok), .Object(err))
+    } else if writable_desired_size(vm, ctrl) <= 0.0 {
+        set_item(mut vm.heap, ctrl, 11, .Bool(true))
+    }
+    vm.roots.truncate(floor)
+    .Object(stream)
+}
+
+priv fn writable_ctrl_error(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let ctrl = this_writable_ctrl(mut vm, code, a, "error")?
+    if item(vm.heap, ctrl, 0) is .Object(stream) { writable_error_inner(mut vm, code, stream, arg(vm, a, 0))? }
+    .Undefined
+}
+
+priv fn make_writer(mut vm: Vm, code: Code, stream: ObjId, proto: ObjId) -> ObjId fails { Fault } {
+    if item(vm.heap, stream, 3) is .Object(_) {
+        fail type_error(mut vm, code, "WritableStream is already locked to a writer.")
+    }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold_obj(mut vm, proto)
+    let closed = hold_obj(mut vm, new_promise(mut vm))
+    let ready = hold_obj(mut vm, new_promise(mut vm))
+    let st = if item(vm.heap, stream, 0) is .Num(n) { n } else { WS_ERRORED }
+    if st == WS_WRITABLE {
+        let ready_now = if item(vm.heap, stream, 2) is .Object(ctrl) {
+            item(vm.heap, ctrl, 9) is .Bool(true) && writable_desired_size(vm, ctrl) > 0.0
+        } else { true }
+        if ready_now { settle(mut vm, ready, .Fulfilled, .Undefined) }
+    } else if st == WS_CLOSED {
+        settle(mut vm, closed, .Fulfilled, .Undefined)
+        settle(mut vm, ready, .Fulfilled, .Undefined)
+    } else {
+        let err = item(vm.heap, stream, 1)
+        reject_promise(mut vm, closed, err)
+        reject_promise(mut vm, ready, err)
+    }
+    let writer = add_obj(mut vm.heap, .Some(proto), .WritableWriter)
+    set_items(mut vm.heap, writer, [.Object(stream), .Object(closed), .Object(ready)])
+    set_item(mut vm.heap, stream, 3, .Object(writer))
+    vm.roots.truncate(floor)
+    writer
+}
+
+priv fn writable_stream_locked(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    .Bool(item(vm.heap, this_writable_stream(mut vm, code, a, "locked")?, 3) is .Object(_))
+}
+
+priv fn writable_stream_get_writer(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let s = this_writable_stream(mut vm, code, a, "getWriter")?
+    let wp = if item(vm.heap, s, 4) is .Object(p) { p } else { vm.realm.object }
+    .Object(make_writer(mut vm, code, s, wp)?)
+}
+
+priv fn writable_abort_inner(mut vm: Vm, code: Code, stream: ObjId, reason: Value) -> ObjId needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold(mut vm, reason)
+    let out = hold_obj(mut vm, new_promise(mut vm))
+    let st = if item(vm.heap, stream, 0) is .Num(n) { n } else { WS_ERRORED }
+    if st == WS_CLOSED {
+        settle(mut vm, out, .Fulfilled, .Undefined)
+        vm.roots.truncate(floor)
+        return out
+    }
+    if st == WS_ERRORED {
+        reject_promise(mut vm, out, item(vm.heap, stream, 1))
+        vm.roots.truncate(floor)
+        return out
+    }
+    writable_error_inner(mut vm, code, stream, reason)?
+    let .Object(ctrl) = item(vm.heap, stream, 2) else {
+        settle(mut vm, out, .Fulfilled, .Undefined)
+        vm.roots.truncate(floor)
+        return out
+    }
+    let abort_fn = item(vm.heap, ctrl, 4)
+    if abort_fn is .Undefined {
+        settle(mut vm, out, .Fulfilled, .Undefined)
+    } else {
+        let sink = item(vm.heap, ctrl, 1)
+        let here = savepoint(vm)
+        try {
+            let r = hold(mut vm, call(mut vm, code, abort_fn, sink, [reason])?)
+            let rp = hold_obj(mut vm, promise_of(mut vm, code, r)?)
+            let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .WritableAbortOk, [.Object(out)]))
+            let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .StreamRejectWith, [.Object(out)]))
+            let _ = then(mut vm, rp, .Object(ok), .Object(err))
+        } catch {
+            Fault.Throw(e) => reject_promise(mut vm, out, caught(mut vm, here, e))
+            Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+        }
+    }
+    vm.roots.truncate(floor)
+    out
+}
+
+priv fn writable_abort_ok(mut vm: Vm, _code: Code, a: Args) -> Value {
+    if captured(vm, a, 0) is .Object(p) { settle(mut vm, p, .Fulfilled, .Undefined) }
+    .Undefined
+}
+
+priv fn writable_advance(mut vm: Vm, code: Code, stream: ObjId, ctrl: ObjId) needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold_obj(mut vm, ctrl)
+    while true {
+        tick(mut vm, code)?
+        if !(item(vm.heap, stream, 0) is .Num(n) && n == WS_WRITABLE) { break }
+        if !(item(vm.heap, ctrl, 9) is .Bool(true)) { break }
+        if item(vm.heap, ctrl, 10) is .Bool(true) { break }
+        let .Object(wq) = item(vm.heap, ctrl, 7) else { break }
+        let qlen = vm.heap.objs.get(wq).items.len()
+        if qlen < 4 { break }
+        for _ in 0..(qlen / 64) { tick(mut vm, code)? }
+        spend(mut vm.heap, qlen / 8)
+        let kind = if item(vm.heap, wq, 0) is .Num(k) { k } else { 0.0 }
+        let chunk = hold(mut vm, item(vm.heap, wq, 1))
+        let sz = if item(vm.heap, wq, 2) is .Num(sv) { sv } else { 0.0 }
+        let .Object(out) = item(vm.heap, wq, 3) else { break }
+        let _ = hold_obj(mut vm, out)
+        let rest = vm.heap.objs.get(wq).items.view_of()[4..qlen].to_vec()
+        set_items(mut vm.heap, wq, rest)
+        set_item(mut vm.heap, ctrl, 10, .Bool(true))
+
+        if kind == 0.0 {
+            let write_fn = item(vm.heap, ctrl, 2)
+            if write_fn is .Undefined {
+                set_item(mut vm.heap, ctrl, 10, .Bool(false))
+                let cur = if item(vm.heap, ctrl, 8) is .Num(cv) { cv } else { 0.0 }
+                set_item(mut vm.heap, ctrl, 8, .Num(std.f64.max(0.0, cur - sz)))
+                writable_update_backpressure(mut vm, stream, ctrl)
+                settle(mut vm, out, .Fulfilled, .Undefined)
+                continue
+            }
+            let sink = item(vm.heap, ctrl, 1)
+            let here = savepoint(vm)
+            try {
+                let r = hold(mut vm, call(mut vm, code, write_fn, sink, [chunk, .Object(ctrl)])?)
+                let rp = hold_obj(mut vm, promise_of(mut vm, code, r)?)
+                let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .WritableWriteDone, [.Object(stream), .Object(ctrl), .Object(out), .Num(sz)]))
+                let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .WritableOpErr, [.Object(stream), .Object(out)]))
+                let _ = then(mut vm, rp, .Object(ok), .Object(err))
+            } catch {
+                Fault.Throw(e) => {
+                    let ce = caught(mut vm, here, e)
+                    writable_error_inner(mut vm, code, stream, ce)?
+                    reject_promise(mut vm, out, ce)
+                }
+                Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+            }
+            break
+        } else {
+            let close_fn = item(vm.heap, ctrl, 3)
+            if close_fn is .Undefined {
+                set_item(mut vm.heap, ctrl, 10, .Bool(false))
+                set_item(mut vm.heap, stream, 0, .Num(WS_CLOSED))
+                if item(vm.heap, stream, 3) is .Object(w) {
+                    if item(vm.heap, w, 1) is .Object(cp) { settle(mut vm, cp, .Fulfilled, .Undefined) }
+                }
+                settle(mut vm, out, .Fulfilled, .Undefined)
+                break
+            }
+            let sink = item(vm.heap, ctrl, 1)
+            let here = savepoint(vm)
+            try {
+                let r = hold(mut vm, call(mut vm, code, close_fn, sink, [])?)
+                let rp = hold_obj(mut vm, promise_of(mut vm, code, r)?)
+                let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .WritableCloseOk, [.Object(stream), .Object(out)]))
+                let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .WritableOpErr, [.Object(stream), .Object(out)]))
+                let _ = then(mut vm, rp, .Object(ok), .Object(err))
+            } catch {
+                Fault.Throw(e) => {
+                    let ce = caught(mut vm, here, e)
+                    writable_error_inner(mut vm, code, stream, ce)?
+                    reject_promise(mut vm, out, ce)
+                }
+                Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+            }
+            break
+        }
+    }
+    vm.roots.truncate(floor)
+}
+
+priv fn writable_start_ok(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if captured(vm, a, 0) is .Object(stream) {
+        if captured(vm, a, 1) is .Object(ctrl) {
+            set_item(mut vm.heap, ctrl, 9, .Bool(true))
+            writable_update_backpressure(mut vm, stream, ctrl)
+            writable_advance(mut vm, code, stream, ctrl)?
+        }
+    }
+    .Undefined
+}
+
+priv fn writable_start_err(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if captured(vm, a, 0) is .Object(stream) { writable_error_inner(mut vm, code, stream, arg(vm, a, 0))? }
+    .Undefined
+}
+
+priv fn writable_write_done(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(stream) = captured(vm, a, 0) else { return .Undefined }
+    let .Object(ctrl) = captured(vm, a, 1) else { return .Undefined }
+    let sz = if captured(vm, a, 3) is .Num(n) { n } else { 0.0 }
+    set_item(mut vm.heap, ctrl, 10, .Bool(false))
+    let cur = if item(vm.heap, ctrl, 8) is .Num(cv) { cv } else { 0.0 }
+    set_item(mut vm.heap, ctrl, 8, .Num(std.f64.max(0.0, cur - sz)))
+    writable_update_backpressure(mut vm, stream, ctrl)
+    if captured(vm, a, 2) is .Object(out) { settle(mut vm, out, .Fulfilled, .Undefined) }
+    writable_advance(mut vm, code, stream, ctrl)?
+    .Undefined
+}
+
+priv fn writable_close_inner(mut vm: Vm, code: Code, stream: ObjId) -> ObjId needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let out = hold_obj(mut vm, new_promise(mut vm))
+    let st = if item(vm.heap, stream, 0) is .Num(n) { n } else { WS_ERRORED }
+    if st == WS_CLOSED {
+        if type_error(mut vm, code, "WritableStream is already closed.") is .Throw(e) { reject_promise(mut vm, out, e) }
+        vm.roots.truncate(floor)
+        return out
+    }
+    if st == WS_ERRORED {
+        reject_promise(mut vm, out, item(vm.heap, stream, 1))
+        vm.roots.truncate(floor)
+        return out
+    }
+    let .Object(ctrl) = item(vm.heap, stream, 2) else {
+        set_item(mut vm.heap, stream, 0, .Num(WS_CLOSED))
+        settle(mut vm, out, .Fulfilled, .Undefined)
+        vm.roots.truncate(floor)
+        return out
+    }
+    if item(vm.heap, ctrl, 12) is .Bool(true) {
+        if type_error(mut vm, code, "WritableStream close has already been requested.") is .Throw(e) { reject_promise(mut vm, out, e) }
+        vm.roots.truncate(floor)
+        return out
+    }
+    set_item(mut vm.heap, ctrl, 12, .Bool(true))
+    if item(vm.heap, ctrl, 7) is .Object(wq) {
+        push_item(mut vm.heap, wq, .Num(1.0))
+        push_item(mut vm.heap, wq, .Undefined)
+        push_item(mut vm.heap, wq, .Num(0.0))
+        push_item(mut vm.heap, wq, .Object(out))
+        writable_advance(mut vm, code, stream, ctrl)?
+    }
+    vm.roots.truncate(floor)
+    out
+}
+
+priv fn writable_close_ok(mut vm: Vm, _code: Code, a: Args) -> Value {
+    if captured(vm, a, 0) is .Object(stream) {
+        if item(vm.heap, stream, 2) is .Object(ctrl) { set_item(mut vm.heap, ctrl, 10, .Bool(false)) }
+        if item(vm.heap, stream, 0) is .Num(n) && n == WS_WRITABLE {
+            set_item(mut vm.heap, stream, 0, .Num(WS_CLOSED))
+            if item(vm.heap, stream, 3) is .Object(w) {
+                if item(vm.heap, w, 1) is .Object(cp) { settle(mut vm, cp, .Fulfilled, .Undefined) }
+            }
+        }
+    }
+    if captured(vm, a, 1) is .Object(out) { settle(mut vm, out, .Fulfilled, .Undefined) }
+    .Undefined
+}
+
+priv fn writable_op_err(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let e = arg(vm, a, 0)
+    if captured(vm, a, 0) is .Object(stream) { writable_error_inner(mut vm, code, stream, e)? }
+    if captured(vm, a, 1) is .Object(out) { reject_promise(mut vm, out, e) }
+    .Undefined
+}
+
+priv fn writable_write_inner(mut vm: Vm, code: Code, stream: ObjId, chunk: Value) -> ObjId needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, stream)
+    let _ = hold(mut vm, chunk)
+    let out = hold_obj(mut vm, new_promise(mut vm))
+    let st = if item(vm.heap, stream, 0) is .Num(n) { n } else { WS_ERRORED }
+    if st == WS_CLOSED {
+        if type_error(mut vm, code, "Cannot write to a closed WritableStream.") is .Throw(e) { reject_promise(mut vm, out, e) }
+        vm.roots.truncate(floor)
+        return out
+    }
+    if st == WS_ERRORED {
+        reject_promise(mut vm, out, item(vm.heap, stream, 1))
+        vm.roots.truncate(floor)
+        return out
+    }
+    let .Object(ctrl) = item(vm.heap, stream, 2) else {
+        settle(mut vm, out, .Fulfilled, .Undefined)
+        vm.roots.truncate(floor)
+        return out
+    }
+    let _ = hold_obj(mut vm, ctrl)
+    if item(vm.heap, ctrl, 12) is .Bool(true) {
+        if type_error(mut vm, code, "Cannot write to a closing WritableStream.") is .Throw(e) { reject_promise(mut vm, out, e) }
+        vm.roots.truncate(floor)
+        return out
+    }
+    let sz: f64 = 1.0
+    let size_fn = item(vm.heap, ctrl, 6)
+    if !(size_fn is .Undefined) {
+        let here = savepoint(vm)
+        try {
+            let sv = call(mut vm, code, size_fn, .Undefined, [chunk])?
+            sz = to_number(mut vm, code, sv)?
+            if !sz.is_finite() || sz < 0.0 {
+                if range_error(mut vm, code, "Chunk size must be a non-negative finite number.") is .Throw(re) {
+                    writable_error_inner(mut vm, code, stream, re)?
+                    reject_promise(mut vm, out, re)
+                }
+                vm.roots.truncate(floor)
+                return out
+            }
+        } catch {
+            Fault.Throw(e) => {
+                let ce = caught(mut vm, here, e)
+                writable_error_inner(mut vm, code, stream, ce)?
+                reject_promise(mut vm, out, ce)
+                vm.roots.truncate(floor)
+                return out
+            }
+            Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+        }
+    }
+    // size() may reentrantly close, abort, or error the stream.
+    let st2 = if item(vm.heap, stream, 0) is .Num(n) { n } else { WS_ERRORED }
+    if st2 == WS_CLOSED {
+        if type_error(mut vm, code, "Cannot write to a closed WritableStream.") is .Throw(e) { reject_promise(mut vm, out, e) }
+        vm.roots.truncate(floor)
+        return out
+    }
+    if st2 == WS_ERRORED {
+        reject_promise(mut vm, out, item(vm.heap, stream, 1))
+        vm.roots.truncate(floor)
+        return out
+    }
+    if item(vm.heap, ctrl, 12) is .Bool(true) {
+        if type_error(mut vm, code, "Cannot write to a closing WritableStream.") is .Throw(e) { reject_promise(mut vm, out, e) }
+        vm.roots.truncate(floor)
+        return out
+    }
+    if item(vm.heap, ctrl, 7) is .Object(wq) {
+        push_item(mut vm.heap, wq, .Num(0.0))
+        push_item(mut vm.heap, wq, chunk)
+        push_item(mut vm.heap, wq, .Num(sz))
+        push_item(mut vm.heap, wq, .Object(out))
+        let cur = if item(vm.heap, ctrl, 8) is .Num(cv) { cv } else { 0.0 }
+        set_item(mut vm.heap, ctrl, 8, .Num(cur + sz))
+        writable_update_backpressure(mut vm, stream, ctrl)
+        writable_advance(mut vm, code, stream, ctrl)?
+    }
+    vm.roots.truncate(floor)
+    out
+}
+
+priv fn writable_stream_abort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let here = savepoint(vm)
+    let s = this_writable_stream(mut vm, code, a, "abort") catch {
+        Fault.Throw(e) => {
+            let p = new_promise(mut vm)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    if item(vm.heap, s, 3) is .Object(_) {
+        let p = new_promise(mut vm)
+        if type_error(mut vm, code, "Cannot abort a locked WritableStream.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let p = writable_abort_inner(mut vm, code, s, arg(vm, a, 0))?
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn writable_stream_close(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let here = savepoint(vm)
+    let s = this_writable_stream(mut vm, code, a, "close") catch {
+        Fault.Throw(e) => {
+            let p = new_promise(mut vm)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    if item(vm.heap, s, 3) is .Object(_) {
+        let p = new_promise(mut vm)
+        if type_error(mut vm, code, "Cannot close a locked WritableStream.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let p = writable_close_inner(mut vm, code, s)?
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn writable_writer_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor WritableStreamDefaultWriter requires 'new'.") }
+    need_args(mut vm, code, a, "WritableStreamDefaultWriter", 1)?
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let .Object(s) = arg(vm, a, 0) else { fail type_error(mut vm, code, "WritableStreamDefaultWriter requires a WritableStream.") }
+    if !(kind_of(vm.heap, s) is .WritableStream) { fail type_error(mut vm, code, "WritableStreamDefaultWriter requires a WritableStream.") }
+    .Object(make_writer(mut vm, code, s, proto)?)
+}
+
+priv fn writable_writer_closed(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_writable_writer(mut vm, code, a, "closed")?, 1) }
+priv fn writable_writer_ready(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_writable_writer(mut vm, code, a, "ready")?, 2) }
+
+priv fn writable_writer_desired_size(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let w = this_writable_writer(mut vm, code, a, "desiredSize")?
+    let .Object(s) = item(vm.heap, w, 0) else { fail type_error(mut vm, code, "Writer lock has been released.") }
+    let st = if item(vm.heap, s, 0) is .Num(n) { n } else { WS_ERRORED }
+    if st == WS_ERRORED { return .Null }
+    if st == WS_CLOSED { return .Num(0.0) }
+    if item(vm.heap, s, 2) is .Object(ctrl) { return .Num(writable_desired_size(vm, ctrl)) }
+    .Num(1.0)
+}
+
+priv fn writable_writer_write(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let here = savepoint(vm)
+    let w = this_writable_writer(mut vm, code, a, "write") catch {
+        Fault.Throw(e) => {
+            let p = new_promise(mut vm)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let .Object(s) = item(vm.heap, w, 0) else {
+        let p = new_promise(mut vm)
+        if type_error(mut vm, code, "Cannot write to a released WritableStreamDefaultWriter.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let p = writable_write_inner(mut vm, code, s, arg(vm, a, 0))?
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn writable_writer_close(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let here = savepoint(vm)
+    let w = this_writable_writer(mut vm, code, a, "close") catch {
+        Fault.Throw(e) => {
+            let p = new_promise(mut vm)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let .Object(s) = item(vm.heap, w, 0) else {
+        let p = new_promise(mut vm)
+        if type_error(mut vm, code, "Cannot close a released WritableStreamDefaultWriter.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let p = writable_close_inner(mut vm, code, s)?
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn writable_writer_abort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let here = savepoint(vm)
+    let w = this_writable_writer(mut vm, code, a, "abort") catch {
+        Fault.Throw(e) => {
+            let p = new_promise(mut vm)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let .Object(s) = item(vm.heap, w, 0) else {
+        let p = new_promise(mut vm)
+        if type_error(mut vm, code, "Cannot abort a released WritableStreamDefaultWriter.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let p = writable_abort_inner(mut vm, code, s, arg(vm, a, 0))?
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn writer_release_inner(mut vm: Vm, code: Code, w: ObjId) {
+    let .Object(s) = item(vm.heap, w, 0) else { return }
+    set_item(mut vm.heap, s, 3, .Null)
+    set_item(mut vm.heap, w, 0, .Null)
+    let closed = new_promise(mut vm)
+    let ready = new_promise(mut vm)
+    if type_error(mut vm, code, "Writer lock has been released.") is .Throw(e) {
+        reject_promise(mut vm, closed, e)
+        reject_promise(mut vm, ready, e)
+    }
+    set_item(mut vm.heap, w, 1, .Object(closed))
+    set_item(mut vm.heap, w, 2, .Object(ready))
+}
+
+priv fn writable_writer_release_lock(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let w = this_writable_writer(mut vm, code, a, "releaseLock")?
+    writer_release_inner(mut vm, code, w)
+    .Undefined
+}
+
+// TransformStream and TransformStreamDefaultController.
+
+priv fn this_transform_stream(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .TransformStream { return o } }
+    fail type_error(mut vm, code, "TransformStream.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn this_transform_ctrl(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .TransformController { return o } }
+    fail type_error(mut vm, code, "TransformStreamDefaultController.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn transform_stream_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor TransformStream requires 'new'.") }
+    let tsp = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let tcp = if captured(vm, a, 1) is .Object(p) { p } else { vm.realm.object }
+    let rsp = if captured(vm, a, 2) is .Object(p) { p } else { vm.realm.object }
+    let rcp = if captured(vm, a, 3) is .Object(p) { p } else { vm.realm.object }
+    let rrp = if captured(vm, a, 4) is .Object(p) { p } else { vm.realm.object }
+    let wsp = if captured(vm, a, 5) is .Object(p) { p } else { vm.realm.object }
+    let wcp = if captured(vm, a, 6) is .Object(p) { p } else { vm.realm.object }
+    let wwp = if captured(vm, a, 7) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, tsp)?)
+    let transformer = arg(vm, a, 0)
+    let start_fn: Value = .Undefined
+    let transform_fn: Value = .Undefined
+    let flush_fn: Value = .Undefined
+    if transformer is .Object(to) {
+        start_fn = hold(mut vm, get(mut vm, code, transformer, to, name(mut vm.heap, "start"))?)
+        if !(start_fn is .Undefined) && !is_callable(vm, start_fn) { fail type_error(mut vm, code, "TransformStream start must be callable.") }
+        transform_fn = hold(mut vm, get(mut vm, code, transformer, to, name(mut vm.heap, "transform"))?)
+        if !(transform_fn is .Undefined) && !is_callable(vm, transform_fn) { fail type_error(mut vm, code, "TransformStream transform must be callable.") }
+        flush_fn = hold(mut vm, get(mut vm, code, transformer, to, name(mut vm.heap, "flush"))?)
+        if !(flush_fn is .Undefined) && !is_callable(vm, flush_fn) { fail type_error(mut vm, code, "TransformStream flush must be callable.") }
+    } else if !is_nullish(transformer) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "TransformStream transformer must be an object.")
+    }
+    let (whwm, wsize) = extract_strategy(mut vm, code, arg(vm, a, 1), 1.0)?
+    let _ = hold(mut vm, wsize)
+    let (rhwm, rsize) = extract_strategy(mut vm, code, arg(vm, a, 2), 0.0)?
+    let _ = hold(mut vm, rsize)
+
+    let (readable, rctrl) = make_readable_stream(mut vm, rsp, rcp, rrp, .Undefined, .Undefined, .Undefined, rhwm, rsize)
+    let _ = hold_obj(mut vm, readable)
+    let _ = hold_obj(mut vm, rctrl)
+    let tctrl = hold_obj(mut vm, add_obj(mut vm.heap, .Some(tcp), .TransformController))
+    let swrite = hold_obj(mut vm, native_fn(mut vm, "", 1, .TransformSinkWrite, [.Object(tctrl)]))
+    let sclose = hold_obj(mut vm, native_fn(mut vm, "", 0, .TransformSinkClose, [.Object(tctrl)]))
+    let sabort = hold_obj(mut vm, native_fn(mut vm, "", 1, .TransformSinkAbort, [.Object(tctrl)]))
+    let (writable, wctrl) = make_writable_stream(mut vm, wsp, wcp, wwp, .Undefined, .Object(swrite), .Object(sclose), .Object(sabort), whwm, wsize)
+    let _ = hold_obj(mut vm, writable)
+    let _ = hold_obj(mut vm, wctrl)
+    let ts = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), .TransformStream))
+    set_items(mut vm.heap, ts, [.Object(readable), .Object(writable), .Object(tctrl)])
+    set_items(mut vm.heap, tctrl, [.Object(ts), .Object(rctrl), .Object(wctrl), transformer, transform_fn, flush_fn])
+    if !(start_fn is .Undefined) { let _ = call(mut vm, code, start_fn, transformer, [.Object(tctrl)])? }
+    vm.roots.truncate(floor)
+    .Object(ts)
+}
+
+priv fn transform_stream_readable(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_transform_stream(mut vm, code, a, "readable")?, 0) }
+priv fn transform_stream_writable(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_transform_stream(mut vm, code, a, "writable")?, 1) }
+
+priv fn transform_ctrl_desired_size(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let tc = this_transform_ctrl(mut vm, code, a, "desiredSize")?
+    if item(vm.heap, tc, 1) is .Object(rc) { readable_desired_size(vm, rc) } else { .Null }
+}
+
+priv fn transform_ctrl_enqueue(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let tc = this_transform_ctrl(mut vm, code, a, "enqueue")?
+    if item(vm.heap, tc, 1) is .Object(rc) { readable_enqueue_inner(mut vm, code, rc, arg(vm, a, 0))? }
+    .Undefined
+}
+
+priv fn transform_ctrl_error(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let tc = this_transform_ctrl(mut vm, code, a, "error")?
+    let e = arg(vm, a, 0)
+    if item(vm.heap, tc, 1) is .Object(rc) {
+        if item(vm.heap, rc, 0) is .Object(rs) { readable_error_inner(mut vm, code, rs, rc, e)? }
+    }
+    if item(vm.heap, tc, 2) is .Object(wc) {
+        if item(vm.heap, wc, 0) is .Object(ws) { writable_error_inner(mut vm, code, ws, e)? }
+    }
+    .Undefined
+}
+
+priv fn transform_ctrl_terminate(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let tc = this_transform_ctrl(mut vm, code, a, "terminate")?
+    if item(vm.heap, tc, 1) is .Object(rc) {
+        if item(vm.heap, rc, 0) is .Object(rs) {
+            set_item(mut vm.heap, rc, 8, .Bool(true))
+            let empty = if item(vm.heap, rc, 6) is .Object(q) { vm.heap.objs.get(q).items.is_empty() } else { true }
+            if empty { readable_close_inner(mut vm, code, rs, rc)? }
+        }
+    }
+    if item(vm.heap, tc, 2) is .Object(wc) {
+        if item(vm.heap, wc, 0) is .Object(ws) {
+            if type_error(mut vm, code, "TransformStream terminated.") is .Throw(e) { writable_error_inner(mut vm, code, ws, e)? }
+        }
+    }
+    .Undefined
+}
+
+priv fn transform_sink_write(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(tc) = captured(vm, a, 0) else { return .Undefined }
+    let chunk = arg(vm, a, 0)
+    let tf = item(vm.heap, tc, 4)
+    if tf is .Undefined {
+        if item(vm.heap, tc, 1) is .Object(rc) { readable_enqueue_inner(mut vm, code, rc, chunk)? }
+        return .Undefined
+    }
+    call(mut vm, code, tf, item(vm.heap, tc, 3), [chunk, .Object(tc)])?
+}
+
+priv fn transform_close_readable(mut vm: Vm, code: Code, tc: ObjId) needs { Host } fails { Fault } {
+    if item(vm.heap, tc, 1) is .Object(rc) {
+        if item(vm.heap, rc, 0) is .Object(rs) {
+            set_item(mut vm.heap, rc, 8, .Bool(true))
+            let empty = if item(vm.heap, rc, 6) is .Object(q) { vm.heap.objs.get(q).items.is_empty() } else { true }
+            if empty { readable_close_inner(mut vm, code, rs, rc)? }
+        }
+    }
+}
+
+priv fn transform_flush_done(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if captured(vm, a, 0) is .Object(tc) { transform_close_readable(mut vm, code, tc)? }
+    if captured(vm, a, 1) is .Object(out) { settle(mut vm, out, .Fulfilled, .Undefined) }
+    .Undefined
+}
+
+priv fn transform_flush_err(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let err = arg(vm, a, 0)
+    if captured(vm, a, 0) is .Object(tc) {
+        if item(vm.heap, tc, 1) is .Object(rc) {
+            if item(vm.heap, rc, 0) is .Object(rs) { readable_error_inner(mut vm, code, rs, rc, err)? }
+        }
+    }
+    if captured(vm, a, 1) is .Object(out) { reject_promise(mut vm, out, err) }
+    .Undefined
+}
+
+priv fn transform_sink_close(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(tc) = captured(vm, a, 0) else { return .Undefined }
+    let ff = item(vm.heap, tc, 5)
+    if !(ff is .Undefined) {
+        let floor = vm.roots.len()
+        let _ = hold_obj(mut vm, tc)
+        let r = hold(mut vm, call(mut vm, code, ff, item(vm.heap, tc, 3), [.Object(tc)])?)
+        let rp = hold_obj(mut vm, promise_of(mut vm, code, r)?)
+        let out = hold_obj(mut vm, new_promise(mut vm))
+        let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .TransformFlushDone, [.Object(tc), .Object(out)]))
+        let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .TransformFlushErr, [.Object(tc), .Object(out)]))
+        let _ = then(mut vm, rp, .Object(ok), .Object(err))
+        vm.roots.truncate(floor)
+        return .Object(out)
+    }
+    transform_close_readable(mut vm, code, tc)?
+    .Undefined
+}
+
+priv fn transform_sink_abort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(tc) = captured(vm, a, 0) else { return .Undefined }
+    if item(vm.heap, tc, 1) is .Object(rc) {
+        if item(vm.heap, rc, 0) is .Object(rs) { readable_error_inner(mut vm, code, rs, rc, arg(vm, a, 0))? }
+    }
+    .Undefined
+}
+
+// ReadableStream.prototype.pipeTo & pipeThrough.
+// Pipe state array: [0: reader, 1: writer, 2: out_promise, 3: preventClose, 4: preventAbort, 5: preventCancel]
+
+priv fn pipe_pump(mut vm: Vm, code: Code, state: ObjId) needs { Host } fails { Fault } {
+    tick(mut vm, code)?
+    let .Object(reader) = item(vm.heap, state, 0) else { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, state)
+    let p = hold_obj(mut vm, reader_read_inner(mut vm, code, reader)?)
+    let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeReadDone, [.Object(state)]))
+    let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeReadErr, [.Object(state)]))
+    let _ = then(mut vm, p, .Object(ok), .Object(err))
+    vm.roots.truncate(floor)
+}
+
+priv fn pipe_finish(mut vm: Vm, code: Code, state: ObjId, err: Option<Value>) fails { Fault } {
+    if item(vm.heap, state, 0) is .Object(reader) {
+        let here = savepoint(vm)
+        try { reader_release_inner(mut vm, code, reader)? } catch {
+            Fault.Throw(e) => { let _ = caught(mut vm, here, e) }
+            Fault.Halt(k) => fail .Halt(k)
+        }
+    }
+    if item(vm.heap, state, 1) is .Object(writer) { writer_release_inner(mut vm, code, writer) }
+    if item(vm.heap, state, 2) is .Object(out) {
+        if err is .Some(e) { reject_promise(mut vm, out, e) } else { settle(mut vm, out, .Fulfilled, .Undefined) }
+    }
+}
+
+priv fn pipe_read_done(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    let res = arg(vm, a, 0)
+    let .Object(ro) = res else { return .Undefined }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, state)
+    if truthy(vm, get(mut vm, code, res, ro, K_DONE)?) {
+        let prevent_close = item(vm.heap, state, 3) is .Bool(true)
+        if !prevent_close {
+            if item(vm.heap, state, 1) is .Object(writer) {
+                if item(vm.heap, writer, 0) is .Object(ws) {
+                    let cp = hold_obj(mut vm, writable_close_inner(mut vm, code, ws)?)
+                    let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeWriteDone, [.Object(state), .Bool(true)]))
+                    let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeWriteErr, [.Object(state)]))
+                    let _ = then(mut vm, cp, .Object(ok), .Object(err))
+                    vm.roots.truncate(floor)
+                    return .Undefined
+                }
+            }
+        }
+        pipe_finish(mut vm, code, state, .None)?
+        vm.roots.truncate(floor)
+        return .Undefined
+    }
+    let chunk = hold(mut vm, get(mut vm, code, res, ro, K_VALUE)?)
+    let .Object(writer) = item(vm.heap, state, 1) else { vm.roots.truncate(floor); return .Undefined }
+    let .Object(ws) = item(vm.heap, writer, 0) else { vm.roots.truncate(floor); return .Undefined }
+    let wp = hold_obj(mut vm, writable_write_inner(mut vm, code, ws, chunk)?)
+    let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeWriteDone, [.Object(state), .Bool(false)]))
+    let err = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeWriteErr, [.Object(state)]))
+    let _ = then(mut vm, wp, .Object(ok), .Object(err))
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn pipe_write_done(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    if captured(vm, a, 1) is .Bool(true) {
+        pipe_finish(mut vm, code, state, .None)?
+    } else {
+        pipe_pump(mut vm, code, state)?
+    }
+    .Undefined
+}
+
+priv fn pipe_shutdown_done(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    let err = captured(vm, a, 1)
+    pipe_finish(mut vm, code, state, .Some(err))?
+    .Undefined
+}
+
+priv fn pipe_shutdown_err(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    pipe_finish(mut vm, code, state, .Some(arg(vm, a, 0)))?
+    .Undefined
+}
+
+priv fn pipe_read_err(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, state)
+    let err = hold(mut vm, arg(vm, a, 0))
+    if item(vm.heap, state, 4) is .Bool(false) {
+        if item(vm.heap, state, 1) is .Object(writer) {
+            if item(vm.heap, writer, 0) is .Object(ws) {
+                let ap = hold_obj(mut vm, writable_abort_inner(mut vm, code, ws, err)?)
+                let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeShutdownDone, [.Object(state), err]))
+                let er = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeShutdownErr, [.Object(state)]))
+                let _ = then(mut vm, ap, .Object(ok), .Object(er))
+                vm.roots.truncate(floor)
+                return .Undefined
+            }
+        }
+    }
+    pipe_finish(mut vm, code, state, .Some(err))?
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn pipe_write_err(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(state) = captured(vm, a, 0) else { return .Undefined }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, state)
+    let err = hold(mut vm, arg(vm, a, 0))
+    if item(vm.heap, state, 5) is .Bool(false) {
+        if item(vm.heap, state, 0) is .Object(reader) {
+            if item(vm.heap, reader, 0) is .Object(rs) {
+                let cp = hold_obj(mut vm, readable_cancel_inner(mut vm, code, rs, err)?)
+                let ok = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeShutdownDone, [.Object(state), err]))
+                let er = hold_obj(mut vm, native_fn(mut vm, "", 1, .PipeShutdownErr, [.Object(state)]))
+                let _ = then(mut vm, cp, .Object(ok), .Object(er))
+                vm.roots.truncate(floor)
+                return .Undefined
+            }
+        }
+    }
+    pipe_finish(mut vm, code, state, .Some(err))?
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn start_pipe_to(mut vm: Vm, code: Code, rs: ObjId, ws: ObjId, opts: Value) -> ObjId needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, rs)
+    let _ = hold_obj(mut vm, ws)
+    let out = hold_obj(mut vm, new_promise(mut vm))
+    let prevent_close = false
+    let prevent_abort = false
+    let prevent_cancel = false
+    if opts is .Object(oo) {
+        prevent_close = truthy(vm, get(mut vm, code, opts, oo, name(mut vm.heap, "preventClose"))?)
+        prevent_abort = truthy(vm, get(mut vm, code, opts, oo, name(mut vm.heap, "preventAbort"))?)
+        prevent_cancel = truthy(vm, get(mut vm, code, opts, oo, name(mut vm.heap, "preventCancel"))?)
+    }
+    let rp = if item(vm.heap, rs, 4) is .Object(p) { p } else { vm.realm.object }
+    let wp = if item(vm.heap, ws, 4) is .Object(p) { p } else { vm.realm.object }
+    let here = savepoint(vm)
+    let reader = make_reader(mut vm, code, rs, rp) catch {
+        Fault.Throw(e) => { reject_promise(mut vm, out, caught(mut vm, here, e)); vm.roots.truncate(floor); return out }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let _ = hold_obj(mut vm, reader)
+    let w_here = savepoint(vm)
+    let writer = make_writer(mut vm, code, ws, wp) catch {
+        Fault.Throw(e) => {
+            let rel_here = savepoint(vm)
+            try { reader_release_inner(mut vm, code, reader)? } catch {
+                Fault.Throw(re) => { let _ = caught(mut vm, rel_here, re) }
+                Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+            }
+            reject_promise(mut vm, out, caught(mut vm, w_here, e))
+            vm.roots.truncate(floor)
+            return out
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let _ = hold_obj(mut vm, writer)
+    let state = hold_obj(mut vm, new_array(mut vm, [.Object(reader), .Object(writer), .Object(out), .Bool(prevent_close), .Bool(prevent_abort), .Bool(prevent_cancel)]))
+    pipe_pump(mut vm, code, state)?
+    vm.roots.truncate(floor)
+    out
+}
+
+priv fn readable_stream_pipe_to(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let here = savepoint(vm)
+    let rs = this_readable_stream(mut vm, code, a, "pipeTo") catch {
+        Fault.Throw(e) => {
+            let p = new_promise(mut vm)
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let dest = arg(vm, a, 0)
+    let .Object(ws) = dest else {
+        let p = new_promise(mut vm)
+        if type_error(mut vm, code, "ReadableStream.prototype.pipeTo requires a WritableStream.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    if !(kind_of(vm.heap, ws) is .WritableStream) {
+        let p = new_promise(mut vm)
+        if type_error(mut vm, code, "ReadableStream.prototype.pipeTo requires a WritableStream.") is .Throw(e) { reject_promise(mut vm, p, e) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let out = start_pipe_to(mut vm, code, rs, ws, arg(vm, a, 1))?
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn readable_stream_pipe_through(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let rs = this_readable_stream(mut vm, code, a, "pipeThrough")?
+    need_args(mut vm, code, a, "ReadableStream.prototype.pipeThrough", 1)?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, rs)
+    let tr = arg(vm, a, 0)
+    let .Object(to) = tr else {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "ReadableStream.prototype.pipeThrough requires a transform object.")
+    }
+    let readable = hold(mut vm, get(mut vm, code, tr, to, name(mut vm.heap, "readable"))?)
+    let writable = hold(mut vm, get(mut vm, code, tr, to, name(mut vm.heap, "writable"))?)
+    let .Object(ws) = writable else {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "ReadableStream.prototype.pipeThrough writable must be a WritableStream.")
+    }
+    if !(kind_of(vm.heap, ws) is .WritableStream) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "ReadableStream.prototype.pipeThrough writable must be a WritableStream.")
+    }
+    if item(vm.heap, rs, 3) is .Object(_) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "ReadableStream is already locked.")
+    }
+    if item(vm.heap, ws, 3) is .Object(_) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "WritableStream is already locked.")
+    }
+    let p = start_pipe_to(mut vm, code, rs, ws, arg(vm, a, 1))?
+    if promise_row(vm, .Object(p)) is .Some(prow) { vm.heap.promises.rows[prow].handled = true }
+    vm.roots.truncate(floor)
+    readable
+}

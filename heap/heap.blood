@@ -134,6 +134,16 @@ pub enum Kind {
     IterWrapper
     /// An async iterator over a plain one: `items` holds the iterator and its `next`.
     AsyncFromSync
+    QueuingStrategy
+    ReadableStream
+    ReadableController
+    ReadableReader
+    ReadableAsyncIter
+    WritableStream
+    WritableController
+    WritableWriter
+    TransformStream
+    TransformController
     /// `items` holds the expression and the string.
     RegExpIter
     /// A row of `coroutines`.

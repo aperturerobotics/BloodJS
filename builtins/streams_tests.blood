@@ -1,0 +1,274 @@
+namespace js
+
+test "QueuingStrategy and ReadableStream enqueue, pull, reader, tee, and async iteration" {
+    let basic = """
+        const cq = new CountQueuingStrategy({ highWaterMark: 4 });
+        const bq = new ByteLengthQueuingStrategy({ highWaterMark: 16 });
+        const strat = [cq.highWaterMark, cq.size('x'), bq.highWaterMark, bq.size(new Uint8Array(5))];
+
+        // Push source + reader + releaseLock.
+        let desiredBefore = 0;
+        const rs = new ReadableStream({
+            start(c) {
+                desiredBefore = c.desiredSize;
+                c.enqueue('a');
+                c.enqueue('b');
+                c.close();
+            }
+        }, cq);
+        const r = rs.getReader();
+        const locked1 = rs.locked;
+        const c1 = await r.read();
+        r.releaseLock();
+        const locked2 = rs.locked;
+        const r2 = rs.getReader();
+        const c2 = await r2.read();
+        const c3 = await r2.read();
+        await r2.closed;
+
+        // Pull source + for await..of.
+        let n = 0;
+        const pulled = new ReadableStream({
+            pull(c) {
+                if (n < 3) { c.enqueue(++n); } else { c.close(); }
+            }
+        });
+        const got = [];
+        for await (const x of pulled) got.push(x);
+
+        // tee() splits a stream into two independent branches.
+        const src = new ReadableStream({
+            start(c) { c.enqueue(10); c.enqueue(20); c.close(); }
+        });
+        const [b1, b2] = src.tee();
+        const out1 = [];
+        const out2 = [];
+        for await (const x of b1) out1.push(x);
+        for await (const x of b2) out2.push(x);
+
+        // Cancel invokes underlyingSource.cancel.
+        let cancelReason = '';
+        const cs = new ReadableStream({
+            cancel(reason) { cancelReason = reason; }
+        });
+        await cs.cancel('done');
+
+        // Errored stream rejects read() and closed.
+        const es = new ReadableStream({
+            start(c) { c.error('kaboom'); }
+        });
+        const er = es.getReader();
+        let readErr = '';
+        try { await er.read(); } catch (e) { readErr = e; }
+        let closedErr = '';
+        try { await er.closed; } catch (e) { closedErr = e; }
+
+        return [strat, desiredBefore, locked1, locked2, c1.value, c2.value, c3.done, got, out1, out2, cancelReason, readErr, closedErr];
+    """
+    assert eval(basic, Limits { stress: true }) == "[[4,1,16,5],4,true,false,\"a\",\"b\",true,[1,2,3],[10,20],[10,20],\"done\",\"kaboom\",\"kaboom\"]"
+}
+
+test "WritableStream, TransformStream, pipeTo, and pipeThrough" {
+    let basic = """
+        // WritableStream + writer write/close/ready/closed/releaseLock.
+        const sunk = [];
+        let closedFlag = false;
+        const ws = new WritableStream({
+            write(chunk) { sunk.push(chunk); },
+            close() { closedFlag = true; }
+        });
+        const w = ws.getWriter();
+        await w.ready;
+        const lockedW = ws.locked;
+        await w.write('x');
+        await w.write('y');
+        await w.close();
+        await w.closed;
+        w.releaseLock();
+
+        // TransformStream + pipeThrough + pipeTo.
+        const src = new ReadableStream({
+            start(c) { c.enqueue('hello'); c.enqueue('world'); c.close(); }
+        });
+        const upper = new TransformStream({
+            transform(chunk, controller) { controller.enqueue(chunk.toUpperCase()); },
+            flush(controller) { controller.enqueue('!'); }
+        });
+        const identity = new TransformStream();
+        const collected = [];
+        const dest = new WritableStream({
+            write(chunk) { collected.push(chunk); }
+        });
+        await src.pipeThrough(upper).pipeThrough(identity).pipeTo(dest);
+
+        // pipeTo error propagation aborts destination unless preventAbort.
+        let abortReason = '';
+        const errSrc = new ReadableStream({
+            start(c) { c.error('src-fail'); }
+        });
+        const errDest = new WritableStream({
+            abort(reason) { abortReason = reason; }
+        });
+        let pipeErr = '';
+        try { await errSrc.pipeTo(errDest); } catch (e) { pipeErr = e; }
+
+        return [lockedW, ws.locked, sunk, closedFlag, collected, abortReason, pipeErr];
+    """
+    assert eval(basic, Limits { stress: true }) == "[true,false,[\"x\",\"y\"],true,[\"HELLO\",\"WORLD\",\"!\"],\"src-fail\",\"src-fail\"]"
+}
+
+test "WritableStream async start serialization and backpressure, tee cancel reasons, TransformStream async flush, and pipeTo shutdown chaining" {
+    let r = eval("""
+        // 1. WritableStream async start(), serialized writes, and backpressure-driven ready
+        let log = [];
+        let resolveStart, resolveW1;
+        let ws = new WritableStream({
+            start() { return new Promise(r => { resolveStart = r; }); },
+            write(c) {
+                log.push("start:" + c);
+                if (c === "a") return new Promise(r => { resolveW1 = r; }).then(() => { log.push("end:a"); });
+                log.push("end:" + c);
+            }
+        }, { highWaterMark: 1 });
+        let writer = ws.getWriter();
+        let readyBeforeStart = false;
+        writer.ready.then(() => { readyBeforeStart = true; });
+        let pA = writer.write("a");
+        let pB = writer.write("b");
+        await Promise.resolve();
+        if (readyBeforeStart || log.length !== 0) throw new Error("started too early: " + readyBeforeStart + "," + log.join(","));
+        resolveStart();
+        await Promise.resolve();
+        await Promise.resolve();
+        if (log.join(",") !== "start:a") throw new Error("writes not serialized: " + log.join(","));
+        resolveW1();
+        await pB;
+        if (log.join(",") !== "start:a,end:a,start:b,end:b") throw new Error("write order: " + log.join(","));
+
+        // 2. tee() preserves both cancel reasons and waits for combined cancel
+        let cancelSeen = null;
+        let resolveCancel;
+        let src = new ReadableStream({
+            cancel(r) { cancelSeen = r; return new Promise(res => { resolveCancel = res; }); }
+        });
+        let [b1, b2] = src.tee();
+        let c1Done = false;
+        let pc1 = b1.cancel("r1").then(() => { c1Done = true; });
+        await Promise.resolve();
+        if (c1Done || cancelSeen !== null) throw new Error("tee canceled too early");
+        let pc2 = b2.cancel("r2");
+        await Promise.resolve();
+        if (c1Done || !Array.isArray(cancelSeen) || cancelSeen[0] !== "r1" || cancelSeen[1] !== "r2") {
+            throw new Error("tee reasons: " + JSON.stringify(cancelSeen));
+        }
+        resolveCancel();
+        await Promise.all([pc1, pc2]);
+        if (!c1Done) throw new Error("tee c1 not settled");
+
+        // 3. TransformStream awaits flush promise before closing readable
+        let resolveFlush;
+        let ts = new TransformStream({
+            flush(ctrl) {
+                return new Promise(res => { resolveFlush = res; }).then(() => { ctrl.enqueue("flushed"); });
+            }
+        });
+        let tw = ts.writable.getWriter();
+        let tr = ts.readable.getReader();
+        let closeP = tw.close();
+        let readP = tr.read();
+        let readSettled = false;
+        readP.then(() => { readSettled = true; });
+        await Promise.resolve();
+        if (readSettled) throw new Error("transform closed before flush");
+        resolveFlush();
+        let got = await readP;
+        await closeP;
+        if (got.done || got.value !== "flushed") throw new Error("flush value: " + JSON.stringify(got));
+
+        // 4. pipeTo waits for abort promise before rejecting
+        let resolveAbort;
+        let pipeSettled = false;
+        let errSrc = new ReadableStream({
+            pull(ctrl) { ctrl.error("boom"); }
+        });
+        let slowSink = new WritableStream({
+            abort() { return new Promise(res => { resolveAbort = res; }); }
+        });
+        let pipeP = errSrc.pipeTo(slowSink).catch(e => { pipeSettled = true; return e; });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        if (pipeSettled) throw new Error("pipeTo settled before abort completed");
+        resolveAbort();
+        let pipeErr = await pipeP;
+        if (pipeErr !== "boom") throw new Error("pipeErr: " + pipeErr);
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}
+
+test "WritableStream close_requested rejects subsequent writes/closes and tee cancel resolves on other branch EOF" {
+    let r = eval("""
+        // 1. Writes and duplicate closes while close is pending reject cleanly
+        let resolveClose;
+        let ws = new WritableStream({
+            close() { return new Promise(res => { resolveClose = res; }); }
+        });
+        let w = ws.getWriter();
+        let c1 = w.close();
+        let wRejected = false, c2Rejected = false;
+        await w.write("late").catch(e => { wRejected = e instanceof TypeError; });
+        await w.close().catch(e => { c2Rejected = e instanceof TypeError; });
+        resolveClose();
+        await c1;
+        if (!wRejected || !c2Rejected) throw new Error("close_requested: " + wRejected + "," + c2Rejected);
+
+        // 2. tee(): canceling branch 1 and draining branch 2 to EOF resolves branch 1 cancel promise
+        let src = new ReadableStream({
+            start(ctrl) { ctrl.enqueue("only"); ctrl.close(); }
+        });
+        let [b1, b2] = src.tee();
+        let c1Done = false;
+        let pc1 = b1.cancel("r1").then(() => { c1Done = true; });
+        let r2 = b2.getReader();
+        let v1 = await r2.read();
+        let v2 = await r2.read();
+        await pc1;
+        if (!c1Done || v1.value !== "only" || !v2.done) throw new Error("tee eof cancel");
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}
+
+test "WritableStream rejects write when size() reentrantly closes the stream" {
+    let r = eval("""
+        let writer;
+        let ws = new WritableStream({}, {
+            size(chunk) {
+                if (chunk === "trigger") writer.close();
+                return 1;
+            }
+        });
+        writer = ws.getWriter();
+        let wRejected = false;
+        await writer.write("trigger").catch(e => { wRejected = e instanceof TypeError; });
+        await writer.closed;
+        if (!wRejected) throw new Error("write after reentrant close not rejected");
+
+        let writer2;
+        let ws2 = new WritableStream({}, {
+            size(chunk) {
+                if (chunk === "abort") writer2.abort(new Error("aborted in size"));
+                return 1;
+            }
+        });
+        writer2 = ws2.getWriter();
+        let aRejected = false;
+        await writer2.write("abort").catch(e => { aRejected = e.message === "aborted in size"; });
+        if (!aRejected) throw new Error("write after reentrant abort not rejected");
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

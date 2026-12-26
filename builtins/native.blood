@@ -22,11 +22,12 @@ pub enum Native {
     AtomicsNotify, AtomicsOr, AtomicsPause, AtomicsStore, AtomicsSub, AtomicsWait
     AtomicsXor
     BigIntConstructor, BigIntToLocaleString, BigIntToString, BigIntValueOf, BooleanConstructor
-    BooleanToString, BooleanValueOf, Btoa, BytesFromBase64, BytesFromHex, BytesSetFromBase64
+    BooleanToString, BooleanValueOf, Btoa, ByteLengthQueuingStrategyConstructor, ByteLengthQueuingStrategySize
+    BytesFromBase64, BytesFromHex, BytesSetFromBase64
     BytesSetFromHex, BytesToBase64, BytesToHex, CloseRejected, CombineElement, CombineFulfilled, CombineRejected
     ConsoleAssert, ConsoleCount, ConsoleCountReset, ConsoleDebug, ConsoleDir, ConsoleError
     ConsoleGroup, ConsoleGroupEnd, ConsoleLog, ConsoleTable, ConsoleTime, ConsoleTimeEnd
-    ConsoleTimeLog, ConsoleTrace, ConsoleWarn, DataViewBuffer, DataViewByteLength
+    ConsoleTimeLog, ConsoleTrace, ConsoleWarn, CountQueuingStrategyConstructor, CountQueuingStrategySize, DataViewBuffer, DataViewByteLength
     DataViewByteOffset, DataViewConstructor, DataViewGet, DataViewSet, DateConstructor, DateGetDate
     DateGetDay, DateGetFullYear, DateGetHours, DateGetMilliseconds, DateGetMinutes, DateGetMonth
     DateGetSeconds, DateGetTime, DateGetTimezoneOffset, DateGetUtcDate, DateGetUtcDay
@@ -71,6 +72,14 @@ pub enum Native {
     ResponseArrayBuffer, ResponseBodyUsed, ResponseBytes, ResponseClone, ResponseConstructor
     ResponseErrorStatic, ResponseHeaders, ResponseJson, ResponseJsonStatic, ResponseOk
     ResponseRedirected, ResponseRedirectStatic, ResponseStatus, ResponseStatusText, ResponseText, ResponseType, ResponseUrl
+    QueuingStrategyHwm, ReadableControllerClose, ReadableControllerDesiredSize
+    ReadableControllerEnqueue, ReadableControllerError, ReadableIterNext, ReadableIterNextDone
+    ReadableIterReturn, ReadablePullCatch, ReadablePullDone, ReadableReaderCancel, ReadableReaderClosed
+    ReadableReaderConstructor, ReadableReaderRead, ReadableReaderReleaseLock, ReadableStreamCancel
+    ReadableStreamConstructor, ReadableStreamGetReader, ReadableStreamLocked, ReadableStreamTee
+    ReadableStreamPipeThrough, ReadableStreamPipeTo, ReadableStreamValues
+    ReadableTeeCancel, ReadableTeePull, ReadableTeeReadCatch, ReadableTeeReadDone
+    PipeReadDone, PipeReadErr, PipeShutdownDone, PipeShutdownErr, PipeWriteDone, PipeWriteErr
     ReflectDeleteProperty, ReflectGet, ReflectGetOwnPropertyDescriptor, ReflectGetPrototypeOf
     ReflectHas, ReflectIsExtensible, ReflectOwnKeys, ReflectPreventExtensions, ReflectSet
     ReflectSetPrototypeOf, RegExpConstructor, RegExpDotAll, RegExpEscape, RegExpExec, RegExpFlags
@@ -85,6 +94,7 @@ pub enum Native {
     StringNormalize, StringPadEnd, StringPadStart, StringRaw, StringRepeat, StringReplace
     StringReplaceAll, StringSearch, StringSlice, StringSplit, StringStartsWith, StringSubstr
     StringSubstring, StringToLowerCase, StringToString, StringToUpperCase, StringToWellFormed
+    StreamIllegalConstructor, StreamRejectWith, StreamResolveUndef
     StringTrim, StringTrimEnd, StringTrimStart, StringValueOf, StructuredClone, SuppressedErrorConstructor, SymbolConstructor
     SymbolDescription, SymbolFor, SymbolKeyFor, SymbolToString, SymbolValueOf
     TextDecoderConstructor, TextDecoderDecode, TextDecoderEncoding, TextDecoderFatal
@@ -118,6 +128,13 @@ pub enum Native {
     IntlLocaleNumeric, IntlLocaleRegion, IntlLocaleScript, IntlLocaleToString, IntlPluralRulesConstructor, IntlPluralRulesResolvedOptions
     IntlPluralRulesSelect, IntlPluralRulesSelectRange, UrlPatternConstructor, UrlPatternGet, UrlPatternHasRegExpGroups, UrlPatternTest
     UrlPatternExec
+    TransformControllerDesiredSize, TransformControllerEnqueue, TransformControllerError
+    TransformControllerTerminate, TransformFlushDone, TransformFlushErr, TransformSinkAbort, TransformSinkClose, TransformSinkWrite
+    TransformStreamConstructor, TransformStreamReadable, TransformStreamWritable
+    WritableControllerError, WritableStreamAbort, WritableStreamClose, WritableStreamConstructor
+    WritableStreamGetWriter, WritableStreamLocked, WritableWriterAbort, WritableWriterClose
+    WritableWriterClosed, WritableWriterConstructor, WritableWriterDesiredSize, WritableWriterReady
+    WritableWriterReleaseLock, WritableWriterWrite, WritableOpErr, WritableCloseOk, WritableAbortOk, WritableStartOk, WritableStartErr, WritableWriteDone
     BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
 }
 
@@ -228,6 +245,8 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .BooleanToString => boolean_to_string(mut vm, code, a)?
         .BooleanValueOf => boolean_value_of(mut vm, code, a)?
         .Btoa => btoa(mut vm, code, a)?
+        .ByteLengthQueuingStrategyConstructor => queuing_strategy_ctor(mut vm, code, a, "ByteLengthQueuingStrategy", true)?
+        .ByteLengthQueuingStrategySize => byte_length_queuing_strategy_size(mut vm, code, a)?
         .BytesFromBase64 => bytes_from_base64(mut vm, code, a)?
         .BytesFromHex => bytes_from_hex(mut vm, code, a)?
         .BytesSetFromBase64 => bytes_set_from_base64(mut vm, code, a)?
@@ -253,6 +272,8 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ConsoleTimeLog => console_time_log(mut vm, code, a)?
         .ConsoleTrace => console_trace(mut vm, code, a)
         .ConsoleWarn => console_warn(mut vm, code, a)
+        .CountQueuingStrategyConstructor => queuing_strategy_ctor(mut vm, code, a, "CountQueuingStrategy", false)?
+        .CountQueuingStrategySize => count_queuing_strategy_size(vm, code, a)
         .DataViewBuffer => data_view_buffer(mut vm, code, a)?
         .DataViewByteLength => data_view_byte_length(mut vm, code, a)?
         .DataViewByteOffset => data_view_byte_offset(mut vm, code, a)?
@@ -490,6 +511,39 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ProxyRevocable => proxy_revocable(mut vm, code, a)?
         .ProxyRevoke => proxy_revoke(mut vm, code, a)
         .QueueMicrotask => queue_microtask(mut vm, code, a)?
+        .QueuingStrategyHwm => queuing_strategy_hwm(mut vm, code, a)?
+        .ReadableControllerClose => readable_ctrl_close(mut vm, code, a)?
+        .ReadableControllerDesiredSize => readable_ctrl_desired_size(mut vm, code, a)?
+        .ReadableControllerEnqueue => readable_ctrl_enqueue(mut vm, code, a)?
+        .ReadableControllerError => readable_ctrl_error(mut vm, code, a)?
+        .ReadableIterNext => readable_iter_next(mut vm, code, a)?
+        .ReadableIterNextDone => readable_iter_next_done(mut vm, code, a)?
+        .ReadableIterReturn => readable_iter_return(mut vm, code, a)?
+        .ReadablePullCatch => readable_pull_catch(mut vm, code, a)?
+        .ReadablePullDone => readable_pull_done(mut vm, code, a)?
+        .ReadableReaderCancel => readable_reader_cancel(mut vm, code, a)?
+        .ReadableReaderClosed => readable_reader_closed(mut vm, code, a)?
+        .ReadableReaderConstructor => readable_reader_constructor(mut vm, code, a)?
+        .ReadableReaderRead => readable_reader_read(mut vm, code, a)?
+        .ReadableReaderReleaseLock => readable_reader_release_lock(mut vm, code, a)?
+        .ReadableStreamCancel => readable_stream_cancel(mut vm, code, a)?
+        .ReadableStreamConstructor => readable_stream_constructor(mut vm, code, a)?
+        .ReadableStreamGetReader => readable_stream_get_reader(mut vm, code, a)?
+        .ReadableStreamLocked => readable_stream_locked(mut vm, code, a)?
+        .ReadableStreamTee => readable_stream_tee(mut vm, code, a)?
+        .PipeReadDone => pipe_read_done(mut vm, code, a)?
+        .PipeReadErr => pipe_read_err(mut vm, code, a)?
+        .PipeShutdownDone => pipe_shutdown_done(mut vm, code, a)?
+        .PipeShutdownErr => pipe_shutdown_err(mut vm, code, a)?
+        .PipeWriteDone => pipe_write_done(mut vm, code, a)?
+        .PipeWriteErr => pipe_write_err(mut vm, code, a)?
+        .ReadableStreamPipeThrough => readable_stream_pipe_through(mut vm, code, a)?
+        .ReadableStreamPipeTo => readable_stream_pipe_to(mut vm, code, a)?
+        .ReadableStreamValues => readable_stream_values(mut vm, code, a)?
+        .ReadableTeeCancel => readable_tee_cancel(mut vm, code, a)?
+        .ReadableTeePull => readable_tee_pull(mut vm, code, a)?
+        .ReadableTeeReadCatch => readable_tee_read_catch(mut vm, code, a)?
+        .ReadableTeeReadDone => readable_tee_read_done(mut vm, code, a)?
         .Require => require(mut vm, code, a)?
         .ReflectApply => reflect_apply(mut vm, code, a)?
         .RequestArrayBuffer => consume_body_promise(mut vm, code, a, true, .ArrayBuffer)?
@@ -602,6 +656,9 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .StringToString => string_to_string(mut vm, code, a)?
         .StringToUpperCase => string_to_upper_case(mut vm, code, a)?
         .StringToWellFormed => string_to_well_formed(mut vm, code, a)?
+        .StreamIllegalConstructor => stream_illegal_constructor(mut vm, code, a)?
+        .StreamRejectWith => stream_reject_with(mut vm, code, a)
+        .StreamResolveUndef => stream_resolve_undef(mut vm, code, a)
         .StringTrim => string_trim(mut vm, code, a)?
         .StringTrimEnd => string_trim_end(mut vm, code, a)?
         .StringTrimStart => string_trim_start(mut vm, code, a)?
@@ -640,6 +697,38 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .BufferSwap16 => buffer_swap16(mut vm, code, a)?
         .BufferSwap32 => buffer_swap32(mut vm, code, a)?
         .BufferSwap64 => buffer_swap64(mut vm, code, a)?
+        .TransformControllerDesiredSize => transform_ctrl_desired_size(mut vm, code, a)?
+        .TransformControllerEnqueue => transform_ctrl_enqueue(mut vm, code, a)?
+        .TransformControllerError => transform_ctrl_error(mut vm, code, a)?
+        .TransformControllerTerminate => transform_ctrl_terminate(mut vm, code, a)?
+        .TransformFlushDone => transform_flush_done(mut vm, code, a)?
+        .TransformFlushErr => transform_flush_err(mut vm, code, a)?
+        .TransformSinkAbort => transform_sink_abort(mut vm, code, a)?
+        .TransformSinkClose => transform_sink_close(mut vm, code, a)?
+        .TransformSinkWrite => transform_sink_write(mut vm, code, a)?
+        .TransformStreamConstructor => transform_stream_constructor(mut vm, code, a)?
+        .TransformStreamReadable => transform_stream_readable(mut vm, code, a)?
+        .TransformStreamWritable => transform_stream_writable(mut vm, code, a)?
+        .WritableAbortOk => writable_abort_ok(mut vm, code, a)
+        .WritableStartOk => writable_start_ok(mut vm, code, a)?
+        .WritableStartErr => writable_start_err(mut vm, code, a)?
+        .WritableWriteDone => writable_write_done(mut vm, code, a)?
+        .WritableCloseOk => writable_close_ok(mut vm, code, a)
+        .WritableControllerError => writable_ctrl_error(mut vm, code, a)?
+        .WritableOpErr => writable_op_err(mut vm, code, a)?
+        .WritableStreamAbort => writable_stream_abort(mut vm, code, a)?
+        .WritableStreamClose => writable_stream_close(mut vm, code, a)?
+        .WritableStreamConstructor => writable_stream_constructor(mut vm, code, a)?
+        .WritableStreamGetWriter => writable_stream_get_writer(mut vm, code, a)?
+        .WritableStreamLocked => writable_stream_locked(mut vm, code, a)?
+        .WritableWriterAbort => writable_writer_abort(mut vm, code, a)?
+        .WritableWriterClose => writable_writer_close(mut vm, code, a)?
+        .WritableWriterClosed => writable_writer_closed(mut vm, code, a)?
+        .WritableWriterConstructor => writable_writer_constructor(mut vm, code, a)?
+        .WritableWriterDesiredSize => writable_writer_desired_size(mut vm, code, a)?
+        .WritableWriterReady => writable_writer_ready(mut vm, code, a)?
+        .WritableWriterReleaseLock => writable_writer_release_lock(mut vm, code, a)?
+        .WritableWriterWrite => writable_writer_write(mut vm, code, a)?
         .UrlConstructor => url_constructor(mut vm, code, a)?
         .UrlCanParse => url_can_parse(mut vm, code, a)?
         .UrlParse => url_parse(mut vm, code, a)?
@@ -818,5 +907,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .IntlPluralRulesConstructor | .IntlListFormatConstructor | .UrlPatternConstructor | .PerfMarkConstructor | .PerfIllegalConstructor | .ResponseConstructor | .RequestConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .IntlPluralRulesConstructor | .IntlListFormatConstructor | .UrlPatternConstructor | .PerfMarkConstructor | .PerfIllegalConstructor | .ResponseConstructor | .RequestConstructor | .CountQueuingStrategyConstructor | .ByteLengthQueuingStrategyConstructor | .ReadableStreamConstructor | .ReadableReaderConstructor | .WritableStreamConstructor | .WritableWriterConstructor | .TransformStreamConstructor | .StreamIllegalConstructor
 }

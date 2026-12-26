@@ -610,8 +610,17 @@ priv fn typed_subarray(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     if buffer_detached(vm.heap, w.row) { fail type_error(mut vm, code, "Cannot perform %TypedArray%.prototype.subarray on a detached ArrayBuffer") }
     let .Object(b) = item(vm.heap, o, 0) else { return .Undefined }
     let proto = vm.realm.typed_protos[elem_index(w.elem)]
+    let sub_from = w.from + from.to_u64() * elem_size(w.elem)
     let sub_len: Option<u64> = if keep_auto { .None } else { .Some((to - from).to_u64()) }
-    .Object(new_view_opt(mut vm, b, w.elem, w.from + from.to_u64() * elem_size(w.elem), sub_len, proto, false))
+    let cur_all = vm.heap.buffers.rows[w.row].bytes.len()
+    if sub_len is .None {
+        if sub_from > cur_all { fail range_error(mut vm, code, "Start offset $sub_from is outside the bounds of the buffer") }
+    } else if sub_len is .Some(cnt) {
+        if sub_from > cur_all || cnt * elem_size(w.elem) > cur_all - sub_from {
+            fail range_error(mut vm, code, "Invalid typed array length: $cnt")
+        }
+    }
+    .Object(new_view_opt(mut vm, b, w.elem, sub_from, sub_len, proto, false))
 }
 
 priv fn typed_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {

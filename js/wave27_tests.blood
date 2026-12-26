@@ -193,3 +193,26 @@ test "Resizable ArrayBuffer audit regressions: slice shrink, setFromBase64 shrin
     """
     assert eval(osc, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 }
+
+test "TypedArray subarray rejects out of bounds after valueOf shrinks resizable buffer" {
+    let r = eval("""
+        let ab = new ArrayBuffer(8, { maxByteLength: 16 });
+        let ta = new Uint8Array(ab);
+        let autoErr = false;
+        try {
+            ta.subarray({ valueOf() { ab.resize(1); return 4; } });
+        } catch (e) {
+            autoErr = e instanceof RangeError;
+        }
+        let ab2 = new ArrayBuffer(8, { maxByteLength: 16 });
+        let ta2 = new Uint8Array(ab2);
+        let fixedErr = false;
+        try {
+            ta2.subarray(2, { valueOf() { ab2.resize(3); return 6; } });
+        } catch (e) {
+            fixedErr = e instanceof RangeError;
+        }
+        return autoErr && fixedErr ? "ok" : "fail";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

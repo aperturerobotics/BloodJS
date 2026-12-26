@@ -7,7 +7,7 @@ pub enum Native {
     AsyncDisposableStackDisposeAsync, AsyncDisposableStackDisposed, AsyncDisposableStackMove, AsyncDisposableStackUse
     AsyncDisposeCatch, AsyncDisposeStep, AsyncIteratorDispose, ArrayAt, ArrayBufferByteLength, ArrayBufferConstructor
     ArrayBufferDetached, ArrayBufferIsView, ArrayBufferMaxByteLength, ArrayBufferResizable, ArrayBufferResize
-    ArrayBufferSlice, ArrayBufferTransfer, ArrayBufferTransferToFixedLength, ArrayConcat, ArrayConstructor, ArrayCopyWithin
+    ArrayBufferSlice, ArrayBufferTransfer, ArrayBufferTransferToFixedLength
     ArrayConcat, ArrayConstructor, ArrayCopyWithin
     ArrayEntries, ArrayEvery, ArrayFill, ArrayFilter, ArrayFind, ArrayFindIndex, ArrayFindLast
     ArrayFindLastIndex, ArrayFlat, ArrayFlatMap, ArrayForEach, ArrayFrom, ArrayFromAsync, ArrayIncludes

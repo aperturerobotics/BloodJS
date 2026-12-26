@@ -21,16 +21,26 @@ priv struct Matcher {
     fuel: i64
 }
 
+priv fn blank_matcher() -> Matcher { Matcher { saves: [], counters: [], log: [], fuel: 0 } }
+
 @derive(Copy, Eq) priv enum MatchEnd { Yes, No, Exhausted }
 
 /// Matches `r` at exactly `at`. On success `m.saves` holds each group's bounds.
 priv fn match_at(r: Regex, t: Text, at: u64, mut m: Matcher) -> MatchEnd {
-    m.saves = Vec.filled(r.groups.to_u64() * 2, UNSET)
-    m.counters = Vec.filled(r.counters.to_u64(), 0)
+    refill(mut m.saves, r.groups.to_u64() * 2, UNSET)
+    refill(mut m.counters, r.counters.to_u64(), 0)
     m.log.clear()
     run_match(r, t, 0, at.to_u32(), mut m)
 }
 
+/// Makes `v` hold `n` times `x`, in the room it has.
+@inline
+priv fn refill(mut v: Vec<u32>, n: u64, x: u32) {
+    v.clear()
+    for _ in 0..n { v.push(x) }
+}
+
+@inline
 priv fn set_save(mut m: Matcher, slot: u32, v: u32) {
     if m.saves[slot] == v { return }
     m.log.push(.Save { slot, old: m.saves[slot] })

@@ -94,7 +94,8 @@ priv fn this_regexp(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, u32) 
 /// Searches `s`, which must be flat, for regexp `row` from `from`, at `from` alone when `sticky`. Gives
 /// the bounds of each group, with [[UNSET]] for one that took no part.
 priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -> Option<Vec<u32>> fails { Fault } {
-    let m = Matcher { saves: [], counters: [], log: [], fuel: MATCH_FUEL }
+    let m = std.mem.replace(mut vm.matcher, blank_matcher())
+    m.fuel = MATCH_FUEL
     let t = text_of(vm.heap, s)
     let found = false
     let out_of_time = false
@@ -123,8 +124,15 @@ priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -
     }
     vm.heap.fuel -= (MATCH_FUEL - m.fuel) / 64
     if out_of_time { fail .Halt(.Timeout) }
-    if found { .Some(move m.saves) } else { .None }
+    let bounds: Option<Vec<u32>> = if found { .Some(m.saves.clone()) } else { .None }
+
+    // The next search takes over the room, unless this one backed up so much that it would hold a lot.
+    if m.log.cap() <= LOG_KEPT { vm.matcher = move m }
+    bounds
 }
+
+/// The longest log a matcher keeps the room of.
+priv const LOG_KEPT: u64 = 4096
 
 /// The unit every match of `r` must start with, if there is one.
 priv fn first_unit(r: Regex) -> Option<u16> {
@@ -158,18 +166,16 @@ priv fn count_text(vm: Vm, mut held: u64, n: u64) fails { Fault } {
     if held > vm.limits.memory / 2 { fail .Halt(.Memory) }
 }
 
-@inline priv fn is_global(vm: Vm, row: u32) -> bool { vm.heap.regexps.rows[row].flags.contains("g") }
-
 /// RegExpBuiltinExec: the group bounds, moving `lastIndex` for a global or sticky expression.
 priv fn exec_bounds(mut vm: Vm, code: Code, o: ObjId, row: u32, s: StrId) -> Option<Vec<u32>> needs { Host } fails { Fault } {
     flatten(mut vm.heap, s)
-    let sticky = vm.heap.regexps.rows[row].flags.contains("y")
-    let moves = sticky || is_global(vm, row)
-    let last = to_integer(to_number(mut vm, code, get(mut vm, code, .Object(o), o, K_LAST_INDEX)?)?)
+    let sticky = has_letter(vm.heap.regexps.rows[row].flags, 'y')
+    let moves = sticky || has_letter(vm.heap.regexps.rows[row].flags, 'g')
+    let last = to_int(mut vm, code, slot_value(vm, o, LAST_INDEX_SLOT))?
     let from: u64 = 0
     if moves {
         if last > str_len(vm.heap, s).to_f64() {
-            set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))?
+            set_last_index(mut vm, code, o, 0.0)?
             return .None
         }
         from = std.num.max(last, 0.0).to_u64()
@@ -177,9 +183,29 @@ priv fn exec_bounds(mut vm: Vm, code: Code, o: ObjId, row: u32, s: StrId) -> Opt
     let r = search_regexp(mut vm, row, s, from, sticky)?
     if moves {
         let next: f64 = if r is .Some(b) { b[1].to_f64() } else { 0.0 }
-        set(mut vm, code, o, K_LAST_INDEX, .Num(next))?
+        set_last_index(mut vm, code, o, next)?
     }
     r
+}
+
+/// The slot of `lastIndex` in every regexp. It is the first property one gets, and cannot be deleted or become
+/// an accessor.
+priv const LAST_INDEX_SLOT: u32 = 0
+
+/// Writes `lastIndex` of regexp `o`.
+priv fn set_last_index(mut vm: Vm, code: Code, o: ObjId, x: f64) fails { Fault } {
+    let row = vm.heap.objs.index(o)
+    let shape = vm.heap.objs.slots[row].value.shape
+    if !has(vm.heap.shapes[shape].props[LAST_INDEX_SLOT].flags, WRITABLE) { fail read_only(mut vm, code, K_LAST_INDEX) }
+    vm.heap.objs.slots[row].value.slots[LAST_INDEX_SLOT] = .Num(x)
+}
+
+/// Whether `flags` has the flag `letter`.
+@inline
+priv fn has_letter(flags: str, letter: u8) -> bool {
+    let b: [u8] = flags
+    for x in b { if x == letter { return true } }
+    false
 }
 
 /// Group `g` of `bounds` in `s`.
@@ -218,7 +244,6 @@ priv fn match_array(mut vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Value fail
         let t = group_text(vm, s, bounds, g)
         items.push(match t { .Some(x) => hold(mut vm, text_value(mut vm, x.clone())), .None => .Undefined })
     }
-    let list = items.clone()
     let o = hold_obj(mut vm, new_array(mut vm, move items))
     add_prop(mut vm.heap, o, K_INDEX, .Num(bounds[0].to_f64()), F_ALL)
     add_prop(mut vm.heap, o, K_INPUT, .Str(s), F_ALL)
@@ -228,12 +253,13 @@ priv fn match_array(mut vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Value fail
         let g = add_obj(mut vm.heap, .None, .Plain)
         for p in pairs {
             let k = text_key(mut vm.heap, p.0)
-            add_missing(mut vm.heap, g, k, list[p.1], F_ALL)
+            let v = item(vm.heap, o, p.1.to_u64())
+            add_missing(mut vm.heap, g, k, v, F_ALL)
         }
         groups = .Object(g)
     }
     add_prop(mut vm.heap, o, K_GROUPS, groups, F_ALL)
-    if vm.heap.regexps.rows[row].flags.contains("d") {
+    if has_letter(vm.heap.regexps.rows[row].flags, 'd') {
         let spans: Vec<Value> = []
         for g in 0..bounds.len() / 2 {
             if bounds[g * 2] == UNSET || bounds[g * 2 + 1] == UNSET {
@@ -343,7 +369,21 @@ priv fn reg_exp_test(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
 }
 
 priv fn flags_of(mut vm: Vm, code: Code, o: ObjId) -> str needs { Host } fails { Fault } {
+    if kind_of(vm.heap, o) is .RegExp(row) { if usual_flags(vm, o) { return vm.heap.regexps.rows[row].flags.clone() } }
     to_text(mut vm, code, get(mut vm, code, .Object(o), o, K_FLAGS)?)?.to_utf8()
+}
+
+/// Whether `flags` of regexp `o` is the built-in getter, so that nothing can tell it was not called.
+priv fn usual_flags(vm: Vm, o: ObjId) -> bool {
+    let shape = vm.heap.objs.get(o).shape
+    let p = vm.realm.regexp
+    if vm.heap.shapes[shape].proto != .Some(p) || shape_find(vm.heap.shapes[shape], K_FLAGS) is .Some(_) { return false }
+    let of = vm.heap.objs.get(p).shape
+    let .Some(i) = shape_find(vm.heap.shapes[of], K_FLAGS) else { return false }
+    let .Object(pair) = slot_value(vm, p, i) else { return false }
+    if !(kind_of(vm.heap, pair) is .Accessor) { return false }
+    let .Object(g) = item(vm.heap, pair, 0) else { return false }
+    kind_of(vm.heap, g) is .Native(n) && n == .RegExpFlags
 }
 
 /// Moves `lastIndex` past an empty match.

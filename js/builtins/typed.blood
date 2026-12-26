@@ -459,12 +459,14 @@ priv fn typed_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let n = w.len.to_f64()
     let from = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
     let to = relative(mut vm, code, a, 2, n, n)?.to_u64()
-    spend(mut vm.heap, w.len / 64)
+    let cost = if to > from { std.num.max(w.len / 64, (to - from) / 16) } else { w.len / 64 }
+    spend(mut vm.heap, cost)
     tick(mut vm, code)?
     if to > from {
         if elem_size(w.elem) == 1 {
-            let b = (bits & 255).to_u8()
-            for i in from..to { vm.heap.buffers.rows[w.row].bytes[w.from + i] = b }
+            let byte = (bits & 255).to_u8()
+            let base = w.from + from
+            for i in 0..(to - from) { vm.heap.buffers.rows[w.row].bytes[base + i] = byte }
         } else {
             for i in from..to { set_view_bits(mut vm.heap, w, i, bits) }
         }
@@ -489,12 +491,25 @@ priv fn typed_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     .Object(o)
 }
 
-priv fn reverse_view(mut h: Heap, w: View) {
+priv fn reverse_view(mut vm: Vm, code: Code, w: View) needs { Host } fails { Fault } {
+    spend(mut vm.heap, w.len / 32)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    if elem_size(w.elem) == 1 {
+        let half = w.len / 2
+        for i in 0..half {
+            let lo = w.from + i
+            let hi = w.from + w.len - 1 - i
+            let x = vm.heap.buffers.rows[w.row].bytes[lo]
+            vm.heap.buffers.rows[w.row].bytes[lo] = vm.heap.buffers.rows[w.row].bytes[hi]
+            vm.heap.buffers.rows[w.row].bytes[hi] = x
+        }
+        return
+    }
     for i in 0..w.len / 2 {
-        let x = view_bits(h, w, i)
-        let y = view_bits(h, w, w.len - 1 - i)
-        set_view_bits(mut h, w, i, y)
-        set_view_bits(mut h, w, w.len - 1 - i, x)
+        let x = view_bits(vm.heap, w, i)
+        let y = view_bits(vm.heap, w, w.len - 1 - i)
+        set_view_bits(mut vm.heap, w, i, y)
+        set_view_bits(mut vm.heap, w, w.len - 1 - i, x)
     }
 }
 
@@ -502,7 +517,7 @@ priv fn typed_reverse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     let (o, w) = this_typed(mut vm, code, a, "reverse")?
     spend(mut vm.heap, w.len / 64)
     tick(mut vm, code)?
-    reverse_view(mut vm.heap, w)
+    reverse_view(mut vm, code, w)?
     .Object(o)
 }
 
@@ -524,7 +539,7 @@ priv fn typed_to_reversed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     spend(mut vm.heap, w.len / 64)
     tick(mut vm, code)?
     let (o, x) = copy_view(mut vm, code, w)?
-    reverse_view(mut vm.heap, x)
+    reverse_view(mut vm, code, x)?
     .Object(o)
 }
 
@@ -555,12 +570,48 @@ priv fn order_key(e: Elem, bits: u64) -> u64 {
 /// Sorts `w`'s elements into `to`, of the same type and length, which may be the same view.
 priv fn sort_view(mut vm: Vm, code: Code, w: View, to: View, f: Value) needs { Host } fails { Fault } {
     if f is .Undefined {
+        spend(mut vm.heap, w.len / 4)
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+        if elem_size(w.elem) == 1 {
+            let counts: [u64; 256] = [0; 256]
+            for i in 0..w.len {
+                let b = vm.heap.buffers.rows[w.row].bytes[w.from + i].to_u64()
+                counts[b] += 1
+            }
+            let out: u64 = to.from
+            if w.elem == .Int8 {
+                for b in 128u64..256u64 {
+                    for _ in 0..counts[b] {
+                        vm.heap.buffers.rows[to.row].bytes[out] = b.to_u8()
+                        out += 1
+                    }
+                }
+                for b in 0u64..128u64 {
+                    for _ in 0..counts[b] {
+                        vm.heap.buffers.rows[to.row].bytes[out] = b.to_u8()
+                        out += 1
+                    }
+                }
+            } else {
+                for b in 0u64..256u64 {
+                    for _ in 0..counts[b] {
+                        vm.heap.buffers.rows[to.row].bytes[out] = b.to_u8()
+                        out += 1
+                    }
+                }
+            }
+            return
+        }
+        let need = w.len * 16
+        if vm.limits.stress || vm.heap.buffer_bytes + need > vm.limits.memory {
+            collect(mut vm, code)
+            if vm.heap.buffer_bytes + need > vm.limits.memory { fail .Halt(.Memory) }
+        }
         let list: Vec<(u64, u64)> = []
         for i in 0..w.len {
             let bits = view_bits(vm.heap, w, i)
             list.push((order_key(w.elem, bits), bits))
         }
-        vm.heap.fuel -= (w.len / 4).to_i64()
         list.sort_by { x, y => x.0.cmp(y.0) }
         for i in 0..to.len { set_view_bits(mut vm.heap, to, i, list[i].1) }
         return

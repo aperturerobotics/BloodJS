@@ -61,11 +61,26 @@ priv fn map_find(m: MapData, i: Ident) -> Option<u64> {
 
 /// Sets the entry for `i`, keeping an existing key's place.
 priv fn map_put(mut m: MapData, i: Ident, key: Value, value: Value) {
-    if map_find(m, i) is .Some(at) {
-        m.entries[at].value = value
-        return
+    if !m.table.is_empty() {
+        let mask = m.table.len() - 1
+        let at = ident_hash(i) & mask
+        while m.table[at] != 0 {
+            let e = m.table[at].to_u64() - 1
+            if m.entries[e].live && m.entries[e].id == i {
+                m.entries[e].value = value
+                return
+            }
+            at = (at + 1) & mask
+        }
+        if (m.entries.len() + 1) * 2 <= m.table.len() {
+            let idx = m.entries.len()
+            m.entries.push(Entry { id: i, key, value, live: true })
+            m.live += 1
+            m.table[at] = idx.to_u32() + 1
+            return
+        }
     }
-    if (m.entries.len() + 1) * 2 > m.table.len() { map_grow(mut m) }
+    map_grow(mut m)
     m.entries.push(Entry { id: i, key, value, live: true })
     m.live += 1
     map_place(mut m, m.entries.len() - 1)

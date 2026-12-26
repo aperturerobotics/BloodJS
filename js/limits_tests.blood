@@ -409,3 +409,13 @@ test "swept object slot reuse stays clean under gc stress" {
     let src = "let s = 0; for (let i = 0; i < 60; i++) { const a = { x: i, y: i + 1 }; const b = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, j: 9, k: i }; const c = [i, i + 2]; s += a.x + b.k + c[1] } return s"
     assert eval(src, Limits { stress: true }) == "5430"
 }
+
+test "WeakMap and WeakSet collect unreachable keys and keep ephemeron chains" {
+    // 2000 unreachable keys with 10 KiB values would exceed 4 MiB if retained strongly.
+    let leak_src = "const wm = new WeakMap(); const ws = new WeakSet(); for (let i = 0; i < 2000; i++) { const k = { i }; wm.set(k, 'x'.repeat(10000)); ws.add(k) } return 1"
+    assert eval(leak_src, Limits { memory: 4 * 1024 * 1024 }) == "1"
+
+    // Ephemeron chain: k1 keeps k2 alive via wm1, which keeps its value in wm2 alive.
+    let chain_src = "const wm1 = new WeakMap(), wm2 = new WeakMap(); const k1 = {}; (() => { const k2 = {}; wm1.set(k1, k2); wm2.set(k2, { ok: 42 }) })(); for (let i = 0; i < 100; i++) { const g = [i, i + 1] } return wm2.get(wm1.get(k1)).ok"
+    assert eval(chain_src, Limits { stress: true }) == "42"
+}

@@ -615,7 +615,7 @@ priv fn check_heap(mut vm: Vm, code: Code) fails { Fault } {
 /// Frees everything out of reach.
 @inline(never)
 priv fn collect(mut vm: Vm, code: Code) {
-    let m = Marker { gray: [], ropes: [] }
+    let m = Marker { gray: [], ropes: [], weak_tables: [] }
     mark_all(mut vm.heap, mut m, vm.stack)
     mark_all(mut vm.heap, mut m, vm.roots)
     mark_all(mut vm.heap, mut m, code.consts)

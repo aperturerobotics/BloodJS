@@ -3,7 +3,7 @@
 namespace js
 
 /// What marking still has to scan.
-priv struct Marker { gray: Vec<ObjId>, ropes: Vec<StrId> }
+priv struct Marker { gray: Vec<ObjId>, ropes: Vec<StrId>, weak_tables: Vec<u32> }
 
 @inline
 priv fn mark(mut h: Heap, mut m: Marker, v: Value) {
@@ -55,8 +55,8 @@ priv fn mark_shape(mut h: Heap, mut m: Marker, s: u32) {
     for i in 0..h.shapes[s].props.len() { mark_key(mut h, h.shapes[s].props[i].key) }
 }
 
-/// Scans until nothing is left to.
-priv fn mark_drain(mut h: Heap, mut m: Marker) {
+/// Drains the gray object and rope worklists.
+priv fn drain_worklist(mut h: Heap, mut m: Marker) {
     while true {
         if m.ropes.try_pop() is .Some(s) {
             if h.strs.slots[h.strs.index(s)].value.body is .Rope { left, right, .. } {
@@ -68,6 +68,44 @@ priv fn mark_drain(mut h: Heap, mut m: Marker) {
         }
         let .Some(o) = m.gray.try_pop() else { return }
         scan(mut h, mut m, o)
+    }
+}
+
+/// Whether a weak key is reachable during the current mark phase.
+priv fn weak_key_marked(h: Heap, v: Value) -> bool {
+    match v {
+        .Object(o) => h.objs.slots[o.slot].gen == o.gen && h.objs.slots[o.slot].marked
+        .Symbol(_) => true
+        _ => false
+    }
+}
+
+/// Scans until nothing is left to, then runs ephemeron fixed-point marking for WeakMap and WeakSet.
+priv fn mark_drain(mut h: Heap, mut m: Marker) {
+    drain_worklist(mut h, mut m)
+    let progress = true
+    while progress {
+        progress = false
+        let ti: u64 = 0
+        while ti < m.weak_tables.len() {
+            let row = m.weak_tables[ti]
+            for i in 0..h.maps.rows[row].entries.len() {
+                if !h.maps.rows[row].entries[i].live { continue }
+                let e = h.maps.rows[row].entries[i]
+                if weak_key_marked(h, e.key) {
+                    let g0 = m.gray.len()
+                    let r0 = m.ropes.len()
+                    let w0 = m.weak_tables.len()
+                    if e.id.kind == 4 || e.id.kind == 6 { mark_key(mut h, Key { bits: e.id.bits }) }
+                    mark(mut h, mut m, e.value)
+                    if m.gray.len() != g0 || m.ropes.len() != r0 || m.weak_tables.len() != w0 {
+                        progress = true
+                        drain_worklist(mut h, mut m)
+                    }
+                }
+            }
+            ti += 1
+        }
     }
 }
 
@@ -88,7 +126,7 @@ priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
         }
         .String(s) => mark_str(mut h, mut m, s)
         .BigInt(b) => { let _ = arena_mark(mut h.bigs, b) }
-        .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => {
+        .Map(row) | .Set(row) => {
             for i in 0..h.maps.rows[row].entries.len() {
                 if !h.maps.rows[row].entries[i].live { continue }
                 let e = h.maps.rows[row].entries[i]
@@ -97,6 +135,7 @@ priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
                 mark(mut h, mut m, e.value)
             }
         }
+        .WeakMap(row) | .WeakSet(row) => m.weak_tables.push(row)
         .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => {
             mark_maybe(mut h, mut m, h.coroutines.rows[row].promise)
             for i in 0..h.coroutines.rows[row].stack.len() { mark(mut h, mut m, h.coroutines.rows[row].stack[i]) }
@@ -130,6 +169,11 @@ priv fn sweep(mut h: Heap) {
     for i in 0..h.units.len() { let _ = arena_mark(mut h.strs, h.units[i]) }
     for i in 0..WORDS.len() { h.strs.slots[128 + i].marked = true }
 
+    for i in 0..h.objs.slots.len() {
+        if h.objs.slots[i].marked {
+            match h.objs.slots[i].value.kind { .WeakMap(row) | .WeakSet(row) => sweep_weak_table(mut h, row), _ => {} }
+        }
+    }
     for i in 0..h.objs.slots.len() {
         if arena_is_dead(h.objs, i) { release_row(mut h, i) }
     }
@@ -303,5 +347,28 @@ priv fn sweep_objs(mut a: Arena<ObjId, Obj>) {
         }
         if a.slots[i].gen & 1 == 0 { a.free.push(i.to_u32()) }
         a.slots[i].marked = false
+    }
+}
+
+/// Drops entries whose weakly held object key is not marked in this cycle.
+priv fn sweep_weak_table(mut h: Heap, row: u32) {
+    let pruned = false
+    for i in 0..h.maps.rows[row].entries.len() {
+        if !h.maps.rows[row].entries[i].live { continue }
+        if !weak_key_marked(h, h.maps.rows[row].entries[i].key) {
+            h.maps.rows[row].entries[i].live = false
+            h.maps.rows[row].entries[i].key = .Undefined
+            h.maps.rows[row].entries[i].value = .Undefined
+            h.maps.rows[row].live -= 1
+            pruned = true
+        }
+    }
+    if pruned {
+        if h.maps.rows[row].live == 0 {
+            h.maps.rows[row].entries.clear()
+            h.maps.rows[row].table.clear()
+        } else {
+            map_grow(mut h.maps.rows[row])
+        }
     }
 }

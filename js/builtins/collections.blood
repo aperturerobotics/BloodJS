@@ -606,6 +606,14 @@ priv fn check_weak_target(mut vm: Vm, code: Code, v: Value, what: str) fails { F
 
 /// ES2021 AddToKeptObjects: keeps `v` reachable until the end of the current job.
 priv fn add_to_kept_objects(mut vm: Vm, v: Value) {
+    for existing in vm.kept_objects {
+        let same = match (existing, v) {
+            (.Object(a), .Object(b)) => a == b
+            (.Symbol(a), .Symbol(b)) => a == b
+            _ => false
+        }
+        if same { return }
+    }
     vm.kept_objects.push(v)
     charge(mut vm.heap, 1)
 }

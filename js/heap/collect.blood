@@ -182,6 +182,7 @@ priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
             for i in 0..h.closures.rows[row].cells.len() { mark_cell(mut h, mut m, h.closures.rows[row].cells[i]) }
         }
         .String(s) => mark_str(mut h, mut m, s)
+        .Symbol(s) => mark_sym(mut h, mut m, s)
         .BigInt(b) => { let _ = arena_mark(mut h.bigs, b) }
         .Map(row) | .Set(row) => {
             for i in 0..h.maps.rows[row].entries.len() {
@@ -260,7 +261,15 @@ priv fn sweep(mut h: Heap) {
     h.pending_finalizers = kept_pending
     h.pending_finalizer_head = 0
     h.pending_finalizer_live = h.pending_finalizers.len()
-    for sym in mut h.symbols { sym.marked = false }
+    for i in 0..h.symbols.len() {
+        let keep = h.symbols[i].registered || i < SYMBOLS.len() || h.symbols[i].marked
+        if h.symbols[i].live && !keep {
+            h.symbols[i].live = false
+            h.symbols[i].text = .None
+            h.free_symbols.push(i.to_u32())
+        }
+        h.symbols[i].marked = false
+    }
     for i in 0..h.objs.slots.len() {
         if arena_is_dead(h.objs, i) { release_row(mut h, i) }
     }
@@ -413,7 +422,7 @@ priv fn heap_bytes(h: Heap) -> u64 {
     }
     for i in 0..h.bigs.slots.len() { if h.bigs.slots[i].gen & 1 == 1 { n += big_bytes(h.bigs.slots[i].value) } }
     for s in h.shapes { if s.live { n += shape_bytes(s) } }
-    for s in h.symbols { n += 48 + (if s.text is .Some(t) { text_bytes(t) } else { 0 }) }
+    for s in h.symbols { if s.live { n += 48 + (if s.text is .Some(t) { text_bytes(t) } else { 0 }) } }
     n += (h.pending_finalizers.len() - h.pending_finalizer_head) * PENDING_FINALIZER_BYTES
     n
 }

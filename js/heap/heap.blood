@@ -221,6 +221,7 @@ pub struct Heap {
     /// Shapes given up since the last collection, which a cache may still name.
     priv retired: Vec<u32>
     priv symbols: Vec<Symbol>
+    priv free_symbols: Vec<u32>
     priv atoms: Atoms
     /// The one-unit ASCII strings.
     priv units: Vec<StrId>
@@ -240,7 +241,7 @@ pub fn Heap.new() -> Heap {
         objs: Arena.new(), strs: Arena.new(), cells: Arena.new(), bigs: Arena.new()
         closures: Pool.new(), maps: Pool.new(), promises: Pool.new(), coroutines: Pool.new(), regexps: Pool.new()
         buffers: Pool.new(), views: Pool.new(), weak_refs: Pool.new(), registries: Pool.new(), pending_finalizers: [], pending_finalizer_head: 0, pending_finalizer_live: 0, buffer_bytes: 0
-        shapes: [std.Default.default()], free_shapes: [], retired: [], symbols: []
+        shapes: [std.Default.default()], free_shapes: [], retired: [], symbols: [], free_symbols: []
         atoms: Atoms { table: Vec.filled(1024, 0), count: 0 }, units: [], blank: .Ascii(""), debt: 0, fuel: 0, epoch: 1
     }
     for u in 0..128u64 {

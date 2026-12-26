@@ -205,7 +205,7 @@ test "everything a program keeps counts towards memory" {
     for x in [
         "keep.push({})", "keep.push([1, 2, 3])", "keep.push('abc' + i++)", "keep.push(3n ** 20000n + BigInt(i++))", "m.set(i++, 1)", "m.set({}, 1)", "keep.push(new Map([[1, 2]]))", "keep.push(new Set())"
         "keep.push(() => keep)", "keep.push(gen())", "keep.push(gen2(...[1, 2, 3, 4, 5, 6, 7, 8]).next())", "keep.push(new Promise(() => {}))", "p.then(() => {})", "queueMicrotask(f)", "Promise.resolve().then(f)"
-        "Symbol('abcdefghijklmnop'.repeat(100))", "Symbol.for('abcdefghijklmnop'.repeat(100) + i++)", "keep.push(/[a-z]+(\\d\\p{L})/u)", "keep['k' + i++] = 1", "keep.push({ ['k' + i++]: 1 })", "keep.push(new Uint8Array(1))"
+        "keep.push(Symbol('abcdefghijklmnop'.repeat(100)))", "Symbol.for('abcdefghijklmnop'.repeat(100) + i++)", "keep.push(/[a-z]+(\\d\\p{L})/u)", "keep['k' + i++] = 1", "keep.push({ ['k' + i++]: 1 })", "keep.push(new Uint8Array(1))"
         "keep.push(new Date())", "keep.push(f.bind(null, 1, 2))", "keep.push(new Proxy({}, {}))", "console.count('k'.repeat(1000) + i++)", "keep = { keep }", "keep.push(new WeakMap([[{}, 1]]))"
         "keep.push([...'abcdefgh'])", "agen.next()", "keep.push(async () => { await p })", "wait()"
     ] {
@@ -474,4 +474,45 @@ test "deep ephemeron chain and FinalizationRegistry unregister respect worklist 
 
     let step_src = "const fr = new FinalizationRegistry(() => {}); const tok = {}; const keep = []; for (let i = 0; i < 2000; i++) { const o = {}; keep.push(o); fr.register(o, i, tok) } for (let i = 0; i < 200; i++) fr.unregister({}); return 1"
     assert eval(step_src, Limits { steps: .Some(100_000) }) == "halted HaltKind.Steps"
+}
+
+test "boxed symbol keeps weak target alive across gc" {
+    assert eval("""
+        const wm = new WeakMap();
+        let boxed;
+        let wr;
+        {
+            const sym = Symbol("boxed-secret");
+            boxed = Object(sym);
+            wm.set(sym, 42);
+            wr = new WeakRef(sym);
+        }
+        for (let i = 0; i < 4000; i++) { const tmp = { a: i, b: "pad-" + i }; }
+        const recovered = Symbol.prototype.valueOf.call(boxed);
+        return [wr.deref() === recovered, wm.get(recovered)].join(",");
+    """, Limits { memory: 1 << 20 }) == "\"true,42\""
+}
+
+test "repeated WeakRef deref in one job does not duplicate kept_objects" {
+    assert eval("""
+        const target = { ok: true };
+        const wr = new WeakRef(target);
+        let hits = 0;
+        for (let i = 0; i < 20000; i++) {
+            if (wr.deref() === target) hits++;
+        }
+        return hits;
+    """, Limits { memory: 1 << 19 }) == "20000"
+}
+
+test "dead non registered symbols are reclaimed under memory limit" {
+    assert eval("""
+        const pad = "x".repeat(512);
+        let last = "";
+        for (let i = 0; i < 4000; i++) {
+            const s = Symbol(pad + i);
+            last = s.description.slice(0, 4);
+        }
+        return last;
+    """, Limits { memory: 1 << 20 }) == "\"xxxx\""
 }

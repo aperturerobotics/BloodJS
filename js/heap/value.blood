@@ -64,6 +64,8 @@ priv struct Symbol {
     text: Option<Text>
     /// Whether `Symbol.for` made it.
     registered: bool
+    /// Whether this symbol slot currently holds a live symbol.
+    live: bool = true
     /// Reached during the current mark phase.
     marked: bool = false
 }
@@ -266,6 +268,10 @@ priv fn symbol_show(h: Heap, s: SymbolId) -> str {
 
 priv fn add_symbol(mut h: Heap, move text: Option<Text>) -> SymbolId {
     grow(mut h, 48 + (if text is .Some(t) { text_bytes(t) } else { 0 }))
-    h.symbols.push(Symbol { text: move text, registered: false })
+    if (try h.free_symbols.pop()) is .Ok(at) {
+        h.symbols[at] = Symbol { text: move text, registered: false, live: true }
+        return SymbolId { at }
+    }
+    h.symbols.push(Symbol { text: move text, registered: false, live: true })
     SymbolId { at: (h.symbols.len() - 1).to_u32() }
 }

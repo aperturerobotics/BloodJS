@@ -116,7 +116,7 @@ priv fn chosen_locale(mut vm: Vm, code: Code, v: Value, by: str = "") -> Locale 
 
 priv fn checked_locale(mut vm: Vm, code: Code, v: Value, by: str) -> Locale needs { Host } fails { Fault } {
     let s = choice_text(mut vm, code, v)?
-    if s.len() <= 255 { if read_locale(s) is .Some(l) { return l } }
+    if s.len() <= LONGEST_CHOICE { if read_locale(s) is .Some(l) { return l } }
     fail range_error(mut vm, code, "${by}invalid language tag: $s")
 }
 
@@ -196,7 +196,19 @@ priv fn read_choices(mut vm: Vm, code: Code, v: Value, names: [str]) -> Vec<Valu
 
 priv fn choice_text(mut vm: Vm, code: Code, v: Value) -> str needs { Host } fails { Fault } {
     let s = to_str(mut vm, code, v)?
-    flat_text(mut vm, s).to_utf8()
+    let t = flat_text(mut vm, s)
+    t.slice(0, std.num.min(t.len(), LONGEST_CHOICE + 1)).to_utf8()
+}
+
+/// The longest text an option or a language tag may be.
+priv const LONGEST_CHOICE: u64 = 255
+
+/// Option `v` as what a keyword of a language tag may be set to, in lower case, if it is well formed.
+priv fn keyword_text(mut vm: Vm, code: Code, v: Value) -> Option<str> needs { Host } fails { Fault } {
+    let s = choice_text(mut vm, code, v)?
+    if s.len() > LONGEST_CHOICE { return .None }
+    for p in s.split("-") { if !is_subtag(p, 3, 8) { return .None } }
+    .Some(std.text.lower(s))
 }
 
 /// Which of the texts in `from` option `v` is, if it is given.
@@ -282,10 +294,7 @@ priv fn number_form(mut vm: Vm, code: Code, l: Locale, v: Value) -> NumberForm n
     let c = read_choices(mut vm, code, v, NUMBER_CHOICES)?
     let _ = choose(mut vm, code, c[0], "localeMatcher", ["lookup", "best fit"])?
     if !(c[1] is .Undefined) {
-        f.system = std.text.lower(choice_text(mut vm, code, c[1])?)
-        for p in f.system.split("-") {
-            if !is_subtag(p, 3, 8) { fail range_error(mut vm, code, "numberingSystem is not a well-formed numbering system value") }
-        }
+        f.system = keyword_text(mut vm, code, c[1])? ?? fail range_error(mut vm, code, "numberingSystem is not a well-formed numbering system value")
     }
     let style = choose(mut vm, code, c[2], "style", ["decimal", "percent", "currency", "unit"])? ?? 0
     let money = ""

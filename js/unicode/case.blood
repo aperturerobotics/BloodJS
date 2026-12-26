@@ -21,9 +21,10 @@ priv struct TextTables {
     case: Option<CaseTables>
     normal: Option<Normalizer>
     domain: Option<DomainTables>
-    /// The letters with places of their own in the tailoring text was last compared by, and its name.
+    /// The letters with places of their own in the tailoring text was last compared by, and its row in
+    /// [[LETTER_ORDERS]].
     own: Vec<OwnLetter>
-    own_name: str
+    own_of: Option<u64>
     /// How many characters reading host names has gone over since a built-in last spent it.
     work: u64
 }

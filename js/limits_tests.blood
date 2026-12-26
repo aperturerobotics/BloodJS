@@ -311,3 +311,31 @@ test "text that is refused spends what it took" {
     }
     assert out == ""
 }
+
+test "comparing texts stops for the limits and takes little room" {
+    let n = Normalizer.new()
+    for unit in [0x301u16, 0xadu16] {
+        let a = Text.from_units(Vec.filled(200_000, unit))
+        let b = Text.from_units(Vec.filled(200_001, unit))
+        let k = Collator.new()
+        let pauses: u64 = 0
+        let got = collate(mut k, a, b, PLAIN_COLLATION, [], n)
+        while got is .None {
+            pauses += 1
+            assert k.x.ready.len() <= MOST_READY && k.x.ready.cap() <= MOST_READY * 4
+            got = collate(mut k, a, b, PLAIN_COLLATION, [], n)
+        }
+        assert pauses >= 200_000 / STRIDE
+        assert got == .Some(if unit == 0x301 { .Less } else { .Equal })
+    }
+
+    // The digits of a number count too, though their number settles the order.
+    assert eval("const a = '1'.repeat(1 << 22), b = a + '1'; for (let i = 0; i < 20; i++) a.localeCompare(b, 'en', { numeric: true }); return 1", Limits { steps: .Some(5_000_000) }) == "halted HaltKind.Steps"
+}
+
+test "only tailorings there are get letters of their own" {
+    let (none, _) = machine("'a'.localeCompare('b', 'en', { collation: 'abc-'.repeat(60) + 'abc' })")
+    assert none.tables.own_of is .None && none.tables.own.is_empty()
+    let (some, _) = machine("'a'.localeCompare('b', 'sv', { collation: 'abc' })")
+    assert some.tables.own_of is .Some(_)
+}

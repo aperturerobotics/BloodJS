@@ -203,30 +203,40 @@ priv fn string_locale_compare(mut vm: Vm, code: Code, a: Args) -> Value needs { 
     let s = this_str(mut vm, code, a, "localeCompare")?
     let m = arg_str(mut vm, code, a, 0)?
     let c = PLAIN_COLLATION
-    let tailoring = ""
+    let tailoring: Option<u64> = .None
     if a.count > 1 {
         let l = chosen_locale(mut vm, code, arg(vm, a, 1), "String.localeCompare: ")?
         c = read_collation(mut vm, code, mut l, arg(vm, a, 2))?
-        tailoring = "${l.language}-${l.collation}"
-        if tailoring != vm.tables.own_name {
+        tailoring = tailoring_of(l.language, l.collation)
+        if tailoring is .Some(i) && tailoring != vm.tables.own_of {
             if vm.tables.normal is .None { vm.tables.normal = .Some(Normalizer.new()) }
-            if vm.tables.normal is .Some(n) { vm.tables.own = own_letters(n, l.language, l.collation) }
-            vm.tables.own_name = tailoring.clone()
+            if vm.tables.normal is .Some(n) { vm.tables.own = own_letters(n, LETTER_ORDERS[i].1) }
+            vm.tables.own_of = tailoring
         }
     }
     flatten(mut vm.heap, m)
-    let (x, y) = (text_of(vm.heap, s), text_of(vm.heap, m))
-    let own: [OwnLetter] = if tailoring.is_empty() { [] } else { vm.tables.own }
-    let got: (Ordering, u64) = (.Equal, 0)
-    if x is .Ascii(p) && y is .Ascii(q) {
-        let quick = if a.count > 1 { Option<(Ordering, u64)>.None } else { collate_ascii(p, q) }
-        got = quick ?? collate(x, y, c, own, Normalizer.blank())
-    } else {
-        if vm.tables.normal is .None { vm.tables.normal = .Some(Normalizer.new()) }
-        if vm.tables.normal is .Some(n) { got = collate(x, y, c, own, n) }
+    let ascii = text_of(vm.heap, s) is .Ascii(_) && text_of(vm.heap, m) is .Ascii(_)
+    if a.count == 1 && text_of(vm.heap, s) is .Ascii(x) && text_of(vm.heap, m) is .Ascii(y) {
+        if collate_ascii(x, y) is .Some(got) {
+            spend(mut vm.heap, got.1 / 8)
+            return order_value(got.0)
+        }
     }
-    spend(mut vm.heap, got.1 / 8)
-    .Num(match got.0 { .Less => -1.0, .Equal => 0.0, .Greater => 1.0 })
+    if !ascii && vm.tables.normal is .None { vm.tables.normal = .Some(Normalizer.new()) }
+
+    // The limits are checked every so often, however long the texts are.
+    let order = Collator.new()
+    let blank = Normalizer.blank()
+    while true {
+        let own: [OwnLetter] = if tailoring is .None { [] } else { vm.tables.own }
+        let normal = if !ascii && vm.tables.normal is .Some(n) { n } else { blank }
+        let before = order.work
+        let got = collate(mut order, text_of(vm.heap, s), text_of(vm.heap, m), c, own, normal)
+        spend(mut vm.heap, (order.work - before) / 8)
+        if got is .Some(o) { return order_value(o) }
+        tick(mut vm, code)?
+    }
+    .Num(0.0)
 }
 
 /// What a language tag's keywords and the options say about comparing. A collation in the options goes into `l`.
@@ -236,8 +246,7 @@ priv fn read_collation(mut vm: Vm, code: Code, mut l: Locale, v: Value) -> Colla
     let _ = choose(mut vm, code, c[0], "${by}usage", ["sort", "search"])?
     let _ = choose(mut vm, code, c[1], "${by}localeMatcher", ["lookup", "best fit"])?
     if !(c[2] is .Undefined) {
-        l.collation = std.text.lower(choice_text(mut vm, code, c[2])?)
-        for p in l.collation.split("-") { if !is_subtag(p, 3, 8) { fail range_error(mut vm, code, "${by}collation is not a well-formed collation value") } }
+        l.collation = keyword_text(mut vm, code, c[2])? ?? fail range_error(mut vm, code, "${by}collation is not a well-formed collation value")
     }
     let first = choose(mut vm, code, c[4], "${by}caseFirst", ["upper", "lower", "false"])?
     Collation {

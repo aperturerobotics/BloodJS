@@ -1283,6 +1283,43 @@ priv fn is_anonymous(ast: Ast, e: ExprId) -> bool {
     }
 }
 
+/// Evaluates a pure numeric constant expression at compile time so it emits a single `.Num`
+/// (and feeds into `.WithNum` / `.SlotWithNum` peephole fusion).
+priv fn const_num(ast: Ast, e: ExprId) -> Option<f64> {
+    match ast.expr(e) {
+        .Num(n) => .Some(n)
+        .Paren(inner) => const_num(ast, inner)
+        .Unary { op, arg } => {
+            let x = const_num(ast, arg)?
+            match op {
+                .Neg => .Some(-x)
+                .Plus => .Some(x)
+                .BitNot => .Some((~to_int32(x)).to_f64())
+                _ => .None
+            }
+        }
+        .Binary { op, left, right } => {
+            let x = const_num(ast, left)?
+            let y = const_num(ast, right)?
+            match op {
+                .Add => .Some(x + y)
+                .Sub => .Some(x - y)
+                .Mul => .Some(x * y)
+                .Div => .Some(x / y)
+                .Mod => .Some(x % y)
+                .BitOr => .Some((to_int32(x) | to_int32(y)).to_f64())
+                .BitAnd => .Some((to_int32(x) & to_int32(y)).to_f64())
+                .BitXor => .Some((to_int32(x) ^ to_int32(y)).to_f64())
+                .Shl => .Some((to_int32(x) << (to_uint32(y) & 31).to_i32()).to_f64())
+                .Shr => .Some((to_int32(x) >> (to_uint32(y) & 31).to_i32()).to_f64())
+                .UShr => .Some((to_uint32(x) >> (to_uint32(y) & 31)).to_f64())
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
 priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
     let pos = ast.pos(e)
     g.body.pos = pos
@@ -1343,13 +1380,17 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
         .Object(props) => gen_object(mut g, ast, res, props)
         .Func(f) => gen_closure(mut g, ast, res, f, .None)
         .Class(c) => gen_class(mut g, ast, res, c, .None)
-        .Unary { op, arg } => gen_unary(mut g, ast, res, op, arg, pos)
+        .Unary { op, arg } => if const_num(ast, e) is .Some(n) { emit(mut g, .Num(n)) } else { gen_unary(mut g, ast, res, op, arg, pos) }
         .Update { inc, prefix, arg } => gen_update(mut g, ast, res, e, inc, prefix, arg, true)
         .Binary { op, left, right } => {
-            gen_expr(mut g, ast, res, left)
-            gen_expr(mut g, ast, res, right)
-            g.body.pos = pos
-            emit(mut g, binary_op(op))
+            if const_num(ast, e) is .Some(n) {
+                emit(mut g, .Num(n))
+            } else {
+                gen_expr(mut g, ast, res, left)
+                gen_expr(mut g, ast, res, right)
+                g.body.pos = pos
+                emit(mut g, binary_op(op))
+            }
         }
         .Logical { op, left, right } => {
             gen_expr(mut g, ast, res, left)

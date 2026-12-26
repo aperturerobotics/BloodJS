@@ -1,0 +1,42 @@
+/// Wave 15 regression tests for web UUID/URLSearchParams, BigInt shift/metering, and sparse array metering.
+namespace js
+
+priv layer Wave15Host: Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(n: u64) -> Option<Vec<u8>> {
+        let out: Vec<u8> = []
+        for i in 0..n { out.push((i & 0xff).to_u8()) }
+        .Some(out)
+    }
+}
+
+test "crypto.randomUUID format and URLSearchParams scans respect gc stress and step limits" {
+    provide { Wave15Host } {
+        let uuid = "const u = crypto.randomUUID(); return [u, u.length]"
+        assert run_source(uuid, Limits { stress: true }) is .Returned(got) && got == "[\"00010203-0405-4607-8809-0a0b0c0d0e0f\",36]"
+    }
+
+    let params_ok = "const p = new URLSearchParams('b=2&a=1&a=3'); p.sort(); return [p.get('a'), p.getAll('a'), p.has('b', '2'), p.has('b', '9'), p.toString()]"
+    assert eval(params_ok, Limits { stress: true }) == "[\"1\",[\"1\",\"3\"],true,false,\"a=1&a=3&b=2\"]"
+
+    let step_params = "const p = new URLSearchParams(); for (let i = 0; i < 600; i++) p.append('k' + i, 'v'); for (let i = 0; i < 200; i++) p.get('missing'); return 1"
+    assert eval(step_params, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "BigInt left shift precheck rejects oversized results and linear ops respect step limits" {
+    let shift_ok = "const big = 1n << 500000n; try { const bad = big << 600000n; return 'unexpected' } catch (e) { return e instanceof RangeError }"
+    assert eval(shift_ok, Limits { stress: true }) == "true"
+
+    let step_big = "const a = (1n << 200000n) - 1n; let x = a; for (let i = 0; i < 200; i++) x = x ^ a; return x === a"
+    assert eval(step_big, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "sparse array push_far stays exact under gc stress and respects step limits" {
+    let ok = "const a = []; a[10000] = 1; a.push(2, 3); return [a.length, a[10000], a[10001], a[10002], a.pop(), a.length]"
+    assert eval(ok, Limits { stress: true }) == "[10003,1,2,3,3,10002]"
+
+    let step_push = "const a = []; a[10000] = 1; const chunk = new Array(200).fill(7); for (let i = 0; i < 300; i++) a.push(...chunk); return a.length"
+    assert eval(step_push, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

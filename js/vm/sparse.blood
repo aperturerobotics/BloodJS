@@ -22,6 +22,7 @@ priv fn make_sparse(mut vm: Vm, o: ObjId) fails { Fault } {
 
     // An element takes about three times the room as a property.
     if n * 48 > vm.limits.memory { fail .Halt(.Memory) }
+    spend(mut vm.heap, n)
     charge(mut vm.heap, n * 2)
     let flags = elem_flags(vm, o)
     let items = take_items(mut vm, o)
@@ -184,7 +185,10 @@ priv fn push_far(mut vm: Vm, code: Code, a: Args, o: ObjId, length: u32) -> Valu
     if !obj_has(vm.heap, o, O_EXTENSIBLE) { fail type_error(mut vm, code, "Cannot add property $n, object is not extensible.") }
     let to = n + a.count.to_u64()
     if to > 4294967295 { fail range_error(mut vm, code, if a.count == 1 { "Length exceeded the maximum array length" } else { "Invalid array length" }) }
-    for i in 0..a.count { set(mut vm, code, o, index_key(length + i), arg(vm, a, i))? }
+    for i in 0..a.count {
+        tick(mut vm, code)?
+        set(mut vm, code, o, index_key(length + i), arg(vm, a, i))?
+    }
     .Num(to.to_f64())
 }
 

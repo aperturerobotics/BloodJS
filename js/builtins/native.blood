@@ -16,8 +16,11 @@ pub enum Native {
     ArraySort, ArraySplice, ArrayToLocaleString, ArrayToReversed, ArrayToSorted, ArrayToSpliced
     ArrayToString, ArrayUnshift, ArrayValues, ArrayWith, AsyncFromSyncNext, AsyncFromSyncReturn
     AsyncFromSyncThrow, AsyncGeneratorFailed, AsyncGeneratorNext, AsyncGeneratorReturn
-    AsyncGeneratorReturned, AsyncGeneratorThrow, Atob, BigIntAsIntN, BigIntAsUintN
-    BlobArrayBuffer, BlobBytes, BlobConstructor, BlobSize, BlobSlice, BlobText, BlobType
+    AsyncGeneratorReturned, AsyncGeneratorThrow, Atob, BigIntAsIntN, BigIntAsUintN, BlobArrayBuffer
+    BlobBytes, BlobConstructor, BlobSize, BlobSlice, BlobText, BlobType
+    AtomicsAdd, AtomicsAnd, AtomicsCompareExchange, AtomicsExchange, AtomicsIsLockFree, AtomicsLoad
+    AtomicsNotify, AtomicsOr, AtomicsPause, AtomicsStore, AtomicsSub, AtomicsWait
+    AtomicsXor
     BigIntConstructor, BigIntToLocaleString, BigIntToString, BigIntValueOf, BooleanConstructor
     BooleanToString, BooleanValueOf, Btoa, BytesFromBase64, BytesFromHex, BytesSetFromBase64
     BytesSetFromHex, BytesToBase64, BytesToHex, CloseRejected, CombineElement, CombineFulfilled, CombineRejected
@@ -193,6 +196,19 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .BlobSlice => blob_slice(mut vm, code, a)?
         .BlobText => blob_text(mut vm, code, a)?
         .BlobType => blob_type(mut vm, code, a)?
+        .AtomicsAdd => atomics_rmw(mut vm, code, a, "add", .Add)?
+        .AtomicsAnd => atomics_rmw(mut vm, code, a, "and", .And)?
+        .AtomicsCompareExchange => atomics_compare_exchange(mut vm, code, a)?
+        .AtomicsExchange => atomics_rmw(mut vm, code, a, "exchange", .Exchange)?
+        .AtomicsIsLockFree => atomics_is_lock_free(mut vm, code, a)?
+        .AtomicsLoad => atomics_load(mut vm, code, a)?
+        .AtomicsNotify => atomics_notify(mut vm, code, a)?
+        .AtomicsOr => atomics_rmw(mut vm, code, a, "or", .Or)?
+        .AtomicsPause => atomics_pause(mut vm, code, a)?
+        .AtomicsStore => atomics_store(mut vm, code, a)?
+        .AtomicsSub => atomics_rmw(mut vm, code, a, "sub", .Sub)?
+        .AtomicsWait => atomics_wait(mut vm, code, a)?
+        .AtomicsXor => atomics_rmw(mut vm, code, a, "xor", .Xor)?
         .BigIntAsIntN => big_int_as_int_n(mut vm, code, a)?
         .BigIntAsUintN => big_int_as_uint_n(mut vm, code, a)?
         .BigIntConstructor => big_int_constructor(mut vm, code, a)?

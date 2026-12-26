@@ -17,6 +17,7 @@ priv fn install_reflect(mut vm: Vm) {
     let f = native_fn(mut vm, "Proxy", 2, .ProxyConstructor, [])
     methods(mut vm, f, [("revocable", 2, .ProxyRevocable)])
     global(mut vm, "Proxy", .Object(f))
+    install_atomics(mut vm)
 }
 
 priv fn target_arg(mut vm: Vm, code: Code, a: Args, name: str) -> ObjId fails { Fault } {

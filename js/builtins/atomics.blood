@@ -1,0 +1,117 @@
+/// ECMAScript `Atomics` namespace for integer and BigInt typed arrays.
+namespace js
+
+priv fn install_atomics(mut vm: Vm) {
+    let a = new_object(mut vm)
+    methods(mut vm, a, [
+        ("add", 3, .AtomicsAdd), ("and", 3, .AtomicsAnd), ("compareExchange", 4, .AtomicsCompareExchange)
+        ("exchange", 3, .AtomicsExchange), ("isLockFree", 1, .AtomicsIsLockFree), ("load", 2, .AtomicsLoad)
+        ("notify", 3, .AtomicsNotify), ("or", 3, .AtomicsOr), ("pause", 0, .AtomicsPause)
+        ("store", 3, .AtomicsStore), ("sub", 3, .AtomicsSub), ("wait", 4, .AtomicsWait), ("xor", 3, .AtomicsXor)
+    ])
+    tag(mut vm, a, "Atomics")
+    global(mut vm, "Atomics", .Object(a))
+}
+
+priv fn is_atomic_elem(e: Elem) -> bool {
+    e is .Int8 | .Uint8 | .Int16 | .Uint16 | .Int32 | .Uint32 | .BigInt64 | .BigUint64
+}
+
+priv fn atomic_view_and_index(mut vm: Vm, code: Code, a: Args, name_str: str, waitable: bool = false) -> (View, u64) needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    let .Object(o) = v else { fail type_error(mut vm, code, "Atomics.$name_str requires an integer TypedArray.") }
+    let .Some(w) = typed_view(vm.heap, o) else { fail type_error(mut vm, code, "Atomics.$name_str requires an integer TypedArray.") }
+    if waitable {
+        if !(w.elem is .Int32 | .BigInt64) {
+            fail type_error(mut vm, code, "Atomics.$name_str requires an Int32Array or BigInt64Array.")
+        }
+    } else if !is_atomic_elem(w.elem) {
+        fail type_error(mut vm, code, "Atomics.$name_str does not support ${elem_name(w.elem)}Array.")
+    }
+    let idx_f = to_index(mut vm, code, arg(vm, a, 1), "Atomics.$name_str index out of range.")?
+    if idx_f >= w.len.to_f64() { fail range_error(mut vm, code, "Atomics.$name_str index out of range.") }
+    (w, idx_f.to_u64())
+}
+
+priv fn mask_elem_bits(e: Elem, bits: u64) -> u64 {
+    match e {
+        .Int8 | .Uint8 => bits & 0xff
+        .Int16 | .Uint16 => bits & 0xffff
+        .Int32 | .Uint32 => bits & 0xffff_ffff
+        _ => bits
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AtomicBinOp { Add, Sub, And, Or, Xor, Exchange }
+
+priv fn atomics_load(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (w, i) = atomic_view_and_index(mut vm, code, a, "load")?
+    read_elem(mut vm, w, i)
+}
+
+priv fn atomics_store(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (w, i) = atomic_view_and_index(mut vm, code, a, "store")?
+    let v = arg(vm, a, 2)
+    let ret: Value = if is_big_elem(w.elem) {
+        to_big(mut vm, code, v)?
+    } else {
+        let n = to_int(mut vm, code, v)?
+        .Num(if n == 0.0 { 0.0 } else { n })
+    }
+    let _ = hold(mut vm, ret)
+    let bits = to_elem(mut vm, code, w.elem, ret)?
+    set_view_bits(mut vm.heap, w, i, bits)
+    ret
+}
+
+priv fn atomics_rmw(mut vm: Vm, code: Code, a: Args, name_str: str, op: AtomicBinOp) -> Value needs { Host } fails { Fault } {
+    let (w, i) = atomic_view_and_index(mut vm, code, a, name_str)?
+    let rhs = to_elem(mut vm, code, w.elem, arg(vm, a, 2))?
+    let old = view_bits(vm.heap, w, i)
+    let next = match op {
+        .Add => mask_elem_bits(w.elem, old.wrapping_add(rhs))
+        .Sub => mask_elem_bits(w.elem, old.wrapping_sub(rhs))
+        .And => mask_elem_bits(w.elem, old & rhs)
+        .Or => mask_elem_bits(w.elem, old | rhs)
+        .Xor => mask_elem_bits(w.elem, old ^ rhs)
+        .Exchange => mask_elem_bits(w.elem, rhs)
+    }
+    set_view_bits(mut vm.heap, w, i, next)
+    elem_value(mut vm, w.elem, old)
+}
+
+priv fn atomics_compare_exchange(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (w, i) = atomic_view_and_index(mut vm, code, a, "compareExchange")?
+    let expected = mask_elem_bits(w.elem, to_elem(mut vm, code, w.elem, arg(vm, a, 2))?)
+    let replacement = mask_elem_bits(w.elem, to_elem(mut vm, code, w.elem, arg(vm, a, 3))?)
+    let old = mask_elem_bits(w.elem, view_bits(vm.heap, w, i))
+    if old == expected { set_view_bits(mut vm.heap, w, i, replacement) }
+    elem_value(mut vm, w.elem, old)
+}
+
+priv fn atomics_is_lock_free(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = to_int(mut vm, code, arg(vm, a, 0))?
+    .Bool(n == 1.0 || n == 2.0 || n == 4.0 || n == 8.0)
+}
+
+priv fn atomics_notify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, _) = atomic_view_and_index(mut vm, code, a, "notify", true)?
+    if !(arg(vm, a, 2) is .Undefined) { let _ = to_int(mut vm, code, arg(vm, a, 2))? }
+    .Num(0.0)
+}
+
+priv fn atomics_wait(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, _) = atomic_view_and_index(mut vm, code, a, "wait", true)?
+    fail type_error(mut vm, code, "Atomics.wait cannot be called on a non-shared ArrayBuffer.")
+}
+
+priv fn atomics_pause(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 0)
+    if !(v is .Undefined) {
+        let .Num(n) = v else { fail type_error(mut vm, code, "Atomics.pause argument must be an integral number.") }
+        if !n.is_finite() || n.trunc() != n { fail type_error(mut vm, code, "Atomics.pause argument must be an integral number.") }
+    }
+    tick(mut vm, code)?
+    .Undefined
+}

@@ -596,11 +596,17 @@ priv fn num_pow(x: f64, y: f64) -> f64 {
 /// The most bits a bigint may have.
 priv const MAX_BIG_BITS: u64 = (1 << 20) - 64
 
-priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Value fails { Fault } {
+priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Value needs { Host } fails { Fault } {
     let x = vm.heap.bigs.get(p).to_owned()
     let y = vm.heap.bigs.get(q).to_owned()
     let zero = y.is_zero()
-    if op is .Mul | .Div | .Mod { spend_big(mut vm, x.bit_len() / 64, y.bit_len() / 64) }
+    if op is .Mul | .Div | .Mod {
+        spend_big(mut vm, x.bit_len() / 64, y.bit_len() / 64)
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    } else if op is .Add | .Sub | .BitAnd | .BitOr | .BitXor {
+        spend(mut vm.heap, (x.bit_len() + y.bit_len()) / 256)
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    }
     let r = match op {
         .Add => x.add(y)
         .Sub => x.sub(y)
@@ -635,7 +641,9 @@ priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Valu
             let left = (op == .Shl) != y.is_neg()
             let n = big_small(y.abs())
             if left {
-                if !x.is_zero() && n > MAX_BIG_BITS { fail too_big(mut vm, code) }
+                if !x.is_zero() && (n > MAX_BIG_BITS || x.bit_len() + n > MAX_BIG_BITS) { fail too_big(mut vm, code) }
+                spend(mut vm.heap, (x.bit_len() + n) / 256)
+                if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
                 if x.is_zero() { move x } else { x.shl(n) }
             } else {
                 if n > MAX_BIG_BITS { if x.is_neg() { std.bigint.BigInt.one().neg() } else { std.bigint.BigInt.zero() } } else { x.shr(n) }

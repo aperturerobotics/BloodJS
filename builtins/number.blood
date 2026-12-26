@@ -581,10 +581,11 @@ priv fn math_hypot(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
         let r = lo / hi
         return .Num(hi * std.f64.sqrt(1.0 + r * r))
     }
-    let list: Vec<f64> = []
+    let list: Vec<f64> = Vec.with_capacity(a.count.to_u64())
     let top: f64 = 0.0
     let nan = false
     for i in 0..a.count {
+        tick(mut vm, code)?
         let n = arg_num(mut vm, code, a, i)?.abs()
         if n.is_nan() { nan = true } else { top = std.f64.max(top, n) }
         list.push(n)
@@ -610,6 +611,7 @@ priv fn math_sum_precise(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     let at = iter_operands(mut vm, code, arg(vm, a, 0))?
     let sum = ExactSum.new()
     while iter_next(mut vm, code, at)? is .Some(v) {
+        tick(mut vm, code)?
         let .Num(n) = v else {
             match type_error(mut vm, code, "Math.sumPrecise expects an iterable of numbers.") {
                 .Throw(e) => fail close_with(mut vm, code, at, hold(mut vm, e))?

@@ -589,7 +589,7 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
     check_length(mut vm, code, n)?
     let out = hold_obj(mut vm, new_array(mut vm, []))
     if n > 0 && kind_of(vm.heap, o) is .Array {
-        let cap = std.num.min(n, vm.heap.objs.get(o).items.len())
+        let cap = std.num.min(std.num.min(n, vm.heap.objs.get(o).items.len()), 256)
         if cap > 0 && has_room(vm, cap) {
             let orow = vm.heap.objs.index(out)
             vm.heap.objs.slots[orow].value.items.reserve(cap)

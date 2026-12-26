@@ -498,6 +498,7 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
                         }
                         if lacks_to_json(mut vm, code, v) {
                             write_json(mut vm, code, mut w, v)?
+                            vm.roots.truncate(floor)
                             continue
                         }
                     }
@@ -617,6 +618,9 @@ priv fn plain_shape_direct(mut vm: Vm, code: Code, o: ObjId) -> bool {
         if v is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined | .Symbol(_) | .Hole { continue }
         if v is .Object(child) && kind_of(vm.heap, child) is .Array && lacks_to_json(mut vm, code, v) {
             let crow = vm.heap.objs.index(child)
+            let len = vm.heap.objs.slots[crow].value.items.len()
+            if len > 32 { return false }
+            spend(mut vm.heap, len)
             let ok = for item in vm.heap.objs.slots[crow].value.items {
                 if !(item is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined) { break false }
             } else { true }

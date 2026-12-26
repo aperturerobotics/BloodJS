@@ -366,3 +366,18 @@ test "locale lists respect the array limit and skip holes" {
     assert eval("'a'.localeCompare('b', [, 'en'])", Limits {}) == "-1"
     assert eval("try { 'a'.localeCompare('b', [undefined]); return 'ok' } catch (e) { return e.name }", Limits {}) == "\"TypeError\""
 }
+
+test "throwing map does not reserve unbounded memory" {
+    let src = "const big = new Array(50000).fill(1); let caught = 0; for (let i = 0; i < 40; i++) { try { big.map(() => { throw 0 }) } catch (e) { caught++ } } return caught"
+    assert eval(src, Limits { memory: 4 * 1024 * 1024 }) == "40"
+}
+
+test "JSON.stringify over large shared arrays stops on step limit" {
+    let src = "const big = new Array(20000).fill(1); const rows = []; for (let i = 0; i < 500; i++) rows.push({ a: big }); return JSON.stringify(rows).length"
+    assert eval(src, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "swept object slot reuse stays clean under gc stress" {
+    let src = "let s = 0; for (let i = 0; i < 60; i++) { const a = { x: i, y: i + 1 }; const b = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, j: 9, k: i }; const c = [i, i + 2]; s += a.x + b.k + c[1] } return s"
+    assert eval(src, Limits { stress: true }) == "5430"
+}

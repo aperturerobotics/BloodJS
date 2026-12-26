@@ -602,12 +602,11 @@ priv fn sort_view(mut vm: Vm, code: Code, w: View, to: View, f: Value) needs { H
             }
             return
         }
-        let need = w.len * 16
-        if vm.limits.stress || vm.heap.buffer_bytes + need > vm.limits.memory {
+        if vm.limits.stress || !has_room(vm, w.len) {
             collect(mut vm, code)
-            if vm.heap.buffer_bytes + need > vm.limits.memory { fail .Halt(.Memory) }
+            if !has_room(vm, w.len) { fail .Halt(.Memory) }
         }
-        let list: Vec<(u64, u64)> = []
+        let list: Vec<(u64, u64)> = Vec.with_capacity(w.len)
         for i in 0..w.len {
             let bits = view_bits(vm.heap, w, i)
             list.push((order_key(w.elem, bits), bits))

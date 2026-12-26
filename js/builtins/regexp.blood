@@ -93,7 +93,7 @@ priv fn this_regexp(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, u32) 
 
 /// Searches `s`, which must be flat, for regexp `row` from `from`, at `from` alone when `sticky`. Gives
 /// the bounds of each group, with [[UNSET]] for one that took no part.
-priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -> Option<Vec<u32>> fails { Fault } {
+priv fn search_regexp(mut vm: Vm, code: Code, row: u32, s: StrId, from: u64, sticky: bool) -> Option<Vec<u32>> needs { Host } fails { Fault } {
     let m = std.mem.replace(mut vm.matcher, blank_matcher())
     m.fuel = MATCH_FUEL
     let t = text_of(vm.heap, s)
@@ -110,11 +110,21 @@ priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -
             if !sticky {
                 match first {
                     .Exact(u) => {
-                        while at < n && t.unit(at) != u { at += 1 }
+                        if m.fuel <= 0 { out_of_time = true; break }
+                        let start_at = at
+                        let scan_end = std.num.min(n, at + m.fuel.to_u64())
+                        while at < scan_end && t.unit(at) != u { at += 1 }
+                        m.fuel -= (at - start_at).to_i64()
+                        if at < n && t.unit(at) != u { out_of_time = true; break }
                         if at >= n { break }
                     }
                     .AsciiFold(lower) => {
-                        while at < n && (t.unit(at) | 32) != lower { at += 1 }
+                        if m.fuel <= 0 { out_of_time = true; break }
+                        let start_at = at
+                        let scan_end = std.num.min(n, at + m.fuel.to_u64())
+                        while at < scan_end && (t.unit(at) | 32) != lower { at += 1 }
+                        m.fuel -= (at - start_at).to_i64()
+                        if at < n && (t.unit(at) | 32) != lower { out_of_time = true; break }
                         if at >= n { break }
                     }
                     _ => {}
@@ -134,6 +144,7 @@ priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -
         }
     }
     vm.heap.fuel -= (MATCH_FUEL - m.fuel) / 64
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     if out_of_time { fail .Halt(.Timeout) }
     let bounds: Option<Vec<u32>> = if found { .Some(m.saves.clone()) } else { .None }
 
@@ -204,7 +215,7 @@ priv fn exec_bounds(mut vm: Vm, code: Code, o: ObjId, row: u32, s: StrId) -> Opt
         }
         from = std.num.max(last, 0.0).to_u64()
     }
-    let r = search_regexp(mut vm, row, s, from, sticky)?
+    let r = search_regexp(mut vm, code, row, s, from, sticky)?
     if moves {
         let next: f64 = if r is .Some(b) { b[1].to_f64() } else { 0.0 }
         set_last_index(mut vm, code, o, next)?
@@ -590,14 +601,14 @@ priv fn reg_exp_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     let whole = flags.contains("u") || flags.contains("v")
     let n = str_len(vm.heap, s)
     if n == 0 {
-        if search_regexp(mut vm, row, s, 0, true)? is .None { push_item(mut vm.heap, out, .Str(s)) }
+        if search_regexp(mut vm, code, row, s, 0, true)? is .None { push_item(mut vm.heap, out, .Str(s)) }
         return .Object(out)
     }
     let from: u64 = 0
     let at: u64 = 0
     while at < n {
         tick(mut vm, code)?
-        let .Some(b) = search_regexp(mut vm, row, s, at, false)? else { break }
+        let .Some(b) = search_regexp(mut vm, code, row, s, at, false)? else { break }
         let start = b[0].to_u64()
         let end = b[1].to_u64()
         if start >= n { break }

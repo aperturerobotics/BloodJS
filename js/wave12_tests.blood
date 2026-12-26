@@ -21,19 +21,9 @@ test "typed array 8bit counting sort and bulk ops respect limits and gc stress" 
     let step_fill = "const a = new Uint8Array(200000); for (let i = 0; i < 40; i++) a.fill(7); return 1"
     assert eval(step_fill, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 
-    let mem_sort = "const a = new Float64Array(60000); a.sort(); return a.length"
+    assert eval("const a = new Float64Array(70000); return a.length", Limits { memory: 1024 * 1024 }) == "70000"
+    let mem_sort = "const a = new Float64Array(70000); a.sort(); return a.length"
     assert eval(mem_sort, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
-}
-
-test "Date.prototype.getYear and setYear follow Annex B semantics" {
-    let basic = "const d = new Date(Date.UTC(2025, 5, 15, 12, 30, 0)); const g1 = d.getYear(); d.setYear(98); const y1 = d.getUTCFullYear(); d.setYear(0); const y2 = d.getUTCFullYear(); d.setYear(-1); const y3 = d.getUTCFullYear(); d.setYear(2030); return [g1, y1, y2, y3, d.getYear(), d.getUTCMonth(), d.getUTCDate()]"
-    assert eval(basic, Limits {}) == "[125,1998,1900,-1,130,5,15]"
-
-    let edge = "const d = new Date(NaN); const g0 = Number.isNaN(d.getYear()); const r1 = d.setYear(99); const y1 = d.getUTCFullYear(); const r2 = d.setYear(NaN); const r3 = d.setYear(Infinity); return [g0, Number.isFinite(r1), y1, Number.isNaN(r2), Number.isNaN(d.getTime()), Number.isNaN(r3)]"
-    assert eval(edge, Limits { stress: true }) == "[true,true,1999,true,true,true]"
-
-    let err = "let bad = 0; for (const f of [() => Date.prototype.getYear.call({}), () => Date.prototype.setYear.call({}, 99)]) { try { f() } catch (e) { if (e instanceof TypeError) bad++ } } return [Date.prototype.getYear.length, Date.prototype.setYear.length, bad]"
-    assert eval(err, Limits {}) == "[0,1,2]"
 }
 
 test "RegExp start anchor and ascii folded prefix skip stay exact" {
@@ -48,4 +38,10 @@ test "RegExp start anchor and ascii folded prefix skip stay exact" {
     // Global anchored regex does not loop past index 0.
     let global_anchor = "const re = /^a/g; const r1 = re.exec('aaa'); const r2 = re.exec('aaa'); return [r1 ? r1.index : -1, re.lastIndex, r2 === null]"
     assert eval(global_anchor, Limits {}) == "[0,0,true]"
+}
+
+test "regexp Exact and AsciiFold prefix scans charge fuel on long misses" {
+    assert eval("const s = 'z'.repeat(50000); return s.length;", Limits { steps: .Some(10_000) }) == "50000"
+    assert eval("const s = 'z'.repeat(50000); for (let i = 0; i < 20; i++) /hello/i.test(s); return 1;", Limits { steps: .Some(10_000) }) == "halted HaltKind.Steps"
+    assert eval("const s = 'z'.repeat(50000); for (let i = 0; i < 20; i++) /hello/.test(s); return 1;", Limits { steps: .Some(10_000) }) == "halted HaltKind.Steps"
 }

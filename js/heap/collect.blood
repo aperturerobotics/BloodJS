@@ -136,6 +136,14 @@ priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
             }
         }
         .WeakMap(row) | .WeakSet(row) => m.weak_tables.push(row)
+        .FinalizationRegistry(row) => {
+            mark(mut h, mut m, h.registries.rows[row].cleanup)
+            for i in 0..h.registries.rows[row].cells.len() {
+                if h.registries.rows[row].cells[i].live {
+                    mark(mut h, mut m, h.registries.rows[row].cells[i].held)
+                }
+            }
+        }
         .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => {
             mark_maybe(mut h, mut m, h.coroutines.rows[row].promise)
             for i in 0..h.coroutines.rows[row].stack.len() { mark(mut h, mut m, h.coroutines.rows[row].stack[i]) }
@@ -171,7 +179,16 @@ priv fn sweep(mut h: Heap) {
 
     for i in 0..h.objs.slots.len() {
         if h.objs.slots[i].marked {
-            match h.objs.slots[i].value.kind { .WeakMap(row) | .WeakSet(row) => sweep_weak_table(mut h, row), _ => {} }
+            match h.objs.slots[i].value.kind {
+                .WeakMap(row) | .WeakSet(row) => sweep_weak_table(mut h, row)
+                .WeakRef(row) => {
+                    if h.weak_refs.rows[row].target is .Some(v) && !weak_key_marked(h, v) {
+                        h.weak_refs.rows[row].target = .None
+                    }
+                }
+                .FinalizationRegistry(row) => sweep_registry(mut h, ObjId { slot: i.to_u32(), gen: h.objs.slots[i].gen }, row)
+                _ => {}
+            }
         }
     }
     for i in 0..h.objs.slots.len() {
@@ -225,6 +242,8 @@ priv fn release_row(mut h: Heap, at: u64) {
     match h.objs.slots[at].value.kind {
         .Function(row) => h.closures.release(row)
         .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => h.maps.release(row)
+        .WeakRef(row) => h.weak_refs.release(row)
+        .FinalizationRegistry(row) => h.registries.release(row)
         .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => h.coroutines.release(row)
         .Promise(row) => h.promises.release(row)
         .RegExp(row) => h.regexps.release(row)
@@ -271,6 +290,8 @@ priv fn own_bytes(kind: Kind) -> u64 {
         .Function(_) | .TypedArray(_) | .DataView(_) => 48
         .Promise(_) => 64
         .Map(_) | .Set(_) | .WeakMap(_) | .WeakSet(_) => 72
+        .WeakRef(_) => 32
+        .FinalizationRegistry(_) => 48
         .Generator(_) | .AsyncGenerator(_) | .Coroutine(_) => 208
         .RegExp(_) => 160
         _ => 0
@@ -296,6 +317,7 @@ priv fn row_bytes(h: Heap, kind: Kind) -> u64 {
         .Function(row) => h.closures.rows[row].cells.len() * 8
         .Promise(row) => h.promises.rows[row].reactions.len() * REACTION_BYTES
         .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => h.maps.rows[row].entries.len() * 56 + h.maps.rows[row].table.len() * 4
+        .FinalizationRegistry(row) => h.registries.rows[row].cells.len() * 48
         .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => {
             h.coroutines.rows[row].stack.len() * 16 + h.coroutines.rows[row].tries.len() * 8 + h.coroutines.rows[row].queue.len() * 40
         }
@@ -371,4 +393,25 @@ priv fn sweep_weak_table(mut h: Heap, row: u32) {
             map_grow(mut h.maps.rows[row])
         }
     }
+}
+
+/// Queues cleanup jobs for swept targets of a live `FinalizationRegistry` and clears dead unregister tokens.
+priv fn sweep_registry(mut h: Heap, reg: ObjId, row: u32) {
+    let pruned = false
+    for i in 0..h.registries.rows[row].cells.len() {
+        if !h.registries.rows[row].cells[i].live { continue }
+        let target = h.registries.rows[row].cells[i].target
+        if !weak_key_marked(h, target) {
+            let held = h.registries.rows[row].cells[i].held
+            h.registries.rows[row].cells[i].live = false
+            h.registries.rows[row].cells[i].target = .Undefined
+            h.registries.rows[row].cells[i].held = .Undefined
+            h.registries.rows[row].cells[i].token = .None
+            h.pending_finalizers.push(PendingFinalizer { registry: reg, held })
+            pruned = true
+        } else if h.registries.rows[row].cells[i].token is .Some(tok) && !weak_key_marked(h, tok) {
+            h.registries.rows[row].cells[i].token = .None
+        }
+    }
+    if pruned { h.registries.rows[row].cells.retain { c => c.live } }
 }

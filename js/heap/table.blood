@@ -182,3 +182,23 @@ impl std.Default for Coroutine {
 priv fn request_at(h: Heap, row: u32, i: u64) -> Option<Request> {
     if h.coroutines.rows[row].queue.get(i) is .Some(r) { .Some(Request { how: r.how, value: r.value, to: r.to }) } else { .None }
 }
+
+/// A `WeakRef`'s weakly held target, cleared by the collector when swept.
+@derive(Copy) priv struct WeakRefData { target: Option<Value> }
+
+impl std.Default for WeakRefData {
+    fn default() -> Self { WeakRefData { target: .None } }
+}
+
+/// One registration in a `FinalizationRegistry`.
+@derive(Copy) priv struct RegistryCell { target: Value, held: Value, token: Option<Value>, live: bool }
+
+/// A `FinalizationRegistry`'s cleanup callback and registrations.
+priv struct RegistryData { cleanup: Value, cells: Vec<RegistryCell> }
+
+impl std.Default for RegistryData {
+    fn default() -> Self { RegistryData { cleanup: .Undefined, cells: [] } }
+}
+
+/// A queued cleanup invocation produced when a registered target is swept.
+@derive(Copy) priv struct PendingFinalizer { registry: ObjId, held: Value }

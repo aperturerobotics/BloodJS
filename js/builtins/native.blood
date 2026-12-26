@@ -76,7 +76,8 @@ pub enum Native {
     TypedOf, TypedReverse, TypedSet, TypedShared, TypedSlice, TypedSort, TypedSubarray, TypedTag
     TypedToReversed, TypedToSorted, TypedWith, WeakMapConstructor, WeakMapDelete, WeakMapGet
     WeakMapGetOrInsert, WeakMapGetOrInsertComputed
-    WeakMapHas, WeakMapSet, WeakSetAdd, WeakSetConstructor, WeakSetDelete, WeakSetHas, WrapResult
+    WeakMapHas, WeakMapSet, WeakRefConstructor, WeakRefDeref, WeakSetAdd, WeakSetConstructor, WeakSetDelete, WeakSetHas
+    FinalizationRegistryConstructor, FinalizationRegistryRegister, FinalizationRegistryUnregister, WrapResult
     WrapperNext, WrapperReturn
     UrlConstructor, UrlCanParse, UrlParse, UrlGet, UrlSet, UrlToString, ParamsConstructor, ParamsSize, ParamsAppend, ParamsDelete, ParamsGet, ParamsGetAll, ParamsHas, ParamsSet, ParamsSort, ParamsKeys, ParamsValues, ParamsEntries, ParamsToString, ParamsForEach, HeadersConstructor, HeadersAppend, HeadersDelete, HeadersGet, HeadersGetSetCookie, HeadersHas, HeadersSet, HeadersKeys, HeadersValues, HeadersEntries, HeadersForEach, CryptoRandomUuid, CryptoGetRandomValues
     BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
@@ -579,6 +580,11 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .WeakMapGetOrInsertComputed => weak_map_get_or_insert_computed(mut vm, code, a)?
         .WeakMapHas => weak_map_has(mut vm, code, a)?
         .WeakMapSet => weak_map_set(mut vm, code, a)?
+        .WeakRefConstructor => weak_ref_constructor(mut vm, code, a)?
+        .WeakRefDeref => weak_ref_deref(mut vm, code, a)?
+        .FinalizationRegistryConstructor => finalization_registry_constructor(mut vm, code, a)?
+        .FinalizationRegistryRegister => finalization_registry_register(mut vm, code, a)?
+        .FinalizationRegistryUnregister => finalization_registry_unregister(mut vm, code, a)?
         .WeakSetAdd => weak_set_add(mut vm, code, a)?
         .WeakSetConstructor => weak_set_constructor(mut vm, code, a)?
         .WeakSetDelete => weak_set_delete(mut vm, code, a)?
@@ -591,5 +597,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
 }

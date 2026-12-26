@@ -101,6 +101,8 @@ priv fn kind_tag(k: Kind) -> str {
         .Set(_) => "Set"
         .WeakMap(_) => "WeakMap"
         .WeakSet(_) => "WeakSet"
+        .WeakRef(_) => "WeakRef"
+        .FinalizationRegistry(_) => "FinalizationRegistry"
         .Promise(_) => "Promise"
         .Generator(_) => "Generator"
         .AsyncGenerator(_) => "AsyncGenerator"

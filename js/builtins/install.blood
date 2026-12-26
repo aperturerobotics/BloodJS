@@ -37,6 +37,8 @@ priv struct Realm {
     set: ObjId
     weak_map: ObjId
     weak_set: ObjId
+    weak_ref: ObjId
+    finalization_registry: ObjId
     regexp: ObjId
     date: ObjId
     array_buffer: ObjId
@@ -70,7 +72,7 @@ priv fn blank_realm(o: ObjId) -> Realm {
         errors: [o, o, o, o, o, o, o, o, o], iterator: o, async_iterator: o, array_iter: o, map_iter: o, set_iter: o
         string_iter: o, regexp_iter: o, helper: o, wrapper: o, async_from_sync: o, modules: o, import_meta: .Undefined, generator: o, async_generator: o
         generator_function: o, async_generator_function: o, async_function: o, promise: o, map: o, set: o
-        weak_map: o, weak_set: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o
+        weak_map: o, weak_set: o, weak_ref: o, finalization_registry: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o
         typed_protos: [o, o, o, o, o, o, o, o, o, o, o, o], buffer: o, url: o, params: o, params_iter: o, headers: o, headers_iter: o, text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined
         array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, iter_next: .Undefined, generator_next: .Undefined
         object_shape: 0, array_shape: 0
@@ -82,7 +84,7 @@ priv fn mark_realm(mut h: Heap, mut m: Marker, r: Realm) {
         r.global, r.object, r.function, r.array, r.string, r.number, r.boolean, r.symbol, r.bigint, r.iterator
         r.async_iterator, r.array_iter, r.map_iter, r.set_iter, r.string_iter, r.regexp_iter, r.helper, r.wrapper
         r.async_from_sync, r.modules, r.generator, r.async_generator, r.generator_function, r.async_generator_function
-        r.async_function, r.promise, r.map, r.set, r.weak_map, r.weak_set, r.regexp, r.date, r.has_instance
+        r.async_function, r.promise, r.map, r.set, r.weak_map, r.weak_set, r.weak_ref, r.finalization_registry, r.regexp, r.date, r.has_instance
         r.array_buffer, r.data_view, r.typed, r.buffer, r.url, r.params, r.params_iter, r.headers, r.headers_iter, r.text_encoder, r.text_decoder
     ] { mark_obj(mut h, mut m, o) }
     for o in r.errors { mark_obj(mut h, mut m, o) }

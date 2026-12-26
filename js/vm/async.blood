@@ -102,7 +102,20 @@ priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fa
                 if vm.heap.promises.rows[row].state != .Pending { return }
             }
         }
-        if vm.jobs.is_empty() { return }
+        if vm.jobs.is_empty() {
+            if vm.heap.pending_finalizers.is_empty() { return }
+            tick(mut vm, code)?
+            let .Some(f) = vm.heap.pending_finalizers.try_remove(0) else { return }
+            let floor = vm.roots.len()
+            let _ = hold_obj(mut vm, f.registry)
+            let _ = hold(mut vm, f.held)
+            if kind_of(vm.heap, f.registry) is .FinalizationRegistry(row) {
+                let cleanup = vm.heap.registries.rows[row].cleanup
+                let _ = call(mut vm, code, cleanup, .Undefined, [f.held])?
+            }
+            vm.roots.truncate(floor)
+            continue
+        }
 
         // A collection may come here, while the queue still holds the job.
         tick(mut vm, code)?

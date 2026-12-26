@@ -136,6 +136,18 @@ priv fn install_collections(mut vm: Vm) {
     methods(mut vm, ws, [("add", 1, .WeakSetAdd), ("has", 1, .WeakSetHas), ("delete", 1, .WeakSetDelete)])
     tag(mut vm, ws, "WeakSet")
     let _ = constructor(mut vm, "WeakSet", 0, .WeakSetConstructor, ws)
+
+    let wr = proto_object(mut vm, vm.realm.object)
+    vm.realm.weak_ref = wr
+    methods(mut vm, wr, [("deref", 0, .WeakRefDeref)])
+    tag(mut vm, wr, "WeakRef")
+    let _ = constructor(mut vm, "WeakRef", 1, .WeakRefConstructor, wr)
+
+    let fr = proto_object(mut vm, vm.realm.object)
+    vm.realm.finalization_registry = fr
+    methods(mut vm, fr, [("register", 2, .FinalizationRegistryRegister), ("unregister", 1, .FinalizationRegistryUnregister)])
+    tag(mut vm, fr, "FinalizationRegistry")
+    let _ = constructor(mut vm, "FinalizationRegistry", 1, .FinalizationRegistryConstructor, fr)
 }
 
 /// Which collection a method belongs to.
@@ -535,7 +547,7 @@ priv fn set_is_disjoint_from(mut vm: Vm, code: Code, a: Args) -> Value needs { H
     .Bool(!like_finds(mut vm, code, s, "isDisjointFrom", row, true)?)
 }
 
-// Weak collections hold their keys: nothing a program can do tells, except that memory stays in use.
+// Weak collections drop unreachable object keys during collection.
 
 priv fn weak_key(mut vm: Vm, code: Code, v: Value, t: Table) fails { Fault } {
     let ok = v is .Object(_) || v is .Symbol(s) && !vm.heap.symbols[s.at].registered
@@ -584,4 +596,83 @@ priv fn weak_set_has(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
 priv fn weak_set_delete(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let row = this_table(mut vm, code, a, .WeakSet, "delete")?
     .Bool(table_delete(mut vm, row, arg(vm, a, 0)))
+}
+
+/// Checks that `v` can be held weakly (an object or a non-registered symbol).
+priv fn check_weak_target(mut vm: Vm, code: Code, v: Value, what: str) fails { Fault } {
+    let ok = v is .Object(_) || v is .Symbol(s) && !vm.heap.symbols[s.at].registered
+    if !ok { fail type_error(mut vm, code, "$what: ${describe(vm, v)} cannot be held weakly.") }
+}
+
+priv fn weak_ref_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor WeakRef requires 'new'.") }
+    let target = arg(vm, a, 0)
+    check_weak_target(mut vm, code, target, "WeakRef target")?
+    let proto = target_proto(mut vm, code, a.target, vm.realm.weak_ref)?
+    let row = vm.heap.weak_refs.add(WeakRefData { target: .Some(target) })
+    .Object(add_obj(mut vm.heap, .Some(proto), .WeakRef(row)))
+}
+
+priv fn weak_ref_deref(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .WeakRef(row) {
+            return vm.heap.weak_refs.rows[row].target ?? .Undefined
+        }
+    }
+    fail type_error(mut vm, code, "WeakRef.prototype.deref called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn this_registry(mut vm: Vm, code: Code, a: Args, method: str) -> u32 fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .FinalizationRegistry(row) { return row }
+    }
+    fail type_error(mut vm, code, "FinalizationRegistry.prototype.$method called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn finalization_registry_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor FinalizationRegistry requires 'new'.") }
+    let cb = arg(vm, a, 0)
+    if !is_callable(vm, cb) { fail type_error(mut vm, code, "FinalizationRegistry: cleanup callback must be a function") }
+    let proto = target_proto(mut vm, code, a.target, vm.realm.finalization_registry)?
+    let row = vm.heap.registries.add(RegistryData { cleanup: cb, cells: [] })
+    .Object(add_obj(mut vm.heap, .Some(proto), .FinalizationRegistry(row)))
+}
+
+priv fn finalization_registry_register(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_registry(mut vm, code, a, "register")?
+    let target = arg(vm, a, 0)
+    let held = arg(vm, a, 1)
+    let raw_tok = arg(vm, a, 2)
+    check_weak_target(mut vm, code, target, "FinalizationRegistry.prototype.register target")?
+    if same_value(mut vm, target, held) {
+        fail type_error(mut vm, code, "FinalizationRegistry.prototype.register: target and heldValue cannot be the same")
+    }
+    let token: Option<Value> = if raw_tok is .Undefined { .None } else {
+        check_weak_target(mut vm, code, raw_tok, "FinalizationRegistry.prototype.register unregisterToken")?
+        .Some(raw_tok)
+    }
+    vm.heap.registries.rows[row].cells.push(RegistryCell { target, held, token, live: true })
+    charge(mut vm.heap, 3)
+    .Undefined
+}
+
+priv fn finalization_registry_unregister(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let row = this_registry(mut vm, code, a, "unregister")?
+    let tok = arg(vm, a, 0)
+    check_weak_target(mut vm, code, tok, "FinalizationRegistry.prototype.unregister token")?
+    let removed = false
+    for i in 0..vm.heap.registries.rows[row].cells.len() {
+        if !vm.heap.registries.rows[row].cells[i].live { continue }
+        if vm.heap.registries.rows[row].cells[i].token is .Some(t) && same_value(mut vm, t, tok) {
+            vm.heap.registries.rows[row].cells[i].live = false
+            vm.heap.registries.rows[row].cells[i].target = .Undefined
+            vm.heap.registries.rows[row].cells[i].held = .Undefined
+            vm.heap.registries.rows[row].cells[i].token = .None
+            removed = true
+        }
+    }
+    if removed { vm.heap.registries.rows[row].cells.retain { c => c.live } }
+    .Bool(removed)
 }

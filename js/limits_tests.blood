@@ -419,3 +419,25 @@ test "WeakMap and WeakSet collect unreachable keys and keep ephemeron chains" {
     let chain_src = "const wm1 = new WeakMap(), wm2 = new WeakMap(); const k1 = {}; (() => { const k2 = {}; wm1.set(k1, k2); wm2.set(k2, { ok: 42 }) })(); for (let i = 0; i < 100; i++) { const g = [i, i + 1] } return wm2.get(wm1.get(k1)).ok"
     assert eval(chain_src, Limits { stress: true }) == "42"
 }
+
+test "WeakRef deref clears when target is collected and validates weak targets" {
+    let live_src = "const o = { x: 7 }; const r = new WeakRef(o); return [r.deref() === o, r.deref().x, Object.prototype.toString.call(r)]"
+    assert eval(live_src, Limits {}) == "[true,7,\"[object WeakRef]\"]"
+
+    let dead_src = "let r; (() => { const tmp = { n: 99 }; r = new WeakRef(tmp) })(); for (let i = 0; i < 60; i++) { const g = [i, i + 1] } return r.deref() === undefined"
+    assert eval(dead_src, Limits { stress: true }) == "true"
+
+    let sym_src = "const s = Symbol('local'); const r = new WeakRef(s); let bad = 0; for (const f of [() => WeakRef({}), () => new WeakRef(1), () => new WeakRef(Symbol.for('g'))]) { try { f() } catch (e) { if (e instanceof TypeError) bad++ } } return [r.deref() === s, bad]"
+    assert eval(sym_src, Limits {}) == "[true,3]"
+
+    let sub_src = "class MyRef extends WeakRef {} const o = {}; const r = new MyRef(o); return [r instanceof MyRef, r instanceof WeakRef, r.deref() === o]"
+    assert eval(sub_src, Limits {}) == "[true,true,true]"
+}
+
+test "FinalizationRegistry runs cleanup on collected targets and respects unregister" {
+    let run_src = "const log = []; let done; const p = new Promise(r => { done = r }); const fr = new FinalizationRegistry(v => { log.push(v); done([log, removed, removedAgain, Object.prototype.toString.call(fr)]) }); const tok = {}; let b = { id: 2 }; (() => { const a = { id: 1 }; fr.register(a, 'a'); fr.register(b, 'b', tok) })(); const removed = fr.unregister(tok); const removedAgain = fr.unregister(tok); b = null; for (let i = 0; i < 60; i++) { const g = [i, i + 1] } return p"
+    assert eval(run_src, Limits { stress: true }) == "[[\"a\"],true,false,\"[object FinalizationRegistry]\"]"
+
+    let err_src = "const fr = new FinalizationRegistry(() => {}); const o = {}; let bad = 0; for (const f of [() => FinalizationRegistry(() => {}), () => new FinalizationRegistry(123), () => fr.register(1, 'h'), () => fr.register(o, o), () => fr.register(o, 'h', 1), () => fr.unregister(1)]) { try { f() } catch (e) { if (e instanceof TypeError) bad++ } } return bad"
+    assert eval(err_src, Limits {}) == "6"
+}

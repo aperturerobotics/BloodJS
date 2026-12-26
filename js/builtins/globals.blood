@@ -506,6 +506,8 @@ priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<Ob
         .Headers => out.push(shown_headers(mut vm, o))
         .WeakMap(_) => out.push("WeakMap { <items unknown> }")
         .WeakSet(_) => out.push("WeakSet { <items unknown> }")
+        .WeakRef(_) => out.push("WeakRef {}")
+        .FinalizationRegistry(_) => out.push("FinalizationRegistry {}")
         .Boolean(b) => out.push(if b { "true" } else { "false" })
         .Number(n) => out.push(num_to_str(n))
         .String(s) => out.push(quoted(flat_text(mut vm, s)))

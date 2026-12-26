@@ -629,6 +629,11 @@ priv fn collect(mut vm: Vm, code: Code) {
     for i in 0..vm.jobs.len() {
         if vm.jobs.get(i) is .Some(j) { mark_job(mut vm.heap, mut m, j) }
     }
+    for i in 0..vm.heap.pending_finalizers.len() {
+        let f = vm.heap.pending_finalizers[i]
+        mark_obj(mut vm.heap, mut m, f.registry)
+        mark(mut vm.heap, mut m, f.held)
+    }
     mark_realm(mut vm.heap, mut m, vm.realm)
     mark_drain(mut vm.heap, mut m)
     sweep(mut vm.heap)

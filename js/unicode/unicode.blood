@@ -88,6 +88,7 @@ priv fn intersect_sets(a: [CharRange], b: [CharRange]) -> Vec<CharRange> {
 }
 
 /// Whether `c` is in `s`.
+@inline
 priv fn in_ranges(s: [CharRange], c: u32) -> bool {
     let lo: u64 = 0
     let hi = s.len()
@@ -115,6 +116,7 @@ priv fn run_image(runs: [u64], c: u32) -> u32 {
 }
 
 /// `c` without the difference between cases, as a pattern with `i` compares it.
+@inline
 priv fn fold_case(c: u32, unicode: bool) -> u32 {
     if c < 128 {
         return if unicode { if c >= 'A' && c <= 'Z' { c + 32 } else { c } } else if c >= 'a' && c <= 'z' { c - 32 } else { c }
@@ -125,18 +127,56 @@ priv fn fold_case(c: u32, unicode: bool) -> u32 {
 /// The folded forms of the characters in `s`. A character matches one of `s` when its own folded form is
 /// among them.
 priv fn fold_set(s: [CharRange], unicode: bool) -> Vec<CharRange> {
+    if s.is_empty() { return [] }
     let runs: [u64] = if unicode { FOLDS } else { UNIT_FOLDS }
-    let moved: Vec<CharRange> = []
-    let images: Vec<CharRange> = []
-    for r in runs {
+    let images: Vec<CharRange> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    let pos: u32 = s[0].lo
+    while i < s.len() {
+        let cur = s[i]
+        if pos < cur.lo { pos = cur.lo }
+        if pos > cur.hi {
+            i += 1
+            continue
+        }
+        while j < runs.len() {
+            let r = runs[j]
+            let lo = (r >> 42).to_u32()
+            let hi = lo + ((r >> 21) & 0x1f_ffff).to_u32() - 1
+            if hi < pos {
+                j += 1
+                continue
+            }
+            break
+        }
+        if j >= runs.len() {
+            images.push(CharRange { lo: pos, hi: cur.hi })
+            i += 1
+            continue
+        }
+        let r = runs[j]
         let lo = (r >> 42).to_u32()
         let hi = lo + ((r >> 21) & 0x1f_ffff).to_u32() - 1
         let to = (r & 0x1f_ffff).to_u32()
-        moved.push(CharRange { lo, hi })
-        for part in intersect_sets(s, [CharRange { lo, hi }]) { images.push(CharRange { lo: part.lo - lo + to, hi: part.hi - lo + to }) }
+        if lo > cur.hi {
+            images.push(CharRange { lo: pos, hi: cur.hi })
+            i += 1
+            continue
+        }
+        if pos < lo {
+            images.push(CharRange { lo: pos, hi: lo - 1 })
+            pos = lo
+        }
+        let end = std.num.min(cur.hi, hi)
+        images.push(CharRange { lo: pos - lo + to, hi: end - lo + to })
+        if end == cur.hi {
+            i += 1
+        } else {
+            pos = end + 1
+            j += 1
+        }
     }
-    tidy_set(mut moved)
-    images.append_copy(intersect_sets(s, negate_set(moved)))
     tidy_set(mut images)
     images
 }

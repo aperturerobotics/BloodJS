@@ -393,6 +393,10 @@ priv fn math_atan(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
 
 priv fn math_atanh(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let n = arg_num(mut vm, code, a, 0)?
+    if n == 0.0 { return .Num(n) }
+    if n.is_nan() || n < -1.0 || n > 1.0 { return .Num(std.f64.NAN) }
+    if n == 1.0 { return .Num(std.f64.INFINITY) }
+    if n == -1.0 { return .Num(-std.f64.INFINITY) }
     .Num(0.5 * std.f64.log1p(2.0 * n / (1.0 - n)))
 }
 
@@ -530,12 +534,14 @@ priv fn math_imul(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
 
 priv fn math_clz32(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let x = to_uint32(arg_num(mut vm, code, a, 0)?)
-    let n: f64 = 32.0
-    while x != 0 {
-        x = x >> 1
-        n -= 1.0
-    }
-    .Num(n)
+    if x == 0 { return .Num(32.0) }
+    let n: u32 = 0
+    if (x & 0xFFFF0000) == 0 { n += 16; x = x << 16 }
+    if (x & 0xFF000000) == 0 { n += 8; x = x << 8 }
+    if (x & 0xF0000000) == 0 { n += 4; x = x << 4 }
+    if (x & 0xC0000000) == 0 { n += 2; x = x << 2 }
+    if (x & 0x80000000) == 0 { n += 1 }
+    .Num(n.to_f64())
 }
 
 /// The largest or smallest argument, with -0 below 0 and NaN winning over everything.
@@ -557,6 +563,22 @@ priv fn math_max(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails 
 priv fn math_min(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { extreme(mut vm, code, a, false)? }
 
 priv fn math_hypot(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.count == 0 { return .Num(0.0) }
+    if a.count == 1 {
+        let x = arg_num(mut vm, code, a, 0)?.abs()
+        return .Num(if x.is_infinite() { x } else if x.is_nan() { std.f64.NAN } else { x })
+    }
+    if a.count == 2 {
+        let x = arg_num(mut vm, code, a, 0)?.abs()
+        let y = arg_num(mut vm, code, a, 1)?.abs()
+        if x.is_infinite() || y.is_infinite() { return .Num(std.f64.INFINITY) }
+        if x.is_nan() || y.is_nan() { return .Num(std.f64.NAN) }
+        let hi = std.f64.max(x, y)
+        if hi == 0.0 { return .Num(0.0) }
+        let lo = std.f64.min(x, y)
+        let r = lo / hi
+        return .Num(hi * std.f64.sqrt(1.0 + r * r))
+    }
     let list: Vec<f64> = []
     let top: f64 = 0.0
     let nan = false

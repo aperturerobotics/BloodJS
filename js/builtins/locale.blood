@@ -372,6 +372,7 @@ priv fn number_form(mut vm: Vm, code: Code, l: Locale, v: Value) -> NumberForm n
                 f.money = m.1.clone()
                 if shown == 2 && m.1.ends_with("$$") { f.money = "$$" }
                 if m.0 == "XAF" { f.money.push("\u{a0}") }
+                break
             }
         }
     }
@@ -392,7 +393,16 @@ priv fn choose_grouping(mut vm: Vm, code: Code, v: Value) -> Grouping needs { Ho
 /// The number `digits * 10^exp`, without its sign.
 priv struct Places { digits: std.bigint.BigInt, exp: i64 }
 
-priv fn ten_to(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(n.to_u32()) }
+priv const POW10: [u64; 20] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000
+    10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000
+    1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000
+]
+
+priv fn ten_to(n: i64) -> std.bigint.BigInt {
+    if n >= 0 && n < 20 { return std.bigint.BigInt.from_u64(POW10[n.to_u64()]) }
+    std.bigint.BigInt.from_u64(10).pow(n.to_u32())
+}
 
 /// Rounds `p` to a multiple of `step * 10^to`.
 priv fn round_places(p: Places, to: i64, step: u64, how: Rounding, negative: bool) -> Places {
@@ -428,7 +438,11 @@ priv fn first_place(p: Places) -> i64 { if p.digits.is_zero() { 0 } else { p.dig
 /// The digits of `p` before and after the point, with at least `lo` after it and no needless zeros.
 priv fn split_places(p: Places, lo: u64) -> (str, str) {
     let s = p.digits.to_str()
-    if p.exp >= 0 { return (if p.digits.is_zero() { "0" } else { "$s${"0".repeat(p.exp.to_u64())}" }, "0".repeat(lo)) }
+    if p.exp >= 0 {
+        let head = if p.digits.is_zero() { "0" } else if p.exp == 0 { s } else { "$s${"0".repeat(p.exp.to_u64())}" }
+        let tail = if lo == 0 { "" } else { "0".repeat(lo) }
+        return (head, tail)
+    }
     let after = (0 - p.exp).to_u64()
     if s.len() <= after { s = "${"0".repeat(after + 1 - s.len())}$s" }
     let at = s.len() - after

@@ -588,13 +588,35 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
     let n = length_of(mut vm, code, o)?.to_u64()
     check_length(mut vm, code, n)?
     let out = hold_obj(mut vm, new_array(mut vm, []))
+    if n > 0 && kind_of(vm.heap, o) is .Array {
+        let cap = std.num.min(n, vm.heap.objs.get(o).items.len())
+        if cap > 0 && has_room(vm, cap) {
+            let orow = vm.heap.objs.index(out)
+            vm.heap.objs.slots[orow].value.items.reserve(cap)
+        }
+    }
     for i in 0..n {
+        if kind_of(vm.heap, o) is .Array {
+            let row = vm.heap.objs.index(o)
+            if i < vm.heap.objs.slots[row].value.items.len() {
+                let v = vm.heap.objs.slots[row].value.items[i]
+                if !(v is .Hole) {
+                    let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+                    vm.heap.debt += 1
+                    push_item(mut vm.heap, out, r)
+                    continue
+                }
+            }
+        }
         let r: Value = .Hole
         if has_index(mut vm, code, o, i)? {
             let v = get_index(mut vm, code, o, i)?
             r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+        } else {
+            tick(mut vm, code)?
         }
-        append_item(mut vm, code, out, r)?
+        vm.heap.debt += 1
+        push_item(mut vm.heap, out, r)
     }
     .Object(out)
 }
@@ -606,14 +628,34 @@ priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     let n = length_of(mut vm, code, o)?.to_u64()
     let out = hold_obj(mut vm, new_array(mut vm, []))
     let k: u64 = 0
-    while visit(mut vm, o, mut k, n, false) is .Some(i) {
+    while k < n {
+        if kind_of(vm.heap, o) is .Array {
+            let row = vm.heap.objs.index(o)
+            if k < vm.heap.objs.slots[row].value.items.len() {
+                let v = vm.heap.objs.slots[row].value.items[k]
+                if !(v is .Hole) {
+                    let floor = vm.roots.len()
+                    let _ = hold(mut vm, v)
+                    let r = call(mut vm, code, f, this, [v, .Num(k.to_f64()), .Object(o)])?
+                    release(mut vm, floor)
+                    if truthy(vm, r) {
+                        check_length(mut vm, code, vm.heap.objs.get(out).items.len() + 1)?
+                        vm.heap.debt += 1
+                        push_item(mut vm.heap, out, v)
+                    }
+                    k += 1
+                    continue
+                }
+            }
+        }
+        let i = visit(mut vm, o, mut k, n, false) ?? break
         tick(mut vm, code)?
         if !has_index(mut vm, code, o, i)? { continue }
         let v = get_index(mut vm, code, o, i)?
         let floor = vm.roots.len()
         let _ = hold(mut vm, v)
         let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
-        vm.roots.truncate(floor)
+        release(mut vm, floor)
         if truthy(vm, r) {
             append_item(mut vm, code, out, v)?
         }
@@ -636,14 +678,28 @@ priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value ne
         if acc is .Hole { fail type_error(mut vm, code, "${list_name(vm, o)}.$name of an empty array with no initial value.") }
     }
     let floor = vm.roots.len()
-    while visit(mut vm, o, mut k, n, back) is .Some(i) {
+    while k < n {
+        if !back && kind_of(vm.heap, o) is .Array {
+            let row = vm.heap.objs.index(o)
+            if k < vm.heap.objs.slots[row].value.items.len() {
+                let v = vm.heap.objs.slots[row].value.items[k]
+                if !(v is .Hole) {
+                    let _ = hold(mut vm, acc)
+                    acc = call(mut vm, code, f, .Undefined, [acc, v, .Num(k.to_f64()), .Object(o)])?
+                    release(mut vm, floor)
+                    k += 1
+                    continue
+                }
+            }
+        }
+        let i = visit(mut vm, o, mut k, n, back) ?? break
         let _ = hold(mut vm, acc)
         tick(mut vm, code)?
         if has_index(mut vm, code, o, i)? {
             let v = get_index(mut vm, code, o, i)?
             acc = call(mut vm, code, f, .Undefined, [acc, v, .Num(i.to_f64()), .Object(o)])?
         }
-        vm.roots.truncate(floor)
+        release(mut vm, floor)
     }
     acc
 }
@@ -775,10 +831,9 @@ priv fn in_order(mut vm: Vm, code: Code, f: Value, a: Value, b: Value) -> bool n
     if a is .Undefined { return b is .Undefined }
     if b is .Undefined { return true }
     if f is .Undefined { return text_in_order(mut vm, code, to_str(mut vm, code, a)?, to_str(mut vm, code, b)?)? }
-    tick(mut vm, code)?
     let r = call(mut vm, code, f, .Undefined, [a, b])?
-    let n = to_number(mut vm, code, r)?
-    !(n > 0.0)
+    if r is .Num(n) { return !(n > 0.0) }
+    !(to_number(mut vm, code, r)? > 0.0)
 }
 
 /// Sorts `items`, all of which something else keeps alive: a stable merge sort from the bottom up.
@@ -803,8 +858,9 @@ priv fn sort_values(mut vm: Vm, code: Code, move items: Vec<Value>, f: Value) ->
         at = end
     }
     let width = run
+    let buf: Vec<Value> = if width < n { Vec.with_capacity(n) } else { [] }
     while width < n {
-        let out: Vec<Value> = []
+        buf.clear()
         let lo: u64 = 0
         while lo < n {
             let mid = std.num.min(lo + width, n)
@@ -813,18 +869,20 @@ priv fn sort_values(mut vm: Vm, code: Code, move items: Vec<Value>, f: Value) ->
             let j = mid
             while i < mid && j < hi {
                 if in_order(mut vm, code, f, items[i], items[j])? {
-                    out.push(items[i])
+                    buf.push(items[i])
                     i += 1
                 } else {
-                    out.push(items[j])
+                    buf.push(items[j])
                     j += 1
                 }
             }
-            append(mut out, items.view_of()[i..mid])
-            append(mut out, items.view_of()[j..hi])
+            append(mut buf, items.view_of()[i..mid])
+            append(mut buf, items.view_of()[j..hi])
             lo = hi
         }
-        items = move out
+        let tmp = move items
+        items = move buf
+        buf = move tmp
         width *= 2
     }
     items

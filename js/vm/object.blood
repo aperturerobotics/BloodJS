@@ -733,13 +733,16 @@ priv fn plain_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> {
 }
 
 /// What [[enumerable_keys]] gives for a plain object that never had an index key: its shape has them in order.
-priv fn plain_names(mut vm: Vm, o: ObjId) -> Option<Vec<Key>> {
+priv fn plain_names(mut vm: Vm, code: Code, o: ObjId) -> Option<Vec<Key>> needs { Host } fails { Fault } {
     let row = vm.heap.objs.index(o)
     if !(vm.heap.objs.slots[row].value.kind is .Plain) { return .None }
     let shape = vm.heap.objs.slots[row].value.shape
     if vm.heap.shapes[shape].indexed { return .None }
-    let out: Vec<Key> = Vec.with_capacity(vm.heap.shapes[shape].props.len())
-    for i in 0..vm.heap.shapes[shape].props.len() {
+    let n = vm.heap.shapes[shape].props.len()
+    if n > 0 { take_room(mut vm, n)? }
+    let out: Vec<Key> = Vec.with_capacity(n)
+    for i in 0..n {
+        tick(mut vm, code)?
         let p = vm.heap.shapes[shape].props[i]
         if is_name(p.key) && has(p.flags, ENUMERABLE) { out.push(hold_key(mut vm, p.key)) }
     }
@@ -748,12 +751,12 @@ priv fn plain_names(mut vm: Vm, o: ObjId) -> Option<Vec<Key>> {
 
 /// The own enumerable string keys of `o`, as `Object.keys` lists them. The names are held.
 priv fn enumerable_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Host } fails { Fault } {
-    if plain_names(mut vm, o) is .Some(list) { return list }
+    if plain_names(mut vm, code, o)? is .Some(list) { return list }
     let keys = own_keys(mut vm, code, o)?
     let out: Vec<Key> = []
     for k in keys {
-        if is_symbol(k) { continue }
         tick(mut vm, code)?
+        if is_symbol(k) { continue }
         if get_own(mut vm, code, o, k)? is .Some(p) {
             if has(p.flags, ENUMERABLE) { out.push(k) }
         }
@@ -765,11 +768,16 @@ priv fn enumerable_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Ho
 priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) needs { Host } fails { Fault } {
     if is_nullish(v) { return }
     let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
     let from = to_object(mut vm, code, v)?
     let _ = hold_obj(mut vm, from)
     let skip_set: Option<Set<u64>> = if skip.len() > 8 {
+        take_room(mut vm, skip.len())?
         let set: Set<u64> = Set.new()
-        for k in skip { let _ = set.insert(k.bits) }
+        for k in skip {
+            tick(mut vm, code)?
+            let _ = set.insert(k.bits)
+        }
         .Some(set)
     } else { .None }
     let row = vm.heap.objs.index(from)
@@ -778,15 +786,16 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
         if vm.heap.shapes[shape].shared && !vm.heap.shapes[shape].indexed {
             let n = vm.heap.shapes[shape].props.len()
             let no_accessor = for i in 0..n {
+                tick(mut vm, code)?
                 if has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) { break false }
             } else { true }
             if no_accessor {
                 for i in 0..n {
+                    tick(mut vm, code)?
                     let prop = vm.heap.shapes[shape].props[i]
                     if !has(prop.flags, ENUMERABLE) { continue }
                     let excluded = match skip_set { .Some(set) => set.contains(prop.key.bits), .None => skip.contains(prop.key) }
                     if excluded { continue }
-                    tick(mut vm, code)?
                     let x = vm.heap.objs.slots[row].value.slots[i]
                     define_field(mut vm, code, o, prop.key, x)?
                 }
@@ -797,9 +806,9 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
     }
     let keys = own_keys(mut vm, code, from)?
     for k in keys {
+        tick(mut vm, code)?
         let excluded = match skip_set { .Some(set) => set.contains(k.bits), .None => skip.contains(k) }
         if excluded { continue }
-        tick(mut vm, code)?
         if get_own(mut vm, code, from, k)? is .Some(p) {
             if !has(p.flags, ENUMERABLE) { continue }
             let x = if has(p.flags, ACCESSOR) || kind_of(vm.heap, from) is .Proxy { .. } { get(mut vm, code, v, from, k)? } else { p.value }

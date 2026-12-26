@@ -108,10 +108,10 @@ priv fn list_entries(mut vm: Vm, code: Code, a: Args, mode: IterMode) -> Value n
         let count = vm.heap.shapes[shape].props.len()
         let floor = vm.roots.len()
         for i in 0..count {
+            tick(mut vm, code)?
             let prop = vm.heap.shapes[shape].props[i]
             if !is_name(prop.key) || !has(prop.flags, ENUMERABLE) { continue }
             charge(mut vm.heap, 1)
-            tick(mut vm, code)?
             if mode == .Keys {
                 let s = key_value(mut vm.heap, prop.key)
                 push_item(mut vm.heap, out, s)
@@ -131,9 +131,9 @@ priv fn list_entries(mut vm: Vm, code: Code, a: Args, mode: IterMode) -> Value n
     let keys = own_keys(mut vm, code, o)?
     let floor = vm.roots.len()
     for k in keys {
+        tick(mut vm, code)?
         if is_symbol(k) { continue }
         charge(mut vm.heap, 1)
-        tick(mut vm, code)?
         let .Some(p) = get_own(mut vm, code, o, k)? else { continue }
         if !has(p.flags, ENUMERABLE) { continue }
         if mode == .Keys {

@@ -30,3 +30,20 @@ test "Array.fromAsync maps async iterables under gc stress and respects step lim
     let step_fa = "async function* gen() { for (let i = 0; i < 50000; i++) yield i } return Array.fromAsync(gen())"
     assert eval(step_fa, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 }
+
+test "enumeration meters inspected plain keys, excluded rest keys, and shadowed prototype keys" {
+    // Plain object with many non-enumerable keys must hit step limits in Object.keys and JSON.stringify (enumerable_keys/plain_names).
+    let step_keys = "const o = {}; for (let i = 0; i < 400; i++) Object.defineProperty(o, 'k' + i, { value: i, enumerable: false }); for (let i = 0; i < 200; i++) Object.keys(o); return 1"
+    assert eval(step_keys, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let step_json = "const o = {}; for (let i = 0; i < 400; i++) Object.defineProperty(o, 'k' + i, { value: i, enumerable: false }); for (let i = 0; i < 200; i++) JSON.stringify(o); return 1"
+    assert eval(step_json, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    // Large rest destructuring exclusion set with all keys excluded must meter both set build and skipped keys.
+    let step_excluded = "const src = {}; for (let i = 0; i < 30; i++) src['k' + i] = i; for (let i = 0; i < 1500; i++) { const { k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19, k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, ...rest } = src } return 1"
+    assert eval(step_excluded, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    // Shadowed properties across a prototype chain must meter skipped keys in for..in.
+    let step_shadowed = "let cur = {}; for (let i = 0; i < 60; i++) cur['k' + i] = i; for (let d = 0; d < 20; d++) { const next = Object.create(cur); for (let i = 0; i < 60; i++) next['k' + i] = d; cur = next } for (let r = 0; r < 80; r++) { for (const k in cur) break } return 1"
+    assert eval(step_shadowed, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

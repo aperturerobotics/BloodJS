@@ -143,11 +143,24 @@ pub fn Text.find(t: Text, needle: Text, from: u64) -> Option<u64> {
 /// Where `needle` last starts at or before `from`.
 pub fn Text.rfind(t: Text, needle: Text, from: u64) -> Option<u64> {
     let n = needle.len()
-    if n > t.len() { return .None }
-    let i = std.num.min(from, t.len() - n) + 1
+    let len = t.len()
+    if n > len { return .None }
+    if n == 0 { return .Some(std.num.min(from, len)) }
+    let i = std.num.min(from, len - n) + 1
+    if t is .Ascii(s) {
+        let .Ascii(m) = needle else { return .None }
+        let first = m.byte(0)
+        let last_b = m.byte(n - 1)
+        while i > 0 {
+            i -= 1
+            if s.byte(i) == first && s.byte(i + n - 1) == last_b && s[i..i + n] == m { return .Some(i) }
+        }
+        return .None
+    }
+    let first = needle.unit(0)
     while i > 0 {
         i -= 1
-        if t.matches_at(needle, i) { return .Some(i) }
+        if t.unit(i) == first && t.matches_at(needle, i) { return .Some(i) }
     }
     .None
 }
@@ -156,6 +169,10 @@ pub fn Text.rfind(t: Text, needle: Text, from: u64) -> Option<u64> {
 pub fn Text.matches_at(t: Text, needle: Text, at: u64) -> bool {
     let n = needle.len()
     if at > t.len() || n > t.len() - at { return false }
+    if t is .Ascii(s) {
+        let .Ascii(m) = needle else { return false }
+        return s[at..at + n] == m
+    }
     for i in 0..n {
         if t.unit(at + i) != needle.unit(i) { return false }
     }

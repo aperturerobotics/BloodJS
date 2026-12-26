@@ -197,7 +197,7 @@ priv fn string_last_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { H
     let n = str_len(vm.heap, s)
     let x = arg_num(mut vm, code, a, 1)?
     let from = if x.is_nan() { n } else { std.f64.min(std.f64.max(to_integer(x), 0.0), n.to_f64()).to_u64() }
-    .Num(if text_of(vm.heap, s).rfind(text_of(vm.heap, m), from) is .Some(i) { i.to_f64() } else { -1.0 })
+    .Num(if rfind_metered(mut vm, code, s, m, from)? is .Some(i) { i.to_f64() } else { -1.0 })
 }
 
 priv fn string_starts_with(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -427,6 +427,66 @@ priv fn find_metered(mut vm: Vm, code: Code, s: StrId, m: StrId, from: u64) -> O
             pat = text_of(vm.heap, m)
         }
         pos += 1
+    }
+    if budget > 0 {
+        spend(mut vm.heap, budget / 16)
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    }
+    .None
+}
+
+/// Searches backwards for m in s starting at or before from, charging fuel proportional to scanned units.
+priv fn rfind_metered(mut vm: Vm, code: Code, s: StrId, m: StrId, from: u64) -> Option<u64> needs { Host } fails { Fault } {
+    let n = str_len(vm.heap, s)
+    let k = str_len(vm.heap, m)
+    if k > n { return .None }
+    if k == 0 { return .Some(std.num.min(from, n)) }
+    let hay = text_of(vm.heap, s)
+    let pat = text_of(vm.heap, m)
+    if hay is .Ascii(_) && !(pat is .Ascii(_)) { return .None }
+    let first = pat.unit(0)
+    let last_u = pat.unit(k - 1)
+    let pos = std.num.min(from, n - k) + 1
+    let budget: u64 = 0
+    while pos > 0 {
+        pos -= 1
+        if hay.unit(pos) == first && hay.unit(pos + k - 1) == last_u {
+            let j: u64 = 1
+            budget += 1
+            if k <= 2 {
+                spend(mut vm.heap, budget / 16)
+                if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                return .Some(pos)
+            }
+            let inner_end = k - 1
+            while j < inner_end {
+                let rem = if budget < 1024 { 1024 - budget } else { 1 }
+                let step_end = std.num.min(inner_end, j + rem)
+                let start_j = j
+                while j < step_end && hay.unit(pos + j) == pat.unit(j) { j += 1 }
+                budget += j - start_j
+                if j == inner_end {
+                    spend(mut vm.heap, budget / 16)
+                    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                    return .Some(pos)
+                }
+                if j < step_end { break }
+                spend(mut vm.heap, budget / 16)
+                budget = 0
+                if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                hay = text_of(vm.heap, s)
+                pat = text_of(vm.heap, m)
+            }
+        } else {
+            budget += 1
+        }
+        if budget >= 1024 {
+            spend(mut vm.heap, budget / 16)
+            budget = 0
+            if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+            hay = text_of(vm.heap, s)
+            pat = text_of(vm.heap, m)
+        }
     }
     if budget > 0 {
         spend(mut vm.heap, budget / 16)

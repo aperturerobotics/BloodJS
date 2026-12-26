@@ -33,9 +33,10 @@ priv fn shown_own(mut vm: Vm, code: Code, o: ObjId, k: Key, any: bool) -> Option
 }
 
 /// The property `k` of `o` or of what it inherits from.
-priv fn shown_property(mut vm: Vm, code: Code, o: ObjId, k: Key) -> Option<Shown> {
+priv fn shown_property(mut vm: Vm, code: Code, o: ObjId, k: Key) -> Option<Shown> needs { Host } fails { Fault } {
     let at = o
     while true {
+        tick(mut vm, code)?
         spend(mut vm.heap, 1)
         if kind_of(vm.heap, at) is .Proxy { .. } { return .None }
         if shown_own(mut vm, code, at, k, true) is .Some(p) { return .Some(p) }
@@ -98,9 +99,9 @@ priv fn add_columns(mut vm: Vm, code: Code, mut c: Columns, p: Shown) needs { Ho
 }
 
 /// The text of row `p` under `k`: a string as itself, and nothing for undefined.
-priv fn cell_text(mut vm: Vm, code: Code, c: Columns, p: Shown, k: Key) -> str {
+priv fn cell_text(mut vm: Vm, code: Code, c: Columns, p: Shown, k: Key) -> str needs { Host } fails { Fault } {
     let cell: Option<Shown> = match row_object(vm, p) {
-        .Some(o) => if c.listed { shown_property(mut vm, code, o, k) } else { shown_own(mut vm, code, o, k, false) }
+        .Some(o) => if c.listed { shown_property(mut vm, code, o, k)? } else { shown_own(mut vm, code, o, k, false) }
         .None => if k == c.value { .Some(Shown { key: k, value: p.value, label: p.label.clone() }) } else { .None }
     }
     let .Some(x) = cell else { return "" }
@@ -116,7 +117,7 @@ priv fn push_row(mut vm: Vm, code: Code, mut out: str, c: Columns, index: str, p
         tick(mut vm, code)?
         if out.len() > SHOW_MAX { return }
         out.push("\t")
-        let s = cell_text(mut vm, code, c, p, k)
+        let s = cell_text(mut vm, code, c, p, k)?
         spend(mut vm.heap, s.len() / 8)
         out.push(s)
     }

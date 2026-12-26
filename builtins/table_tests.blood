@@ -1,0 +1,26 @@
+namespace js
+
+test "console.table repeats columns, reads inherited ones and respects limits" {
+    check(r#"for (let i = 0; i < 20; i++) console.table([{ a: i, b: 'ok' }], ['a', 'b', 'a']); return 'done'"#, r#""done""#)
+
+    check(r#"const base = { inherited: 42 };
+    const child = Object.create(base);
+    child.own = 7;
+    console.table([child], ['own', 'inherited', 'missing']);
+    return [child.own, child.inherited]"#, r#"[7,42]"#)
+
+    // Deep prototype chain in console.table with listed columns is step-metered.
+    assert eval(
+        r#"let p = {}; for (let i = 0; i < 300; i++) p = Object.create(p);
+        const rows = Array(200).fill(p);
+        console.table(rows, ['missing']);
+        return 1"#,
+        Limits { steps: .Some(10_000) }
+    ) == "halted HaltKind.Steps"
+
+    // Large column header allocations still respect memory limits.
+    assert eval(
+        r#"const a = []; for (let i = 0; i < 5000; i++) a.push({ ['k' + i]: String(i).padEnd(100, 'x') }); console.table(a); return a.length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

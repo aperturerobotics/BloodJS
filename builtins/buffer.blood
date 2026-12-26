@@ -422,9 +422,10 @@ priv fn buffer_is_encoding(mut vm: Vm, _code: Code, a: Args) -> Value { .Bool(ar
 
 priv fn order_value(o: Ordering) -> Value { .Num(match o { .Less => -1.0, .Equal => 0.0, .Greater => 1.0 }) }
 
-priv fn buffer_compare_two(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn buffer_compare_two(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     if bytes_view(vm, arg(vm, a, 0)) is .Some(x) && bytes_view(vm, arg(vm, a, 1)) is .Some(y) {
         spend(mut vm.heap, std.num.min(x.len, y.len) / 64)
+        tick(mut vm, code)?
         return order_value(compare_views(vm.heap, x, y))
     }
     fail type_error(mut vm, code, "Buffer.compare expects two Buffers or Uint8Arrays.")
@@ -466,19 +467,21 @@ priv fn buffer_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     .Object(new_view(mut vm, b, .Uint8, w.from + from.to_u64(), (to - from).to_u64(), proto, false))
 }
 
-priv fn buffer_equals(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn buffer_equals(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let (_, w) = this_buf(mut vm, code, a, "equals")?
     let .Some(x) = bytes_view(vm, arg(vm, a, 0)) else {
         fail bad_type(mut vm, code, "The \"otherBuffer\" argument must be an instance of Buffer or Uint8Array. Received ${describe(vm, arg(vm, a, 0))}")
     }
-    spend(mut vm.heap, std.num.min(w.len, x.len) / 64)
-    .Bool(w.len == x.len && compare_views(vm.heap, w, x) == .Equal)
+    if w.len != x.len { return .Bool(false) }
+    spend(mut vm.heap, w.len / 64)
+    tick(mut vm, code)?
+    .Bool(compare_views(vm.heap, w, x) == .Equal)
 }
 
 /// The bytes of `w` from `from` to `to`, none when they cross.
 priv fn window(w: View, from: u64, to: u64) -> View { View { elem: .Uint8, row: w.row, from: w.from + std.num.min(from, to), len: to - std.num.min(from, to) } }
 
-priv fn buffer_compare(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn buffer_compare(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let (_, w) = this_buf(mut vm, code, a, "compare")?
     let .Some(x) = bytes_view(vm, arg(vm, a, 0)) else {
         fail bad_type(mut vm, code, "The \"target\" argument must be an instance of Buffer or Uint8Array. Received ${describe(vm, arg(vm, a, 0))}")
@@ -487,8 +490,11 @@ priv fn buffer_compare(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault }
     let to = range_arg(mut vm, code, arg(vm, a, 2), "targetEnd", x.len, x.len)?
     let own_from = range_arg(mut vm, code, arg(vm, a, 3), "sourceStart", 0, w.len)?
     let own_to = range_arg(mut vm, code, arg(vm, a, 4), "sourceEnd", w.len, w.len)?
-    spend(mut vm.heap, std.num.min(w.len, x.len) / 64)
-    order_value(compare_views(vm.heap, window(w, own_from, own_to), window(x, from, to)))
+    let lhs = window(w, own_from, own_to)
+    let rhs = window(x, from, to)
+    spend(mut vm.heap, std.num.min(lhs.len, rhs.len) / 64)
+    tick(mut vm, code)?
+    order_value(compare_views(vm.heap, lhs, rhs))
 }
 
 /// Where `pattern` first is in `b`, in time linear in both. With `back`, both are read from their ends.
@@ -589,7 +595,7 @@ priv fn buffer_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
 /// The largest position `copy` takes, which may be past the end.
 priv const MAX_COPY: u64 = 4503599627370495
 
-priv fn buffer_copy(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn buffer_copy(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let (_, w) = this_buf(mut vm, code, a, "copy")?
     let v = arg(vm, a, 0)
     let .Some(x) = bytes_view(vm, v) else {
@@ -600,15 +606,18 @@ priv fn buffer_copy(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let to = std.num.min(range_arg(mut vm, code, arg(vm, a, 3), "sourceEnd", w.len, MAX_COPY)?, w.len)
     if at >= x.len || from >= to { return .Num(0.0) }
     let n = std.num.min(to - from, x.len - at)
+    spend(mut vm.heap, n / 64)
+    tick(mut vm, code)?
     copy_bytes(mut vm.heap, w.row, w.from + from, x.row, x.from + at, n)
     .Num(n.to_f64())
 }
 
 /// Reverses each group of `width` bytes.
-priv fn swap_groups(mut vm: Vm, code: Code, a: Args, width: u64) -> Value fails { Fault } {
+priv fn swap_groups(mut vm: Vm, code: Code, a: Args, width: u64) -> Value needs { Host } fails { Fault } {
     let (o, w) = this_buf(mut vm, code, a, "swap${width * 8}")?
     if w.len % width != 0 { fail node_error(mut vm, code, .RangeError, "Buffer size must be a multiple of ${width * 8}-bits", "ERR_INVALID_BUFFER_SIZE") }
     spend(mut vm.heap, w.len / 16)
+    tick(mut vm, code)?
     let at = w.from
     while at < w.from + w.len {
         let bits = load_bits(vm.heap.buffers.rows[w.row].bytes, at, width)
@@ -618,9 +627,9 @@ priv fn swap_groups(mut vm: Vm, code: Code, a: Args, width: u64) -> Value fails 
     .Object(o)
 }
 
-priv fn buffer_swap16(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { swap_groups(mut vm, code, a, 2)? }
-priv fn buffer_swap32(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { swap_groups(mut vm, code, a, 4)? }
-priv fn buffer_swap64(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { swap_groups(mut vm, code, a, 8)? }
+priv fn buffer_swap16(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { swap_groups(mut vm, code, a, 2)? }
+priv fn buffer_swap32(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { swap_groups(mut vm, code, a, 4)? }
+priv fn buffer_swap64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { swap_groups(mut vm, code, a, 8)? }
 
 // Number accessors.
 

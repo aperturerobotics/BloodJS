@@ -392,12 +392,29 @@ priv fn find_metered(mut vm: Vm, code: Code, s: StrId, m: StrId, from: u64) -> O
     while pos <= last {
         if hay.unit(pos) == first {
             let j: u64 = 1
-            while j < k && hay.unit(pos + j) == pat.unit(j) { j += 1 }
-            budget += j
-            if j == k {
+            budget += 1
+            if k == 1 {
                 spend(mut vm.heap, budget / 16)
                 if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
                 return .Some(pos)
+            }
+            while j < k {
+                let rem = if budget < 1024 { 1024 - budget } else { 1 }
+                let step_end = std.num.min(k, j + rem)
+                let start_j = j
+                while j < step_end && hay.unit(pos + j) == pat.unit(j) { j += 1 }
+                budget += j - start_j
+                if j == k {
+                    spend(mut vm.heap, budget / 16)
+                    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                    return .Some(pos)
+                }
+                if j < step_end { break }
+                spend(mut vm.heap, budget / 16)
+                budget = 0
+                if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                hay = text_of(vm.heap, s)
+                pat = text_of(vm.heap, m)
             }
         } else {
             budget += 1

@@ -72,6 +72,8 @@ priv fn module_namespace(mut vm: Vm, code: Code, specifier: str) -> ObjId needs 
     if v is .Object(o) {
         for k in enumerable_keys(mut vm, code, o)? {
             if k == K_DEFAULT { continue }
+            tick(mut vm, code)?
+            charge(mut vm.heap, 1)
             let x = get(mut vm, code, v, o, k)?
             add_prop(mut vm.heap, ns, k, x, Flags { bits: ENUMERABLE })
         }

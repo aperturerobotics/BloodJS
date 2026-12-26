@@ -52,23 +52,23 @@ priv fn push_percent(mut out: str, b: u8) {
 }
 
 priv fn percent_encode(s: str, set: EncodeSet) -> str {
-    let out = ""
-    let from: u64 = 0
     let b: [u8] = s
+    let from: u64 = 0
+    let out = ""
     for i in 0..b.len() {
         if !encodes(set, b[i]) { continue }
-        for j in from..i { out.push_byte(b[j] & 127) }
+        if from < i { out.push(s[from..i]) }
         push_percent(mut out, b[i])
         from = i + 1
     }
-    for j in from..b.len() { out.push_byte(b[j] & 127) }
+    if from < b.len() { out.push(s[from..b.len()]) }
     out
 }
 
 /// The bytes `s` spells. A `+` is a space when `form` is set.
 priv fn percent_decode(s: str, form: bool) -> Vec<u8> {
     let b: [u8] = s
-    let out: Vec<u8> = []
+    let out: Vec<u8> = Vec.with_capacity(b.len())
     let i: u64 = 0
     while i < b.len() {
         if b[i] == '%' && i + 2 < b.len() {

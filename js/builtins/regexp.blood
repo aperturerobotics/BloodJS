@@ -103,24 +103,35 @@ priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -
     let n = t.len()
     let r = vm.heap.regexps.rows[row].program
 
-    // When every match starts with one known character, skip to it.
+    // When every match starts at index zero or with one known character, skip directly to it.
     let first = first_unit(r)
-    while at <= n {
-        if !sticky && first is .Some(u) {
-            while at < n && t.unit(at) != u { at += 1 }
-            if at >= n { break }
+    if first != .StartOnly || at == 0 {
+        while at <= n {
+            if !sticky {
+                match first {
+                    .Exact(u) => {
+                        while at < n && t.unit(at) != u { at += 1 }
+                        if at >= n { break }
+                    }
+                    .AsciiFold(lower) => {
+                        while at < n && (t.unit(at) | 32) != lower { at += 1 }
+                        if at >= n { break }
+                    }
+                    _ => {}
+                }
+            }
+            let end = match_at(r, t, at, mut m)
+            if end == .Yes {
+                found = true
+                break
+            }
+            if end == .Exhausted {
+                out_of_time = true
+                break
+            }
+            if sticky || first == .StartOnly { break }
+            at += if r.unicode && at < n { scalar_units(t.scalar(at)) } else { 1 }
         }
-        let end = match_at(r, t, at, mut m)
-        if end == .Yes {
-            found = true
-            break
-        }
-        if end == .Exhausted {
-            out_of_time = true
-            break
-        }
-        if sticky { break }
-        at += if r.unicode && at < n { scalar_units(t.scalar(at)) } else { 1 }
     }
     vm.heap.fuel -= (MATCH_FUEL - m.fuel) / 64
     if out_of_time { fail .Halt(.Timeout) }
@@ -135,13 +146,25 @@ priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -
 /// The longest list a matcher keeps the room of.
 priv const ROOM_KEPT: u64 = 4096
 
-/// The unit every match of `r` must start with, if there is one.
-priv fn first_unit(r: Regex) -> Option<u16> {
+@derive(Copy, Eq)
+priv enum FirstUnit { None, Exact(u16), AsciiFold(u16), StartOnly }
+
+/// The prefix condition every match of `r` must satisfy, if there is one.
+priv fn first_unit(r: Regex) -> FirstUnit {
     let i: u64 = 0
     while i < r.insts.len() {
         match r.insts[i] {
             .Save(_) => {}
-            .Char { c, back, fold } => return if !back && !fold && c < 0xd800 { .Some(c.to_u16()) } else { .None }
+            .Start => return .StartOnly
+            .Char { c, back, fold } => {
+                if back || c >= 0xd800 { return .None }
+                if !fold { return .Exact(c.to_u16()) }
+                let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                if lower >= 'a' && lower <= 'z' && (!r.unicode || (lower != 'k' && lower != 's')) {
+                    return .AsciiFold(lower.to_u16())
+                }
+                return .None
+            }
             _ => return .None
         }
         i += 1

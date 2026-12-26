@@ -1,0 +1,51 @@
+/// Wave 12 regression tests for typed array bulk ops, Date Annex B year methods, and RegExp prefix skips.
+namespace js
+
+test "typed array 8bit counting sort and bulk ops respect limits and gc stress" {
+    let u8_src = "const a = new Uint8Array([255, 0, 128, 127, 42, 0, 255, 1]); const b = a.toSorted(); a.sort(); return [Array.from(a), Array.from(b)]"
+    assert eval(u8_src, Limits {}) == "[[0,0,1,42,127,128,255,255],[0,0,1,42,127,128,255,255]]"
+
+    let i8_src = "const a = new Int8Array([127, -128, 0, -1, 1, -128, 42, -42]); const b = a.toSorted(); a.sort(); return [Array.from(a), Array.from(b)]"
+    assert eval(i8_src, Limits {}) == "[[-128,-128,-42,-1,0,1,42,127],[-128,-128,-42,-1,0,1,42,127]]"
+
+    let sub_src = "const buf = new Uint8Array([9, 5, 3, 1, 4, 2, 8]); const sub = buf.subarray(1, 6); sub.sort(); sub.reverse(); sub.fill(7, 1, 4); return Array.from(buf)"
+    assert eval(sub_src, Limits { stress: true }) == "[9,5,7,7,7,1,8]"
+
+    let clamped_src = "const a = new Uint8ClampedArray([200, 10, 255, 0, 10]); return [Array.from(a.toSorted()), Array.from(a.toReversed())]"
+    assert eval(clamped_src, Limits { stress: true }) == "[[0,10,10,200,255],[10,0,255,10,200]]"
+
+    // Step and memory metering on large typed array bulk operations.
+    let step_sort = "const a = new Uint8Array(200000); for (let i = 0; i < 20; i++) a.sort(); return 1"
+    assert eval(step_sort, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let step_fill = "const a = new Uint8Array(200000); for (let i = 0; i < 40; i++) a.fill(7); return 1"
+    assert eval(step_fill, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let mem_sort = "const a = new Float64Array(60000); a.sort(); return a.length"
+    assert eval(mem_sort, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
+}
+
+test "Date.prototype.getYear and setYear follow Annex B semantics" {
+    let basic = "const d = new Date(Date.UTC(2025, 5, 15, 12, 30, 0)); const g1 = d.getYear(); d.setYear(98); const y1 = d.getUTCFullYear(); d.setYear(0); const y2 = d.getUTCFullYear(); d.setYear(-1); const y3 = d.getUTCFullYear(); d.setYear(2030); return [g1, y1, y2, y3, d.getYear(), d.getUTCMonth(), d.getUTCDate()]"
+    assert eval(basic, Limits {}) == "[125,1998,1900,-1,130,5,15]"
+
+    let edge = "const d = new Date(NaN); const g0 = Number.isNaN(d.getYear()); const r1 = d.setYear(99); const y1 = d.getUTCFullYear(); const r2 = d.setYear(NaN); const r3 = d.setYear(Infinity); return [g0, Number.isFinite(r1), y1, Number.isNaN(r2), Number.isNaN(d.getTime()), Number.isNaN(r3)]"
+    assert eval(edge, Limits { stress: true }) == "[true,true,1999,true,true,true]"
+
+    let err = "let bad = 0; for (const f of [() => Date.prototype.getYear.call({}), () => Date.prototype.setYear.call({}, 99)]) { try { f() } catch (e) { if (e instanceof TypeError) bad++ } } return [Date.prototype.getYear.length, Date.prototype.setYear.length, bad]"
+    assert eval(err, Limits {}) == "[0,1,2]"
+}
+
+test "RegExp start anchor and ascii folded prefix skip stay exact" {
+    // Non-multiline ^ fails in O(1) on long non-matching strings, while multiline ^ still matches later lines.
+    let anchor = "const s = 'x'.repeat(50000) + String.fromCharCode(10) + 'hello'; return [/^hello/.test(s), /^hello/m.test(s), /^x/.test(s), /^(?:foo|x)/.test(s), /^foo|hello/.test(s)]"
+    assert eval(anchor, Limits { steps: .Some(100_000) }) == "[false,true,true,true,true]"
+
+    // Case-insensitive ASCII literal skip matches both cases and preserves Unicode Kelvin/long-s folding.
+    let fold = "const s = 'z'.repeat(20000) + 'HeLLo'; return [/hello/i.exec(s).index, /HELLO/i.test(s), /k/iu.test(String.fromCharCode(0x212a)), /s/iu.test(String.fromCharCode(0x017f)), /k/i.test(String.fromCharCode(0x212a))]"
+    assert eval(fold, Limits { stress: true }) == "[20000,true,true,true,false]"
+
+    // Global anchored regex does not loop past index 0.
+    let global_anchor = "const re = /^a/g; const r1 = re.exec('aaa'); const r2 = re.exec('aaa'); return [r1 ? r1.index : -1, re.lastIndex, r2 === null]"
+    assert eval(global_anchor, Limits {}) == "[0,0,true]"
+}

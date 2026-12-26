@@ -1,0 +1,32 @@
+/// Wave 16 regression tests for object spread/rest/isFrozen, for..in metering, and Array.fromAsync.
+namespace js
+
+test "object spread, rest destructuring, and isFrozen stay exact under gc stress and step limits" {
+    let spread = "const sym = Symbol('s'); const src = { a: 1, b: 2, c: 3, [sym]: 4 }; Object.defineProperty(src, 'h', { value: 5, enumerable: false }); const copy = { ...src }; const { a, b, ...rest } = src; return [copy.a, copy.b, copy.c, copy[sym], 'h' in copy, Object.keys(rest), rest.c]"
+    assert eval(spread, Limits { stress: true }) == "[1,2,3,4,false,[\"c\"],3]"
+
+    let big_rest = "const src = {}; for (let i = 0; i < 20; i++) src['k' + i] = i; const { k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, ...rest } = src; return Object.keys(rest).length"
+    assert eval(big_rest, Limits { stress: true }) == "10"
+
+    let step_spread = "const src = {}; for (let i = 0; i < 400; i++) src['k' + i] = i; for (let i = 0; i < 200; i++) { const c = { ...src } } return 1"
+    assert eval(step_spread, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let step_frozen = "const o = {}; for (let i = 0; i < 400; i++) o['k' + i] = i; Object.freeze(o); for (let i = 0; i < 200; i++) Object.isFrozen(o); return 1"
+    assert eval(step_frozen, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "for in enumeration stays exact under gc stress and respects step limits" {
+    let basic = "const proto = { p: 1 }; const o = Object.create(proto); o.a = 2; o.b = 3; const keys = []; for (const k in o) { keys.push(k); if (k === 'a') delete o.b } return keys"
+    assert eval(basic, Limits { stress: true }) == "[\"a\",\"p\"]"
+
+    let step_forin = "const o = {}; for (let i = 0; i < 400; i++) o['k' + i] = i; for (let i = 0; i < 200; i++) { for (const k in o) break } return 1"
+    assert eval(step_forin, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "Array.fromAsync maps async iterables under gc stress and respects step limits" {
+    let ok = "async function* gen() { yield 1; yield 2; yield 3 } return Array.fromAsync(gen(), async (x, i) => x * 10 + i)"
+    assert eval(ok, Limits { stress: true }) == "[10,21,32]"
+
+    let step_fa = "async function* gen() { for (let i = 0; i < 50000; i++) yield i } return Array.fromAsync(gen())"
+    assert eval(step_fa, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

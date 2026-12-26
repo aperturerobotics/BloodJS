@@ -79,15 +79,11 @@ priv fn from_async_wait(mut vm: Vm, code: Code, s: ObjId, v: Value, ok: FromAsyn
 }
 
 priv fn from_async_index(what: FromAsync) -> f64 {
-    let n: f64 = 0.0
-    for x in FROM_ASYNC {
-        if x == what { return n }
-        n += 1.0
-    }
-    n
+    match what { .Result => 0.0, .Mapped => 1.0, .Failed => 2.0, .Stopped => 3.0, .Closed => 4.0 }
 }
 
 priv fn from_async_next(mut vm: Vm, code: Code, s: ObjId) needs { Host } fails { Fault } {
+    tick(mut vm, code)?
     let r = call(mut vm, code, item(vm.heap, s, AT_NEXT), item(vm.heap, s, AT_ITERATOR), [])?
     from_async_wait(mut vm, code, s, r, .Result, .Failed)?
 }

@@ -39,7 +39,7 @@ test "wave20 regexp Matcher refill counters and ASCII vs Unicode reads" {
     assert eval(
         r#"const s = 'a'.repeat(40) + '!'; return /(a+)+b/.test(s)"#,
         Limits { steps: .Some(5_000) }
-    ) == "halted HaltKind.Timeout"
+    ) == "halted HaltKind.Steps"
 
     assert eval(
         r#"const r = /(a{2,4})b/; let n = 0; for (let i = 0; i < 100000; i++) if (r.exec('aaab')) n++; return n"#,

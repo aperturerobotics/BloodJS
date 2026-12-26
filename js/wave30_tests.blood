@@ -76,3 +76,57 @@ test "FormData append, set, delete, get, getAll, Blob/File wrapping, and iterati
     """
     assert eval(basic, Limits { stress: true }) == "[[true,false,\"1\",null,[\"1\",\"3\"],true,\"blob\",\"text/plain\",\"xyz\",true,\"custom.txt\",\"xyz\",true,\"orig.txt\",1234],[[\"99\"],[\"a\",\"b\",\"file1\",\"file2\",\"file3\"]],[\"a:99\",\"file1:blob\",\"file2:custom.txt\",\"file3:orig.txt\"],[\"a=99\",\"file1=3\",\"file2=3\",\"file3=3\"],\"[object FormData]\",true,\"TypeError\"]"
 }
+
+
+test "Wave 30 audit regressions: Blob GC rooting, empty chunk memory, File rename lastModified, USVString surrogates" {
+    let reg = """
+        // 1. Custom iterator yielding freshly allocated objects under GC stress.
+        const iter = {
+            [Symbol.iterator]() {
+                let i = 0;
+                return {
+                    next() {
+                        if (i >= 5) return { done: true };
+                        i++;
+                        return { done: false, value: new Uint8Array([64 + i]) };
+                    }
+                };
+            }
+        };
+        const b = new Blob(iter);
+        const bTxt = await b.text();
+
+        // 3. FormData renaming an existing File preserves lastModified.
+        const orig = new File(['data'], 'old.txt', { type: 'text/plain', lastModified: 424242 });
+        const fd = new FormData();
+        fd.append('f', orig, 'new.txt');
+        const renamed = fd.get('f');
+
+        // 4. Lone surrogates in File.name and FormData strings are replaced with U+FFFD (0xFFFD).
+        const lone = 'a' + String.fromCharCode(0xd800) + 'b';
+        const fLone = new File(['x'], lone);
+        fd.append(lone, lone);
+        const fdKey = Array.from(fd.keys())[1];
+        const fdVal = fd.get(fdKey);
+        return [
+            bTxt,
+            renamed.name, renamed.lastModified,
+            fLone.name.charCodeAt(1),
+            fdKey.charCodeAt(1),
+            fdVal.charCodeAt(1)
+        ];
+    """
+    assert eval(reg, Limits { stress: true }) == "[\"ABCDE\",\"new.txt\",424242,65533,65533,65533]"
+
+    // 2. Iterator yielding thousands of empty strings must halt on memory limit.
+    let emptyChunks = """
+        const iter = {
+            [Symbol.iterator]() {
+                let i = 0;
+                return { next() { i++; return i > 50000 ? { done: true } : { done: false, value: '' }; } };
+            }
+        };
+        return new Blob(iter).size;
+    """
+    assert eval(emptyChunks, Limits { memory: 128 * 1024 }) == "halted HaltKind.Memory"
+}

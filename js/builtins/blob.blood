@@ -100,9 +100,12 @@ priv fn collect_blob_buffer(mut vm: Vm, code: Code, parts: Value, native_endings
     let floor = vm.roots.len()
     let chunks: Vec<Vec<u8>> = []
     let total: u64 = 0
+    let meta: u64 = 0
     if !(parts is .Undefined) {
         let at = iter_operands(mut vm, code, parts)?
-        while iter_next(mut vm, code, at)? is .Some(part) {
+        while iter_next(mut vm, code, at)? is .Some(raw_part) {
+            let step_floor = vm.roots.len()
+            let part = hold(mut vm, raw_part)
             tick(mut vm, code)?
             let bytes: Vec<u8> = []
             if part is .Object(po) {
@@ -121,16 +124,21 @@ priv fn collect_blob_buffer(mut vm: Vm, code: Code, parts: Value, native_endings
                 let s = to_text(mut vm, code, part)?.to_utf8()
                 bytes = if native_endings { normalize_endings(s) } else { std.bytes.of_str(s) }
             }
+            vm.roots.truncate(step_floor)
             if bytes.len().to_f64() + total.to_f64() > MAX_BUFFER {
                 drop_values(mut vm, 2)
                 vm.roots.truncate(floor)
                 fail range_error(mut vm, code, "Blob size exceeds maximum buffer length.")
             }
             total += bytes.len()
+            meta += 64
+            charge(mut vm.heap, 1)
             spend(mut vm.heap, bytes.len() / 64)
-            if total > vm.limits.memory || vm.heap.buffer_bytes + total > vm.limits.memory {
+            // Account for temporary chunks, chunk metadata, and final destination ArrayBuffer.
+            let peak = total * 2 + meta
+            if peak > vm.limits.memory || vm.heap.buffer_bytes + peak > vm.limits.memory {
                 collect(mut vm, code)
-                if vm.heap.buffer_bytes + total > vm.limits.memory {
+                if peak > vm.limits.memory || vm.heap.buffer_bytes + peak > vm.limits.memory {
                     drop_values(mut vm, 2)
                     vm.roots.truncate(floor)
                     fail .Halt(.Memory)
@@ -283,7 +291,7 @@ priv fn file_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
     let floor = vm.roots.len()
     let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
-    let fname = arg_str(mut vm, code, a, 1)?
+    let fname = scalar_text(mut vm, code, arg(vm, a, 1))?
     let _ = hold(mut vm, .Str(fname))
     let opts = arg(vm, a, 2)
     let (mime, native_endings) = parse_blob_options(mut vm, code, opts, "File")?
@@ -359,14 +367,18 @@ priv fn form_data_entry_value(mut vm: Vm, code: Code, a: Args, method: str) -> V
             let _ = hold_obj(mut vm, vo)
             let _ = hold_obj(mut vm, file_proto)
             let fname = if has_fname {
-                arg_str(mut vm, code, a, 2)?
+                scalar_text(mut vm, code, arg(vm, a, 2))?
             } else {
                 if str_value(mut vm.heap, "blob") is .Str(s) { s } else { key_str(K_EMPTY) }
             }
             let _ = hold(mut vm, .Str(fname))
             let ab = item(vm.heap, vo, 0)
             let mime = item(vm.heap, vo, 1)
-            let last_mod: f64 = Host.now_ms().floor()
+            let last_mod: f64 = if k is .File {
+                if item(vm.heap, vo, 3) is .Num(t) { t } else { Host.now_ms().floor() }
+            } else {
+                Host.now_ms().floor()
+            }
             let f = add_obj(mut vm.heap, .Some(file_proto), .File)
             set_items(mut vm.heap, f, [ab, mime, .Str(fname), .Num(last_mod)])
             vm.roots.truncate(floor)
@@ -376,14 +388,14 @@ priv fn form_data_entry_value(mut vm: Vm, code: Code, a: Args, method: str) -> V
     if has_fname {
         fail type_error(mut vm, code, "FormData.prototype.$method: filename argument is only allowed when value is a Blob.")
     }
-    .Str(arg_str(mut vm, code, a, 1)?)
+    .Str(scalar_text(mut vm, code, arg(vm, a, 1))?)
 }
 
 priv fn form_data_append(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_form_data(mut vm, code, a, "append")?
     need_args(mut vm, code, a, "FormData.prototype.append", 2)?
     let floor = vm.roots.len()
-    let k = arg_str(mut vm, code, a, 0)?
+    let k = scalar_text(mut vm, code, arg(vm, a, 0))?
     let _ = hold(mut vm, .Str(k))
     let v = hold(mut vm, form_data_entry_value(mut vm, code, a, "append")?)
     push_item(mut vm.heap, o, .Str(k))
@@ -397,7 +409,7 @@ priv fn form_data_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     let o = this_form_data(mut vm, code, a, "set")?
     need_args(mut vm, code, a, "FormData.prototype.set", 2)?
     let floor = vm.roots.len()
-    let k = arg_str(mut vm, code, a, 0)?
+    let k = scalar_text(mut vm, code, arg(vm, a, 0))?
     let _ = hold(mut vm, .Str(k))
     let v = hold(mut vm, form_data_entry_value(mut vm, code, a, "set")?)
     let old = vm.heap.objs.get(o).items.clone()
@@ -431,7 +443,7 @@ priv fn form_data_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
 priv fn form_data_delete(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_form_data(mut vm, code, a, "delete")?
     need_args(mut vm, code, a, "FormData.prototype.delete", 1)?
-    let k = arg_str(mut vm, code, a, 0)?
+    let k = scalar_text(mut vm, code, arg(vm, a, 0))?
     let _ = hold(mut vm, .Str(k))
     let old = vm.heap.objs.get(o).items.clone()
     let next: Vec<Value> = [.Undefined]
@@ -451,7 +463,7 @@ priv fn form_data_delete(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
 priv fn form_data_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_form_data(mut vm, code, a, "get")?
     need_args(mut vm, code, a, "FormData.prototype.get", 1)?
-    let k = arg_str(mut vm, code, a, 0)?
+    let k = scalar_text(mut vm, code, arg(vm, a, 0))?
     let _ = hold(mut vm, .Str(k))
     let n = vm.heap.objs.get(o).items.len()
     let i: u64 = 1
@@ -467,7 +479,7 @@ priv fn form_data_get_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     let o = this_form_data(mut vm, code, a, "getAll")?
     need_args(mut vm, code, a, "FormData.prototype.getAll", 1)?
     let floor = vm.roots.len()
-    let k = arg_str(mut vm, code, a, 0)?
+    let k = scalar_text(mut vm, code, arg(vm, a, 0))?
     let _ = hold(mut vm, .Str(k))
     let out = hold_obj(mut vm, new_array(mut vm, []))
     let n = vm.heap.objs.get(o).items.len()
@@ -484,7 +496,7 @@ priv fn form_data_get_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
 priv fn form_data_has(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_form_data(mut vm, code, a, "has")?
     need_args(mut vm, code, a, "FormData.prototype.has", 1)?
-    let k = arg_str(mut vm, code, a, 0)?
+    let k = scalar_text(mut vm, code, arg(vm, a, 0))?
     let _ = hold(mut vm, .Str(k))
     let n = vm.heap.objs.get(o).items.len()
     let i: u64 = 1

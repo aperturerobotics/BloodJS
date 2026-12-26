@@ -106,7 +106,7 @@ Perl. They are at Unicode 17.0.0.
 
 ## Tests
 
-`blood test js` runs the unit tests and the engine tests, which are JavaScript programs with their
+`blood test` runs the unit tests and the engine tests, which are JavaScript programs with their
 expected results.
 
 `conformance/run.sh BLOODJS CASES_DIR` runs IsoJS's own recorded cases. `conformance/passing.txt` lists
@@ -148,10 +148,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 - No `export`, private members, static blocks or TypeScript. An `import` finds only what the host already
   provides: a global by its module name, or `url`, `util` and `buffer`.
-- No `DisposableStack` or `AsyncDisposableStack`.
-- An `ArrayBuffer` cannot be resized or transferred.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
-- Weak collections hold their keys strongly.
 - `shift`, `splice`, `sort` and the other methods that move elements in place refuse an array longer than
   `Limits.array`, or one with an element that is an accessor or has attributes of its own.
 - Local time is UTC. A `timeZone` option takes UTC, GMT and fixed offsets, and refuses any other zone.
@@ -160,7 +157,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 - Dates have American and British forms. Every other locale and calendar gets the American, Gregorian one.
 - `localeCompare` knows the root order of Latin letters and punctuation and what some 30 languages change in it.
   Chinese and Japanese characters compare by code point, and Canadian French compares accents from the front.
-- There is no `Intl` object.
+- `Intl` has only `getCanonicalLocales`, `Locale`, `PluralRules` and `ListFormat`.
 - A host name that has other than ASCII characters or an `xn--` label is refused beyond 1,024 bytes.
 
 ## Milestones
@@ -171,6 +168,6 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 3. **Embedding**: host functions, sessions that keep bindings, modules a host supplies.
 4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
    data, so a snapshot is a write of the arenas and not a graph walk.
-5. **Web and Node library**: `Intl`, and names of months and zones beyond English.
+5. **Web and Node library**: the rest of `Intl`, and names of months and zones beyond English.
 6. **Speed**: measured against IsoJS's `conformance/bench` programs. A release build with `--lto=full` spends
    9 to 24% fewer cycles on them than one without.

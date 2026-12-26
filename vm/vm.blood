@@ -418,6 +418,7 @@ priv const TRACE_MAX: u64 = 10
 /// The program's frames, innermost first, as the lines of a stack. The async functions that wait for the outermost
 /// one come after it.
 priv fn trace(mut vm: Vm, code: Code) -> str {
+    if vm.frames.is_empty() { return "" }
     let out = ""
     let shown: u64 = 0
     let i = vm.frames.len()
@@ -500,8 +501,12 @@ priv struct LineIndex { starts: Vec<u32> }
 priv fn LineIndex.new(src: str) -> LineIndex {
     let starts: Vec<u32> = [0]
     let b: [u8] = src
-    for i in 0..b.len() {
-        if b[i] == '\n' { starts.push(i.to_u32() + 1) }
+    let at: u64 = 0
+    while at < b.len() {
+        let nl = b.find_byte(at, b.len(), '\n')
+        if nl == b.len() { break }
+        starts.push(nl.to_u32() + 1)
+        at = nl + 1
     }
     LineIndex { starts: move starts }
 }

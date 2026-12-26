@@ -59,6 +59,8 @@ priv struct Realm {
     array_values: Value
     array_to_string: Value
     regexp_exec: Value
+    set_has: Value
+    set_values: Value
     /// `next` of every built-in iterator but a generator.
     iter_next: Value
     generator_next: Value
@@ -74,7 +76,7 @@ priv fn blank_realm(o: ObjId) -> Realm {
         generator_function: o, async_generator_function: o, async_function: o, promise: o, map: o, set: o
         weak_map: o, weak_set: o, weak_ref: o, finalization_registry: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o
         typed_protos: [o, o, o, o, o, o, o, o, o, o, o, o], buffer: o, url: o, params: o, params_iter: o, headers: o, headers_iter: o, text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined
-        array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, iter_next: .Undefined, generator_next: .Undefined
+        array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, set_has: .Undefined, set_values: .Undefined, iter_next: .Undefined, generator_next: .Undefined
         object_shape: 0, array_shape: 0
     }
 }
@@ -89,7 +91,7 @@ priv fn mark_realm(mut h: Heap, mut m: Marker, r: Realm) {
     ] { mark_obj(mut h, mut m, o) }
     for o in r.errors { mark_obj(mut h, mut m, o) }
     for o in r.typed_protos { mark_obj(mut h, mut m, o) }
-    for v in [r.import_meta, r.promise_ctor, r.array_values, r.array_to_string, r.regexp_exec, r.iter_next, r.generator_next] { mark(mut h, mut m, v) }
+    for v in [r.import_meta, r.promise_ctor, r.array_values, r.array_to_string, r.regexp_exec, r.set_has, r.set_values, r.iter_next, r.generator_next] { mark(mut h, mut m, v) }
 }
 
 /// A built-in function. Its first two items are its `name` and `length`; `captured` follows.

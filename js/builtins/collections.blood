@@ -117,6 +117,8 @@ priv fn install_collections(mut vm: Vm) {
     ])
     k = name(mut vm.heap, "values")
     let values = find_data(vm, s, k) ?? .Undefined
+    vm.realm.set_values = values
+    vm.realm.set_has = find_data(vm, s, K_HAS) ?? .Undefined
     add_prop(mut vm.heap, s, K_KEYS, values, F_HIDDEN)
     add_prop(mut vm.heap, s, S_ITERATOR, values, F_HIDDEN)
     getter(mut vm, s, K_SIZE, "size", .SetSize)
@@ -408,7 +410,7 @@ priv fn set_entries(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
 }
 
 /// The other operand of a set method: anything with a size, `has` and `keys`.
-@derive(Copy) priv struct SetLike { value: Value, size: f64, has: Value, keys: Value }
+@derive(Copy) priv struct SetLike { value: Value, size: f64, has: Value, keys: Value, native_row: Option<u32>, native_has: bool, native_keys: bool }
 
 priv fn set_like(mut vm: Vm, code: Code, v: Value, name: str) -> SetLike needs { Host } fails { Fault } {
     let .Object(o) = v else { fail type_error(mut vm, code, "Set.$name expects a Set-like object.") }
@@ -419,12 +421,26 @@ priv fn set_like(mut vm: Vm, code: Code, v: Value, name: str) -> SetLike needs {
     let h = hold(mut vm, get(mut vm, code, v, o, K_HAS)?)
     let k = hold(mut vm, get(mut vm, code, v, o, K_KEYS)?)
     if !is_callable(vm, h) || !is_callable(vm, k) { fail type_error(mut vm, code, "Set.$name expects callable 'has' and 'keys' methods.") }
-    SetLike { value: v, size: to_integer(n), has: h, keys: k }
+    let native_row: Option<u32> = if kind_of(vm.heap, o) is .Set(row) { .Some(row) } else { .None }
+    let native_has = native_row is .Some(_) && is_same_obj(h, vm.realm.set_has)
+    let native_keys = native_row is .Some(_) && is_same_obj(k, vm.realm.set_values)
+        && is_same_obj(find_data(vm, vm.realm.set_iter, K_NEXT) ?? .Undefined, vm.realm.iter_next)
+    SetLike { value: v, size: to_integer(n), has: h, keys: k, native_row, native_has, native_keys }
 }
 
 /// Whether `s` has a key that is in table `row`, or that is not when `member` is false. It reads no
 /// key past the first such one, so an endless iterator may still have an answer.
 priv fn like_finds(mut vm: Vm, code: Code, s: SetLike, name: str, row: u32, member: bool) -> bool needs { Host } fails { Fault } {
+    if s.native_keys && s.native_row is .Some(other) {
+        let i: u64 = 0
+        while i < vm.heap.maps.rows[other].entries.len() {
+            tick(mut vm, code)?
+            let e = vm.heap.maps.rows[other].entries[i]
+            if e.live && (table_get(mut vm, row, e.key) is .Some(_) == member) { return true }
+            i += 1
+        }
+        return false
+    }
     let (it, how) = like_iterator(mut vm, code, s, name)?
     while step(mut vm, code, it, how)? is .Some(v) {
         if table_get(mut vm, row, v) is .Some(_) == member {
@@ -453,6 +469,10 @@ priv fn like_keys(mut vm: Vm, code: Code, s: SetLike, name: str) -> ObjId needs 
 }
 
 priv fn like_has(mut vm: Vm, code: Code, s: SetLike, v: Value) -> bool needs { Host } fails { Fault } {
+    if s.native_has && s.native_row is .Some(other) {
+        tick(mut vm, code)?
+        return table_get(mut vm, other, v) is .Some(_)
+    }
     truthy(vm, call(mut vm, code, s.has, s.value, [v])?)
 }
 
@@ -476,6 +496,18 @@ priv fn set_of(mut vm: Vm, list: [Value]) -> (ObjId, u32) {
 priv fn set_union(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let row = this_table(mut vm, code, a, .Set, "union")?
     let s = set_like(mut vm, code, arg(vm, a, 0), "union")?
+    if s.native_keys && s.native_row is .Some(other) {
+        let list = members(mut vm, row)
+        let (o, out) = set_of(mut vm, list)
+        let i: u64 = 0
+        while i < vm.heap.maps.rows[other].entries.len() {
+            tick(mut vm, code)?
+            let e = vm.heap.maps.rows[other].entries[i]
+            if e.live && table_get(mut vm, out, e.key) is .None { table_put(mut vm, out, e.key, .Undefined) }
+            i += 1
+        }
+        return .Object(o)
+    }
     let keys = like_keys(mut vm, code, s, "union")?
     let list = members(mut vm, row)
     let (o, out) = set_of(mut vm, list)
@@ -489,6 +521,14 @@ priv fn set_intersection(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     let (o, out) = set_of(mut vm, [])
     if vm.heap.maps.rows[row].live.to_f64() <= s.size {
         for v in members(mut vm, row) { if like_has(mut vm, code, s, v)? { table_put(mut vm, out, v, .Undefined) } }
+    } else if s.native_keys && s.native_row is .Some(other) {
+        let i: u64 = 0
+        while i < vm.heap.maps.rows[other].entries.len() {
+            tick(mut vm, code)?
+            let e = vm.heap.maps.rows[other].entries[i]
+            if e.live && table_get(mut vm, row, e.key) is .Some(_) { table_put(mut vm, out, e.key, .Undefined) }
+            i += 1
+        }
     } else {
         let keys = like_keys(mut vm, code, s, "intersection")?
         for v in vm.heap.objs.get(keys).items.clone() { if table_get(mut vm, row, v) is .Some(_) { table_put(mut vm, out, v, .Undefined) } }
@@ -503,6 +543,14 @@ priv fn set_difference(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     let (o, out) = set_of(mut vm, list)
     if list.len().to_f64() <= s.size {
         for v in list { if like_has(mut vm, code, s, v)? { let _ = table_delete(mut vm, out, v) } }
+    } else if s.native_keys && s.native_row is .Some(other) {
+        let i: u64 = 0
+        while i < vm.heap.maps.rows[other].entries.len() {
+            tick(mut vm, code)?
+            let e = vm.heap.maps.rows[other].entries[i]
+            if e.live { let _ = table_delete(mut vm, out, e.key) }
+            i += 1
+        }
     } else {
         let keys = like_keys(mut vm, code, s, "difference")?
         for v in vm.heap.objs.get(keys).items.clone() { let _ = table_delete(mut vm, out, v) }
@@ -513,6 +561,20 @@ priv fn set_difference(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
 priv fn set_symmetric_difference(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let row = this_table(mut vm, code, a, .Set, "symmetricDifference")?
     let s = set_like(mut vm, code, arg(vm, a, 0), "symmetricDifference")?
+    if s.native_keys && s.native_row is .Some(other) {
+        let list = members(mut vm, row)
+        let (o, out) = set_of(mut vm, list)
+        let i: u64 = 0
+        while i < vm.heap.maps.rows[other].entries.len() {
+            tick(mut vm, code)?
+            let e = vm.heap.maps.rows[other].entries[i]
+            if e.live {
+                if table_get(mut vm, row, e.key) is .Some(_) { let _ = table_delete(mut vm, out, e.key) } else { table_put(mut vm, out, e.key, .Undefined) }
+            }
+            i += 1
+        }
+        return .Object(o)
+    }
     let keys = like_keys(mut vm, code, s, "symmetricDifference")?
     let list = members(mut vm, row)
     let (o, out) = set_of(mut vm, list)

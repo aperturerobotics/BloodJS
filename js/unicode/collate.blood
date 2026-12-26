@@ -222,7 +222,10 @@ priv fn Weigher.next(mut w: Weigher, t: Text, c: Collation, own: [OwnLetter], n:
                 return .One(x)
             }
             w.fill(t, n)
-        } else if w.ready.len() - w.from < LONGEST_LETTER && !own.is_empty() { w.fill(t, n) }
+        } else if w.ready.len() - w.from < LONGEST_LETTER && !own.is_empty() {
+            if w.at >= w.stop && w.at < t.len() { return .Pause }
+            w.fill(t, n)
+        }
 
         let first = w.ready[w.from]
         let x = first & ~COMPATIBLE_BIT

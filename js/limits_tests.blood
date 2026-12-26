@@ -316,19 +316,23 @@ test "text that is refused spends what it took" {
 
 test "comparing texts stops for the limits and takes little room" {
     let n = Normalizer.new()
-    for unit in [0x301u16, 0xadu16] {
-        let a = Text.from_units(Vec.filled(200_000, unit))
-        let b = Text.from_units(Vec.filled(200_001, unit))
-        let k = Collator.new()
-        let pauses: u64 = 0
-        let got = collate(mut k, a, b, PLAIN_COLLATION, [], n)
-        while got is .None {
-            pauses += 1
-            assert k.x.ready.len() <= MOST_READY && k.x.ready.cap() <= MOST_READY * 4
-            got = collate(mut k, a, b, PLAIN_COLLATION, [], n)
+    for language in ["en", "sv", "es", "tr"] {
+        let own: Vec<OwnLetter> = if tailoring_of(language, "") is .Some(i) { own_letters(n, LETTER_ORDERS[i].1) } else { [] }
+        assert own.is_empty() == (language == "en")
+        for unit in [0x301u16, 0xadu16, 0x61u16] {
+            let a = Text.from_units(Vec.filled(200_000, unit))
+            let b = Text.from_units(Vec.filled(200_001, unit))
+            let k = Collator.new()
+            let pauses: u64 = 0
+            let got = collate(mut k, a, b, PLAIN_COLLATION, own, n)
+            while got is .None {
+                pauses += 1
+                assert k.x.ready.len() <= MOST_READY && k.x.ready.cap() <= MOST_READY * 4
+                got = collate(mut k, a, b, PLAIN_COLLATION, own, n)
+            }
+            assert pauses >= 200_000 / STRIDE
+            assert got == .Some(if unit == 0xad { .Equal } else { .Less })
         }
-        assert pauses >= 200_000 / STRIDE
-        assert got == .Some(if unit == 0x301 { .Less } else { .Equal })
     }
 
     // The digits of a number count too, though their number settles the order.

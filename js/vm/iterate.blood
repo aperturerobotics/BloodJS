@@ -29,9 +29,10 @@ priv fn refresh_guard(mut vm: Vm) {
     let .Some(i) = shape_find(vm.heap.shapes[vm.heap.objs.get(vm.realm.array).shape], S_ITERATOR) else { return }
     let .Some(j) = shape_find(vm.heap.shapes[vm.heap.objs.get(vm.realm.array_iter).shape], K_NEXT) else { return }
 
-    // A `return` would have to be called, and reading elements directly calls nothing.
+    // A `return` would have to be called, and a proxy asked for one, and reading elements directly calls nothing.
     let at: Option<ObjId> = .Some(vm.realm.array_iter)
     while at is .Some(p) {
+        if kind_of(vm.heap, p) is .Proxy { .. } { return }
         if shape_find(vm.heap.shapes[vm.heap.objs.get(p).shape], K_RETURN) is .Some(_) { return }
         at = proto_of(vm.heap, p)
     }

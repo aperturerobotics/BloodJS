@@ -278,6 +278,7 @@ priv fn url_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails {
 /// Appends pairs to list `o` from `v`: the pairs an iterable gives, or an object's own properties.
 priv fn read_pairs(mut vm: Vm, code: Code, o: ObjId, v: Value, class: str, refusal: str) needs { Host } fails { Fault } {
     let .Object(from) = v else { fail type_error(mut vm, code, refusal) }
+    let _ = hold_obj(mut vm, from)
     if is_nullish(get(mut vm, code, v, from, S_ITERATOR)?) {
         // A built-in object that gives no pairs is a mistake rather than a record.
         if !(kind_of(vm.heap, from) is .Plain | .Array | .Sparse { .. } | .Error | .Arguments | .Proxy { .. }) { fail type_error(mut vm, code, refusal) }

@@ -58,11 +58,19 @@ pub enum Native {
     ObjectHasOwnProperty, ObjectIs, ObjectIsExtensible, ObjectIsFrozen, ObjectIsPrototypeOf
     ObjectIsSealed, ObjectKeys, ObjectPreventExtensions, ObjectPropertyIsEnumerable, ObjectSeal
     ObjectSetPrototypeOf, ObjectToLocaleString, ObjectToString, ObjectValueOf, ObjectValues
-    ParseFloat, ParseInt, PassOutcome, PromiseAll, PromiseAllSettled, PromiseAny
+    ParseFloat, ParseInt, PassOutcome, PerfClearMarks, PerfClearMeasures, PerfEntryDetail, PerfEntryDuration
+    PerfEntryName, PerfEntryStartTime, PerfEntryToJson, PerfEntryType, PerfGetEntries, PerfGetEntriesByName
+    PerfGetEntriesByType, PerfIllegalConstructor, PerfMark, PerfMarkConstructor, PerfMeasure, PerfNow
+    PerfTimeOrigin, PerfToJson, PromiseAll, PromiseAllSettled, PromiseAny
     PromiseCapabilityExecutor, PromiseCatch
     PromiseConstructor, PromiseFinally, PromiseRace, PromiseReject, PromiseRejecter, PromiseResolve
     PromiseResolver, PromiseThen, PromiseTry, PromiseWithResolvers, ProxyConstructor, ProxyRevocable
     ProxyRevoke, QueueMicrotask, Require, ReflectApply, ReflectConstruct, ReflectDefineProperty
+    RequestArrayBuffer, RequestBodyUsed, RequestBytes, RequestClone, RequestConstructor, RequestHeaders
+    RequestJson, RequestMethod, RequestText, RequestUrl
+    ResponseArrayBuffer, ResponseBodyUsed, ResponseBytes, ResponseClone, ResponseConstructor
+    ResponseErrorStatic, ResponseHeaders, ResponseJson, ResponseJsonStatic, ResponseOk
+    ResponseRedirected, ResponseRedirectStatic, ResponseStatus, ResponseStatusText, ResponseText, ResponseType, ResponseUrl
     ReflectDeleteProperty, ReflectGet, ReflectGetOwnPropertyDescriptor, ReflectGetPrototypeOf
     ReflectHas, ReflectIsExtensible, ReflectOwnKeys, ReflectPreventExtensions, ReflectSet
     ReflectSetPrototypeOf, RegExpConstructor, RegExpDotAll, RegExpEscape, RegExpExec, RegExpFlags
@@ -444,6 +452,24 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ObjectValues => object_values(mut vm, code, a)?
         .ParseFloat => parse_float(mut vm, code, a)?
         .ParseInt => parse_int(mut vm, code, a)?
+        .PerfClearMarks => perf_clear_marks(mut vm, code, a)?
+        .PerfClearMeasures => perf_clear_measures(mut vm, code, a)?
+        .PerfEntryDetail => perf_entry_detail(mut vm, code, a)?
+        .PerfEntryDuration => perf_entry_duration(mut vm, code, a)?
+        .PerfEntryName => perf_entry_name(mut vm, code, a)?
+        .PerfEntryStartTime => perf_entry_start_time(mut vm, code, a)?
+        .PerfEntryToJson => perf_entry_to_json(mut vm, code, a)?
+        .PerfEntryType => perf_entry_type(mut vm, code, a)?
+        .PerfGetEntries => perf_get_entries(mut vm, code, a)?
+        .PerfGetEntriesByName => perf_get_entries_by_name(mut vm, code, a)?
+        .PerfGetEntriesByType => perf_get_entries_by_type(mut vm, code, a)?
+        .PerfIllegalConstructor => perf_illegal_constructor(mut vm, code, a)?
+        .PerfMark => perf_mark(mut vm, code, a)?
+        .PerfMarkConstructor => perf_mark_constructor(mut vm, code, a)?
+        .PerfMeasure => perf_measure(mut vm, code, a)?
+        .PerfNow => perf_now(mut vm, code, a)?
+        .PerfTimeOrigin => perf_time_origin(mut vm, code, a)?
+        .PerfToJson => perf_to_json(mut vm, code, a)?
         .PassOutcome => pass_outcome(vm, code, a)?
         .PromiseAll => promise_all(mut vm, code, a)?
         .PromiseAllSettled => promise_all_settled(mut vm, code, a)?
@@ -466,6 +492,33 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .QueueMicrotask => queue_microtask(mut vm, code, a)?
         .Require => require(mut vm, code, a)?
         .ReflectApply => reflect_apply(mut vm, code, a)?
+        .RequestArrayBuffer => consume_body_promise(mut vm, code, a, true, .ArrayBuffer)?
+        .RequestBodyUsed => request_body_used(mut vm, code, a)?
+        .RequestBytes => consume_body_promise(mut vm, code, a, true, .Bytes)?
+        .RequestClone => request_clone(mut vm, code, a)?
+        .RequestConstructor => request_constructor(mut vm, code, a)?
+        .RequestHeaders => request_headers(mut vm, code, a)?
+        .RequestJson => consume_body_promise(mut vm, code, a, true, .Json)?
+        .RequestMethod => request_method(mut vm, code, a)?
+        .RequestText => consume_body_promise(mut vm, code, a, true, .Text)?
+        .RequestUrl => request_url(mut vm, code, a)?
+        .ResponseArrayBuffer => consume_body_promise(mut vm, code, a, false, .ArrayBuffer)?
+        .ResponseBodyUsed => response_body_used(mut vm, code, a)?
+        .ResponseBytes => consume_body_promise(mut vm, code, a, false, .Bytes)?
+        .ResponseClone => response_clone(mut vm, code, a)?
+        .ResponseConstructor => response_constructor(mut vm, code, a)?
+        .ResponseErrorStatic => response_error_static(mut vm, code, a)
+        .ResponseHeaders => response_headers(mut vm, code, a)?
+        .ResponseJson => consume_body_promise(mut vm, code, a, false, .Json)?
+        .ResponseJsonStatic => response_json_static(mut vm, code, a)?
+        .ResponseOk => response_ok(mut vm, code, a)?
+        .ResponseRedirected => response_redirected(mut vm, code, a)?
+        .ResponseRedirectStatic => response_redirect_static(mut vm, code, a)?
+        .ResponseStatus => response_status(mut vm, code, a)?
+        .ResponseStatusText => response_status_text(mut vm, code, a)?
+        .ResponseText => consume_body_promise(mut vm, code, a, false, .Text)?
+        .ResponseType => response_type(mut vm, code, a)?
+        .ResponseUrl => response_url(mut vm, code, a)?
         .ReflectConstruct => reflect_construct(mut vm, code, a)?
         .ReflectDefineProperty => reflect_define_property(mut vm, code, a)?
         .ReflectDeleteProperty => reflect_delete_property(mut vm, code, a)?
@@ -765,5 +818,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .IntlPluralRulesConstructor | .IntlListFormatConstructor | .UrlPatternConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .IntlPluralRulesConstructor | .IntlListFormatConstructor | .UrlPatternConstructor | .PerfMarkConstructor | .PerfIllegalConstructor | .ResponseConstructor | .RequestConstructor
 }

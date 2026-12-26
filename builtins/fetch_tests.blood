@@ -1,0 +1,157 @@
+namespace js
+
+test "performance.now, timeOrigin, marks, measures, and clear APIs" {
+    let basic = """
+        const t0 = performance.now();
+        const origin = performance.timeOrigin;
+        const m1 = performance.mark('start', { startTime: 10, detail: { step: 1 } });
+        const m2 = performance.mark('end', { startTime: 35 });
+        const meas = performance.measure('work', 'start', 'end');
+        const measOpt = performance.measure('opt', { start: 5, duration: 20, detail: 'ok' });
+        const standalone = new PerformanceMark('solo', { startTime: 2, detail: 99 });
+        const byType = performance.getEntriesByType('mark').map(e => e.name);
+        const byName = performance.getEntriesByName('work', 'measure').map(e => e.duration);
+        const allSorted = performance.getEntries().map(e => e.name + ':' + e.startTime);
+        performance.clearMarks('start');
+        const afterClearOne = performance.getEntriesByType('mark').map(e => e.name);
+        performance.clearMarks();
+        performance.clearMeasures();
+        const afterClearAll = performance.getEntries().length;
+
+        let missingErr = '';
+        try { performance.measure('bad', 'nope'); } catch (e) { missingErr = e.name; }
+        let tripleErr = '';
+        try { performance.measure('bad2', { start: 1, end: 2, duration: 1 }); } catch (e) { tripleErr = e.name; }
+        return [
+            typeof t0 === 'number' && t0 >= 0,
+            typeof origin === 'number' && origin >= 0,
+            performance.toJSON().timeOrigin === origin,
+            m1 instanceof PerformanceMark, m1 instanceof PerformanceEntry,
+            m1.name, m1.entryType, m1.startTime, m1.duration, m1.detail.step,
+            meas instanceof PerformanceMeasure, meas.startTime, meas.duration,
+            measOpt.startTime, measOpt.duration, measOpt.detail,
+            standalone.name, standalone.startTime, standalone.detail,
+            byType, byName, allSorted, afterClearOne, afterClearAll,
+            Object.prototype.toString.call(performance),
+            missingErr, tripleErr
+        ];
+    """
+    assert eval(basic, Limits { stress: true }) == "[true,true,true,true,true,\"start\",\"mark\",10,0,1,true,10,25,5,20,\"ok\",\"solo\",2,99,[\"start\",\"end\"],[25],[\"opt:5\",\"start:10\",\"work:10\",\"end:35\"],[\"end\"],0,\"[object Performance]\",\"SyntaxError\",\"TypeError\"]"
+}
+
+test "Response and Request support headers, body consumers, clone, json, redirect, and error" {
+    let basic = """
+        const r = new Response('hello world', { status: 201, statusText: 'Created', headers: { 'X-Test': '1' } });
+        const rClone = r.clone();
+        const rText = await r.text();
+        let reusedErr = '';
+        try { await r.text(); } catch (e) { reusedErr = e.name; }
+        let cloneUsedErr = '';
+        try { r.clone(); } catch (e) { cloneUsedErr = e.name; }
+        const rBytes = await rClone.bytes();
+
+        const rj = Response.json({ a: 1, b: [2, 3] }, { status: 202 });
+        const rjVal = await rj.json();
+
+        const rr = Response.redirect('https://example.com/next', 307);
+        const re = Response.error();
+
+        const req = new Request('https://example.com/api', { method: 'post', headers: [['X-Key', 'v']], body: '{"ok":true}' });
+        const req2 = req.clone();
+        const reqJson = await req.json();
+        const reqAb = await req2.arrayBuffer();
+
+        let badStatus = '';
+        try { new Response('x', { status: 99 }); } catch (e) { badStatus = e.name; }
+        let nullBodyErr = '';
+        try { new Response('x', { status: 204 }); } catch (e) { nullBodyErr = e.name; }
+        let getBodyErr = '';
+        try { new Request('https://example.com', { method: 'GET', body: 'x' }); } catch (e) { getBodyErr = e.name; }
+        return [
+            r.status, r.statusText, r.ok, r.headers.get('x-test'), r.headers.get('content-type'), r.bodyUsed, rText,
+            reusedErr, cloneUsedErr, rBytes.length,
+            rj.status, rj.headers.get('content-type'), rjVal.a, rjVal.b.length,
+            rr.status, rr.headers.get('location'),
+            re.type, re.status, re.ok,
+            req.url, req.method, req.headers.get('x-key'), req.bodyUsed, reqJson.ok, reqAb.byteLength,
+            Object.prototype.toString.call(r), Object.prototype.toString.call(req),
+            badStatus, nullBodyErr, getBodyErr
+        ];
+    """
+    assert eval(basic, Limits { stress: true }) == "[201,\"Created\",true,\"1\",\"text/plain;charset=UTF-8\",true,\"hello world\",\"TypeError\",\"TypeError\",11,202,\"application/json\",1,2,307,\"https://example.com/next\",\"error\",0,false,\"https://example.com/api\",\"POST\",\"v\",true,true,11,\"[object Response]\",\"[object Request]\",\"RangeError\",\"TypeError\",\"TypeError\"]"
+}
+
+test "Fetch URLSearchParams form encoding, null body reuse, Request body transfer and URL parsing, and Performance detail clone" {
+    let r = eval("""
+        let sp = new URLSearchParams([["a b", "1&2=3+4"]]);
+        let r1 = new Response(sp);
+        let t1 = "";
+        r1.text().then(v => { t1 = v; });
+
+        let rNull = new Response(null);
+        let n1 = "x", n2 = "x";
+        rNull.text().then(v => { n1 = v; });
+        rNull.text().then(v => { n2 = v; });
+
+        let rSt = new Response("ok", {
+            statusText: "Custom" + "Status",
+            get headers() { return { "x-test": "1" }; }
+        });
+
+        let bodyReads = 0;
+        let orig = new Request("https://example.com/a", { method: "POST", body: "hello" });
+        let req2 = new Request(orig);
+        let origUsed = orig.bodyUsed;
+        let reuseErr = false;
+        try { new Request(orig); } catch (e) { reuseErr = e instanceof TypeError; }
+        let req3 = new Request("https://example.com/b", {
+            method: "POST",
+            get body() { bodyReads++; return "once"; }
+        });
+        let badUrlErr = false;
+        try { new Request("not a valid url"); } catch (e) { badUrlErr = e instanceof TypeError; }
+
+        let src = { nested: [1, 2] };
+        let m = performance.mark("m1", { detail: src });
+        src.nested.push(3);
+        let meas = performance.measure("ms1", { start: "m1", detail: src });
+        src.nested.push(4);
+
+        return Promise.resolve().then(() => {
+            if (t1 !== "a+b=1%262%3D3%2B4") throw new Error("params: " + t1);
+            if (rNull.bodyUsed !== false || n1 !== "" || n2 !== "") throw new Error("null body");
+            if (rSt.statusText !== "CustomStatus") throw new Error("statusText: " + rSt.statusText);
+            if (!origUsed || !reuseErr || bodyReads !== 1 || !badUrlErr) throw new Error("req: " + origUsed + "," + reuseErr + "," + bodyReads + "," + badUrlErr);
+            if (m.detail.nested.length !== 2 || meas.detail.nested.length !== 3) throw new Error("detail clone");
+            return "ok";
+        });
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}
+
+test "Request getter URLSearchParams rooting, GET/HEAD rejection before consuming source, and body null inheritance" {
+    let r = eval("""
+        // 1. Fresh URLSearchParams from body getter survives GC during serialization tick
+        let reqSp = new Request("https://example.com/sp", {
+            method: "POST",
+            get body() { return new URLSearchParams([["k", "v 1"]]); }
+        });
+        let spText = await reqSp.text();
+        if (spText !== "k=v+1") throw new Error("spText: " + spText);
+
+        // 2. Rejecting GET/HEAD request with inherited body does NOT mark source bodyUsed
+        let postReq = new Request("https://example.com/p", { method: "POST", body: "payload" });
+        let getErr = false;
+        try { new Request(postReq, { method: "GET" }); } catch (e) { getErr = e instanceof TypeError; }
+        if (!getErr || postReq.bodyUsed !== false) throw new Error("source marked used on GET error");
+
+        // 3. Explicit body: null preserves inheritance of source request body
+        let inherited = new Request(postReq, { body: null });
+        if (postReq.bodyUsed !== true) throw new Error("source not marked used after inherit");
+        let inhText = await inherited.text();
+        if (inhText !== "payload") throw new Error("inhText: " + inhText);
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

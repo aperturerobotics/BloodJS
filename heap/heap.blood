@@ -105,6 +105,10 @@ pub enum Kind {
     Symbol(SymbolId)
     BigInt(BigId)
     Date(f64)
+    Performance
+    PerfEntry
+    Response
+    Request
     /// A row of `regexps`.
     RegExp(u32)
     /// A row of `maps`.

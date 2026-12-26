@@ -36,6 +36,7 @@ priv fn install_date(mut vm: Vm) {
     add_prop(mut vm.heap, p, gmt, find_data(vm, p, utc) ?? .Undefined, F_HIDDEN)
     let g = native_fn(mut vm, "[Symbol.toPrimitive]", 1, .DateToPrimitive, [])
     add_prop(mut vm.heap, p, S_TO_PRIMITIVE, .Object(g), F_CONFIGURABLE)
+    install_perf(mut vm)
 }
 
 // The calendar.

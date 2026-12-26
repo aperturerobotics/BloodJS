@@ -1,0 +1,352 @@
+/// W3C High Resolution Time and User Timing: `performance`, `PerformanceEntry`, `PerformanceMark`, `PerformanceMeasure`.
+namespace js
+
+priv fn install_perf(mut vm: Vm) {
+    let object = vm.realm.object
+
+    // PerformanceEntry
+    let ep = proto_object(mut vm, object)
+    let _ = constructor(mut vm, "PerformanceEntry", 0, .PerfIllegalConstructor, ep)
+    getter(mut vm, ep, K_NAME, "name", .PerfEntryName)
+    getter(mut vm, ep, name(mut vm.heap, "entryType"), "entryType", .PerfEntryType)
+    getter(mut vm, ep, name(mut vm.heap, "startTime"), "startTime", .PerfEntryStartTime)
+    getter(mut vm, ep, name(mut vm.heap, "duration"), "duration", .PerfEntryDuration)
+    methods(mut vm, ep, [("toJSON", 0, .PerfEntryToJson)])
+    tag(mut vm, ep, "PerformanceEntry")
+
+    // PerformanceMark (inherits from PerformanceEntry)
+    let mp = proto_object(mut vm, ep)
+    let mc = constructor(mut vm, "PerformanceMark", 1, .PerfMarkConstructor, mp)
+    push_item(mut vm.heap, mc, .Object(mp))
+    getter(mut vm, mp, name(mut vm.heap, "detail"), "detail", .PerfEntryDetail)
+    tag(mut vm, mp, "PerformanceMark")
+
+    // PerformanceMeasure (inherits from PerformanceEntry)
+    let msp = proto_object(mut vm, ep)
+    let _ = constructor(mut vm, "PerformanceMeasure", 0, .PerfIllegalConstructor, msp)
+    getter(mut vm, msp, name(mut vm.heap, "detail"), "detail", .PerfEntryDetail)
+    tag(mut vm, msp, "PerformanceMeasure")
+
+    // Performance + global `performance`
+    let pp = proto_object(mut vm, object)
+    let _ = constructor(mut vm, "Performance", 0, .PerfIllegalConstructor, pp)
+    getter(mut vm, pp, name(mut vm.heap, "timeOrigin"), "timeOrigin", .PerfTimeOrigin)
+    methods(mut vm, pp, [
+        ("now", 0, .PerfNow), ("toJSON", 0, .PerfToJson)
+        ("getEntries", 0, .PerfGetEntries), ("getEntriesByType", 1, .PerfGetEntriesByType)
+        ("getEntriesByName", 1, .PerfGetEntriesByName)
+        ("clearMarks", 0, .PerfClearMarks), ("clearMeasures", 0, .PerfClearMeasures)
+    ])
+    let f_mark = native_fn(mut vm, "mark", 1, .PerfMark, [.Object(mp)])
+    add_prop(mut vm.heap, pp, name(mut vm.heap, "mark"), .Object(f_mark), F_HIDDEN)
+    let f_meas = native_fn(mut vm, "measure", 1, .PerfMeasure, [.Object(msp)])
+    add_prop(mut vm.heap, pp, name(mut vm.heap, "measure"), .Object(f_meas), F_HIDDEN)
+    tag(mut vm, pp, "Performance")
+
+    let entries = new_array(mut vm, [])
+    let perf = add_obj(mut vm.heap, .Some(pp), .Performance)
+    set_items(mut vm.heap, perf, [.Undefined, .Object(entries)])
+    global(mut vm, "performance", .Object(perf))
+    install_fetch(mut vm)
+}
+
+priv fn perf_illegal_constructor(mut vm: Vm, code: Code, _a: Args) -> Value fails { Fault } {
+    fail type_error(mut vm, code, "Illegal constructor")
+}
+
+priv fn this_perf(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .Performance { return o } }
+    fail type_error(mut vm, code, "Performance.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn this_perf_entry(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .PerfEntry { return o } }
+    fail type_error(mut vm, code, "PerformanceEntry.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn perf_origin(mut vm: Vm, o: ObjId) -> f64 needs { Host } {
+    if item(vm.heap, o, 0) is .Num(t) { return t }
+    let t = Host.now_ms()
+    set_item(mut vm.heap, o, 0, .Num(t))
+    t
+}
+
+priv fn perf_now_ms(mut vm: Vm, o: ObjId) -> f64 needs { Host } {
+    let origin = perf_origin(mut vm, o)
+    std.f64.max(0.0, Host.now_ms() - origin)
+}
+
+priv fn perf_time_origin(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_perf(mut vm, code, a, "timeOrigin")?
+    .Num(perf_origin(mut vm, o))
+}
+
+priv fn perf_now(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_perf(mut vm, code, a, "now")?
+    .Num(perf_now_ms(mut vm, o))
+}
+
+priv fn perf_to_json(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_perf(mut vm, code, a, "toJSON")?
+    let t = perf_origin(mut vm, o)
+    let out = new_object(mut vm)
+    let k = name(mut vm.heap, "timeOrigin")
+    add_prop(mut vm.heap, out, k, .Num(t), F_ALL)
+    .Object(out)
+}
+
+priv fn make_perf_entry(mut vm: Vm, proto: ObjId, ename: StrId, etype: str, start: f64, dur: f64, detail: Value) -> ObjId {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, proto)
+    let _ = hold(mut vm, .Str(ename))
+    let _ = hold(mut vm, detail)
+    let ts = hold(mut vm, str_value(mut vm.heap, etype))
+    let o = add_obj(mut vm.heap, .Some(proto), .PerfEntry)
+    set_items(mut vm.heap, o, [.Str(ename), ts, .Num(start), .Num(dur), detail])
+    vm.roots.truncate(floor)
+    o
+}
+
+priv fn perf_mark_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor PerformanceMark requires 'new'.") }
+    need_args(mut vm, code, a, "PerformanceMark", 1)?
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let ename = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(ename))
+    let start: f64 = 0.0
+    let detail: Value = .Null
+    let opts = arg(vm, a, 1)
+    if opts is .Object(oo) {
+        let sv = get(mut vm, code, opts, oo, name(mut vm.heap, "startTime"))?
+        if !(sv is .Undefined) {
+            let t = to_number(mut vm, code, sv)?
+            if t < 0.0 || t.is_nan() { fail type_error(mut vm, code, "PerformanceMark startTime must be non-negative.") }
+            start = t
+        }
+        let dv = get(mut vm, code, opts, oo, name(mut vm.heap, "detail"))?
+        if !(dv is .Undefined) { let c = Cloner { seen: Map.new() }; detail = hold(mut vm, clone_value(mut vm, code, mut c, dv)?) }
+    } else if !is_nullish(opts) {
+        fail type_error(mut vm, code, "PerformanceMark options must be an object.")
+    }
+    let out = make_perf_entry(mut vm, proto, ename, "mark", start, 0.0, detail)
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn perf_entry_name(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_perf_entry(mut vm, code, a, "name")?, 0) }
+priv fn perf_entry_type(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_perf_entry(mut vm, code, a, "entryType")?, 1) }
+priv fn perf_entry_start_time(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_perf_entry(mut vm, code, a, "startTime")?, 2) }
+priv fn perf_entry_duration(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_perf_entry(mut vm, code, a, "duration")?, 3) }
+priv fn perf_entry_detail(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_perf_entry(mut vm, code, a, "detail")?, 4) }
+
+priv fn perf_entry_to_json(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let e = this_perf_entry(mut vm, code, a, "toJSON")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, e)
+    let out = hold_obj(mut vm, new_object(mut vm))
+    let k0 = K_NAME
+    let k1 = name(mut vm.heap, "entryType")
+    let k2 = name(mut vm.heap, "startTime")
+    let k3 = name(mut vm.heap, "duration")
+    add_prop(mut vm.heap, out, k0, item(vm.heap, e, 0), F_ALL)
+    add_prop(mut vm.heap, out, k1, item(vm.heap, e, 1), F_ALL)
+    add_prop(mut vm.heap, out, k2, item(vm.heap, e, 2), F_ALL)
+    add_prop(mut vm.heap, out, k3, item(vm.heap, e, 3), F_ALL)
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn perf_entries_array(vm: Vm, perf: ObjId) -> Option<ObjId> {
+    if item(vm.heap, perf, 1) is .Object(arr) { .Some(arr) } else { .None }
+}
+
+priv fn perf_mark(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let perf = this_perf(mut vm, code, a, "mark")?
+    need_args(mut vm, code, a, "Performance.prototype.mark", 1)?
+    let mark_proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, perf)
+    let _ = hold_obj(mut vm, mark_proto)
+    let ename = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(ename))
+    let start = perf_now_ms(mut vm, perf)
+    let detail: Value = .Null
+    let opts = arg(vm, a, 1)
+    if opts is .Object(oo) {
+        let sv = get(mut vm, code, opts, oo, name(mut vm.heap, "startTime"))?
+        if !(sv is .Undefined) {
+            let t = to_number(mut vm, code, sv)?
+            if t < 0.0 || t.is_nan() { fail type_error(mut vm, code, "Performance.mark startTime must be non-negative.") }
+            start = t
+        }
+        let dv = get(mut vm, code, opts, oo, name(mut vm.heap, "detail"))?
+        if !(dv is .Undefined) { let c = Cloner { seen: Map.new() }; detail = hold(mut vm, clone_value(mut vm, code, mut c, dv)?) }
+    } else if !is_nullish(opts) {
+        fail type_error(mut vm, code, "Performance.mark options must be an object.")
+    }
+    let entry = hold_obj(mut vm, make_perf_entry(mut vm, mark_proto, ename, "mark", start, 0.0, detail))
+    if perf_entries_array(vm, perf) is .Some(arr) { append_item(mut vm, code, arr, .Object(entry))? }
+    vm.roots.truncate(floor)
+    .Object(entry)
+}
+
+priv fn resolve_perf_time(mut vm: Vm, code: Code, perf: ObjId, v: Value) -> f64 needs { Host } fails { Fault } {
+    if v is .Num(n) {
+        if n < 0.0 || n.is_nan() { fail type_error(mut vm, code, "Performance.measure timestamp must be non-negative.") }
+        return n
+    }
+    let s = to_str(mut vm, code, v)?
+    let _ = hold(mut vm, .Str(s))
+    if perf_entries_array(vm, perf) is .Some(arr) {
+        let n = vm.heap.objs.get(arr).items.len()
+        let i = n
+        while i > 0 {
+            i -= 1
+            tick(mut vm, code)?
+            if item(vm.heap, arr, i) is .Object(e) {
+                if item(vm.heap, e, 1) is .Str(ts) && flat_text(mut vm, ts).to_utf8() == "mark" {
+                    if same_value(mut vm, item(vm.heap, e, 0), .Str(s)) {
+                        if item(vm.heap, e, 2) is .Num(st) { return st }
+                    }
+                }
+            }
+        }
+    }
+    fail throw_error(mut vm, code, .SyntaxError, "The mark '${flat_text(mut vm, s).to_utf8()}' does not exist.")
+}
+
+priv fn perf_measure(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let perf = this_perf(mut vm, code, a, "measure")?
+    need_args(mut vm, code, a, "Performance.prototype.measure", 1)?
+    let meas_proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, perf)
+    let _ = hold_obj(mut vm, meas_proto)
+    let ename = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(ename))
+
+    let start_t: f64 = 0.0
+    let end_t: f64 = perf_now_ms(mut vm, perf)
+    let detail: Value = .Null
+
+    let arg1 = arg(vm, a, 1)
+    let arg2 = arg(vm, a, 2)
+    if arg1 is .Object(oo) {
+        if !(arg2 is .Undefined) { fail type_error(mut vm, code, "Performance.measure: endMark cannot be specified with options object.") }
+        let sv = hold(mut vm, get(mut vm, code, arg1, oo, name(mut vm.heap, "start"))?)
+        let ev = hold(mut vm, get(mut vm, code, arg1, oo, name(mut vm.heap, "end"))?)
+        let dur_v = hold(mut vm, get(mut vm, code, arg1, oo, name(mut vm.heap, "duration"))?)
+        let dv = hold(mut vm, get(mut vm, code, arg1, oo, name(mut vm.heap, "detail"))?)
+        if !(dv is .Undefined) { let c = Cloner { seen: Map.new() }; detail = hold(mut vm, clone_value(mut vm, code, mut c, dv)?) }
+        let has_s = !(sv is .Undefined)
+        let has_e = !(ev is .Undefined)
+        let has_d = !(dur_v is .Undefined)
+        if has_s && has_e && has_d { fail type_error(mut vm, code, "Performance.measure: cannot specify start, end, and duration together.") }
+        if has_d && !has_s && !has_e { fail type_error(mut vm, code, "Performance.measure: duration requires start or end.") }
+        if has_s { start_t = resolve_perf_time(mut vm, code, perf, sv)? }
+        if has_e { end_t = resolve_perf_time(mut vm, code, perf, ev)? }
+        if has_d {
+            let d = to_number(mut vm, code, dur_v)?
+            if has_s { end_t = start_t + d } else { start_t = end_t - d }
+        }
+    } else {
+        if !(arg1 is .Undefined) { start_t = resolve_perf_time(mut vm, code, perf, arg1)? }
+        if !(arg2 is .Undefined) { end_t = resolve_perf_time(mut vm, code, perf, arg2)? }
+    }
+
+    let entry = hold_obj(mut vm, make_perf_entry(mut vm, meas_proto, ename, "measure", start_t, end_t - start_t, detail))
+    if perf_entries_array(vm, perf) is .Some(arr) { append_item(mut vm, code, arr, .Object(entry))? }
+    vm.roots.truncate(floor)
+    .Object(entry)
+}
+
+priv fn perf_filter_entries(mut vm: Vm, code: Code, perf: ObjId, filter_name: Option<StrId>, filter_type: Option<StrId>) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let pairs: Vec<(f64, Value)> = []
+    if perf_entries_array(vm, perf) is .Some(arr) {
+        let n = vm.heap.objs.get(arr).items.len()
+        for i in 0..n {
+            tick(mut vm, code)?
+            let v = item(vm.heap, arr, i)
+            if v is .Object(e) {
+                if filter_type is .Some(ft) {
+                    if !same_value(mut vm, item(vm.heap, e, 1), .Str(ft)) { continue }
+                }
+                if filter_name is .Some(fnm) {
+                    if !same_value(mut vm, item(vm.heap, e, 0), .Str(fnm)) { continue }
+                }
+                let st: f64 = if item(vm.heap, e, 2) is .Num(t) { t } else { 0.0 }
+                pairs.push((st, v))
+            }
+        }
+    }
+    pairs.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    for p in pairs { append_item(mut vm, code, out, p.1)? }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn perf_get_entries(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let perf = this_perf(mut vm, code, a, "getEntries")?
+    perf_filter_entries(mut vm, code, perf, .None, .None)?
+}
+
+priv fn perf_get_entries_by_type(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let perf = this_perf(mut vm, code, a, "getEntriesByType")?
+    need_args(mut vm, code, a, "Performance.prototype.getEntriesByType", 1)?
+    let ft = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(ft))
+    perf_filter_entries(mut vm, code, perf, .None, .Some(ft))?
+}
+
+priv fn perf_get_entries_by_name(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let perf = this_perf(mut vm, code, a, "getEntriesByName")?
+    need_args(mut vm, code, a, "Performance.prototype.getEntriesByName", 1)?
+    let fnm = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(fnm))
+    let ft: Option<StrId> = if arg(vm, a, 1) is .Undefined { .None } else {
+        let s = arg_str(mut vm, code, a, 1)?
+        let _ = hold(mut vm, .Str(s))
+        .Some(s)
+    }
+    perf_filter_entries(mut vm, code, perf, .Some(fnm), ft)?
+}
+
+priv fn perf_clear(mut vm: Vm, code: Code, a: Args, prop: str, etype: str) -> Value needs { Host } fails { Fault } {
+    let perf = this_perf(mut vm, code, a, prop)?
+    let target: Option<StrId> = if arg(vm, a, 0) is .Undefined { .None } else {
+        let s = arg_str(mut vm, code, a, 0)?
+        let _ = hold(mut vm, .Str(s))
+        .Some(s)
+    }
+    if perf_entries_array(vm, perf) is .Some(arr) {
+        let old = vm.heap.objs.get(arr).items.clone()
+        let keep: Vec<Value> = []
+        for v in old {
+            tick(mut vm, code)?
+            if v is .Object(e) {
+                let is_kind = if item(vm.heap, e, 1) is .Str(ts) { flat_text(mut vm, ts).to_utf8() == etype } else { false }
+                if is_kind {
+                    if target is .None { continue }
+                    if target is .Some(t) && same_value(mut vm, item(vm.heap, e, 0), .Str(t)) { continue }
+                }
+            }
+            keep.push(v)
+        }
+        set_items(mut vm.heap, arr, keep)
+    }
+    .Undefined
+}
+
+priv fn perf_clear_marks(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    perf_clear(mut vm, code, a, "clearMarks", "mark")?
+}
+
+priv fn perf_clear_measures(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    perf_clear(mut vm, code, a, "clearMeasures", "measure")?
+}

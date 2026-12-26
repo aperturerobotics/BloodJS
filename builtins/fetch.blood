@@ -1,0 +1,487 @@
+/// WHATWG Fetch `Response` and `Request`.
+namespace js
+
+priv fn install_fetch(mut vm: Vm) {
+    let object = vm.realm.object
+
+    // Response
+    let rp = proto_object(mut vm, object)
+    let rc = constructor(mut vm, "Response", 0, .ResponseConstructor, rp)
+    push_item(mut vm.heap, rc, .Object(rp))
+    for sm in [("json", 1u8, Native.ResponseJsonStatic), ("redirect", 1u8, Native.ResponseRedirectStatic), ("error", 0u8, Native.ResponseErrorStatic)] {
+        let f = native_fn(mut vm, sm.0, sm.1, sm.2, [.Object(rp)])
+        add_prop(mut vm.heap, rc, name(mut vm.heap, sm.0), .Object(f), F_HIDDEN)
+    }
+    for g in [
+        ("status", Native.ResponseStatus), ("statusText", Native.ResponseStatusText)
+        ("ok", Native.ResponseOk), ("headers", Native.ResponseHeaders)
+        ("type", Native.ResponseType), ("url", Native.ResponseUrl)
+        ("redirected", Native.ResponseRedirected), ("bodyUsed", Native.ResponseBodyUsed)
+    ] {
+        getter(mut vm, rp, name(mut vm.heap, g.0), g.0, g.1)
+    }
+    let rclone = native_fn(mut vm, "clone", 0, .ResponseClone, [.Object(rp)])
+    add_prop(mut vm.heap, rp, name(mut vm.heap, "clone"), .Object(rclone), F_HIDDEN)
+    methods(mut vm, rp, [
+        ("text", 0, .ResponseText), ("json", 0, .ResponseJson)
+        ("arrayBuffer", 0, .ResponseArrayBuffer), ("bytes", 0, .ResponseBytes)
+    ])
+    tag(mut vm, rp, "Response")
+
+    // Request
+    let qp = proto_object(mut vm, object)
+    let qc = constructor(mut vm, "Request", 1, .RequestConstructor, qp)
+    push_item(mut vm.heap, qc, .Object(qp))
+    for g in [
+        ("url", Native.RequestUrl), ("method", Native.RequestMethod)
+        ("headers", Native.RequestHeaders), ("bodyUsed", Native.RequestBodyUsed)
+    ] {
+        getter(mut vm, qp, name(mut vm.heap, g.0), g.0, g.1)
+    }
+    let qclone = native_fn(mut vm, "clone", 0, .RequestClone, [.Object(qp)])
+    add_prop(mut vm.heap, qp, name(mut vm.heap, "clone"), .Object(qclone), F_HIDDEN)
+    methods(mut vm, qp, [
+        ("text", 0, .RequestText), ("json", 0, .RequestJson)
+        ("arrayBuffer", 0, .RequestArrayBuffer), ("bytes", 0, .RequestBytes)
+    ])
+    tag(mut vm, qp, "Request")
+}
+
+priv fn make_headers_from(mut vm: Vm, code: Code, init: Value) -> ObjId needs { Host } fails { Fault } {
+    let h = hold_obj(mut vm, add_obj(mut vm.heap, .Some(vm.realm.headers), .Headers))
+    set_items(mut vm.heap, h, [.Undefined])
+    if !(init is .Undefined) {
+        read_pairs(mut vm, code, h, init, "Headers", "Headers init must be a record, iterable pairs, or Headers.")?
+    }
+    h
+}
+
+priv fn clone_headers_obj(mut vm: Vm, src: ObjId) -> ObjId {
+    let h = add_obj(mut vm.heap, .Some(vm.realm.headers), .Headers)
+    set_items(mut vm.heap, h, vm.heap.objs.get(src).items.clone())
+    h
+}
+
+priv fn headers_has_name(vm: Vm, h: ObjId, lower: str) -> bool { header_at(vm, h, lower).1 }
+
+priv fn extract_fetch_body(mut vm: Vm, code: Code, v: Value) -> (Value, Option<str>) needs { Host } fails { Fault } {
+    if is_nullish(v) { return (.Null, .None) }
+    let _ = hold(mut vm, v)
+    let bytes: Vec<u8> = []
+    let ct: Option<str> = .None
+    if v is .Object(o) {
+        match kind_of(vm.heap, o) {
+            .ArrayBuffer(row) => { bytes = vm.heap.buffers.rows[row].bytes.clone() }
+            .TypedArray(at) | .DataView(at) => { bytes = view_bytes(vm.heap, vm.heap.views.rows[at]) }
+            .Params => {
+                let s = serialize_params(mut vm, code, o)?
+                bytes = std.bytes.of_str(s)
+                ct = .Some("application/x-www-form-urlencoded;charset=UTF-8")
+            }
+            _ => {
+                let s = to_text(mut vm, code, v)?.to_utf8()
+                bytes = std.bytes.of_str(s)
+                ct = .Some("text/plain;charset=UTF-8")
+            }
+        }
+    } else {
+        let s = to_text(mut vm, code, v)?.to_utf8()
+        bytes = std.bytes.of_str(s)
+        ct = .Some("text/plain;charset=UTF-8")
+    }
+    let ab = hold_obj(mut vm, new_buffer(mut vm, code, bytes.len().to_f64(), vm.realm.array_buffer)?)
+    if kind_of(vm.heap, ab) is .ArrayBuffer(row) {
+        for i in 0..bytes.len() { vm.heap.buffers.rows[row].bytes[i] = bytes[i] }
+    }
+    (.Object(ab), ct)
+}
+
+priv fn serialize_params(mut vm: Vm, code: Code, o: ObjId) -> str needs { Host } fails { Fault } {
+    let out = ""
+    let n = vm.heap.objs.get(o).items.len()
+    let i: u64 = 1
+    while i + 1 < n {
+        tick(mut vm, code)?
+        if i > 1 { out.push("&") }
+        if item(vm.heap, o, i) is .Str(k) {
+            let ks = flat_text(mut vm, k).to_utf8()
+            for _ in 0..(ks.len() / 64) { tick(mut vm, code)? }
+            push_form(mut out, ks, MAX_STRING)
+        }
+        out.push("=")
+        if item(vm.heap, o, i + 1) is .Str(v) {
+            let vs = flat_text(mut vm, v).to_utf8()
+            for _ in 0..(vs.len() / 64) { tick(mut vm, code)? }
+            push_form(mut out, vs, MAX_STRING)
+        }
+        if out.len() > MAX_STRING { fail too_long(mut vm, code) }
+        i += 2
+    }
+    spend(mut vm.heap, out.len() / 8)
+    out
+}
+
+priv fn clone_body_value(mut vm: Vm, code: Code, body: Value) -> Value fails { Fault } {
+    if body is .Object(o) {
+        if kind_of(vm.heap, o) is .ArrayBuffer(row) {
+            return .Object(clone_buffer(mut vm, code, row)?)
+        }
+    }
+    .Null
+}
+
+priv fn consume_fetch_bytes(mut vm: Vm, code: Code, o: ObjId, body_at: u64, used_at: u64) -> Vec<u8> fails { Fault } {
+    if item(vm.heap, o, body_at) is .Null { return [] }
+    if item(vm.heap, o, used_at) is .Bool(true) {
+        fail type_error(mut vm, code, "Body has already been consumed.")
+    }
+    set_item(mut vm.heap, o, used_at, .Bool(true))
+    if item(vm.heap, o, body_at) is .Object(ab) {
+        if kind_of(vm.heap, ab) is .ArrayBuffer(row) { return vm.heap.buffers.rows[row].bytes.clone() }
+    }
+    []
+}
+
+@derive(Copy, Eq)
+priv enum BodyKind { Text, Json, ArrayBuffer, Bytes }
+
+priv fn consume_body_promise(mut vm: Vm, code: Code, a: Args, is_req: bool, kind: BodyKind) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let here = savepoint(vm)
+    let o = try {
+        if is_req { this_request(mut vm, code, a, "body")? } else { this_response(mut vm, code, a, "body")? }
+    } catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let body_at: u64 = if is_req { 3 } else { 6 }
+    let used_at: u64 = if is_req { 4 } else { 7 }
+    let b_here = savepoint(vm)
+    let bytes = consume_fetch_bytes(mut vm, code, o, body_at, used_at) catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, p, caught(mut vm, b_here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    spend(mut vm.heap, bytes.len() / 16)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    match kind {
+        .ArrayBuffer => {
+            let ab = hold_obj(mut vm, new_buffer(mut vm, code, bytes.len().to_f64(), vm.realm.array_buffer)?)
+            if kind_of(vm.heap, ab) is .ArrayBuffer(row) {
+                for i in 0..bytes.len() { vm.heap.buffers.rows[row].bytes[i] = bytes[i] }
+            }
+            settle(mut vm, p, .Fulfilled, .Object(ab))
+        }
+        .Bytes => {
+            let out = hold(mut vm, bytes_value(mut vm, code, bytes)?)
+            settle(mut vm, p, .Fulfilled, out)
+        }
+        .Text => {
+            let d = decode_utf8(bytes, false, true)
+            let s = hold(mut vm, text_value(mut vm, d.text))
+            settle(mut vm, p, .Fulfilled, s)
+        }
+        .Json => {
+            let d = decode_utf8(bytes, false, true)
+            let r = Reader { text: d.text, at: 0 }
+            let j_here = savepoint(vm)
+            try {
+                let (v, _) = parse_json(mut vm, code, mut r, false)?
+                settle(mut vm, p, .Fulfilled, v)
+            } catch {
+                Fault.Throw(e) => reject_promise(mut vm, p, caught(mut vm, j_here, e))
+                Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+// Response.
+
+priv fn this_response(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .Response { return o } }
+    fail type_error(mut vm, code, "Response.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn make_response_obj(mut vm: Vm, proto: ObjId, status: f64, status_text: Value, headers: ObjId, rtype: str, url: str, redirected: bool, body: Value) -> ObjId {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, proto)
+    let _ = hold(mut vm, status_text)
+    let _ = hold_obj(mut vm, headers)
+    let _ = hold(mut vm, body)
+    let ts = hold(mut vm, str_value(mut vm.heap, rtype))
+    let us = hold(mut vm, str_value(mut vm.heap, url))
+    let o = add_obj(mut vm.heap, .Some(proto), .Response)
+    set_items(mut vm.heap, o, [.Num(status), status_text, .Object(headers), ts, us, .Bool(redirected), body, .Bool(false)])
+    vm.roots.truncate(floor)
+    o
+}
+
+priv fn parse_response_init(mut vm: Vm, code: Code, init: Value) -> (f64, Value, ObjId) needs { Host } fails { Fault } {
+    let status: f64 = 200.0
+    let status_text: Value = str_value(mut vm.heap, "")
+    let hdr_init: Value = .Undefined
+    if init is .Object(oo) {
+        let sv = get(mut vm, code, init, oo, name(mut vm.heap, "status"))?
+        if !(sv is .Undefined) { status = to_int(mut vm, code, sv)? }
+        if status < 200.0 || status > 599.0 {
+            fail range_error(mut vm, code, "Response status must be between 200 and 599.")
+        }
+        let stv = get(mut vm, code, init, oo, name(mut vm.heap, "statusText"))?
+        if !(stv is .Undefined) { status_text = .Str(to_str(mut vm, code, stv)?) }
+        let _ = hold(mut vm, status_text)
+        hdr_init = get(mut vm, code, init, oo, name(mut vm.heap, "headers"))?
+    } else if !is_nullish(init) {
+        fail type_error(mut vm, code, "Response init must be an object.")
+    }
+    let _ = hold(mut vm, status_text)
+    let headers = make_headers_from(mut vm, code, hdr_init)?
+    (status, status_text, headers)
+}
+
+priv fn response_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Response requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let (status, status_text, headers) = parse_response_init(mut vm, code, arg(vm, a, 1))?
+    let (body, default_ct) = extract_fetch_body(mut vm, code, arg(vm, a, 0))?
+    let _ = hold(mut vm, body)
+    if !(body is .Null) && (status == 204.0 || status == 205.0 || status == 304.0) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Response with null body status cannot have body.")
+    }
+    if default_ct is .Some(ct) && !headers_has_name(vm, headers, "content-type") {
+        add_header(mut vm, code, headers, "content-type", Text.of(ct))?
+    }
+    let out = make_response_obj(mut vm, proto, status, status_text, headers, "default", "", false, body)
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn response_json_static(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, proto)
+    let w = Writer { out: TextBuilder.new(), gap: Text.empty(), indent: 0, replacer: .Undefined, allow: .None }
+    let holder = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, holder, K_EMPTY, arg(vm, a, 0), F_ALL)
+    let x = json_value(mut vm, code, w, holder, K_EMPTY, arg(vm, a, 0))?
+    if x is .Undefined {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Response.json: value is not JSON serializable.")
+    }
+    write_json(mut vm, code, mut w, x)?
+    let bytes = std.bytes.of_str(w.out.finish().to_utf8())
+    let (status, status_text, headers) = parse_response_init(mut vm, code, arg(vm, a, 1))?
+    if status == 204.0 || status == 205.0 || status == 304.0 {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Response with null body status cannot have body.")
+    }
+    if !headers_has_name(vm, headers, "content-type") {
+        add_header(mut vm, code, headers, "content-type", Text.of("application/json"))?
+    }
+    let ab = hold_obj(mut vm, new_buffer(mut vm, code, bytes.len().to_f64(), vm.realm.array_buffer)?)
+    if kind_of(vm.heap, ab) is .ArrayBuffer(row) {
+        for i in 0..bytes.len() { vm.heap.buffers.rows[row].bytes[i] = bytes[i] }
+    }
+    let out = make_response_obj(mut vm, proto, status, status_text, headers, "default", "", false, .Object(ab))
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn response_redirect_static(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    need_args(mut vm, code, a, "Response.redirect", 1)?
+    let proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, proto)
+    let url_str = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(url_str))
+    let status: f64 = if arg(vm, a, 1) is .Undefined { 302.0 } else { to_int(mut vm, code, arg(vm, a, 1))? }
+    if !(status == 301.0 || status == 302.0 || status == 303.0 || status == 307.0 || status == 308.0) {
+        vm.roots.truncate(floor)
+        fail range_error(mut vm, code, "Response.redirect status must be 301, 302, 303, 307, or 308.")
+    }
+    let parsed = parse_url(flat_text(mut vm, url_str).to_utf8(), .None, mut vm.tables) ?? {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Response.redirect: invalid URL.")
+    }
+    let headers = make_headers_from(mut vm, code, .Undefined)?
+    add_header(mut vm, code, headers, "location", Text.of(url_href(parsed)))?
+    let st = hold(mut vm, str_value(mut vm.heap, ""))
+    let out = make_response_obj(mut vm, proto, status, st, headers, "default", "", false, .Null)
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn response_error_static(mut vm: Vm, _code: Code, a: Args) -> Value {
+    let proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, proto)
+    let headers = hold_obj(mut vm, add_obj(mut vm.heap, .Some(vm.realm.headers), .Headers))
+    set_items(mut vm.heap, headers, [.Undefined])
+    let st = hold(mut vm, str_value(mut vm.heap, ""))
+    let out = make_response_obj(mut vm, proto, 0.0, st, headers, "error", "", false, .Null)
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn response_status(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_response(mut vm, code, a, "status")?, 0) }
+priv fn response_status_text(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_response(mut vm, code, a, "statusText")?, 1) }
+priv fn response_ok(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_response(mut vm, code, a, "ok")?
+    let ok = if item(vm.heap, o, 0) is .Num(s) { s >= 200.0 && s <= 299.0 } else { false }
+    .Bool(ok)
+}
+priv fn response_headers(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_response(mut vm, code, a, "headers")?, 2) }
+priv fn response_type(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_response(mut vm, code, a, "type")?, 3) }
+priv fn response_url(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_response(mut vm, code, a, "url")?, 4) }
+priv fn response_redirected(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_response(mut vm, code, a, "redirected")?, 5) }
+priv fn response_body_used(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_response(mut vm, code, a, "bodyUsed")?, 7) }
+
+priv fn response_clone(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_response(mut vm, code, a, "clone")?
+    if item(vm.heap, o, 7) is .Bool(true) { fail type_error(mut vm, code, "Cannot clone a Response whose body has already been used.") }
+    let proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let _ = hold_obj(mut vm, proto)
+    let headers = hold_obj(mut vm, if item(vm.heap, o, 2) is .Object(h) { clone_headers_obj(mut vm, h) } else { add_obj(mut vm.heap, .Some(vm.realm.headers), .Headers) })
+    let body = hold(mut vm, clone_body_value(mut vm, code, item(vm.heap, o, 6))?)
+    let out = add_obj(mut vm.heap, .Some(proto), .Response)
+    set_items(mut vm.heap, out, [
+        item(vm.heap, o, 0), item(vm.heap, o, 1), .Object(headers), item(vm.heap, o, 3)
+        item(vm.heap, o, 4), item(vm.heap, o, 5), body, .Bool(false)
+    ])
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+// Request.
+
+priv fn normalize_http_method(s: str) -> str {
+    let up = std.text.ascii_upper_str(s)
+    if up is "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH" { up } else { s }
+}
+
+priv fn this_request(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .Request { return o } }
+    fail type_error(mut vm, code, "Request.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn request_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Request requires 'new'.") }
+    need_args(mut vm, code, a, "Request", 1)?
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let input = arg(vm, a, 0)
+    let url_val: Value = .Undefined
+    let method_str = "GET"
+    let headers: ObjId = add_obj(mut vm.heap, .Some(vm.realm.headers), .Headers)
+    set_items(mut vm.heap, headers, [.Undefined])
+    let _ = hold_obj(mut vm, headers)
+    let body: Value = .Null
+
+    let src_req: Option<ObjId> = .None
+    if input is .Object(io) && kind_of(vm.heap, io) is .Request {
+        src_req = .Some(io)
+        let _ = hold_obj(mut vm, io)
+        url_val = hold(mut vm, item(vm.heap, io, 0))
+        if item(vm.heap, io, 1) is .Str(ms) { method_str = flat_text(mut vm, ms).to_utf8() }
+        if item(vm.heap, io, 2) is .Object(h) { headers = hold_obj(mut vm, clone_headers_obj(mut vm, h)) }
+    } else {
+        let raw_sid = arg_str(mut vm, code, a, 0)?
+        let raw_s = flat_text(mut vm, raw_sid).to_utf8()
+        let parsed = parse_url(raw_s, .None, mut vm.tables)
+        spend_names(mut vm)
+        let .Some(u) = parsed else {
+            vm.roots.truncate(floor)
+            fail type_error(mut vm, code, "Request received an invalid URL.")
+        }
+        url_val = hold(mut vm, str_value(mut vm.heap, url_href(u)))
+    }
+
+    let default_ct: Option<str> = .None
+    let init = arg(vm, a, 1)
+    let init_has_body = false
+    if init is .Object(oo) {
+        let mv = get(mut vm, code, init, oo, name(mut vm.heap, "method"))?
+        if !(mv is .Undefined) { method_str = normalize_http_method(to_text(mut vm, code, mv)?.to_utf8()) }
+        let hv = get(mut vm, code, init, oo, name(mut vm.heap, "headers"))?
+        if !(hv is .Undefined) { headers = make_headers_from(mut vm, code, hv)? }
+        let bv = get(mut vm, code, init, oo, name(mut vm.heap, "body"))?
+        if !is_nullish(bv) {
+            init_has_body = true
+            let (b, ct) = extract_fetch_body(mut vm, code, bv)?
+            body = hold(mut vm, b)
+            default_ct = ct
+        }
+    } else if !is_nullish(init) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Request init must be an object.")
+    }
+
+    let inherit_from: Option<ObjId> = .None
+    if !init_has_body {
+        if src_req is .Some(io) {
+            let src_body = item(vm.heap, io, 3)
+            if !(src_body is .Null) {
+                if item(vm.heap, io, 4) is .Bool(true) {
+                    vm.roots.truncate(floor)
+                    fail type_error(mut vm, code, "Cannot construct a Request from a Request whose body has already been used.")
+                }
+                inherit_from = .Some(io)
+                body = hold(mut vm, src_body)
+            }
+        }
+    }
+
+    if !(body is .Null) && (method_str == "GET" || method_str == "HEAD") {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Request with GET/HEAD method cannot have body.")
+    }
+    if inherit_from is .Some(io) {
+        set_item(mut vm.heap, io, 4, .Bool(true))
+    }
+    if default_ct is .Some(ct) && !headers_has_name(vm, headers, "content-type") {
+        add_header(mut vm, code, headers, "content-type", Text.of(ct))?
+    }
+    let method_val = hold(mut vm, str_value(mut vm.heap, method_str))
+    let out = add_obj(mut vm.heap, .Some(proto), .Request)
+    set_items(mut vm.heap, out, [url_val, method_val, .Object(headers), body, .Bool(false)])
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn request_url(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_request(mut vm, code, a, "url")?, 0) }
+priv fn request_method(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_request(mut vm, code, a, "method")?, 1) }
+priv fn request_headers(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_request(mut vm, code, a, "headers")?, 2) }
+priv fn request_body_used(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_request(mut vm, code, a, "bodyUsed")?, 4) }
+
+priv fn request_clone(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_request(mut vm, code, a, "clone")?
+    if item(vm.heap, o, 4) is .Bool(true) { fail type_error(mut vm, code, "Cannot clone a Request whose body has already been used.") }
+    let proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let _ = hold_obj(mut vm, proto)
+    let headers = hold_obj(mut vm, if item(vm.heap, o, 2) is .Object(h) { clone_headers_obj(mut vm, h) } else { add_obj(mut vm.heap, .Some(vm.realm.headers), .Headers) })
+    let body = hold(mut vm, clone_body_value(mut vm, code, item(vm.heap, o, 3))?)
+    let out = add_obj(mut vm.heap, .Some(proto), .Request)
+    set_items(mut vm.heap, out, [item(vm.heap, o, 0), item(vm.heap, o, 1), .Object(headers), body, .Bool(false)])
+    vm.roots.truncate(floor)
+    .Object(out)
+}

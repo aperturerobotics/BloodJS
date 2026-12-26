@@ -326,10 +326,12 @@ priv fn too_long(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "I
 priv fn clipped(mut vm: Vm, move t: Text) -> Value { text_value(mut vm, if t.len() > MAX_STRING { t.slice(0, MAX_STRING) } else { move t }) }
 
 /// `{ value, done }`
+@inline
 priv fn iter_result(mut vm: Vm, v: Value, done: bool) -> Value {
-    let o = new_object(mut vm)
-    add_prop(mut vm.heap, o, K_VALUE, v, F_ALL)
-    add_prop(mut vm.heap, o, K_DONE, .Bool(done), F_ALL)
+    let o = add_shaped(mut vm.heap, vm.realm.iter_result_shape, .Plain)
+    let at = vm.heap.objs.index(o)
+    vm.heap.objs.slots[at].value.slots.push(v)
+    vm.heap.objs.slots[at].value.slots.push(.Bool(done))
     .Object(o)
 }
 

@@ -66,6 +66,7 @@ priv struct Realm {
     generator_next: Value
     object_shape: u32
     array_shape: u32
+    iter_result_shape: u32
 }
 
 priv fn blank_realm(o: ObjId) -> Realm {
@@ -77,7 +78,7 @@ priv fn blank_realm(o: ObjId) -> Realm {
         weak_map: o, weak_set: o, weak_ref: o, finalization_registry: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o
         typed_protos: [o, o, o, o, o, o, o, o, o, o, o, o], buffer: o, url: o, params: o, params_iter: o, headers: o, headers_iter: o, text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined
         array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, set_has: .Undefined, set_values: .Undefined, iter_next: .Undefined, generator_next: .Undefined
-        object_shape: 0, array_shape: 0
+        object_shape: 0, array_shape: 0, iter_result_shape: 0
     }
 }
 
@@ -92,6 +93,7 @@ priv fn mark_realm(mut h: Heap, mut m: Marker, r: Realm) {
     for o in r.errors { mark_obj(mut h, mut m, o) }
     for o in r.typed_protos { mark_obj(mut h, mut m, o) }
     for v in [r.import_meta, r.promise_ctor, r.array_values, r.array_to_string, r.regexp_exec, r.set_has, r.set_values, r.iter_next, r.generator_next] { mark(mut h, mut m, v) }
+    mark_shape(mut h, mut m, r.iter_result_shape)
 }
 
 /// A built-in function. Its first two items are its `name` and `length`; `captured` follows.
@@ -168,6 +170,8 @@ priv fn install(mut vm: Vm) {
     vm.realm.array = add_obj(mut vm.heap, .Some(object), .Array)
     vm.realm.object_shape = root_shape(mut vm.heap, .Some(object), .Plain)
     vm.realm.array_shape = root_shape(mut vm.heap, .Some(vm.realm.array), .Array)
+    let iter_s1 = shape_add(mut vm.heap, vm.realm.object_shape, K_VALUE, F_ALL)
+    vm.realm.iter_result_shape = shape_add(mut vm.heap, iter_s1, K_DONE, F_ALL)
     vm.realm.string = add_obj(mut vm.heap, .Some(object), .String(key_str(K_EMPTY)))
     vm.realm.number = add_obj(mut vm.heap, .Some(object), .Number(0.0))
     vm.realm.boolean = add_obj(mut vm.heap, .Some(object), .Boolean(false))

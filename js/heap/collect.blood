@@ -157,7 +157,7 @@ priv fn sweep(mut h: Heap) {
     let old = std.mem.replace(mut h.atoms.table, Vec.filled(size, 0))
     h.atoms.count = 0
     for e in old {
-        if e != 0 && h.strs.slots[e - 1].marked { place_atom(mut h, e) }
+        if e != 0 && h.strs.slots[entry_slot(e)].marked { place_atom(mut h, e) }
     }
     arena_sweep(mut h.strs)
     h.debt = 0
@@ -264,7 +264,7 @@ priv const REACTION_BYTES: u64 = 48
 
 /// About how many bytes the live heap takes.
 priv fn heap_bytes(h: Heap) -> u64 {
-    let n = h.objs.live() * OBJ_BYTES + h.cells.live() * 32 + h.buffer_bytes + h.atoms.table.len() * 4
+    let n = h.objs.live() * OBJ_BYTES + h.cells.live() * 32 + h.buffer_bytes + h.atoms.table.len() * 8
     for i in 0..h.objs.slots.len() {
         if h.objs.slots[i].gen & 1 == 0 { continue }
         n += (h.objs.slots[i].value.slots.len() + h.objs.slots[i].value.items.len()) * 16

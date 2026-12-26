@@ -39,16 +39,6 @@ priv fn ident(mut h: Heap, v: Value) -> Ident {
     }
 }
 
-/// The interned form of `s`.
-priv fn atom_of(mut h: Heap, s: StrId) -> StrId {
-    if h.strs.get(s).atom is .Some(a) { return a }
-    flatten(mut h, s)
-    let t = text_of(h, s).to_owned()
-    let a = intern(mut h, t)
-    h.strs.slots[s.slot].value.atom = .Some(a)
-    a
-}
-
 @inline
 @overflow(wrap)
 priv fn ident_hash(i: Ident) -> u64 {

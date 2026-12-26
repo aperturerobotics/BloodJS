@@ -55,8 +55,9 @@ impl std.Default for Str {
     fn default() -> Self { Str { body: .Flat(.Ascii("")), atom: .None } }
 }
 
-/// Interned strings by content: an open-addressed table of slots plus one, at most half full.
-priv struct Atoms { table: Vec<u32>, count: u64 }
+/// Interned strings by content: an open-addressed table, at most half full. An entry has the hash of the
+/// text in its high half and the string's slot plus one in its low half, so that moving it reads no text.
+priv struct Atoms { table: Vec<u64>, count: u64 }
 
 priv struct Symbol {
     /// The description, absent for `Symbol()`.
@@ -155,25 +156,60 @@ priv fn strs_equal(mut h: Heap, a: StrId, b: StrId) -> bool {
     text_of(h, a) == text_of(h, b)
 }
 
-/// The interned string with text `t`.
-priv fn intern(mut h: Heap, t: Text) -> StrId {
-    let hash = t.hash32()
+/// Where the interned string with text `t` and its `hash` is in the table, or the free place it would take.
+priv fn atom_place(h: Heap, t: Text, hash: u32) -> u64 {
     let mask = h.atoms.table.len() - 1
     let i = hash.to_u64() & mask
     while h.atoms.table[i] != 0 {
-        let at = h.atoms.table[i] - 1
-        if h.strs.slots[at].value.body is .Flat(have) {
-            if have == t { return StrId { slot: at, gen: h.strs.slots[at].gen } }
+        let e = h.atoms.table[i]
+        if e >> 32 == hash.to_u64() {
+            if h.strs.slots[entry_slot(e)].value.body is .Flat(have) { if have == t { return i } }
         }
         i = (i + 1) & mask
     }
-    let id = h.strs.add(Str { body: .Flat(t.clone()), atom: .None })
-    charge(mut h, 1 + t.len() / 16)
-    h.strs.slots[id.slot].value.atom = .Some(id)
-    h.atoms.table[i] = id.slot + 1
+    i
+}
+
+/// The slot of the string that table entry `e` names.
+@inline
+priv fn entry_slot(e: u64) -> u32 { e.to_u32() - 1 }
+
+/// Makes flat string `s` the interned one with its text, at free place `i`.
+priv fn take_place(mut h: Heap, i: u64, hash: u32, s: StrId) {
+    grow(mut h, 32)
+    h.strs.slots[s.slot].value.atom = .Some(s)
+    h.atoms.table[i] = hash.to_u64() << 32 | (s.slot + 1).to_u64()
     h.atoms.count += 1
     if h.atoms.count * 2 > h.atoms.table.len() { rehash_atoms(mut h, h.atoms.table.len() * 2) }
+}
+
+/// The interned string with text `t`.
+priv fn intern(mut h: Heap, t: Text) -> StrId {
+    let hash = t.hash32()
+    let i = atom_place(h, t, hash)
+    let e = h.atoms.table[i]
+    if e != 0 { return StrId { slot: entry_slot(e), gen: h.strs.slots[entry_slot(e)].gen } }
+    let id = h.strs.add(Str { body: .Flat(t.clone()), atom: .None })
+    charge(mut h, 1 + t.len() / 16)
+    take_place(mut h, i, hash, id)
     id
+}
+
+/// The interned form of `s`, which is `s` itself when no other string with its text came first.
+priv fn atom_of(mut h: Heap, s: StrId) -> StrId {
+    if h.strs.get(s).atom is .Some(a) { return a }
+    flatten(mut h, s)
+    let hash = text_of(h, s).hash32()
+    let i = atom_place(h, text_of(h, s), hash)
+    spend(mut h, 1 + str_len(h, s) / 16)
+    let e = h.atoms.table[i]
+    if e == 0 {
+        take_place(mut h, i, hash, s)
+        return s
+    }
+    let a = StrId { slot: entry_slot(e), gen: h.strs.slots[entry_slot(e)].gen }
+    h.strs.slots[s.slot].value.atom = .Some(a)
+    a
 }
 
 /// Rebuilds the table with `size` slots, a power of two, from the entries that are still live.
@@ -185,11 +221,9 @@ priv fn rehash_atoms(mut h: Heap, size: u64) {
     }
 }
 
-priv fn place_atom(mut h: Heap, entry: u32) {
-    let s = h.strs.slots[entry - 1].value.body
-    let hash: u32 = match s { .Flat(t) => t.hash32(), .Rope { .. } => 0 }
+priv fn place_atom(mut h: Heap, entry: u64) {
     let mask = h.atoms.table.len() - 1
-    let i = hash.to_u64() & mask
+    let i = (entry >> 32) & mask
     while h.atoms.table[i] != 0 { i = (i + 1) & mask }
     h.atoms.table[i] = entry
     h.atoms.count += 1
@@ -207,11 +241,7 @@ priv fn name(mut h: Heap, s: str) -> Key { text_key(mut h, Text.of(s)) }
 priv fn str_key(mut h: Heap, s: StrId) -> Key {
     flatten(mut h, s)
     if text_index(text_of(h, s)) is .Some(i) { return index_key(i) }
-    if h.strs.get(s).atom is .Some(a) { return name_key(a) }
-    let t = text_of(h, s).to_owned()
-    let a = intern(mut h, t)
-    h.strs.slots[s.slot].value.atom = .Some(a)
-    name_key(a)
+    name_key(atom_of(mut h, s))
 }
 
 /// The value a program sees for `k`: a string or a symbol.

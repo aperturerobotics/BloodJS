@@ -410,7 +410,7 @@ priv fn set_entries(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
 }
 
 /// The other operand of a set method: anything with a size, `has` and `keys`.
-@derive(Copy) priv struct SetLike { value: Value, size: f64, has: Value, keys: Value, native_row: Option<u32>, native_has: bool, native_keys: bool }
+priv struct SetLike { value: Value, size: f64, has: Value, keys: Value, native_row: Option<u32>, native_has: bool, native_keys: bool }
 
 priv fn set_like(mut vm: Vm, code: Code, v: Value, name: str) -> SetLike needs { Host } fails { Fault } {
     let .Object(o) = v else { fail type_error(mut vm, code, "Set.$name expects a Set-like object.") }

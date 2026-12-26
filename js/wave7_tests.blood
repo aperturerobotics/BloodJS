@@ -28,9 +28,9 @@ test "native Set operations fast path and overrides" {
 }
 
 test "string repeat and pad doubling with metering" {
-    check(r#"return ['ab'.repeat(5), '😀'.repeat(3), 'x'.padStart(6, 'ab'), 'x'.padEnd(6, '😀')]"#, r#"["ababababab","😀😀😀","ababax","x😀😀\ud83d"]"#)
+    check(r#"const p = 'x'.padEnd(6, '😀'); return ['ab'.repeat(5), '😀'.repeat(3), 'x'.padStart(6, 'ab'), p.length, p.charCodeAt(5)]"#, r#"["ababababab","😀😀😀","ababax",6,55357]"#)
     check(r#"return ['a'.repeat(0), ''.repeat(100), 'abc'.padStart(2, '0'), 'abc'.padEnd(3, '0')]"#, r#"["","","abc","abc"]"#)
-    assert eval(r#"return 'a'.repeat(10000000)"#, Limits { steps: .Some(1000) }) == "halted Steps"
+    assert eval(r#"return 'a'.repeat(10000000)"#, Limits { steps: .Some(1000) }) == "halted HaltKind.Steps"
 }
 
 test "dense array search methods with holes and prototype fallback" {

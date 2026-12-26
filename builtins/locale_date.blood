@@ -191,10 +191,14 @@ priv fn day_words(f: DateForm, c: Civil) -> str {
             if !year.is_empty() { out = if day.is_empty() { "$out $year" } else { "$out, $year" } }
         }
     } else if month.is_empty() && !day.is_empty() && !year.is_empty() { out = "$year (day: $day)" } else {
-        for part in if f.british { [day.clone(), month.clone(), year.clone()] } else { [month.clone(), day.clone(), year.clone()] } {
-            if part.is_empty() { continue }
-            if !out.is_empty() { out.push("/") }
-            out.push(part)
+        if f.british {
+            push_date_part(mut out, day)
+            push_date_part(mut out, month)
+            push_date_part(mut out, year)
+        } else {
+            push_date_part(mut out, month)
+            push_date_part(mut out, day)
+            push_date_part(mut out, year)
         }
     }
     if f.era is .Some(w) {
@@ -210,8 +214,14 @@ priv fn day_words(f: DateForm, c: Civil) -> str {
     if f.british && f.weekday == .Some(.Long) { "$weekday $out" } else { "$weekday, $out" }
 }
 
+priv fn push_date_part(mut out: str, part: str) {
+    if part.is_empty() { return }
+    if !out.is_empty() { out.push("/") }
+    out.push(part)
+}
+
 priv fn clock_words(f: DateForm, c: Civil) -> str {
-    let part = pad(c.ms, 3)[0..f.fraction].clone()
+    let part = if f.fraction > 0 { pad(c.ms, 3)[0..f.fraction].clone() } else { "" }
     let half = if f.period is .Some(_) { day_period(f, c) } else if f.british { if c.hour < 12 { "am" } else { "pm" } } else if c.hour < 12 { "AM" } else { "PM" }
     let .Some(h) = f.hour else {
         let out = if f.minute is .Some(m) {

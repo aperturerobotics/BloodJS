@@ -30,7 +30,7 @@ priv fn map_domain(domain: str, mut k: TextTables) -> Vec<u32> {
         if k.normal is .Some(n) { out = n.text(out, .Nfkc) }
         if k.case is .Some(x) { out = x.change(out, false) }
     }
-    let list: Vec<u32> = []
+    let list: Vec<u32> = Vec.with_capacity(out.len())
     i = 0
     while i < out.len() {
         let c = out.scalar(i)
@@ -46,8 +46,10 @@ priv const MAX_DOMAIN: u64 = 1024
 
 /// `domain` in ASCII, or nothing when it cannot be a host's name.
 priv fn domain_to_ascii(domain: str, mut k: TextTables) -> Option<str> {
-    let lower = std.text.ascii_lower_str(domain)
-    if domain.is_ascii() && !lower.contains("xn--") { return .Some(lower) }
+    if domain.is_ascii() {
+        let lower = std.text.ascii_lower_str(domain)
+        if !lower.contains("xn--") { return .Some(lower) }
+    }
     if domain.len() > MAX_DOMAIN { return .None }
     let mapped = map_domain(domain, mut k)
     if mapped.len() > MAX_DOMAIN { return .None }
@@ -69,7 +71,7 @@ priv fn push_label(mut out: str, label: [u32], mut k: TextTables) -> Option<()> 
     for c in label { if c >= 0x80 { plain = false } }
     if plain {
         let s = ""
-        for c in label { s.push_scalar(c) }
+        for c in label { s.push_byte(c.to_u8() & 127) }
         if s.starts_with("xn--") {
             let list = punycode_decode(s[4..])?
             k.work += s.len() * 8 + list.len() * list.len() / 16

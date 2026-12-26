@@ -11,7 +11,7 @@ priv fn install_iterators(mut vm: Vm) {
         ("some", 1, .IteratorSome), ("every", 1, .IteratorEvery), ("find", 1, .IteratorFind)
     ])
     let f = constructor(mut vm, "Iterator", 0, .IteratorConstructor, base)
-    methods(mut vm, f, [("from", 1, .IteratorFrom)])
+    methods(mut vm, f, [("from", 1, .IteratorFrom), ("concat", 0, .IteratorConcat)])
     tag(mut vm, base, "Iterator")
 
     let next = native_fn(mut vm, "next", 0, .IteratorNext, [])
@@ -246,7 +246,53 @@ priv fn helper_deeper(mut vm: Vm, code: Code, h: ObjId, op: HelperOp, count: u32
 }
 
 /// The next value of helper `h`. Nothing else touches its items while it is marked as running.
+priv fn iterator_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let items: Vec<Value> = [.Undefined, .Undefined, .Num(0.0)]
+    let i: u32 = 0
+    while i < a.count {
+        let v = arg(vm, a, i)
+        if !(v is .Object(_)) { fail type_error(mut vm, code, "Iterator.concat expects iterable objects, received ${describe(vm, v)}.") }
+        let _ = hold(mut vm, v)
+        let m = get_method(mut vm, code, v, S_ITERATOR)?
+        if m is .Undefined { fail type_error(mut vm, code, "Iterator.concat expects iterable objects with a [Symbol.iterator] method.") }
+        let _ = hold(mut vm, m)
+        items.push(v)
+        items.push(m)
+        i += 1
+    }
+    let h = add_obj(mut vm.heap, .Some(vm.realm.helper), .IterHelper { op: .Concat, running: false, count: 0 })
+    set_items(mut vm.heap, h, move items)
+    .Object(h)
+}
+
+priv fn concat_next(mut vm: Vm, code: Code, h: ObjId) -> Option<Value> needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    while true {
+        vm.roots.truncate(floor)
+        if item(vm.heap, h, 0) is .Object(inner) {
+            let how = item(vm.heap, h, 1)
+            if step(mut vm, code, inner, how)? is .Some(v) { return .Some(v) }
+            set_item(mut vm.heap, h, 0, .Undefined)
+            set_item(mut vm.heap, h, 1, .Undefined)
+        }
+        let cursor: u64 = if item(vm.heap, h, 2) is .Num(n) { n.to_u64() } else { 0 }
+        let pos = 3 + cursor
+        if pos + 1 >= vm.heap.objs.get(h).items.len() { return .None }
+        let iterable = item(vm.heap, h, pos)
+        let method = item(vm.heap, h, pos + 1)
+        set_item(mut vm.heap, h, 2, .Num((cursor + 2).to_f64()))
+        let raw = call(mut vm, code, method, iterable, [])?
+        let .Object(inner) = raw else { fail type_error(mut vm, code, "Iterator.concat expects [Symbol.iterator] to return an object.") }
+        let _ = hold(mut vm, raw)
+        let next = hold(mut vm, get(mut vm, code, raw, inner, K_NEXT)?)
+        set_item(mut vm.heap, h, 0, raw)
+        set_item(mut vm.heap, h, 1, stepper(vm, inner, next))
+    }
+    .None
+}
+
 priv fn helper_next(mut vm: Vm, code: Code, h: ObjId, op: HelperOp, count: u32) -> Option<Value> needs { Host } fails { Fault } {
+    if op == .Concat { return concat_next(mut vm, code, h)? }
     let .Object(it) = item(vm.heap, h, 0) else { return .None }
     let how = item(vm.heap, h, 1)
     let i: f64 = if item(vm.heap, h, 3) is .Num(n) { n } else { 0.0 }
@@ -325,8 +371,16 @@ priv fn close_source(mut vm: Vm, code: Code, it: Value) needs { Host } fails { F
 /// Ends helper `h` and closes what it reads from.
 priv fn close_helper(mut vm: Vm, code: Code, h: ObjId) needs { Host } fails { Fault } {
     if kind_of(vm.heap, h) is .IterHelper { running, .. } && running { fail type_error(mut vm, code, "Iterator helper is already running.") }
+    let is_concat = kind_of(vm.heap, h) is .IterHelper { op: .Concat, .. }
     let s = end_helper(mut vm, h)
     if s.is_empty() { return }
+    if is_concat {
+        if s[0] is .Object(_) {
+            let _ = hold(mut vm, s[0])
+            close_source(mut vm, code, s[0])?
+        }
+        return
+    }
     let _ = hold(mut vm, s[0])
     if s[4] is .Object(_) {
         let _ = hold(mut vm, s[4])

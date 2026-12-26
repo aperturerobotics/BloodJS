@@ -154,7 +154,7 @@ pub enum Kind {
 }
 
 @derive(Copy, Eq)
-pub enum HelperOp { Map, Filter, Take, Drop, FlatMap }
+pub enum HelperOp { Map, Filter, Take, Drop, FlatMap, Concat }
 
 priv const O_EXTENSIBLE: u8 = 1
 /// A function whose `length`, `name` and `prototype` have not been made yet.

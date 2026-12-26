@@ -1,0 +1,75 @@
+namespace js
+
+test "native Set operations fast path and overrides" {
+    check(r#"
+        const a = new Set([1, 2, 3, 4])
+        const b = new Set([3, 4, 5, 6])
+        return [
+            [...a.union(b)],
+            [...a.intersection(b)],
+            [...a.difference(b)],
+            [...a.symmetricDifference(b)],
+            new Set([1, 2]).isSubsetOf(a),
+            a.isSupersetOf(new Set([2, 3])),
+            a.isDisjointFrom(new Set([7, 8])),
+            a.isDisjointFrom(b)
+        ]
+    "#, r#"[[1,2,3,4,5,6],[3,4],[1,2],[1,2,5,6],true,true,true,false]"#)
+
+    // Overridden has/keys on a Set instance must bypass the native fast path.
+    check(r#"
+        const a = new Set([1, 2])
+        const b = new Set([2, 3])
+        let hasCalls = 0
+        b.has = (v) => { hasCalls++; return v === 1 }
+        const inter = [...a.intersection(b)]
+        return [inter, hasCalls]
+    "#, r#"[[1],2]"#)
+}
+
+test "string repeat and pad doubling with metering" {
+    check(r#"return ['ab'.repeat(5), '😀'.repeat(3), 'x'.padStart(6, 'ab'), 'x'.padEnd(6, '😀')]"#, r#"["ababababab","😀😀😀","ababax","x😀😀\ud83d"]"#)
+    check(r#"return ['a'.repeat(0), ''.repeat(100), 'abc'.padStart(2, '0'), 'abc'.padEnd(3, '0')]"#, r#"["","","abc","abc"]"#)
+    assert eval(r#"return 'a'.repeat(10000000)"#, Limits { steps: .Some(1000) }) == "halted Steps"
+}
+
+test "dense array search methods with holes and prototype fallback" {
+    check(r#"
+        const a = [10, 20, NaN, 20, -0]
+        return [a.includes(NaN), a.includes(0), a.includes(99), a.indexOf(20), a.indexOf(20, 2), a.indexOf(NaN), a.lastIndexOf(20), a.lastIndexOf(20, 2)]
+    "#, r#"[true,true,false,1,3,-1,3,1]"#)
+
+    check(r#"
+        const sparse = [1, , 3]
+        Array.prototype[1] = 2
+        try {
+            return [sparse.includes(2), sparse.indexOf(2), sparse.lastIndexOf(2)]
+        } finally {
+            delete Array.prototype[1]
+        }
+    "#, r#"[true,1,1]"#)
+}
+
+test "Iterator.concat lazy opening, chaining and close" {
+    check(r#"
+        const log = []
+        const make = (name, vals) => ({
+            [Symbol.iterator]() {
+                log.push('open:' + name)
+                let i = 0
+                return {
+                    next() { return i < vals.length ? { value: vals[i++], done: false } : { value: undefined, done: true } },
+                    return() { log.push('close:' + name); return { value: undefined, done: true } }
+                }
+            }
+        })
+        const it = Iterator.concat(make('a', [1, 2]), make('b', [3, 4]), make('c', [5]))
+        const before = log.slice()
+        const out = it.map(x => x * 10).take(3).toArray()
+        return [Iterator.concat.length, before, out, log]
+    "#, r#"[0,[],[10,20,30],["open:a","open:b","close:b"]]"#)
+
+    check(r#"return Iterator.concat().toArray()"#, r#"[]"#)
+    check(r#"try { Iterator.concat([1], 42); return 'ok' } catch (e) { return e.name }"#, r#""TypeError""#)
+    check(r#"try { Iterator.concat({ [Symbol.iterator]: null }); return 'ok' } catch (e) { return e.name }"#, r#""TypeError""#)
+}

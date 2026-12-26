@@ -33,7 +33,7 @@ pub enum Native {
     FinallyDone, FromAsyncStep, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, FunctionHasInstance
     FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
     HelperReturn, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
-    IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
+    IteratorConcat, IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
     IteratorSome, IteratorTake, IteratorToArray, JsonParse, JsonStringify, MapClearAll
     MapConstructor, MapDelete, MapEntries, MapForEach, MapGet, MapGetOrInsert, MapGetOrInsertComputed, MapGroupBy, MapHas, MapKeys, MapSet
     MapSize, MapValues, MathAbs, MathAcos, MathAcosh, MathAsin, MathAsinh, MathAtan, MathAtan2
@@ -263,6 +263,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .IteratorFind => iterator_find(mut vm, code, a)?
         .IteratorFlatMap => iterator_flat_map(mut vm, code, a)?
         .IteratorForEach => iterator_for_each(mut vm, code, a)?
+        .IteratorConcat => iterator_concat(mut vm, code, a)?
         .IteratorFrom => iterator_from(mut vm, code, a)?
         .IteratorMap => iterator_map(mut vm, code, a)?
         .IteratorNext => iterator_next(mut vm, code, a)?

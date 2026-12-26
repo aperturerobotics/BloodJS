@@ -93,6 +93,7 @@ pub enum Kind {
     /// `items` holds the target, `this`, and the leading arguments.
     Bound
     Error
+    DomException
     Boolean(bool)
     Number(f64)
     String(StrId)

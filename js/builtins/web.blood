@@ -68,6 +68,8 @@ priv fn install_web(mut vm: Vm) {
     methods(mut vm, c, [("randomUUID", 0, .CryptoRandomUuid), ("getRandomValues", 1, .CryptoGetRandomValues)])
     tag(mut vm, c, "Crypto")
     global(mut vm, "crypto", .Object(c))
+
+    install_dom_exception(mut vm)
 }
 
 /// Makes `entries` what iterates an object that inherits from `o`.
@@ -782,4 +784,108 @@ priv fn crypto_get_random_values(mut vm: Vm, code: Code, a: Args) -> Value needs
         }
     }
     fail type_error(mut vm, code, "crypto.getRandomValues expects $wanted, received ${describe(vm, v)}.")
+}
+
+
+// DOMException.
+
+priv const DOM_EXCEPTION_CODES: [(str, str, u8); 25] = [
+    ("IndexSizeError", "INDEX_SIZE_ERR", 1)
+    ("DOMStringSizeError", "DOMSTRING_SIZE_ERR", 2)
+    ("HierarchyRequestError", "HIERARCHY_REQUEST_ERR", 3)
+    ("WrongDocumentError", "WRONG_DOCUMENT_ERR", 4)
+    ("InvalidCharacterError", "INVALID_CHARACTER_ERR", 5)
+    ("NoDataAllowedError", "NO_DATA_ALLOWED_ERR", 6)
+    ("NoModificationAllowedError", "NO_MODIFICATION_ALLOWED_ERR", 7)
+    ("NotFoundError", "NOT_FOUND_ERR", 8)
+    ("NotSupportedError", "NOT_SUPPORTED_ERR", 9)
+    ("InUseAttributeError", "INUSE_ATTRIBUTE_ERR", 10)
+    ("InvalidStateError", "INVALID_STATE_ERR", 11)
+    ("SyntaxError", "SYNTAX_ERR", 12)
+    ("InvalidModificationError", "INVALID_MODIFICATION_ERR", 13)
+    ("NamespaceError", "NAMESPACE_ERR", 14)
+    ("InvalidAccessError", "INVALID_ACCESS_ERR", 15)
+    ("ValidationError", "VALIDATION_ERR", 16)
+    ("TypeMismatchError", "TYPE_MISMATCH_ERR", 17)
+    ("SecurityError", "SECURITY_ERR", 18)
+    ("NetworkError", "NETWORK_ERR", 19)
+    ("AbortError", "ABORT_ERR", 20)
+    ("URLMismatchError", "URL_MISMATCH_ERR", 21)
+    ("QuotaExceededError", "QUOTA_EXCEEDED_ERR", 22)
+    ("TimeoutError", "TIMEOUT_ERR", 23)
+    ("InvalidNodeTypeError", "INVALID_NODE_TYPE_ERR", 24)
+    ("DataCloneError", "DATA_CLONE_ERR", 25)
+]
+
+priv fn dom_exception_code_for(name: str) -> f64 {
+    for entry in DOM_EXCEPTION_CODES {
+        if entry.0 == name { return entry.2.to_f64() }
+    }
+    0.0
+}
+
+priv fn install_dom_exception(mut vm: Vm) {
+    let p = proto_object(mut vm, vm.realm.errors[0])
+    let c = constructor(mut vm, "DOMException", 0, .DomExceptionConstructor, p)
+    push_item(mut vm.heap, c, .Object(p))
+    getter(mut vm, p, K_NAME, "name", .DomExceptionName)
+    getter(mut vm, p, K_MESSAGE, "message", .DomExceptionMessage)
+    getter(mut vm, p, name(mut vm.heap, "code"), "code", .DomExceptionCode)
+    for entry in DOM_EXCEPTION_CODES {
+        let k = name(mut vm.heap, entry.1)
+        let v = Value.Num(entry.2.to_f64())
+        add_prop(mut vm.heap, c, k, v, Flags { bits: ENUMERABLE })
+        add_prop(mut vm.heap, p, k, v, Flags { bits: ENUMERABLE })
+    }
+    tag(mut vm, p, "DOMException")
+}
+
+priv fn make_dom_exception(mut vm: Vm, code: Code, proto: ObjId, message: StrId, err_name: StrId) -> ObjId {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, proto)
+    let _ = hold(mut vm, .Str(message))
+    let _ = hold(mut vm, .Str(err_name))
+    let name_str = flat_text(mut vm, err_name).to_utf8()
+    let legacy = dom_exception_code_for(name_str)
+    let o = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), .DomException))
+    set_items(mut vm.heap, o, [.Str(err_name), .Str(message), .Num(legacy)])
+    let lines = trace(mut vm, code)
+    let msg_str = flat_text(mut vm, message).to_utf8()
+    let head = if msg_str.is_empty() { name_str } else { "$name_str: $msg_str" }
+    let stack = clipped(mut vm, Text.of("$head$lines"))
+    add_prop(mut vm.heap, o, K_STACK, stack, F_HIDDEN)
+    vm.roots.truncate(floor)
+    o
+}
+
+priv fn dom_exception_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor DOMException requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.errors[0] }
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let msg = if arg(vm, a, 0) is .Undefined { key_str(K_EMPTY) } else { arg_str(mut vm, code, a, 0)? }
+    let _ = hold(mut vm, .Str(msg))
+    let nm = if arg(vm, a, 1) is .Undefined {
+        if str_value(mut vm.heap, "Error") is .Str(s) { s } else { key_str(K_EMPTY) }
+    } else {
+        arg_str(mut vm, code, a, 1)?
+    }
+    .Object(make_dom_exception(mut vm, code, proto, msg, nm))
+}
+
+priv fn this_dom_exception(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .DomException { return o } }
+    fail type_error(mut vm, code, "DOMException.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn dom_exception_name(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_dom_exception(mut vm, code, a, "name")?, 0)
+}
+
+priv fn dom_exception_message(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_dom_exception(mut vm, code, a, "message")?, 1)
+}
+
+priv fn dom_exception_code(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_dom_exception(mut vm, code, a, "code")?, 2)
 }

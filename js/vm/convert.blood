@@ -89,7 +89,7 @@ priv fn kind_tag(k: Kind) -> str {
         .Array | .Sparse { .. } => "Array"
         .Arguments => "Arguments"
         .Function(_) | .Native(_) | .Bound => "Function"
-        .Error => "Error"
+        .Error | .DomException => "Error"
         .Boolean(_) => "Boolean"
         .Number(_) => "Number"
         .String(_) => "String"

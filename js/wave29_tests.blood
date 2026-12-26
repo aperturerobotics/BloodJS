@@ -1,0 +1,29 @@
+/// Wave 29 regression tests for DOMException, Event, EventTarget, AbortController, and AbortSignal.
+namespace js
+
+test "DOMException conforms to WebIDL names, legacy codes, and Error inheritance" {
+    let basic = """
+        const d0 = new DOMException();
+        const d1 = new DOMException('aborted!', 'AbortError');
+        const d2 = new DOMException('bad', 'TimeoutError');
+        const d3 = new DOMException('custom', 'CustomError');
+        class MyDomErr extends DOMException {}
+        const sub = new MyDomErr('sub', 'NotFoundError');
+        let noNew = '';
+        try { DOMException('x'); } catch (e) { noNew = e.name; }
+        let badRecv = '';
+        try { Object.getOwnPropertyDescriptor(DOMException.prototype, 'name').get.call({}); } catch (e) { badRecv = e.name; }
+        return [
+            d0 instanceof Error, d0 instanceof DOMException,
+            d0.name, d0.message, d0.code,
+            d1.name, d1.message, d1.code, String(d1),
+            d2.name, d2.code,
+            d3.name, d3.code,
+            sub instanceof MyDomErr, sub instanceof DOMException, sub.code,
+            DOMException.ABORT_ERR, DOMException.prototype.DATA_CLONE_ERR, DOMException.INDEX_SIZE_ERR,
+            Object.prototype.toString.call(d1),
+            noNew, badRecv
+        ];
+    """
+    assert eval(basic, Limits { stress: true }) == "[true,true,\"Error\",\"\",0,\"AbortError\",\"aborted!\",20,\"AbortError: aborted!\",\"TimeoutError\",23,\"CustomError\",0,true,true,8,20,25,1,\"[object DOMException]\",\"TypeError\",\"TypeError\"]"
+}

@@ -273,9 +273,9 @@ pub enum Op {
     IterCloseQuiet(u32)
     /// `iterable ->`, opening an async iterator, for `yield*` or `for await`.
     AsyncIterInit { slot: u32, delegate: bool }
-    /// `-> the promise of the next result`
+    /// `-> iterator, the promise of its next result`. The slot is empty meanwhile, as one that fails is not closed.
     AsyncIterNext(u32)
-    /// `result -> value`, or `result ->` and a jump when it is done.
+    /// `iterator, result -> value`, or `iterator, result ->` and a jump when it is done.
     IterResult { slot: u32, to: u32 }
     /// `-> what return() gave`, or jumps when the iterator is done or has none.
     AsyncIterClose { slot: u32, to: u32 }

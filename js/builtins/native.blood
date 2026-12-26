@@ -15,7 +15,7 @@ pub enum Native {
     AsyncGeneratorReturned, AsyncGeneratorThrow, Atob, BigIntAsIntN, BigIntAsUintN
     BigIntConstructor, BigIntToLocaleString, BigIntToString, BigIntValueOf, BooleanConstructor
     BooleanToString, BooleanValueOf, Btoa, BytesFromBase64, BytesFromHex, BytesSetFromBase64
-    BytesSetFromHex, BytesToBase64, BytesToHex, CombineElement, CombineFulfilled, CombineRejected
+    BytesSetFromHex, BytesToBase64, BytesToHex, CloseRejected, CombineElement, CombineFulfilled, CombineRejected
     ConsoleAssert, ConsoleCount, ConsoleCountReset, ConsoleDebug, ConsoleDir, ConsoleError
     ConsoleGroup, ConsoleGroupEnd, ConsoleLog, ConsoleTable, ConsoleTime, ConsoleTimeEnd
     ConsoleTimeLog, ConsoleTrace, ConsoleWarn, DataViewBuffer, DataViewByteLength
@@ -160,6 +160,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .BytesSetFromHex => bytes_set_from_hex(mut vm, code, a)?
         .BytesToBase64 => bytes_to_base64(mut vm, code, a)?
         .BytesToHex => bytes_to_hex(mut vm, code, a)?
+        .CloseRejected => close_rejected(mut vm, code, a)?
         .CombineElement => combine_element(mut vm, code, a)?
         .CombineFulfilled => combine_fulfilled(mut vm, code, a)?
         .CombineRejected => combine_rejected(mut vm, code, a)?

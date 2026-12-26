@@ -150,9 +150,19 @@ priv fn async_from_sync(mut vm: Vm, code: Code, a: Args, method: Key) -> Value n
         let .Object(o) = r else { fail type_error(mut vm, code, "Iterator next() result must be an object.") }
         let done = truthy(vm, get(mut vm, code, r, o, K_DONE)?)
         let v = hold(mut vm, get(mut vm, code, r, o, K_VALUE)?)
-        let p = hold_obj(mut vm, promise_of(mut vm, code, v)?)
+        let closes = !done && method != K_RETURN
+        let inner = savepoint(vm)
+        let p = promise_of(mut vm, code, v) catch {
+            Fault.Throw(e) => {
+                let e = caught(mut vm, inner, e)
+                fail if closes { close_for(mut vm, code, it, e)? } else { Fault.Throw(e) }
+            }
+            Fault.Halt(k) => fail .Halt(k)
+        }
+        let _ = hold_obj(mut vm, p)
         let wrap = native_fn(mut vm, "", 1, .WrapResult, [.Bool(done)])
-        add_reaction(mut vm, p, .Then { ok: .Object(wrap), err: .Undefined, to: out })
+        let err: Value = if closes { .Object(native_fn(mut vm, "", 1, .CloseRejected, [it])) } else { .Undefined }
+        add_reaction(mut vm, p, .Then { ok: .Object(wrap), err, to: out })
     } catch {
         Fault.Throw(e) => reject_promise(mut vm, out, caught(mut vm, here, e))
         Fault.Halt(k) => fail .Halt(k)
@@ -163,6 +173,11 @@ priv fn async_from_sync(mut vm: Vm, code: Code, a: Args, method: Key) -> Value n
 priv fn wrap_result(mut vm: Vm, _code: Code, a: Args) -> Value {
     let done = captured(vm, a, 0) is .Bool(b) && b
     iter_result(mut vm, arg(vm, a, 0), done)
+}
+
+/// Closes the iterator that gave a promise, which was rejected, and throws the reason on.
+priv fn close_rejected(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    fail close_for(mut vm, code, captured(vm, a, 0), arg(vm, a, 0))?
 }
 
 priv fn async_from_sync_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { async_from_sync(mut vm, code, a, K_NEXT)? }

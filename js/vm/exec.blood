@@ -891,10 +891,12 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .DelegateResult { slot, to } => {
                     let r = peek(vm, 0)
+                    let mode: f64 = if vm.stack[base + slot + 2] is .Num(n) { n } else { 0.0 }
                     let .Object(o) = r else {
-                        let asked: str = if vm.stack[base + slot + 2] is .Num(n) && n != 0.0 { if n == 1.0 { "throw" } else { "return" } } else { "next" }
+                        let asked: str = if mode == 0.0 { "next" } else if mode == 1.0 { "throw" } else { "return" }
                         fail type_error(mut vm, code, "Iterator $asked() result must be an object.")
                     }
+                    if mode == 3.0 { fail no_throw(mut vm, code) }
                     let d = get(mut vm, code, r, o, K_DONE)?
                     let done = truthy(vm, d)
                     let v = get(mut vm, code, r, o, K_VALUE)?

@@ -372,27 +372,20 @@ priv fn async_iter_init(mut vm: Vm, code: Code, at: u32, wants: Wants) needs { H
 
 priv fn async_iter_next(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault } {
     let v = vm.stack[at]
-    let next = vm.stack[at + 1]
     push(mut vm, v)
     vm.stack[at] = .Undefined
-    let r = call(mut vm, code, next, v, [])?
-    set_top(mut vm, r)
-    vm.stack[at] = v
+    let r = call(mut vm, code, vm.stack[at + 1], v, [])?
+    push(mut vm, r)
 }
 
-/// Pops an iterator result and gives its value, or nothing when it says the iterator is done.
+/// Pops an iterator and its result. Gives the value, with the iterator back in its slot, or nothing when it is done.
 priv fn iter_result_value(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host } fails { Fault } {
     let r = peek(vm, 0)
-    let v = vm.stack[at]
-    vm.stack[at] = .Undefined
     let .Object(o) = r else { fail type_error(mut vm, code, "Iterator next() result must be an object.") }
-    let keep = vm.roots.len()
-    let _ = hold(mut vm, v)
     let d = get(mut vm, code, r, o, K_DONE)?
     let out: Option<Value> = if truthy(vm, d) { .None } else { .Some(get(mut vm, code, r, o, K_VALUE)?) }
-    vm.roots.truncate(keep)
-    let _ = pop(mut vm)
-    if out is .Some(_) { vm.stack[at] = v }
+    if out is .Some(_) { vm.stack[at] = peek(vm, 1) }
+    drop_values(mut vm, 2)
     out
 }
 
@@ -417,8 +410,15 @@ priv fn delegate_call(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fa
         f = get_method(mut vm, code, it, K_THROW)?
         if f is .Undefined {
             let r = get_method(mut vm, code, it, K_RETURN)?
-            if !(r is .Undefined) { close_delegate(mut vm, code, it, r)? }
-            fail type_error(mut vm, code, "The delegated iterator does not provide a throw() method.")
+            if !(r is .Undefined) && code.protos[vm.frames[vm.frames.len() - 1].proto].is_async {
+                // What it gives is awaited before the error is thrown.
+                let closed = call(mut vm, code, r, it, [])?
+                set_top(mut vm, closed)
+                vm.stack[at + 2] = .Num(3.0)
+                return false
+            }
+            call_return(mut vm, code, it, r)?
+            fail no_throw(mut vm, code)
         }
     } else if mode == 2.0 {
         f = get_method(mut vm, code, it, K_RETURN)?
@@ -429,11 +429,7 @@ priv fn delegate_call(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fa
     false
 }
 
-/// Calls `f`, the `return` of a `yield*`'s iterator `it` that has no `throw`. An async one's result is a promise.
-@cold
-priv fn close_delegate(mut vm: Vm, code: Code, it: Value, f: Value) needs { Host } fails { Fault } {
-    if code.protos[vm.frames[vm.frames.len() - 1].proto].is_async { let _ = call(mut vm, code, f, it, [])? } else { call_return(mut vm, code, it, f)? }
-}
+priv fn no_throw(mut vm: Vm, code: Code) -> Fault { type_error(mut vm, code, "The delegated iterator does not provide a throw() method.") }
 
 // `for`-`in`.
 

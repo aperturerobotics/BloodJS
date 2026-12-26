@@ -50,6 +50,7 @@ pass async_await_order
 pass async_from_sync_fatal_helper_first
 pass async_from_sync_fatal_helper_later
 pass async_from_sync_fatal_next
+pass async_from_sync_protocol
 pass async_gen_delegate_sync_fatal
 pass async_gen_primitive_ticks
 pass async_gen_queued_requests_01
@@ -285,6 +286,7 @@ pass for_await_getter_open
 pass for_await_protocol
 pass for_await_reject_close_01
 pass for_await_sync_close
+pass for_await_sync_reject_unclosed_01
 pass for_counter_bigint_cap
 pass for_counter_not_number
 pass for_fuse_breaks

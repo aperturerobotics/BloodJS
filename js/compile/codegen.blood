@@ -1935,6 +1935,22 @@ priv fn gen_yield(mut g: Gen, ast: Ast, res: Resolution, arg: Option<ExprId>, de
     if is_async { emit(mut g, .Await) }
     let done = jump(mut g, .DelegateResult { slot, to: 0 })
     emit(mut g, .DelegateYield(slot))
+    if is_async {
+        // The value of a `return()` is awaited first, and one that rejects is thrown to the delegate instead.
+        emit(mut g, .Get(mode))
+        emit(mut g, .Num(2.0))
+        let other = jump(mut g, .JumpUnlessSame(0))
+        let guard = jump(mut g, .PushTry(0))
+        emit(mut g, .Await)
+        emit(mut g, .PopTry)
+        emit(mut g, .Jump(top))
+        patch(mut g, guard)
+        emit(mut g, .Swap)
+        emit(mut g, .Pop)
+        emit(mut g, .Num(1.0))
+        emit(mut g, .Set(mode))
+        patch(mut g, other)
+    }
     emit(mut g, .Jump(top))
     patch(mut g, done)
     emit(mut g, .Get(mode))

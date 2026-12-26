@@ -604,11 +604,18 @@ priv fn check_weak_target(mut vm: Vm, code: Code, v: Value, what: str) fails { F
     if !ok { fail type_error(mut vm, code, "$what: ${describe(vm, v)} cannot be held weakly.") }
 }
 
+/// ES2021 AddToKeptObjects: keeps `v` reachable until the end of the current job.
+priv fn add_to_kept_objects(mut vm: Vm, v: Value) {
+    vm.kept_objects.push(v)
+    charge(mut vm.heap, 1)
+}
+
 priv fn weak_ref_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     if a.target is .Undefined { fail type_error(mut vm, code, "Constructor WeakRef requires 'new'.") }
     let target = arg(vm, a, 0)
     check_weak_target(mut vm, code, target, "WeakRef target")?
     let proto = target_proto(mut vm, code, a.target, vm.realm.weak_ref)?
+    add_to_kept_objects(mut vm, target)
     let row = vm.heap.weak_refs.add(WeakRefData { target: .Some(target) })
     .Object(add_obj(mut vm.heap, .Some(proto), .WeakRef(row)))
 }
@@ -617,7 +624,11 @@ priv fn weak_ref_deref(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault }
     let v = this_of(vm, a)
     if v is .Object(o) {
         if kind_of(vm.heap, o) is .WeakRef(row) {
-            return vm.heap.weak_refs.rows[row].target ?? .Undefined
+            if vm.heap.weak_refs.rows[row].target is .Some(t) {
+                add_to_kept_objects(mut vm, t)
+                return t
+            }
+            return .Undefined
         }
     }
     fail type_error(mut vm, code, "WeakRef.prototype.deref called on incompatible receiver ${describe(vm, v)}.")
@@ -658,11 +669,18 @@ priv fn finalization_registry_register(mut vm: Vm, code: Code, a: Args) -> Value
     .Undefined
 }
 
-priv fn finalization_registry_unregister(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn finalization_registry_unregister(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let row = this_registry(mut vm, code, a, "unregister")?
+    let .Object(reg_obj) = this_of(vm, a) else { fail type_error(mut vm, code, "FinalizationRegistry.prototype.unregister called on incompatible receiver.") }
     let tok = arg(vm, a, 0)
     check_weak_target(mut vm, code, tok, "FinalizationRegistry.prototype.unregister token")?
+    let work = vm.heap.registries.rows[row].cells.len() + (vm.heap.pending_finalizers.len() - vm.heap.pending_finalizer_head)
+    if work > 0 {
+        spend(mut vm.heap, work)
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    }
     let removed = false
+    let pruned_cells = false
     for i in 0..vm.heap.registries.rows[row].cells.len() {
         if !vm.heap.registries.rows[row].cells[i].live { continue }
         if vm.heap.registries.rows[row].cells[i].token is .Some(t) && same_value(mut vm, t, tok) {
@@ -671,8 +689,23 @@ priv fn finalization_registry_unregister(mut vm: Vm, code: Code, a: Args) -> Val
             vm.heap.registries.rows[row].cells[i].held = .Undefined
             vm.heap.registries.rows[row].cells[i].token = .None
             removed = true
+            pruned_cells = true
         }
     }
-    if removed { vm.heap.registries.rows[row].cells.retain { c => c.live } }
+    if pruned_cells { vm.heap.registries.rows[row].cells.retain { c => c.live } }
+    for i in vm.heap.pending_finalizer_head..vm.heap.pending_finalizers.len() {
+        if !vm.heap.pending_finalizers[i].live || vm.heap.pending_finalizers[i].registry != reg_obj { continue }
+        if vm.heap.pending_finalizers[i].token is .Some(t) && same_value(mut vm, t, tok) {
+            vm.heap.pending_finalizers[i].live = false
+            vm.heap.pending_finalizers[i].held = .Undefined
+            vm.heap.pending_finalizers[i].token = .None
+            if vm.heap.pending_finalizer_live > 0 { vm.heap.pending_finalizer_live -= 1 }
+            removed = true
+        }
+    }
+    if vm.heap.pending_finalizer_live == 0 {
+        vm.heap.pending_finalizers.clear()
+        vm.heap.pending_finalizer_head = 0
+    }
     .Bool(removed)
 }

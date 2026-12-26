@@ -121,6 +121,8 @@ pub struct Vm {
     /// it returns, and an instruction's by the time the loop next enters a frame or jumps back.
     priv roots: Vec<Value>
     priv jobs: std.VecDeque<Job>
+    /// Objects kept alive until the end of the current job by WeakRef creation or deref (ES2021 KeptObjects).
+    priv kept_objects: Vec<Value>
     priv realm: Realm
     priv templates: Vec<Option<ObjId>>
     /// How deep the calls built-ins make, and their own recursion, are nested on the native stack. See [[descend]].
@@ -169,7 +171,7 @@ pub fn Vm.new(move limits: Limits) -> Vm {
     let levels = std.num.min(std.num.max(limits.stack, STACK_RESERVE + CALL_STACK) - STACK_RESERVE, MAX_DEPTH * CALL_STACK) / CALL_STACK
     let vm = Vm {
         max_depth: levels.to_u32()
-        heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new()
+        heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
         threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
@@ -615,11 +617,11 @@ priv fn check_heap(mut vm: Vm, code: Code) fails { Fault } {
 /// Frees everything out of reach.
 @inline(never)
 priv fn collect(mut vm: Vm, code: Code) {
-    let m = Marker { gray: [], ropes: [], weak_tables: [] }
+    let m = Marker { gray: [], ropes: [], weak_tables: [], marked_objs: [], marked_syms: [], tracking: false }
     mark_all(mut vm.heap, mut m, vm.stack)
     mark_all(mut vm.heap, mut m, vm.roots)
     mark_all(mut vm.heap, mut m, code.consts)
-    for k in code.names { mark_key(mut vm.heap, k) }
+    for k in code.names { mark_key(mut vm.heap, mut m, k) }
     for f in vm.frames {
         mark(mut vm.heap, mut m, f.new_target)
         mark_maybe(mut vm.heap, mut m, f.co)
@@ -629,10 +631,11 @@ priv fn collect(mut vm: Vm, code: Code) {
     for i in 0..vm.jobs.len() {
         if vm.jobs.get(i) is .Some(j) { mark_job(mut vm.heap, mut m, j) }
     }
-    for i in 0..vm.heap.pending_finalizers.len() {
-        let f = vm.heap.pending_finalizers[i]
-        mark_obj(mut vm.heap, mut m, f.registry)
-        mark(mut vm.heap, mut m, f.held)
+    mark_all(mut vm.heap, mut m, vm.kept_objects)
+    for i in vm.heap.pending_finalizer_head..vm.heap.pending_finalizers.len() {
+        if !vm.heap.pending_finalizers[i].live { continue }
+        mark_obj(mut vm.heap, mut m, vm.heap.pending_finalizers[i].registry)
+        mark(mut vm.heap, mut m, vm.heap.pending_finalizers[i].held)
     }
     mark_realm(mut vm.heap, mut m, vm.realm)
     mark_drain(mut vm.heap, mut m)
@@ -647,7 +650,7 @@ priv fn collect(mut vm: Vm, code: Code) {
 
 /// About how many bytes the machine holds beside the heap.
 priv fn vm_bytes(vm: Vm) -> u64 {
-    let n = (vm.stack.len() + vm.roots.len()) * 16 + vm.frames.len() * 64 + vm.tries.len() * 8 + vm.jobs.len() * JOB_BYTES
+    let n = (vm.stack.len() + vm.roots.len() + vm.kept_objects.len()) * 16 + vm.frames.len() * 64 + vm.tries.len() * 8 + vm.jobs.len() * JOB_BYTES
     for x in vm.console.counts { n += 40 + x.0.len() }
     for x in vm.console.timers { n += 40 + x.0.len() }
     n

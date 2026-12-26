@@ -94,8 +94,36 @@ priv fn resolving_functions(mut vm: Vm, p: ObjId) -> (Value, Value) {
 
 // Jobs.
 
+/// Pops the next live pending finalizer in amortized O(1) time.
+priv fn pop_pending_finalizer(mut h: Heap) -> Option<(ObjId, Value)> {
+    while h.pending_finalizer_head < h.pending_finalizers.len() {
+        let idx = h.pending_finalizer_head
+        h.pending_finalizer_head += 1
+        let live = h.pending_finalizers[idx].live
+        let reg = h.pending_finalizers[idx].registry
+        let held = h.pending_finalizers[idx].held
+        h.pending_finalizers[idx].live = false
+        h.pending_finalizers[idx].held = .Undefined
+        h.pending_finalizers[idx].token = .None
+        if h.pending_finalizer_head == h.pending_finalizers.len() {
+            h.pending_finalizers.clear()
+            h.pending_finalizer_head = 0
+        } else if h.pending_finalizer_head >= 64 && h.pending_finalizer_head * 2 >= h.pending_finalizers.len() {
+            h.pending_finalizers.drop_front(h.pending_finalizer_head)
+            h.pending_finalizer_head = 0
+        }
+        if live {
+            if h.pending_finalizer_live > 0 { h.pending_finalizer_live -= 1 }
+            return .Some((reg, held))
+        }
+    }
+    .None
+}
+
 /// Runs jobs until `until` settles, or none are left.
 priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fails { Fault } {
+    // End of the preceding script/evaluation job: ClearKeptObjects.
+    vm.kept_objects.clear()
     while true {
         if until is .Some(p) {
             if promise_row(vm, .Object(p)) is .Some(row) {
@@ -103,17 +131,18 @@ priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fa
             }
         }
         if vm.jobs.is_empty() {
-            if vm.heap.pending_finalizers.is_empty() { return }
+            if vm.heap.pending_finalizer_live == 0 { return }
             tick(mut vm, code)?
-            let .Some(f) = vm.heap.pending_finalizers.try_remove(0) else { return }
+            let .Some((reg, held)) = pop_pending_finalizer(mut vm.heap) else { continue }
             let floor = vm.roots.len()
-            let _ = hold_obj(mut vm, f.registry)
-            let _ = hold(mut vm, f.held)
-            if kind_of(vm.heap, f.registry) is .FinalizationRegistry(row) {
+            let _ = hold_obj(mut vm, reg)
+            let _ = hold(mut vm, held)
+            if kind_of(vm.heap, reg) is .FinalizationRegistry(row) {
                 let cleanup = vm.heap.registries.rows[row].cleanup
-                let _ = call(mut vm, code, cleanup, .Undefined, [f.held])?
+                let _ = call(mut vm, code, cleanup, .Undefined, [held])?
             }
             vm.roots.truncate(floor)
+            vm.kept_objects.clear()
             continue
         }
 
@@ -123,6 +152,7 @@ priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fa
         let floor = vm.roots.len()
         run_job(mut vm, code, j)?
         vm.roots.truncate(floor)
+        vm.kept_objects.clear()
     }
 }
 

@@ -424,8 +424,16 @@ test "WeakRef deref clears when target is collected and validates weak targets" 
     let live_src = "const o = { x: 7 }; const r = new WeakRef(o); return [r.deref() === o, r.deref().x, Object.prototype.toString.call(r)]"
     assert eval(live_src, Limits {}) == "[true,7,\"[object WeakRef]\"]"
 
-    let dead_src = "let r; (() => { const tmp = { n: 99 }; r = new WeakRef(tmp) })(); for (let i = 0; i < 60; i++) { const g = [i, i + 1] } return r.deref() === undefined"
+    // ES2021 AddToKeptObjects: target stays alive within the creating job, then is collectible in the next job.
+    let kept_src = "let r; (() => { const tmp = { n: 99 }; r = new WeakRef(tmp) })(); for (let i = 0; i < 60; i++) { const g = [i, i + 1] } const same = r.deref(); return [same !== undefined, same.n]"
+    assert eval(kept_src, Limits { stress: true }) == "[true,99]"
+
+    let dead_src = "let r; (() => { const tmp = { n: 99 }; r = new WeakRef(tmp) })(); return Promise.resolve().then(() => { for (let i = 0; i < 60; i++) { const g = [i, i + 1] } return r.deref() === undefined })"
     assert eval(dead_src, Limits { stress: true }) == "true"
+
+    // Non-undefined deref() also adds the target to KeptObjects for the current job.
+    let deref_kept_src = "let hold = { n: 7 }; const r = new WeakRef(hold); return Promise.resolve().then(() => { const ok1 = r.deref() !== undefined; hold = null; for (let i = 0; i < 40; i++) { const g = [i, i + 1] } const ok2 = r.deref() !== undefined; return Promise.resolve().then(() => { for (let i = 0; i < 40; i++) { const g = [i, i + 1] } return [ok1, ok2, r.deref() === undefined] }) })"
+    assert eval(deref_kept_src, Limits { stress: true }) == "[true,true,true]"
 
     let sym_src = "const s = Symbol('local'); const r = new WeakRef(s); let bad = 0; for (const f of [() => WeakRef({}), () => new WeakRef(1), () => new WeakRef(Symbol.for('g'))]) { try { f() } catch (e) { if (e instanceof TypeError) bad++ } } return [r.deref() === s, bad]"
     assert eval(sym_src, Limits {}) == "[true,3]"
@@ -440,4 +448,30 @@ test "FinalizationRegistry runs cleanup on collected targets and respects unregi
 
     let err_src = "const fr = new FinalizationRegistry(() => {}); const o = {}; let bad = 0; for (const f of [() => FinalizationRegistry(() => {}), () => new FinalizationRegistry(123), () => fr.register(1, 'h'), () => fr.register(o, o), () => fr.register(o, 'h', 1), () => fr.unregister(1)]) { try { f() } catch (e) { if (e instanceof TypeError) bad++ } } return bad"
     assert eval(err_src, Limits {}) == "6"
+}
+
+test "pending finalizers respect memory limits" {
+    let src = "const fr = new FinalizationRegistry(() => {}); for (let i = 0; i < 40000; i++) { fr.register({}, i) } return 1"
+    assert eval(src, Limits { memory: 512 * 1024 }) == "halted HaltKind.Memory"
+}
+
+test "FinalizationRegistry unregister cancels already queued pending finalizers" {
+    let src = "const log = []; let done; const p = new Promise(r => { done = r }); const tok = {}; let removed = false, removedAgain = false; const fr = new FinalizationRegistry(v => { log.push(v); if (v === 'kept') done([removed, removedAgain, log]) }); (() => { fr.register({ id: 1 }, 'cancelled', tok); fr.register({ id: 2 }, 'kept') })(); Promise.resolve().then(() => { for (let i = 0; i < 60; i++) { const g = [i, i + 1] } removed = fr.unregister(tok); removedAgain = fr.unregister(tok) }); return p"
+    assert eval(src, Limits { stress: true }) == "[true,false,[\"kept\"]]"
+}
+
+test "non-registered symbols are collected in weak structures" {
+    let leak_src = "const wm = new WeakMap(); for (let i = 0; i < 1500; i++) { wm.set(Symbol('k'), 'x'.repeat(10000)) } return 1"
+    assert eval(leak_src, Limits { memory: 4 * 1024 * 1024 }) == "1"
+
+    let wr_src = "let wr; const log = []; let done; const p = new Promise(r => { done = r }); const fr = new FinalizationRegistry(v => { log.push(v); done([wr.deref() === undefined, log]) }); (() => { const s = Symbol('ephemeral'); wr = new WeakRef(s); fr.register(s, 'sym-gone') })(); Promise.resolve().then(() => { for (let i = 0; i < 60; i++) { const g = [i, i + 1] } return fr ? 1 : 0 }); return p"
+    assert eval(wr_src, Limits { stress: true }) == "[true,[\"sym-gone\"]]"
+}
+
+test "deep ephemeron chain and FinalizationRegistry unregister respect worklist and steps" {
+    let chain_src = "const wm = new WeakMap(); const head = { id: 0 }; (() => { let cur = head; for (let i = 1; i <= 200; i++) { const next = { id: i }; wm.set(cur, next); cur = next } })(); for (let i = 0; i < 40; i++) { const g = [i, i + 1] } let cur = head; for (let i = 0; i < 200; i++) cur = wm.get(cur); return cur.id"
+    assert eval(chain_src, Limits { stress: true }) == "200"
+
+    let step_src = "const fr = new FinalizationRegistry(() => {}); const tok = {}; const keep = []; for (let i = 0; i < 2000; i++) { const o = {}; keep.push(o); fr.register(o, i, tok) } for (let i = 0; i < 200; i++) fr.unregister({}); return 1"
+    assert eval(step_src, Limits { steps: .Some(100_000) }) == "halted HaltKind.Steps"
 }

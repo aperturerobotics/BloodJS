@@ -64,6 +64,8 @@ priv struct Symbol {
     text: Option<Text>
     /// Whether `Symbol.for` made it.
     registered: bool
+    /// Reached during the current mark phase.
+    marked: bool = false
 }
 
 /// Concatenations at least this long stay ropes.

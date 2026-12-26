@@ -201,4 +201,5 @@ impl std.Default for RegistryData {
 }
 
 /// A queued cleanup invocation produced when a registered target is swept.
-@derive(Copy) priv struct PendingFinalizer { registry: ObjId, held: Value }
+@derive(Copy)
+priv struct PendingFinalizer { registry: ObjId, held: Value, token: Option<Value>, live: bool }

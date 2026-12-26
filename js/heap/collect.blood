@@ -3,7 +3,14 @@
 namespace js
 
 /// What marking still has to scan.
-priv struct Marker { gray: Vec<ObjId>, ropes: Vec<StrId>, weak_tables: Vec<u32> }
+priv struct Marker {
+    gray: Vec<ObjId>
+    ropes: Vec<StrId>
+    weak_tables: Vec<u32>
+    marked_objs: Vec<u32>
+    marked_syms: Vec<u32>
+    tracking: bool
+}
 
 @inline
 priv fn mark(mut h: Heap, mut m: Marker, v: Value) {
@@ -12,13 +19,25 @@ priv fn mark(mut h: Heap, mut m: Marker, v: Value) {
         .Object(o) => mark_obj(mut h, mut m, o)
         .Cell(c) => mark_cell(mut h, mut m, c)
         .BigInt(b) => { let _ = arena_mark(mut h.bigs, b) }
-        .Undefined | .Null | .Bool(_) | .Num(_) | .Symbol(_) | .Hole => {}
+        .Symbol(s) => mark_sym(mut h, mut m, s)
+        .Undefined | .Null | .Bool(_) | .Num(_) | .Hole => {}
+    }
+}
+
+@inline
+priv fn mark_sym(mut h: Heap, mut m: Marker, s: SymbolId) {
+    if !h.symbols[s.at].marked {
+        h.symbols[s.at].marked = true
+        if m.tracking { m.marked_syms.push(s.at) }
     }
 }
 
 @inline
 priv fn mark_obj(mut h: Heap, mut m: Marker, o: ObjId) {
-    if arena_mark(mut h.objs, o) { m.gray.push(o) }
+    if arena_mark(mut h.objs, o) {
+        m.gray.push(o)
+        if m.tracking { m.marked_objs.push(o.slot) }
+    }
 }
 
 priv fn mark_maybe(mut h: Heap, mut m: Marker, o: Option<ObjId>) {
@@ -40,8 +59,12 @@ priv fn mark_str(mut h: Heap, mut m: Marker, s: StrId) {
     if h.strs.slots[at].value.body is .Rope { .. } { m.ropes.push(s) }
 }
 
-priv fn mark_key(mut h: Heap, k: Key) {
-    if is_name(k) { let _ = arena_mark(mut h.strs, key_str(k)) }
+priv fn mark_key(mut h: Heap, mut m: Marker, k: Key) {
+    if is_name(k) {
+        let _ = arena_mark(mut h.strs, key_str(k))
+    } else if is_symbol(k) {
+        mark_sym(mut h, mut m, key_symbol(k))
+    }
 }
 
 priv fn mark_all(mut h: Heap, mut m: Marker, list: [Value]) {
@@ -52,7 +75,7 @@ priv fn mark_shape(mut h: Heap, mut m: Marker, s: u32) {
     if s == 0 || h.shapes[s].marked { return }
     h.shapes[s].marked = true
     mark_maybe(mut h, mut m, h.shapes[s].proto)
-    for i in 0..h.shapes[s].props.len() { mark_key(mut h, h.shapes[s].props[i].key) }
+    for i in 0..h.shapes[s].props.len() { mark_key(mut h, mut m, h.shapes[s].props[i].key) }
 }
 
 /// Drains the gray object and rope worklists.
@@ -72,41 +95,75 @@ priv fn drain_worklist(mut h: Heap, mut m: Marker) {
 }
 
 /// Whether a weak key is reachable during the current mark phase.
+/// Registered `Symbol.for` and well-known symbols stay rooted; local symbols are collected when unmarked.
 priv fn weak_key_marked(h: Heap, v: Value) -> bool {
     match v {
         .Object(o) => h.objs.slots[o.slot].gen == o.gen && h.objs.slots[o.slot].marked
-        .Symbol(_) => true
+        .Symbol(s) => h.symbols[s.at].registered || s.at.to_u64() < SYMBOLS.len() || h.symbols[s.at].marked
         _ => false
     }
 }
 
-/// Scans until nothing is left to, then runs ephemeron fixed-point marking for WeakMap and WeakSet.
+priv fn mark_weak_entry(mut h: Heap, mut m: Marker, row: u32, i: u64) {
+    let e = h.maps.rows[row].entries[i]
+    if !e.live { return }
+    if e.id.kind == 4 || e.id.kind == 6 { mark_key(mut h, mut m, Key { bits: e.id.bits }) }
+    mark(mut h, mut m, e.value)
+}
+
+/// Scans until nothing is left to, then runs linear worklist ephemeron marking for WeakMap and WeakSet.
 priv fn mark_drain(mut h: Heap, mut m: Marker) {
     drain_worklist(mut h, mut m)
-    let progress = true
-    while progress {
-        progress = false
-        let ti: u64 = 0
-        while ti < m.weak_tables.len() {
-            let row = m.weak_tables[ti]
+    if m.weak_tables.is_empty() { return }
+    m.tracking = true
+    let wait_obj: Map<u32, Vec<(u32, u64)>> = Map.new()
+    let wait_sym: Map<u32, Vec<(u32, u64)>> = Map.new()
+    let scanned: u64 = 0
+    while true {
+        while scanned < m.weak_tables.len() {
+            let row = m.weak_tables[scanned]
             for i in 0..h.maps.rows[row].entries.len() {
                 if !h.maps.rows[row].entries[i].live { continue }
                 let e = h.maps.rows[row].entries[i]
                 if weak_key_marked(h, e.key) {
-                    let g0 = m.gray.len()
-                    let r0 = m.ropes.len()
-                    let w0 = m.weak_tables.len()
-                    if e.id.kind == 4 || e.id.kind == 6 { mark_key(mut h, Key { bits: e.id.bits }) }
-                    mark(mut h, mut m, e.value)
-                    if m.gray.len() != g0 || m.ropes.len() != r0 || m.weak_tables.len() != w0 {
-                        progress = true
-                        drain_worklist(mut h, mut m)
+                    mark_weak_entry(mut h, mut m, row, i)
+                } else if e.key is .Object(o) {
+                    if wait_obj.contains(o.slot) {
+                        let list = wait_obj.remove(o.slot) ?? []
+                        list.push((row, i))
+                        wait_obj.insert(o.slot, move list)
+                    } else {
+                        wait_obj.insert(o.slot, [(row, i)])
+                    }
+                } else if e.key is .Symbol(s) {
+                    if wait_sym.contains(s.at) {
+                        let list = wait_sym.remove(s.at) ?? []
+                        list.push((row, i))
+                        wait_sym.insert(s.at, move list)
+                    } else {
+                        wait_sym.insert(s.at, [(row, i)])
                     }
                 }
             }
-            ti += 1
+            scanned += 1
         }
+        drain_worklist(mut h, mut m)
+        let woke = false
+        while m.marked_objs.try_pop() is .Some(slot) {
+            if wait_obj.remove(slot) is .Some(entries) {
+                for pair in entries { mark_weak_entry(mut h, mut m, pair.0, pair.1) }
+                woke = true
+            }
+        }
+        while m.marked_syms.try_pop() is .Some(at) {
+            if wait_sym.remove(at) is .Some(entries) {
+                for pair in entries { mark_weak_entry(mut h, mut m, pair.0, pair.1) }
+                woke = true
+            }
+        }
+        if !woke && m.gray.is_empty() && m.ropes.is_empty() && scanned == m.weak_tables.len() { break }
     }
+    m.tracking = false
 }
 
 priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
@@ -130,7 +187,7 @@ priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
             for i in 0..h.maps.rows[row].entries.len() {
                 if !h.maps.rows[row].entries[i].live { continue }
                 let e = h.maps.rows[row].entries[i]
-                if e.id.kind == 4 || e.id.kind == 6 { mark_key(mut h, Key { bits: e.id.bits }) }
+                if e.id.kind == 4 || e.id.kind == 6 { mark_key(mut h, mut m, Key { bits: e.id.bits }) }
                 mark(mut h, mut m, e.key)
                 mark(mut h, mut m, e.value)
             }
@@ -191,6 +248,19 @@ priv fn sweep(mut h: Heap) {
             }
         }
     }
+    let kept_pending: Vec<PendingFinalizer> = []
+    for i in h.pending_finalizer_head..h.pending_finalizers.len() {
+        if !h.pending_finalizers[i].live { continue }
+        let entry = h.pending_finalizers[i]
+        if entry.token is .Some(tok) && !weak_key_marked(h, tok) {
+            entry.token = .None
+        }
+        kept_pending.push(entry)
+    }
+    h.pending_finalizers = kept_pending
+    h.pending_finalizer_head = 0
+    h.pending_finalizer_live = h.pending_finalizers.len()
+    for sym in mut h.symbols { sym.marked = false }
     for i in 0..h.objs.slots.len() {
         if arena_is_dead(h.objs, i) { release_row(mut h, i) }
     }
@@ -327,6 +397,7 @@ priv fn row_bytes(h: Heap, kind: Kind) -> u64 {
 }
 
 priv const REACTION_BYTES: u64 = 48
+priv const PENDING_FINALIZER_BYTES: u64 = 64
 
 /// About how many bytes the live heap takes.
 priv fn heap_bytes(h: Heap) -> u64 {
@@ -343,6 +414,7 @@ priv fn heap_bytes(h: Heap) -> u64 {
     for i in 0..h.bigs.slots.len() { if h.bigs.slots[i].gen & 1 == 1 { n += big_bytes(h.bigs.slots[i].value) } }
     for s in h.shapes { if s.live { n += shape_bytes(s) } }
     for s in h.symbols { n += 48 + (if s.text is .Some(t) { text_bytes(t) } else { 0 }) }
+    n += (h.pending_finalizers.len() - h.pending_finalizer_head) * PENDING_FINALIZER_BYTES
     n
 }
 
@@ -403,11 +475,17 @@ priv fn sweep_registry(mut h: Heap, reg: ObjId, row: u32) {
         let target = h.registries.rows[row].cells[i].target
         if !weak_key_marked(h, target) {
             let held = h.registries.rows[row].cells[i].held
+            let tok: Option<Value> = match h.registries.rows[row].cells[i].token {
+                .Some(t) if weak_key_marked(h, t) => .Some(t)
+                _ => .None
+            }
             h.registries.rows[row].cells[i].live = false
             h.registries.rows[row].cells[i].target = .Undefined
             h.registries.rows[row].cells[i].held = .Undefined
             h.registries.rows[row].cells[i].token = .None
-            h.pending_finalizers.push(PendingFinalizer { registry: reg, held })
+            h.pending_finalizers.push(PendingFinalizer { registry: reg, held, token: tok, live: true })
+            h.pending_finalizer_live += 1
+            charge(mut h, 4)
             pruned = true
         } else if h.registries.rows[row].cells[i].token is .Some(tok) && !weak_key_marked(h, tok) {
             h.registries.rows[row].cells[i].token = .None

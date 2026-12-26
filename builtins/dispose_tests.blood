@@ -1,50 +1,8 @@
-/// Wave 28 regression tests for ES2025 JSON.rawJSON / JSON.isRawJSON and DisposableStack / AsyncDisposableStack.
 namespace js
 
-test "JSON.rawJSON and JSON.isRawJSON conform to ES2025" {
-    let basic = """
-        const rNum = JSON.rawJSON('9007199254740993');
-        const rStr = JSON.rawJSON(JSON.stringify('hello world'));
-        const rBool = JSON.rawJSON('true');
-        const rNull = JSON.rawJSON('null');
-        const d = Object.getOwnPropertyDescriptor(rNum, 'rawJSON');
-        const checks = [
-            JSON.isRawJSON(rNum),
-            JSON.isRawJSON({ rawJSON: '1' }),
-            JSON.isRawJSON(null),
-            JSON.isRawJSON(123),
-            JSON.isRawJSON(new Proxy(rNum, {})),
-            Object.getPrototypeOf(rNum) === null,
-            Object.isFrozen(rNum),
-            d.value, d.writable, d.enumerable, d.configurable,
-            JSON.stringify(rNum),
-            JSON.stringify({ big: rNum, s: rStr, b: rBool, n: rNull, arr: [rNum] }),
-            JSON.stringify(new Proxy(rNum, {}))
-        ];
-        const rt = JSON.stringify(JSON.parse('{"id":9007199254740993,"x":1.50}', (k, v, ctx) => {
-            return (k === 'id' || k === 'x') ? JSON.rawJSON(ctx.source) : v;
-        }));
-        checks.push(rt);
-        const rep = JSON.stringify({ a: rNum, b: rBool }, (k, v) => {
-            if (k === 'b' && JSON.isRawJSON(v)) return JSON.rawJSON('false');
-            return v;
-        });
-        checks.push(rep);
-        return checks;
-    """
-    assert eval(basic, Limits { stress: true }) == "[true,false,false,false,false,true,true,\"9007199254740993\",false,true,false,\"9007199254740993\",\"{\\\"big\\\":9007199254740993,\\\"s\\\":\\\"hello world\\\",\\\"b\\\":true,\\\"n\\\":null,\\\"arr\\\":[9007199254740993]}\",\"{\\\"rawJSON\\\":\\\"9007199254740993\\\"}\",\"{\\\"id\\\":9007199254740993,\\\"x\\\":1.50}\",\"{\\\"a\\\":9007199254740993,\\\"b\\\":false}\"]"
-
-    let errs = """
-        const out = [];
-        const tab1 = String.fromCharCode(9) + '1';
-        const nl1 = '1' + String.fromCharCode(10);
-        for (const bad of ['', ' 1', '1 ', tab1, nl1, '{}', '[]', '{"a":1}', '[1]', '1 2', 'undefined', 'NaN', '01', 'tru']) {
-            try { JSON.rawJSON(bad); out.push('ok'); } catch (e) { out.push(e.name); }
-        }
-        try { JSON.rawJSON(Symbol('x')); out.push('ok'); } catch (e) { out.push(e.name); }
-        return out;
-    """
-    assert eval(errs, Limits { stress: true }) == "[\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"TypeError\"]"
+test "using disposal runs in LIFO order and chains SuppressedError under gc stress" {
+    let ok = "const log = []; try { { using a = { [Symbol.dispose]() { log.push('a'); throw new Error('ea') } }; using b = { [Symbol.dispose]() { log.push('b'); throw new Error('eb') } }; throw new Error('body') } } catch (e) { return [log, e instanceof SuppressedError, e.error.message, e.suppressed instanceof SuppressedError, e.suppressed.error.message, e.suppressed.suppressed.message] }"
+    assert eval(ok, Limits { stress: true }) == "[[\"b\",\"a\"],true,\"ea\",true,\"eb\",\"body\"]"
 }
 
 test "DisposableStack use, adopt, defer, move, SuppressedError, and using" {

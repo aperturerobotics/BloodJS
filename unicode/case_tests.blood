@@ -1,0 +1,18 @@
+namespace js
+
+test "CaseTables.change ASCII fast path and JS case builtins preserve ASCII and Unicode rules" {
+    let tables = CaseTables.new()
+    assert tables.change(.Ascii("HELLO"), true) == .Ascii("HELLO")
+    assert tables.change(.Ascii("hello"), false) == .Ascii("hello")
+    assert tables.change(.Ascii("Hello World 123!"), true) == .Ascii("HELLO WORLD 123!")
+    assert tables.change(.Ascii("Hello World 123!"), false) == .Ascii("hello world 123!")
+    assert tables.change(.Ascii(""), true) == .Ascii("")
+    assert tables.change(.Ascii(""), false) == .Ascii("")
+
+    let ascii = "return ['HELLO'.toUpperCase(), 'hello'.toLowerCase(), 'Hello World 123!'.toUpperCase(), 'Hello World 123!'.toLowerCase(), ''.toUpperCase()]"
+    assert eval(ascii, Limits { stress: true }) == "[\"HELLO\",\"hello\",\"HELLO WORLD 123!\",\"hello world 123!\",\"\"]"
+
+    // Unicode: sharp s -> SS, Greek final sigma, Turkish dotted I.
+    let uni = "const ss = String.fromCharCode(0xdf); const sigma = String.fromCharCode(0x3a3); const dotted = String.fromCharCode(0x130); return [ss.toUpperCase(), ('A' + sigma).toLowerCase().charCodeAt(1), ('A' + sigma + 'A').toLowerCase().charCodeAt(1), dotted.toLowerCase().length]"
+    assert eval(uni, Limits { stress: true }) == "[\"SS\",962,963,2]"
+}

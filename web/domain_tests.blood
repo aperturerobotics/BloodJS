@@ -1,0 +1,21 @@
+namespace js
+
+test "web domain_to_ascii ASCII and IDN handling" {
+    check(r#"return [
+        new URL('https://Example.COM/a').hostname,
+        new URL('https://bücher.de/').hostname,
+        new URL('https://CAFÉ.example/').hostname,
+        new URL('https://xn--bcher-kva.de/').hostname,
+        (() => { try { new URL('https://xn--a/'); return 'ok' } catch (e) { return e.name } })()
+    ]"#, r#"["example.com","xn--bcher-kva.de","xn--caf-dma.example","xn--bcher-kva.de","TypeError"]"#)
+
+    assert eval(
+        r#"let n = 0; for (let i = 0; i < 100000; i++) n += new URL('https://bücher.de/').hostname.length; return n"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"const a = []; const pad = 'a'.repeat(120); for (let i = 0; i < 5000; i++) a.push(new URL('https://bücher' + i + '.de/' + pad).href); return a.length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

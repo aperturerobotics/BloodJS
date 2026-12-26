@@ -1,0 +1,21 @@
+namespace js
+
+test "Date.prototype.getYear and setYear follow Annex B semantics" {
+    assert eval("""
+        const d = new Date(Date.UTC(2026, 5, 15, 12, 30, 0));
+        const out = [d.getYear()];
+        d.setYear(98);
+        out.push(d.getUTCFullYear(), d.getYear());
+        d.setYear(0);
+        out.push(d.getUTCFullYear(), d.getYear());
+        d.setYear(2050);
+        out.push(d.getUTCFullYear(), d.getYear());
+        const bad = new Date(NaN);
+        out.push(Number.isNaN(bad.getYear()));
+        bad.setYear(2025);
+        out.push(bad.getUTCFullYear(), bad.getUTCMonth(), bad.getUTCDate());
+        bad.setYear(NaN);
+        out.push(Number.isNaN(bad.getTime()));
+        return out.join(",");
+    """, Limits {}) == "\"126,1998,98,1900,0,2050,150,true,2025,0,1,true\""
+}

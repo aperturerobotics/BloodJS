@@ -1,0 +1,9 @@
+namespace js
+
+test "zero arg bound function fast path, chained bind, and arguments stay exact under gc stress" {
+    let ok = "function f(a, b) { return [this.x, a, b, arguments.length] } const g = f.bind({ x: 7 }); const h = g.bind({ x: 99 }, 10); class C { constructor(v) { this.v = v } } const BC = C.bind({ ignored: 1 }); return [g(1, 2), h(20), new BC(5).v]"
+    assert eval(ok, Limits { stress: true }) == "[[7,1,2,2],[7,10,20,2],5]"
+
+    let step_bound = "function f() { return arguments.length } const g = f.bind(null); const args = new Array(4096).fill(1); let n = 0; for (let i = 0; i < 1000; i++) n += g(...args); return n"
+    assert eval(step_bound, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

@@ -1,0 +1,57 @@
+namespace js
+
+test "Iterator.concat lazy opening, chaining and close" {
+    check(r#"
+        const log = []
+        const make = (name, vals) => ({
+            [Symbol.iterator]() {
+                log.push('open:' + name)
+                let i = 0
+                return {
+                    next() { return i < vals.length ? { value: vals[i++], done: false } : { value: undefined, done: true } },
+                    return() { log.push('close:' + name); return { value: undefined, done: true } }
+                }
+            }
+        })
+        const it = Iterator.concat(make('a', [1, 2]), make('b', [3, 4]), make('c', [5]))
+        const before = log.slice()
+        const out = it.map(x => x * 10).take(3).toArray()
+        return [Iterator.concat.length, before, out, log]
+    "#, r#"[0,[],[10,20,30],["open:a","open:b","close:b"]]"#)
+
+    check(r#"return Iterator.concat().toArray()"#, r#"[]"#)
+    check(r#"try { Iterator.concat([1], 42); return 'ok' } catch (e) { return e.name }"#, r#""TypeError""#)
+    check(r#"try { Iterator.concat({ [Symbol.iterator]: null }); return 'ok' } catch (e) { return e.name }"#, r#""TypeError""#)
+}
+
+test "Iterator.concat meters memory and steps" {
+    assert eval(
+        r#"const args = []; const it = [1]; for (let i = 0; i < 5000; i++) args.push(it); const c = Iterator.concat(...args); return c.next().value"#,
+        Limits { steps: .Some(1_000_000), memory: 128 * 1024 }
+    ) == "halted HaltKind.Memory"
+
+    // Control: argument preparation succeeds within the step budget, while Iterator.concat exhausts it.
+    let step_budget = Limits { steps: .Some(10_000), memory: 4 * 1024 * 1024 }
+    assert eval(
+        r#"const args = Array(4000).fill([1]); return args.length"#,
+        step_budget.clone()
+    ) == "4000"
+    assert eval(
+        r#"const args = Array(4000).fill([1]); const c = Iterator.concat(...args); return c.next().value"#,
+        step_budget
+    ) == "halted HaltKind.Steps"
+}
+
+test "Iterator.prototype.drop, toArray, and reduce stay exact under gc stress and step limits" {
+    let ok = "const out = [1, 2, 3, 4, 5].values().drop(2).map(x => x * 10).toArray(); const sum = [1, 2, 3, 4].values().reduce((a, b) => a + b, 0); return [out, sum]"
+    assert eval(ok, Limits { stress: true }) == "[[30,40,50],10]"
+
+    let custom_gc = "function makeIter(n) { let i = 0; return Iterator.from({ next() { if (i >= n) return { done: true }; const k = i++; return { value: { k, tag: 'v' + k }, done: false } } }) } const arr = makeIter(20).toArray(); const total = makeIter(20).reduce((acc, o) => acc + o.k + (o.tag === 'v' + o.k ? 1 : 0), 0); return [arr.length, arr[0].tag, arr[19].tag, total]"
+    assert eval(custom_gc, Limits { stress: true }) == "[20,\"v0\",\"v19\",210]"
+
+    let step_drop = "const a = new Array(100000).fill(1); return a.values().drop(99999).next().value"
+    assert eval(step_drop, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let step_to_arr = "const a = new Array(100000).fill(1); return a.values().toArray().length"
+    assert eval(step_to_arr, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

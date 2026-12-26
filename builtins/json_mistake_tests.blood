@@ -1,0 +1,12 @@
+namespace js
+
+test "json_mistake keyword word boundary" {
+    check(r#"const msg = s => { try { JSON.parse(s); return 'ok' } catch (e) { return e.message } }; const p = 'JSON.parse received invalid JSON: JSON Parse error: '; return [
+        msg('truex') === p + 'Unexpected identifier "truex"',
+        msg('falsehood') === p + 'Unexpected identifier "falsehood"',
+        msg('nullify') === p + 'Unexpected identifier "nullify"',
+        msg('[truex]') === p + 'Unexpected identifier "truex"',
+        msg('{"a": nullify}') === p + 'Unexpected identifier "nullify"',
+        msg('true') === 'ok'
+    ]"#, r#"[true,true,true,true,true,true]"#)
+}

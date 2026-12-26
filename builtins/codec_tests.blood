@@ -1,0 +1,15 @@
+namespace js
+
+test "codec base64 and hex ops stay exact and respect step and memory limits" {
+    let round = "const bytes = new Uint8Array([0, 1, 15, 16, 171, 205, 255]); const hex = bytes.toHex(); const back = Uint8Array.fromHex(hex); const b64 = bytes.toBase64(); const back2 = Uint8Array.fromBase64(b64); return [hex, Array.from(back), b64, Array.from(back2), atob(btoa('hello!'))]"
+    assert eval(round, Limits { stress: true }) == "[\"00010f10abcdff\",[0,1,15,16,171,205,255],\"AAEPEKvN/w==\",[0,1,15,16,171,205,255],\"hello!\"]"
+
+    let step_btoa = "const s = 'a'.repeat(40000); for (let i = 0; i < 40; i++) btoa(s); return 1"
+    assert eval(step_btoa, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let step_atob = "const s = btoa('a'.repeat(30000)); for (let i = 0; i < 40; i++) atob(s); return 1"
+    assert eval(step_atob, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let mem_hex = "const a = new Uint8Array(600000); const h = a.toHex(); return [a.length, h.length]"
+    assert eval(mem_hex, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
+}

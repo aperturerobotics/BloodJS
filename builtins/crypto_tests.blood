@@ -1,0 +1,46 @@
+namespace js
+
+test "crypto.subtle digest (SHA-1/256/384/512) and HMAC importKey/exportKey/sign/verify" {
+    let basic = """
+        const enc = new TextEncoder();
+        const abc = enc.encode('abc');
+        const hex = ab => new Uint8Array(ab).toHex();
+        const s1 = hex(await crypto.subtle.digest('SHA-1', abc));
+        const s256 = hex(await crypto.subtle.digest('SHA-256', abc));
+        const s384 = hex(await crypto.subtle.digest({ name: 'sha-384' }, abc));
+        const s512 = hex(await crypto.subtle.digest('SHA-512', abc));
+
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        const key = await crypto.subtle.importKey(
+            'raw', enc.encode('Jefe'), { name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']
+        );
+        const exported = hex(await crypto.subtle.exportKey('raw', key));
+        const data = enc.encode('what do ya want for nothing?');
+        const sig = await crypto.subtle.sign('HMAC', key, data);
+        const sigHex = hex(sig);
+        const ok1 = await crypto.subtle.verify('HMAC', key, sig, data);
+        const bad = new Uint8Array(sig.slice(0));
+        bad[0] ^= 1;
+        const ok2 = await crypto.subtle.verify('HMAC', key, bad, data);
+
+        // Non-extractable key rejects exportKey; sign-only key rejects verify.
+        const lockedKey = await crypto.subtle.importKey(
+            'raw', enc.encode('k'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+        );
+        let exportErr = '';
+        try { await crypto.subtle.exportKey('raw', lockedKey); } catch (e) { exportErr = e.name; }
+        let usageErr = '';
+        try { await crypto.subtle.verify('HMAC', lockedKey, sig, data); } catch (e) { usageErr = e.name; }
+
+        return [
+            s1, s256, s384.slice(0, 16), s512.slice(0, 16),
+            key.type, key.extractable, key.algorithm.name, key.algorithm.hash.name, key.usages,
+            exported, sigHex, ok1, ok2, exportErr, usageErr
+        ];
+    """
+    assert eval(basic, Limits { stress: true }) == "[\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"cb00753f45a35e8b\",\"ddaf35a193617aba\",\"secret\",true,\"HMAC\",\"SHA-256\",[\"sign\",\"verify\"],\"4a656665\",\"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843\",true,false,\"Error\",\"Error\"]"
+
+    // Large digest respects step limit.
+    let big = "const b = new Uint8Array(512 * 1024); return (await crypto.subtle.digest('SHA-256', b)).byteLength"
+    assert eval(big, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

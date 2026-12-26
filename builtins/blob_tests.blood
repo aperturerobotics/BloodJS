@@ -1,4 +1,3 @@
-/// Wave 30 regression tests for WHATWG Blob, File, and FormData.
 namespace js
 
 test "Blob and File support parts, slice, async text/bytes/arrayBuffer, and limits" {
@@ -77,8 +76,7 @@ test "FormData append, set, delete, get, getAll, Blob/File wrapping, and iterati
     assert eval(basic, Limits { stress: true }) == "[[true,false,\"1\",null,[\"1\",\"3\"],true,\"blob\",\"text/plain\",\"xyz\",true,\"custom.txt\",\"xyz\",true,\"orig.txt\",1234],[[\"99\"],[\"a\",\"b\",\"file1\",\"file2\",\"file3\"]],[\"a:99\",\"file1:blob\",\"file2:custom.txt\",\"file3:orig.txt\"],[\"a=99\",\"file1=3\",\"file2=3\",\"file3=3\"],\"[object FormData]\",true,\"TypeError\"]"
 }
 
-
-test "Wave 30 audit regressions: Blob GC rooting, empty chunk memory, File rename lastModified, USVString surrogates" {
+test "Blob, File and FormData edge cases: Blob GC rooting, empty chunk memory, File rename lastModified, USVString surrogates" {
     let reg = """
         // 1. Custom iterator yielding freshly allocated objects under GC stress.
         const iter = {

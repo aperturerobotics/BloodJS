@@ -1,0 +1,14 @@
+namespace js
+
+test "Reflect.ownKeys and Proxy ownKeys invariant loop respect gc stress and step limits" {
+    let basic = "const s = Symbol('x'); const target = { a: 1, [s]: 2 }; const p = new Proxy(target, { ownKeys(t) { return Reflect.ownKeys(t) } }); return Reflect.ownKeys(p).length"
+    assert eval(basic, Limits { stress: true }) == "2"
+
+    let step_proxy = "const target = {}; for (let i = 0; i < 400; i++) target['k' + i] = i; const p = new Proxy(target, { ownKeys(t) { return Reflect.ownKeys(t) } }); for (let i = 0; i < 200; i++) Reflect.ownKeys(p); return 1"
+    assert eval(step_proxy, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "Reflect.ownKeys enforces array length limit" {
+    let got = eval("const o = { a: 1, b: 2, c: 3 }; try { Reflect.ownKeys(o); return 'ok'; } catch (e) { return e.name; }", Limits { array: 2 })
+    assert got == "\"RangeError\""
+}

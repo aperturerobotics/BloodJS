@@ -130,3 +130,45 @@ test "a wrong pattern says why" {
     ]
     for w in wrong { assert at_start(w.0, w.1, "") == refused(w.0, w.2) }
 }
+
+test "RegExp start anchor and ascii folded prefix skip stay exact" {
+    // Non-multiline ^ fails in O(1) on long non-matching strings, while multiline ^ still matches later lines.
+    let anchor = "const s = 'x'.repeat(50000) + String.fromCharCode(10) + 'hello'; return [/^hello/.test(s), /^hello/m.test(s), /^x/.test(s), /^(?:foo|x)/.test(s), /^foo|hello/.test(s)]"
+    assert eval(anchor, Limits { steps: .Some(100_000) }) == "[false,true,true,true,true]"
+
+    // Case-insensitive ASCII literal skip matches both cases and preserves Unicode Kelvin/long-s folding.
+    let fold = "const s = 'z'.repeat(20000) + 'HeLLo'; return [/hello/i.exec(s).index, /HELLO/i.test(s), /k/iu.test(String.fromCharCode(0x212a)), /s/iu.test(String.fromCharCode(0x017f)), /k/i.test(String.fromCharCode(0x212a))]"
+    assert eval(fold, Limits { stress: true }) == "[20000,true,true,true,false]"
+
+    // Global anchored regex does not loop past index 0.
+    let global_anchor = "const re = /^a/g; const r1 = re.exec('aaa'); const r2 = re.exec('aaa'); return [r1 ? r1.index : -1, re.lastIndex, r2 === null]"
+    assert eval(global_anchor, Limits {}) == "[0,0,true]"
+}
+
+test "regexp Exact and AsciiFold prefix scans charge fuel on long misses" {
+    assert eval("const s = 'z'.repeat(50000); return s.length;", Limits { steps: .Some(10_000) }) == "50000"
+    assert eval("const s = 'z'.repeat(50000); for (let i = 0; i < 20; i++) /hello/i.test(s); return 1;", Limits { steps: .Some(10_000) }) == "halted HaltKind.Steps"
+    assert eval("const s = 'z'.repeat(50000); for (let i = 0; i < 20; i++) /hello/.test(s); return 1;", Limits { steps: .Some(10_000) }) == "halted HaltKind.Steps"
+}
+
+test "regexp Matcher refill counters and ASCII vs Unicode reads" {
+    check(r#"const r = /(a{2,4})b(?<=aab)/; return [
+        r.exec('aaab')[1],
+        r.exec('aab')[1],
+        r.exec('ab'),
+        /(?<=foo)bar/.exec('foobar')[0],
+        /(?<!foo)bar/.exec('bazbar')[0],
+        /(?<=😀)x/u.exec('a😀x')[0],
+        /(a+)\1/i.exec('aaAA')[0]
+    ]"#, r#"["aaa","aa",null,"bar","bar","x","aaAA"]"#)
+
+    assert eval(
+        r#"const s = 'a'.repeat(40) + '!'; return /(a+)+b/.test(s)"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"const r = /(a{2,4})b/; let n = 0; for (let i = 0; i < 100000; i++) if (r.exec('aaab')) n++; return n"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+}

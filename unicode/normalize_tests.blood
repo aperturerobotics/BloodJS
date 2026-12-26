@@ -1,0 +1,33 @@
+namespace js
+
+test "unicode normalization ASCII fast path and combining order" {
+    check(r#"return [
+        ''.normalize('NFC'),
+        'Hello, World! 123'.normalize('NFC'),
+        'Hello, World! 123'.normalize('NFD'),
+        'Hello, World! 123'.normalize('NFKC'),
+        'Hello, World! 123'.normalize('NFKD')
+    ]"#, r#"["","Hello, World! 123","Hello, World! 123","Hello, World! 123","Hello, World! 123"]"#)
+
+    check(r#"return [
+        'e\u0301'.normalize('NFC') === '\u00e9',
+        '\u00e9'.normalize('NFD') === 'e\u0301',
+        'a\u0323\u0301'.normalize('NFD') === 'a\u0323\u0301',
+        'a\u0301\u0323'.normalize('NFD') === 'a\u0323\u0301',
+        'a\u0301\u0323'.normalize('NFC') === 'a\u0323\u0301'.normalize('NFC'),
+        '\uac00'.normalize('NFD').length === 2,
+        '\u1100\u1161'.normalize('NFC') === '\uac00',
+        '\ufb01'.normalize('NFKC') === 'fi',
+        '\u212b'.normalize('NFC') === '\u00c5'
+    ]"#, r#"[true,true,true,true,true,true,true,true,true]"#)
+
+    assert eval(
+        r#"let s = 'a\u0301\u0323'; for (let i = 0; i < 100000; i++) s.normalize('NFC'); return s"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"let a = []; let s = 'e\u0301'.repeat(256); for (let i = 0; i < 5000; i++) a.push(s.normalize('NFD')); return a.length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

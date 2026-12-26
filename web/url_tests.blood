@@ -1,0 +1,19 @@
+namespace js
+
+test "URL percent encoding and decoding" {
+    check(r##"const u = new URL('https://example.com/a/b/c?x=1&y=2#top'); return [u.href, u.pathname, u.search, u.hash]"##, r##"["https://example.com/a/b/c?x=1&y=2#top","/a/b/c","?x=1&y=2","#top"]"##)
+
+    check(r##"const u = new URL('https://user name:p@ss@example.com/café/a b?q=hi "there"#frag ment'); return [u.username, u.password, u.pathname, u.search, u.hash]"##, r##"["user%20name","p%40ss","/caf%C3%A9/a%20b","?q=hi%20%22there%22","#frag%20ment"]"##)
+
+    check(r#"const p = new URLSearchParams('a=hello+world&b=caf%C3%A9&c=%ZZ&d=%20'); return [p.get('a'), p.get('b'), p.get('c'), p.get('d')]"#, r#"["hello world","café","%ZZ"," "]"#)
+
+    assert eval(
+        r#"let n = 0; for (let i = 0; i < 100000; i++) n += new URL('https://example.com/path?a=1').href.length; return n"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"const a = []; const seg = 'x '.repeat(200); for (let i = 0; i < 5000; i++) a.push(new URL('https://example.com/' + seg).href); return a.length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

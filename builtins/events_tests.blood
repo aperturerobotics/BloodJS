@@ -1,4 +1,3 @@
-/// Wave 29 regression tests for DOMException, Event, EventTarget, AbortController, and AbortSignal.
 namespace js
 
 test "DOMException conforms to WebIDL names, legacy codes, and Error inheritance" {
@@ -93,8 +92,7 @@ test "AbortController and AbortSignal abort, reason, throwIfAborted, onabort, an
     assert eval(basic, Limits { stress: true }) == "[[true,true,false,null],true,\"AbortError:20\",true,\"boom\",true,\"second\",true,\"boom\",[\"onabort:abort:AbortError\",\"listener:abort\",\"any:second\"],\"TypeError\",\"TypeError\"]"
 }
 
-
-test "Wave 29 audit regressions: abort propagation order, signal removal isolation, listener throw, listener metering" {
+test "AbortSignal and EventTarget edge cases: abort propagation order, signal removal isolation, listener throw, listener metering" {
     let reg = """
         // 1. Dependent AbortSignal.any is already aborted with winning reason before source listener runs.
         const c1 = new AbortController();

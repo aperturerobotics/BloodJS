@@ -1,0 +1,9 @@
+namespace js
+
+test "Array.fromAsync maps async iterables under gc stress and respects step limits" {
+    let ok = "async function* gen() { yield 1; yield 2; yield 3 } return Array.fromAsync(gen(), async (x, i) => x * 10 + i)"
+    assert eval(ok, Limits { stress: true }) == "[10,21,32]"
+
+    let step_fa = "async function* gen() { for (let i = 0; i < 50000; i++) yield i } return Array.fromAsync(gen())"
+    assert eval(step_fa, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

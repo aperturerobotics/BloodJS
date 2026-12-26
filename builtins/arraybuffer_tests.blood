@@ -1,4 +1,3 @@
-/// Wave 27 regression tests for ES2024 ArrayBuffer transfer/detachment.
 namespace js
 
 test "ArrayBuffer.prototype.detached, transfer, and transferToFixedLength" {
@@ -150,8 +149,7 @@ test "Resizable ArrayBuffer options, resize, transfer, and length-tracking views
     assert eval(mem, Limits { memory: 128 * 1024 }) == "halted HaltKind.Memory"
 }
 
-
-test "Resizable ArrayBuffer audit regressions: slice shrink, setFromBase64 shrink, resize fuel, detached subarray" {
+test "Resizable ArrayBuffer edge cases: slice shrink, setFromBase64 shrink, resize fuel, detached subarray" {
     let reg = """
         // 1. ArrayBuffer.prototype.slice when start/end coercion shrinks buffer without detaching.
         const ab1 = new ArrayBuffer(8, { maxByteLength: 16 });

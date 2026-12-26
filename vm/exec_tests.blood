@@ -1,0 +1,32 @@
+namespace js
+
+test "VM hot paths for numeric eq/ne, string length and dense SetElem" {
+    check(r#"
+        const a = 0, b = -0, c = NaN, d = 42
+        return [a == b, a != b, c == c, c != c, d == 42, d != 42, d == '42', d != '42']
+    "#, r#"[true,false,false,true,true,false,true,false]"#)
+
+    check(r#"
+        const s = 'hello', w = '😀a'
+        const lenOf = (x) => x.length
+        return [s.length, w.length, ''.length, lenOf(s), lenOf(w), lenOf([1, 2, 3])]
+    "#, r#"[5,3,0,5,3,3]"#)
+
+    check(r#"
+        const arr = [1, 2, 3]
+        const r = (arr[1] = 20)
+        arr[3] = 40
+        const frozen = Object.freeze([10, 20])
+        let threw = false
+        try { 'use strict'; frozen[0] = 99 } catch (e) { threw = e instanceof TypeError }
+        let setterHit = 0
+        Object.defineProperty(Array.prototype, 1, { set() { setterHit++ }, configurable: true })
+        try {
+            const sparse = [1, , 3]
+            sparse[1] = 5
+            return [r, arr, frozen[0], threw, setterHit]
+        } finally {
+            delete Array.prototype[1]
+        }
+    "#, r#"[20,[1,20,3,40],10,true,1]"#)
+}

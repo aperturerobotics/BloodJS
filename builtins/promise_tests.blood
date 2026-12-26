@@ -1,17 +1,4 @@
-/// Wave 9 ES parity and hot path regression tests.
 namespace js
-
-test "Math.clz32 constant time bit scan matches IEEE 754 ToUint32" {
-    assert eval("return [Math.clz32(0), Math.clz32(1), Math.clz32(2), Math.clz32(1000), Math.clz32(0x80000000), Math.clz32(-1), Math.clz32(NaN), Math.clz32(Infinity), Math.clz32(0.5)].join(',')", Limits {}) == "\"32,31,30,22,0,0,32,32,32\""
-}
-
-test "Math.hypot zero, one, two, and many arg paths preserve IEEE 754 semantics" {
-    assert eval("return [Math.hypot(), Math.hypot(-0), Object.is(Math.hypot(-0), 0), Math.hypot(-5), Math.hypot(3, 4), Math.hypot(3, 4, 12), Math.hypot(1e300, 1e300) > 1e300, Math.hypot(NaN, Infinity), Math.hypot(Infinity, NaN), Number.isNaN(Math.hypot(NaN, 1))].join(',')", Limits {}) == "\"0,0,true,5,5,13,true,Infinity,Infinity,true\""
-}
-
-test "Math.atanh handles boundaries and negative zero" {
-    assert eval("return [Object.is(Math.atanh(-0), -0), Object.is(Math.atanh(0), 0), Math.atanh(1), Math.atanh(-1), Number.isNaN(Math.atanh(2)), Number.isNaN(Math.atanh(-2)), Number.isNaN(Math.atanh(NaN)), Math.abs(Math.atanh(0.5) - 0.5493061443340548) < 1e-12].join(',')", Limits {}) == "\"true,true,Infinity,-Infinity,true,true,true,true\""
-}
 
 test "Promise static methods reject non object receivers per ES2025" {
     assert eval("""
@@ -28,40 +15,6 @@ test "Promise static methods reject non object receivers per ES2025" {
         }
         return names.join(",");
     """, Limits {}) == "\"TypeError,TypeError,TypeError,TypeError,TypeError,TypeError\""
-}
-
-test "Date.prototype.getYear and setYear follow Annex B semantics" {
-    assert eval("""
-        const d = new Date(Date.UTC(2026, 5, 15, 12, 30, 0));
-        const out = [d.getYear()];
-        d.setYear(98);
-        out.push(d.getUTCFullYear(), d.getYear());
-        d.setYear(0);
-        out.push(d.getUTCFullYear(), d.getYear());
-        d.setYear(2050);
-        out.push(d.getUTCFullYear(), d.getYear());
-        const bad = new Date(NaN);
-        out.push(Number.isNaN(bad.getYear()));
-        bad.setYear(2025);
-        out.push(bad.getUTCFullYear(), bad.getUTCMonth(), bad.getUTCDate());
-        bad.setYear(NaN);
-        out.push(Number.isNaN(bad.getTime()));
-        return out.join(",");
-    """, Limits {}) == "\"126,1998,98,1900,0,2050,150,true,2025,0,1,true\""
-}
-
-test "Math.atanh preserves precision near negative one" {
-    assert eval("""
-        const nearNegOne = -1 + Math.pow(2, -53);
-        const nearPosOne = 1 - Math.pow(2, -53);
-        const a = Math.atanh(nearNegOne);
-        const b = Math.atanh(nearPosOne);
-        return [
-            a === -18.714973875118524,
-            b === 18.714973875118524,
-            a === -b,
-        ].join(",");
-    """, Limits {}) == "\"true,true,true\""
 }
 
 test "Promise static methods reject ordinary objects and non-constructable functions" {
@@ -163,4 +116,20 @@ test "Promise combinators read Promise.resolve once before iterable checks and h
         }
         return [emptyReads, nullReads, overrideCalls].join(",");
     """, Limits {}) == "\"1,1,3\""
+}
+
+test "Promise.race shares resolvers and Promise.all respects gc stress and step limits" {
+    let race_ok = "const ps = []; for (let i = 0; i < 30; i++) ps.push(new Promise(() => {})); ps.push(Promise.resolve(42)); return Promise.race(ps)"
+    assert eval(race_ok, Limits { stress: true }) == "42"
+
+    let race_same = "const seen = []; const mk = () => { const p = new Promise(() => {}); p.then = (res, rej) => { seen.push([res, rej]) }; return p }; Promise.race([mk(), mk()]); return seen.length === 2 && seen[0][0] === seen[1][0] && seen[0][1] === seen[1][1]"
+    assert eval(race_same, Limits {}) == "true"
+
+    let step_all = "const arr = new Array(50000).fill(1); return Promise.all(arr)"
+    assert eval(step_all, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "Promise.all holds freshly yielded iterator objects across GC stress ticks" {
+    let got = eval("let n = 0; const iter = { [Symbol.iterator]() { return { next() { if (n >= 10) return { done: true }; n++; return { done: false, value: { id: n, tag: 'v' + n } }; } }; } }; return Promise.all(iter).then(xs => xs.map(x => x.tag).join(','));", Limits { stress: true })
+    assert got == "\"v1,v2,v3,v4,v5,v6,v7,v8,v9,v10\""
 }

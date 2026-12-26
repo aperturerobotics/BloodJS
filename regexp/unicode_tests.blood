@@ -1,0 +1,26 @@
+namespace js
+
+test "unicode fold_set case insensitive classes" {
+    check(r#"return [
+        /[a-z]/i.test('M'),
+        /[A-Z]/iu.test('m'),
+        /[k]/iu.test('\u212a'),
+        /[s]/iu.test('\u017f'),
+        /[\u03c3]/iu.test('\u03a3'),
+        /[\u03c3]/iu.test('\u03c2'),
+        /[^a-z]/iu.test('Z'),
+        /[^a-z]/iu.test('5'),
+        /\p{Lu}/iu.test('a'),
+        /[\u00e0-\u00f6]/iu.test('\u00c9')
+    ]"#, r#"[true,true,true,true,true,true,false,true,true,true]"#)
+
+    assert eval(
+        r#"let n = 0; for (let i = 0; i < 10000; i++) if (new RegExp('[a-z\\u03b1-\\u03c9]', 'iu').test('\u03a3')) n++; return n"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"const a = []; for (let i = 0; i < 5000; i++) a.push(new RegExp('[a-z' + i + ']', 'iu')); return a.length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

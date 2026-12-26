@@ -1,0 +1,6 @@
+namespace js
+
+test "dynamic import builds frozen module namespace and caches identity" {
+    let ok = "return Promise.all([import('node:url'), import('url')]).then(([a, b]) => [a === b, Object.prototype.toString.call(a), Object.isExtensible(a), typeof a.URL, typeof a.URLSearchParams])"
+    assert eval(ok, Limits { stress: true }) == "[true,\"[object Module]\",false,\"function\",\"function\"]"
+}

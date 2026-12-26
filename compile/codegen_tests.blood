@@ -1,0 +1,31 @@
+namespace js
+
+test "constant numeric folding preserves IEEE-754 and bitwise semantics" {
+    check(r#"
+        return [
+            -1, +42, ~0, ~(-1),
+            1 + 2 * 3, (1 + 2) * 3, 10 - 3, 7 / 2, 7 % -3,
+            1 << 10, -8 >> 1, -1 >>> 0, (0xff & 0x0f) | (0x30 ^ 0x10),
+            Object.is(-0, -0), Object.is(-(0), -0), Number.isNaN(0 / 0), 1 / 0 === Infinity
+        ]
+    "#, r#"[-1,42,-1,0,7,9,7,3.5,1,1024,-4,4294967295,47,true,true,true,true]"#)
+
+    check(r#"
+        let sum = 0
+        for (let i = 0; i < (1 << 5); i++) sum += i + (10 * 2 - 5)
+        return sum
+    "#, r#"976"#)
+}
+
+test "constant numeric folding matches runtime num_rem and shift semantics" {
+    check(r#"
+        return [
+            Object.is(-4 % 2, -0),
+            Object.is(-0 % 2, -0),
+            (5 % Infinity) === 5,
+            (1 << 31) === -2147483648,
+            (0x80000000 << 0) === -2147483648,
+            (1 << 32) === 1
+        ]
+    "#, r#"[true,true,true,true,true,true]"#)
+}

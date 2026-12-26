@@ -1,0 +1,9 @@
+namespace js
+
+test "lexer ASCII trivia fast path preserves unicode whitespace and comments" {
+    check("const\u{00a0}a = 1;\u{2028}const b = /* mid\u{2029}line */ 2; // tail\nreturn a + b", r#"3"#)
+}
+
+test "lexer ASCII trivia accepts vertical tab and form feed" {
+    check("return 1\u{000b}+\u{000c}2", r#"3"#)
+}

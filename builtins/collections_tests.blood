@@ -1,0 +1,47 @@
+namespace js
+
+test "native Set operations fast path and overrides" {
+    check(r#"
+        const a = new Set([1, 2, 3, 4])
+        const b = new Set([3, 4, 5, 6])
+        return [
+            [...a.union(b)],
+            [...a.intersection(b)],
+            [...a.difference(b)],
+            [...a.symmetricDifference(b)],
+            new Set([1, 2]).isSubsetOf(a),
+            a.isSupersetOf(new Set([2, 3])),
+            a.isDisjointFrom(new Set([7, 8])),
+            a.isDisjointFrom(b)
+        ]
+    "#, r#"[[1,2,3,4,5,6],[3,4],[1,2],[1,2,5,6],true,true,true,false]"#)
+
+    // Overridden has/keys on a Set instance must bypass the native fast path.
+    check(r#"
+        const a = new Set([1, 2])
+        const b = new Set([2, 3])
+        let hasCalls = 0
+        b.has = (v) => { hasCalls++; return v === 1 }
+        const inter = [...a.intersection(b)]
+        return [inter, hasCalls]
+    "#, r#"[[1],2]"#)
+}
+
+test "Set early exit calls IteratorClose when return is defined" {
+    check(r#"const proto = Object.getPrototypeOf(new Set().values());
+    let closed = 0;
+    proto.return = function() { closed++; return { done: true }; };
+    const a = new Set([1, 2, 3, 4]);
+    const r1 = a.isSupersetOf(new Set([1, 99, 2]));
+    const r2 = a.isDisjointFrom(new Set([2, 5]));
+    return [r1, r2, closed]"#, r#"[false,false,2]"#)
+
+    check(r#"const proto = Object.getPrototypeOf(new Set().values());
+    proto.return = function() { throw new Error('close boom'); };
+    const hit = fn => { try { fn(); return 'ok'; } catch (e) { return e.message; } };
+    const a = new Set([1, 2, 3, 4]);
+    return [
+        hit(() => a.isSupersetOf(new Set([1, 99, 2]))),
+        hit(() => a.isDisjointFrom(new Set([2, 5])))
+    ]"#, r#"["close boom","close boom"]"#)
+}

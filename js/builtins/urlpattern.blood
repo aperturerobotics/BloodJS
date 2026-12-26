@@ -1,0 +1,934 @@
+/// WHATWG `URLPattern` builtin: pattern compilation, component getters, `test`, and `exec`.
+///
+/// Each `URLPattern` object stores 25 items in its `items` vector:
+/// for component `i` in `0..8`:
+///   `i * 3 + 0`: normalized pattern string (`.Str`)
+///   `i * 3 + 1`: compiled `RegExp` object (`.Object`)
+///   `i * 3 + 2`: `Array` of capture group names in group order (`.Object`)
+/// and slot `24`: `hasRegExpGroups` (`.Bool`).
+namespace js
+
+priv const UP_PROTOCOL: u64 = 0
+priv const UP_USERNAME: u64 = 1
+priv const UP_PASSWORD: u64 = 2
+priv const UP_HOSTNAME: u64 = 3
+priv const UP_PORT: u64 = 4
+priv const UP_PATHNAME: u64 = 5
+priv const UP_SEARCH: u64 = 6
+priv const UP_HASH: u64 = 7
+priv const UP_HAS_REGEXP: u64 = 24
+
+priv const UP_NAMES: [str; 8] = [
+    "protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"
+]
+
+priv fn install_url_pattern(mut vm: Vm) {
+    let proto = proto_object(mut vm, vm.realm.object)
+    let f = native_fn(mut vm, "URLPattern", 0, .UrlPatternConstructor, [.Object(proto)])
+    add_prop(mut vm.heap, f, K_PROTOTYPE, .Object(proto), Flags { bits: 0 })
+    add_prop(mut vm.heap, proto, K_CONSTRUCTOR, .Object(f), Flags { bits: WRITABLE | CONFIGURABLE })
+    for i in 0..8u64 {
+        let s = UP_NAMES[i]
+        let g = native_fn(mut vm, "get $s", 0, .UrlPatternGet, [.Num(i.to_f64())])
+        let pair = accessor_pair(mut vm, .Object(g), .Undefined)
+        add_prop(mut vm.heap, proto, name(mut vm.heap, s), pair, Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+    }
+    let hr = native_fn(mut vm, "get hasRegExpGroups", 0, .UrlPatternHasRegExpGroups, [])
+    let hr_pair = accessor_pair(mut vm, .Object(hr), .Undefined)
+    add_prop(mut vm.heap, proto, name(mut vm.heap, "hasRegExpGroups"), hr_pair, Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+    methods(mut vm, proto, [("test", 0, .UrlPatternTest), ("exec", 0, .UrlPatternExec)])
+    tag(mut vm, proto, "URLPattern")
+    global(mut vm, "URLPattern", .Object(f))
+}
+
+priv struct UrlPatternInit {
+    protocol: Option<str>
+    username: Option<str>
+    password: Option<str>
+    hostname: Option<str>
+    port: Option<str>
+    pathname: Option<str>
+    search: Option<str>
+    hash: Option<str>
+    base_url: Option<str>
+}
+
+priv fn blank_up_init() -> UrlPatternInit {
+    UrlPatternInit {
+        protocol: .None, username: .None, password: .None, hostname: .None
+        port: .None, pathname: .None, search: .None, hash: .None, base_url: .None
+    }
+}
+
+priv fn escape_pattern_str(s: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 43 || c == 42 || c == 63 || c == 58 || c == 123 || c == 125 || c == 40 || c == 41 || c == 92 {
+            out.push("\\")
+        }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn escape_regex_char(c: u8, s: str) -> str {
+    if c == 46 || c == 43 || c == 42 || c == 63 || c == 94 || c == 36 || c == 123 || c == 125 || c == 40 || c == 41 || c == 124 || c == 91 || c == 93 || c == 92 || c == 47 || c == 45 {
+        "\\$s"
+    } else {
+        s.clone()
+    }
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36
+}
+
+priv fn is_ident_part(c: u8) -> bool {
+    is_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+}
+
+priv fn is_scheme_char(c: u8) -> bool {
+    is_ascii_alpha(c) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 65 && c <= 90 {
+            let d = c + 32
+            out.push(str.from_utf8([d]) ?? "")
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn strip_leading_char(s: str, ch: u8) -> str {
+    if s.len() > 0 && s.byte(0) == ch { s[1..].clone() } else { s.clone() }
+}
+
+priv fn strip_trailing_char(s: str, ch: u8) -> str {
+    if s.len() > 0 && s.byte(s.len() - 1) == ch { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+priv fn read_opt_str_prop(mut vm: Vm, code: Code, o: ObjId, prop: str) -> Option<str> needs { Host } fails { Fault } {
+    let k = name(mut vm.heap, prop)
+    let v = get(mut vm, code, .Object(o), o, k)?
+    if v is .Undefined { return .None }
+    let sid = scalar_text(mut vm, code, v)?
+    .Some(text_of(vm.heap, sid).to_utf8())
+}
+
+priv fn read_up_init(mut vm: Vm, code: Code, o: ObjId) -> UrlPatternInit needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let init = blank_up_init()
+    init.protocol = read_opt_str_prop(mut vm, code, o, "protocol")?
+    init.username = read_opt_str_prop(mut vm, code, o, "username")?
+    init.password = read_opt_str_prop(mut vm, code, o, "password")?
+    init.hostname = read_opt_str_prop(mut vm, code, o, "hostname")?
+    init.port = read_opt_str_prop(mut vm, code, o, "port")?
+    init.pathname = read_opt_str_prop(mut vm, code, o, "pathname")?
+    init.search = read_opt_str_prop(mut vm, code, o, "search")?
+    init.hash = read_opt_str_prop(mut vm, code, o, "hash")?
+    init.base_url = read_opt_str_prop(mut vm, code, o, "baseURL")?
+    release(mut vm, floor)
+    init
+}
+
+/// Parses a WHATWG URLPattern constructor string into component pattern strings.
+priv fn parse_constructor_string(mut vm: Vm, code: Code, input: str) -> UrlPatternInit needs { Host } fails { Fault } {
+    let init = blank_up_init()
+    let b = std.bytes.of_str(input)
+    let n = b.len()
+    let pos: u64 = 0
+
+    // Scan for protocol: look for `:` at depth 0 before `/`, `?`, `#`.
+    let depth: u64 = 0
+    let escaped = false
+    let proto_end: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        tick(mut vm, code)?
+        let c = b[i]
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if c == 92 { escaped = true; i += 1; continue }
+        if c == 40 || c == 123 { depth += 1; i += 1; continue }
+        if (c == 41 || c == 125) && depth > 0 { depth -= 1; i += 1; continue }
+        if depth == 0 {
+            if c == 58 && i > 0 {
+                proto_end = .Some(i)
+                break
+            }
+            if c == 47 || c == 63 || c == 35 { break }
+        }
+        i += 1
+    }
+
+    if proto_end is .Some(pe) {
+        init.protocol = .Some(input[0..pe].clone())
+        pos = pe + 1
+    }
+
+    // Check for `//` authority section.
+    let has_authority = false
+    if pos + 1 < n && b[pos] == 47 && b[pos + 1] == 47 {
+        has_authority = true
+        pos += 2
+        // Find end of authority: `/`, `?`, or `#` at depth 0 and outside `[...]`.
+        let auth_start = pos
+        let a_depth: u64 = 0
+        let in_bracket = false
+        let a_esc = false
+        let at_pos: Option<u64> = .None
+        while pos < n {
+            tick(mut vm, code)?
+            let c = b[pos]
+            if a_esc { a_esc = false; pos += 1; continue }
+            if c == 92 { a_esc = true; pos += 1; continue }
+            if c == 91 && a_depth == 0 { in_bracket = true; pos += 1; continue }
+            if c == 93 && a_depth == 0 { in_bracket = false; pos += 1; continue }
+            if !in_bracket {
+                if c == 40 || c == 123 { a_depth += 1; pos += 1; continue }
+                if (c == 41 || c == 125) && a_depth > 0 { a_depth -= 1; pos += 1; continue }
+                if a_depth == 0 {
+                    if c == 64 { at_pos = .Some(pos) }
+                    if c == 47 || c == 63 || c == 35 { break }
+                }
+            }
+            pos += 1
+        }
+        let host_start = auth_start
+        if at_pos is .Some(ap) {
+            let ui_colon: Option<u64> = .None
+            let u_depth: u64 = 0
+            let u_esc = false
+            for j in auth_start..ap {
+                tick(mut vm, code)?
+                let c = b[j]
+                if u_esc { u_esc = false; continue }
+                if c == 92 { u_esc = true; continue }
+                if c == 40 || c == 123 { u_depth += 1; continue }
+                if (c == 41 || c == 125) && u_depth > 0 { u_depth -= 1; continue }
+                if u_depth == 0 && c == 58 { ui_colon = .Some(j); break }
+            }
+            if ui_colon is .Some(uc) {
+                init.username = .Some(input[auth_start..uc].clone())
+                init.password = .Some(input[uc + 1..ap].clone())
+            } else {
+                init.username = .Some(input[auth_start..ap].clone())
+            }
+            host_start = ap + 1
+        }
+        let port_colon: Option<u64> = .None
+        let h_depth: u64 = 0
+        let h_bracket = false
+        let h_esc = false
+        for j in host_start..pos {
+            tick(mut vm, code)?
+            let c = b[j]
+            if h_esc { h_esc = false; continue }
+            if c == 92 { h_esc = true; continue }
+            if c == 91 && h_depth == 0 { h_bracket = true; continue }
+            if c == 93 && h_depth == 0 { h_bracket = false; continue }
+            if !h_bracket {
+                if c == 40 || c == 123 { h_depth += 1; continue }
+                if (c == 41 || c == 125) && h_depth > 0 { h_depth -= 1; continue }
+                if h_depth == 0 && c == 58 {
+                    let next_is_port = j + 1 >= pos || (b[j + 1] >= 48 && b[j + 1] <= 57) || b[j + 1] == 42 || b[j + 1] == 40 || b[j + 1] == 123
+                    if next_is_port { port_colon = .Some(j); break }
+                }
+            }
+        }
+        if port_colon is .Some(pc) {
+            init.hostname = .Some(input[host_start..pc].clone())
+            init.port = .Some(input[pc + 1..pos].clone())
+        } else {
+            init.hostname = .Some(input[host_start..pos].clone())
+            init.port = .Some("")
+        }
+    }
+
+    // Remaining: pathname, `?search`, `#hash` at depth 0.
+    // Track whether the preceding token in pathname can take a `?` modifier (`:name`, `*`, `)`, `}`).
+    let path_start = pos
+    let q_pos: Option<u64> = .None
+    let h_pos: Option<u64> = .None
+    let r_depth: u64 = 0
+    let r_esc = false
+    let in_name = false
+    let after_group = false
+    while pos < n {
+        tick(mut vm, code)?
+        let c = b[pos]
+        if r_esc { r_esc = false; in_name = false; after_group = false; pos += 1; continue }
+        if c == 92 { r_esc = true; in_name = false; after_group = false; pos += 1; continue }
+        if c == 40 || c == 123 { r_depth += 1; in_name = false; after_group = false; pos += 1; continue }
+        if (c == 41 || c == 125) && r_depth > 0 {
+            r_depth -= 1
+            in_name = false
+            after_group = r_depth == 0
+            pos += 1
+            continue
+        }
+        if r_depth == 0 {
+            if c == 58 { in_name = true; after_group = false; pos += 1; continue }
+            if in_name {
+                if is_ident_part(c) { pos += 1; continue }
+                in_name = false
+                after_group = true
+            }
+            if c == 42 { after_group = true; pos += 1; continue }
+            if c == 63 && q_pos is .None && h_pos is .None {
+                if after_group {
+                    after_group = false
+                    pos += 1
+                    continue
+                }
+                q_pos = .Some(pos)
+            } else if c == 35 && h_pos is .None {
+                h_pos = .Some(pos)
+                break
+            } else {
+                after_group = false
+            }
+        }
+        pos += 1
+    }
+
+    let path_end = match q_pos {
+        .Some(qp) => qp
+        .None => match h_pos { .Some(hp) => hp, .None => n }
+    }
+    if path_end > path_start {
+        init.pathname = .Some(input[path_start..path_end].clone())
+    } else if has_authority {
+        init.pathname = .Some("/")
+    }
+    if q_pos is .Some(qp) {
+        let q_end = h_pos ?? n
+        init.search = .Some(input[qp + 1..q_end].clone())
+    }
+    if h_pos is .Some(hp) {
+        init.hash = .Some(input[hp + 1..n].clone())
+    }
+    init
+}
+
+priv fn resolve_relative_pathname(base_path: str, rel: str) -> str {
+    if rel.len() == 0 { return base_path.clone() }
+    if rel.byte(0) == 47 { return rel.clone() }
+    let b = std.bytes.of_str(base_path)
+    let last_slash: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == 47 { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(ls) {
+        let dir = escape_pattern_str(base_path[0..ls + 1])
+        "$dir$rel"
+    } else {
+        "/$rel"
+    }
+}
+
+priv fn is_plain_scheme(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || !is_ascii_alpha(b[0]) { return false }
+    for i in 1..b.len() {
+        if !is_scheme_char(b[i]) { return false }
+    }
+    true
+}
+
+priv struct CompiledComponent {
+    pattern: str
+    regex_src: str
+    groups: Vec<str>
+    has_regexp: bool
+}
+
+priv struct CompSpec {
+    pat: str
+    delim: u8
+}
+
+/// Compiles a single URLPattern component pattern string into a RegExp source string
+/// and ordered capture group name list.
+priv fn compile_component(mut vm: Vm, code: Code, spec: CompSpec) -> CompiledComponent needs { Host } fails { Fault } {
+    let pat = spec.pat.clone()
+    let delim = spec.delim
+    let b = std.bytes.of_str(pat)
+    let n = b.len()
+    let seg_re = if delim == 47 { "[^/]+?" } else if delim == 46 { "[^.]+?" } else { ".+?" }
+
+    let out = "^(?:"
+    let groups: Vec<str> = []
+    let has_regexp = false
+    let unnamed_idx: u64 = 0
+    let pos: u64 = 0
+
+    while pos < n {
+        tick(mut vm, code)?
+        let c = b[pos]
+
+        if c == 92 {
+            if pos + 1 >= n { fail type_error(mut vm, code, "URLPattern has a trailing backslash.") }
+            let nc = b[pos + 1]
+            out.push(escape_regex_char(nc, pat[pos + 1..pos + 2].clone()))
+            pos += 2
+            continue
+        }
+
+        if delim != 0 && c == delim && pos + 1 < n && (b[pos + 1] == 58 || b[pos + 1] == 42 || b[pos + 1] == 40) {
+            let p_str = escape_regex_char(c, pat[pos..pos + 1].clone())
+            let (grp_re, grp_mod, grp_name, grp_is_re, next_pos) = parse_pattern_part(mut vm, code, pat, pos + 1, seg_re, mut unnamed_idx)?
+            if grp_is_re { has_regexp = true }
+            push_unique_group(mut vm, code, mut groups, grp_name)?
+            if grp_mod == 63 {
+                out.push("(?:$p_str($grp_re))?")
+            } else if grp_mod == 42 {
+                out.push("(?:$p_str($grp_re(?:$p_str$grp_re)*))?")
+            } else if grp_mod == 43 {
+                out.push("(?:$p_str($grp_re(?:$p_str$grp_re)*))")
+            } else {
+                out.push("$p_str($grp_re)")
+            }
+            pos = next_pos
+            continue
+        }
+
+        if c == 123 {
+            pos += 1
+            let inner = ""
+            while pos < n && b[pos] != 125 {
+                tick(mut vm, code)?
+                let ic = b[pos]
+                if ic == 92 {
+                    if pos + 1 >= n { fail type_error(mut vm, code, "URLPattern has a trailing backslash in group.") }
+                    inner.push(escape_regex_char(b[pos + 1], pat[pos + 1..pos + 2].clone()))
+                    pos += 2
+                } else if ic == 58 || ic == 42 || ic == 40 {
+                    let (grp_re, grp_mod, grp_name, grp_is_re, next_pos) = parse_pattern_part(mut vm, code, pat, pos, seg_re, mut unnamed_idx)?
+                    if grp_is_re { has_regexp = true }
+                    push_unique_group(mut vm, code, mut groups, grp_name)?
+                    if grp_mod == 63 { inner.push("($grp_re)?") }
+                    else if grp_mod == 42 { inner.push("($grp_re)*") }
+                    else if grp_mod == 43 { inner.push("($grp_re)+") }
+                    else { inner.push("($grp_re)") }
+                    pos = next_pos
+                } else {
+                    inner.push(escape_regex_char(ic, pat[pos..pos + 1].clone()))
+                    pos += 1
+                }
+            }
+            if pos >= n || b[pos] != 125 {
+                fail type_error(mut vm, code, "URLPattern has an unclosed '{' group.")
+            }
+            pos += 1
+            let gmod: u8 = 0
+            if pos < n && (b[pos] == 63 || b[pos] == 43 || b[pos] == 42) {
+                gmod = b[pos]
+                pos += 1
+            }
+            if gmod == 63 { out.push("(?:$inner)?") }
+            else if gmod == 42 { out.push("(?:$inner)*") }
+            else if gmod == 43 { out.push("(?:$inner)+") }
+            else { out.push("(?:$inner)") }
+            continue
+        }
+
+        if c == 58 || c == 42 || c == 40 {
+            let (grp_re, grp_mod, grp_name, grp_is_re, next_pos) = parse_pattern_part(mut vm, code, pat, pos, seg_re, mut unnamed_idx)?
+            if grp_is_re { has_regexp = true }
+            push_unique_group(mut vm, code, mut groups, grp_name)?
+            if grp_mod == 63 { out.push("($grp_re)?") }
+            else if grp_mod == 42 { out.push("($grp_re)*") }
+            else if grp_mod == 43 { out.push("($grp_re)+") }
+            else { out.push("($grp_re)") }
+            pos = next_pos
+            continue
+        }
+
+        if c == 125 || c == 41 {
+            fail type_error(mut vm, code, "URLPattern has an unmatched closing delimiter.")
+        }
+
+        out.push(escape_regex_char(c, pat[pos..pos + 1].clone()))
+        pos += 1
+    }
+
+    out.push(")$")
+    CompiledComponent { pattern: pat, regex_src: out, groups: move groups, has_regexp }
+}
+
+priv fn push_unique_group(mut vm: Vm, code: Code, mut groups: Vec<str>, gname: str) fails { Fault } {
+    for existing in groups {
+        if existing == gname {
+            fail type_error(mut vm, code, "URLPattern has duplicate group name '$gname'.")
+        }
+    }
+    groups.push(gname.clone())
+}
+
+priv fn parse_pattern_part(
+    mut vm: Vm, code: Code, pat: str, start: u64, seg_re: str, mut unnamed_idx: u64
+) -> (str, u8, str, bool, u64) needs { Host } fails { Fault } {
+    let b = std.bytes.of_str(pat)
+    let n = b.len()
+    let pos = start
+    let c = b[pos]
+
+    if c == 42 {
+        let gname = "$unnamed_idx"
+        unnamed_idx += 1
+        pos += 1
+        let m: u8 = 0
+        if pos < n && (b[pos] == 63 || b[pos] == 43 || b[pos] == 42) { m = b[pos]; pos += 1 }
+        return (".*", m, gname, false, pos)
+    }
+
+    if c == 40 {
+        let gname = "$unnamed_idx"
+        unnamed_idx += 1
+        let (re_body, next_pos) = read_balanced_regex(mut vm, code, pat, pos)?
+        pos = next_pos
+        let m: u8 = 0
+        if pos < n && (b[pos] == 63 || b[pos] == 43 || b[pos] == 42) { m = b[pos]; pos += 1 }
+        return (re_body, m, gname, true, pos)
+    }
+
+    pos += 1
+    if pos >= n || !is_ident_start(b[pos]) {
+        fail type_error(mut vm, code, "URLPattern has an invalid group name after ':'.")
+    }
+    let name_start = pos
+    pos += 1
+    while pos < n && is_ident_part(b[pos]) { pos += 1 }
+    let gname = pat[name_start..pos].clone()
+
+    let re_body = seg_re.clone()
+    let is_re = false
+    if pos < n && b[pos] == 40 {
+        let (body, next_pos) = read_balanced_regex(mut vm, code, pat, pos)?
+        re_body = body
+        is_re = true
+        pos = next_pos
+    }
+    let m: u8 = 0
+    if pos < n && (b[pos] == 63 || b[pos] == 43 || b[pos] == 42) { m = b[pos]; pos += 1 }
+    (re_body, m, gname, is_re, pos)
+}
+
+priv fn read_balanced_regex(mut vm: Vm, code: Code, pat: str, start: u64) -> (str, u64) needs { Host } fails { Fault } {
+    let b = std.bytes.of_str(pat)
+    let n = b.len()
+    let pos = start + 1
+    let depth: u64 = 1
+    let in_class = false
+    let esc = false
+    while pos < n && depth > 0 {
+        tick(mut vm, code)?
+        let c = b[pos]
+        if esc { esc = false; pos += 1; continue }
+        if c == 92 { esc = true; pos += 1; continue }
+        if in_class {
+            if c == 93 { in_class = false }
+            pos += 1
+            continue
+        }
+        if c == 91 { in_class = true; pos += 1; continue }
+        if c == 40 {
+            if pos + 1 < n && b[pos + 1] != 63 {
+                fail type_error(mut vm, code, "URLPattern does not allow nested capturing groups.")
+            }
+            depth += 1
+        } else if c == 41 {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        pos += 1
+    }
+    if depth != 0 { fail type_error(mut vm, code, "URLPattern has an unclosed '(' regex group.") }
+    let body = pat[start + 1..pos].clone()
+    if body.len() == 0 { fail type_error(mut vm, code, "URLPattern regex group cannot be empty.") }
+    (body, pos + 1)
+}
+
+priv fn url_pattern_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor URLPattern requires 'new'.") }
+    let floor = vm.roots.len()
+
+    let input_val = arg(vm, a, 0)
+    let arg1 = arg(vm, a, 1)
+    let arg2 = arg(vm, a, 2)
+    let base_arg: Option<str> = .None
+    let opts_val: Value = .Undefined
+
+    if a.count == 2 {
+        if arg1 is .Object(_) {
+            opts_val = arg1
+        } else if !(arg1 is .Undefined) {
+            let sid = scalar_text(mut vm, code, arg1)?
+            base_arg = .Some(text_of(vm.heap, sid).to_utf8())
+        }
+    } else if a.count >= 3 {
+        if !(arg1 is .Undefined) {
+            let sid = scalar_text(mut vm, code, arg1)?
+            base_arg = .Some(text_of(vm.heap, sid).to_utf8())
+        }
+        opts_val = arg2
+    }
+
+    let ignore_case = false
+    if opts_val is .Object(oo) {
+        let ic = get(mut vm, code, .Object(oo), oo, name(mut vm.heap, "ignoreCase"))?
+        ignore_case = truthy(vm, ic)
+    } else if !(opts_val is .Undefined) && !(opts_val is .Null) {
+        fail type_error(mut vm, code, "URLPattern options must be an object.")
+    }
+
+    let is_string_input = false
+    let init = blank_up_init()
+    if input_val is .Undefined {
+        // Default empty dictionary init.
+    } else if input_val is .Object(io) {
+        if base_arg is .Some(_) {
+            fail type_error(mut vm, code, "URLPattern cannot accept both an init dictionary and a baseURL argument.")
+        }
+        init = read_up_init(mut vm, code, io)?
+    } else {
+        is_string_input = true
+        let sid = scalar_text(mut vm, code, input_val)?
+        let s = text_of(vm.heap, sid).to_utf8()
+        init = parse_constructor_string(mut vm, code, s)?
+        if base_arg is .Some(burl) { init.base_url = .Some(burl) }
+    }
+
+    let base_parsed: Option<Url> = .None
+    if init.base_url is .Some(bs) {
+        let parsed = parse_url(bs, .None, mut vm.tables)
+        spend_names(mut vm)
+        if parsed is .Some(u) {
+            base_parsed = .Some(u)
+        } else {
+            fail type_error(mut vm, code, "URLPattern received an invalid baseURL.")
+        }
+    } else if is_string_input && init.protocol is .None {
+        fail type_error(mut vm, code, "Relative URLPattern string requires a baseURL.")
+    }
+
+    let default_comp = if is_string_input { "" } else { "*" }
+    let proto_pat = match init.protocol {
+        .Some(p) => strip_trailing_char(p, 58)
+        .None => match base_parsed {
+            .Some(bu) => escape_pattern_str(bu.scheme)
+            .None => "*"
+        }
+    }
+    if is_plain_scheme(proto_pat) { proto_pat = lower_ascii(proto_pat) }
+
+    let has_host_or_proto = init.protocol is .Some(_) || init.hostname is .Some(_) || init.port is .Some(_) || init.username is .Some(_) || init.password is .Some(_)
+
+    let user_pat = match init.username {
+        .Some(u) => u.clone()
+        .None => if !has_host_or_proto && base_parsed is .Some(bu) && bu.username.len() > 0 { escape_pattern_str(bu.username) } else { "*" }
+    }
+    let pass_pat = match init.password {
+        .Some(p) => p.clone()
+        .None => if !has_host_or_proto && base_parsed is .Some(bu) && bu.password.len() > 0 { escape_pattern_str(bu.password) } else { "*" }
+    }
+    let host_pat = match init.hostname {
+        .Some(h) => h.clone()
+        .None => if init.protocol is .None {
+            match base_parsed {
+                .Some(bu) => if bu.host is .Some(bh) { escape_pattern_str(bh) } else { "" }
+                .None => "*"
+            }
+        } else { "*" }
+    }
+    let port_pat = match init.port {
+        .Some(p) => p.clone()
+        .None => if init.protocol is .None && init.hostname is .None {
+            match base_parsed {
+                .Some(bu) => escape_pattern_str(bu.port)
+                .None => "*"
+            }
+        } else if is_string_input { "" } else { "*" }
+    }
+    if is_plain_scheme(proto_pat) {
+        if special_port(proto_pat) is .Some(dp) {
+            if dp.len() > 0 && port_pat == dp { port_pat = "" }
+        }
+    }
+
+    let path_pat = match init.pathname {
+        .Some(p) => if !has_host_or_proto && base_parsed is .Some(bu) && p.len() > 0 && p.byte(0) != 47 {
+            resolve_relative_pathname(bu.path, p)
+        } else { p.clone() }
+        .None => if !has_host_or_proto && base_parsed is .Some(bu) {
+            escape_pattern_str(bu.path)
+        } else if is_string_input { "/" } else { "*" }
+    }
+
+    let search_pat = match init.search {
+        .Some(q) => strip_leading_char(q, 63)
+        .None => if !has_host_or_proto && init.pathname is .None && base_parsed is .Some(bu) {
+            if bu.query is .Some(bq) { escape_pattern_str(bq) } else { default_comp }
+        } else { default_comp }
+    }
+
+    let hash_pat = match init.hash {
+        .Some(h) => strip_leading_char(h, 35)
+        .None => if !has_host_or_proto && init.pathname is .None && init.search is .None && base_parsed is .Some(bu) {
+            if bu.fragment is .Some(bf) { escape_pattern_str(bf) } else { default_comp }
+        } else { default_comp }
+    }
+
+    let specs: [CompSpec; 8] = [
+        CompSpec { pat: proto_pat, delim: 0 }
+        CompSpec { pat: user_pat, delim: 0 }
+        CompSpec { pat: pass_pat, delim: 0 }
+        CompSpec { pat: host_pat, delim: 46 }
+        CompSpec { pat: port_pat, delim: 0 }
+        CompSpec { pat: path_pat, delim: 47 }
+        CompSpec { pat: search_pat, delim: 0 }
+        CompSpec { pat: hash_pat, delim: 0 }
+    ]
+
+    let items: Vec<Value> = []
+    let any_regexp = false
+    for idx in 0..8u64 {
+        let comp = compile_component(mut vm, code, specs[idx])?
+        if comp.has_regexp { any_regexp = true }
+        let pat_val = str_value(mut vm.heap, comp.pattern)
+        let _ = hold(mut vm, pat_val)
+        let re_src_val = str_value(mut vm.heap, comp.regex_src)
+        let _ = hold(mut vm, re_src_val)
+        let use_ic = ignore_case && (idx == UP_PATHNAME || idx == UP_SEARCH || idx == UP_HASH)
+        let fl_val = str_value(mut vm.heap, if use_ic { "ui" } else { "u" })
+        let _ = hold(mut vm, fl_val)
+        let re_val = match try make_regexp(mut vm, code, vm.realm.regexp, re_src_val, fl_val) {
+            .Ok(v) => v
+            .Err(Fault.Halt(k)) => fail Fault.Halt(k)
+            .Err(_) => fail type_error(mut vm, code, "URLPattern failed to compile ${UP_NAMES[idx]} regular expression.")
+        }
+        let _ = hold(mut vm, re_val)
+        let g_vals: Vec<Value> = []
+        for gn in comp.groups {
+            let gv = str_value(mut vm.heap, gn)
+            let _ = hold(mut vm, gv)
+            g_vals.push(gv)
+        }
+        let g_arr = hold_obj(mut vm, new_array(mut vm, move g_vals))
+        items.push(pat_val)
+        items.push(re_val)
+        items.push(.Object(g_arr))
+    }
+    items.push(.Bool(any_regexp))
+
+    let usual = if captured(vm, a, 0) is .Object(o) { o } else { vm.realm.object }
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    let obj = add_obj(mut vm.heap, .Some(proto), .UrlPattern)
+    set_items(mut vm.heap, obj, move items)
+    release(mut vm, floor)
+    .Object(obj)
+}
+
+priv fn this_url_pattern(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .UrlPattern { return o } }
+    fail type_error(mut vm, code, "URLPattern.prototype.$method called on incompatible receiver.")
+}
+
+priv fn url_pattern_get(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let idx: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { 0 }
+    let o = this_url_pattern(mut vm, code, a, UP_NAMES[idx])?
+    item(vm.heap, o, idx * 3)
+}
+
+priv fn url_pattern_has_regexp_groups(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_url_pattern(mut vm, code, a, "hasRegExpGroups")?
+    item(vm.heap, o, UP_HAS_REGEXP)
+}
+
+priv struct MatchSubject {
+    parts: [str; 8]
+    inputs: Vec<Value>
+}
+
+priv fn resolve_match_subject(mut vm: Vm, code: Code, a: Args) -> Option<MatchSubject> needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let input_val = arg(vm, a, 0)
+    let base_val = arg(vm, a, 1)
+    let inputs: Vec<Value> = []
+
+    if input_val is .Undefined {
+        let empty = hold_obj(mut vm, new_object(mut vm))
+        inputs.push(.Object(empty))
+        release(mut vm, floor)
+        return .Some(MatchSubject { parts: ["", "", "", "", "", "", "", ""], inputs: move inputs })
+    }
+
+    if input_val is .Object(io) {
+        if !(base_val is .Undefined) {
+            fail type_error(mut vm, code, "URLPattern match cannot accept both an init dictionary and a baseURL argument.")
+        }
+        let _ = hold_obj(mut vm, io)
+        inputs.push(.Object(io))
+        let init = read_up_init(mut vm, code, io)?
+        let base_parsed: Option<Url> = .None
+        if init.base_url is .Some(bs) {
+            let parsed = parse_url(bs, .None, mut vm.tables)
+            spend_names(mut vm)
+            if parsed is .Some(u) { base_parsed = .Some(u) } else { release(mut vm, floor); return .None }
+        }
+        let has_host_or_proto = init.protocol is .Some(_) || init.hostname is .Some(_) || init.port is .Some(_) || init.username is .Some(_) || init.password is .Some(_)
+        let proto_s = match init.protocol {
+            .Some(p) => lower_ascii(strip_trailing_char(p, 58))
+            .None => match base_parsed { .Some(bu) => bu.scheme.clone(), .None => "" }
+        }
+        let user_s = match init.username {
+            .Some(u) => u.clone()
+            .None => if !has_host_or_proto && base_parsed is .Some(bu) { bu.username.clone() } else { "" }
+        }
+        let pass_s = match init.password {
+            .Some(p) => p.clone()
+            .None => if !has_host_or_proto && base_parsed is .Some(bu) { bu.password.clone() } else { "" }
+        }
+        let host_s = match init.hostname {
+            .Some(h) => lower_ascii(h)
+            .None => if init.protocol is .None && base_parsed is .Some(bu) { if bu.host is .Some(bh) { bh.clone() } else { "" } } else { "" }
+        }
+        let port_s = match init.port {
+            .Some(p) => p.clone()
+            .None => if init.protocol is .None && init.hostname is .None && base_parsed is .Some(bu) { bu.port.clone() } else { "" }
+        }
+        if special_port(proto_s) is .Some(dp) {
+            if dp.len() > 0 && port_s == dp { port_s = "" }
+        }
+        let path_s = match init.pathname {
+            .Some(p) => p.clone()
+            .None => if !has_host_or_proto && base_parsed is .Some(bu) { bu.path.clone() } else { "" }
+        }
+        let search_s = match init.search {
+            .Some(q) => strip_leading_char(q, 63)
+            .None => if !has_host_or_proto && init.pathname is .None && base_parsed is .Some(bu) { if bu.query is .Some(bq) { bq.clone() } else { "" } } else { "" }
+        }
+        let hash_s = match init.hash {
+            .Some(h) => strip_leading_char(h, 35)
+            .None => if !has_host_or_proto && init.pathname is .None && init.search is .None && base_parsed is .Some(bu) { if bu.fragment is .Some(bf) { bf.clone() } else { "" } } else { "" }
+        }
+        release(mut vm, floor)
+        return .Some(MatchSubject {
+            parts: [proto_s, user_s, pass_s, host_s, port_s, path_s, search_s, hash_s]
+            inputs: move inputs
+        })
+    }
+
+    let in_sid = scalar_text(mut vm, code, input_val)?
+    let _ = hold(mut vm, .Str(in_sid))
+    inputs.push(.Str(in_sid))
+    let in_str = text_of(vm.heap, in_sid).to_utf8()
+
+    let base_parsed: Option<Url> = .None
+    if !(base_val is .Undefined) {
+        let b_sid = scalar_text(mut vm, code, base_val)?
+        let _ = hold(mut vm, .Str(b_sid))
+        inputs.push(.Str(b_sid))
+        let b_str = text_of(vm.heap, b_sid).to_utf8()
+        let parsed = parse_url(b_str, .None, mut vm.tables)
+        spend_names(mut vm)
+        if parsed is .Some(u) { base_parsed = .Some(u) } else { release(mut vm, floor); return .None }
+    }
+
+    let parsed = parse_url(in_str, base_parsed, mut vm.tables)
+    spend_names(mut vm)
+    let .Some(u) = parsed else { release(mut vm, floor); return .None }
+    release(mut vm, floor)
+    .Some(MatchSubject {
+        parts: [u.scheme, u.username, u.password, if u.host is .Some(uh) { uh.clone() } else { "" }, u.port, u.path, if u.query is .Some(uq) { uq.clone() } else { "" }, if u.fragment is .Some(uf) { uf.clone() } else { "" }]
+        inputs: move inputs
+    })
+}
+
+priv fn match_url_pattern(mut vm: Vm, code: Code, o: ObjId, move subj: MatchSubject, build_result: bool) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    for iv in subj.inputs { let _ = hold(mut vm, iv) }
+
+    let comp_results: Vec<Value> = []
+    for idx in 0..8u64 {
+        tick(mut vm, code)?
+        let .Object(re_obj) = item(vm.heap, o, idx * 3 + 1) else { release(mut vm, floor); return if build_result { .Null } else { .Bool(false) } }
+        let .RegExp(row) = kind_of(vm.heap, re_obj) else { release(mut vm, floor); return if build_result { .Null } else { .Bool(false) } }
+        let s_val = str_value(mut vm.heap, subj.parts[idx])
+        let .Str(sid) = s_val else { release(mut vm, floor); return if build_result { .Null } else { .Bool(false) } }
+        let _ = hold(mut vm, s_val)
+        let .Some(bounds) = search_regexp(mut vm, code, row, sid, 0, true)? else {
+            release(mut vm, floor)
+            return if build_result { .Null } else { .Bool(false) }
+        }
+        if build_result {
+            let groups_obj = hold_obj(mut vm, new_object(mut vm))
+            if item(vm.heap, o, idx * 3 + 2) is .Object(names_arr) {
+                let gcount = vm.heap.objs.get(names_arr).items.len()
+                for g in 0..gcount {
+                    tick(mut vm, code)?
+                    let gname_val = item(vm.heap, names_arr, g)
+                    if gname_val is .Str(gns) {
+                        let gkey = name(mut vm.heap, text_of(vm.heap, gns).to_utf8())
+                        let gval: Value = match group_text(vm, sid, bounds, g + 1) {
+                            .Some(t) => .Str(add_str(mut vm.heap, move t))
+                            .None => .Undefined
+                        }
+                        let _ = hold(mut vm, gval)
+                        add_prop(mut vm.heap, groups_obj, gkey, gval, Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+                    }
+                }
+            }
+            let comp_obj = hold_obj(mut vm, new_object(mut vm))
+            add_prop(mut vm.heap, comp_obj, name(mut vm.heap, "input"), s_val, Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+            add_prop(mut vm.heap, comp_obj, name(mut vm.heap, "groups"), .Object(groups_obj), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+            comp_results.push(.Object(comp_obj))
+        }
+    }
+
+    if !build_result {
+        release(mut vm, floor)
+        return .Bool(true)
+    }
+
+    let res = hold_obj(mut vm, new_object(mut vm))
+    let in_arr = hold_obj(mut vm, new_array(mut vm, move subj.inputs))
+    add_prop(mut vm.heap, res, name(mut vm.heap, "inputs"), .Object(in_arr), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    for idx in 0..8u64 {
+        add_prop(mut vm.heap, res, name(mut vm.heap, UP_NAMES[idx]), comp_results[idx], Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    }
+    release(mut vm, floor)
+    .Object(res)
+}
+
+priv fn url_pattern_test(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_url_pattern(mut vm, code, a, "test")?
+    let .Some(subj) = resolve_match_subject(mut vm, code, a)? else { return .Bool(false) }
+    match_url_pattern(mut vm, code, o, move subj, false)?
+}
+
+priv fn url_pattern_exec(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_url_pattern(mut vm, code, a, "exec")?
+    let .Some(subj) = resolve_match_subject(mut vm, code, a)? else { return .Null }
+    match_url_pattern(mut vm, code, o, move subj, true)?
+}

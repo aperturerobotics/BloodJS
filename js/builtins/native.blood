@@ -108,7 +108,8 @@ pub enum Native {
     IntlListFormatFormatToParts, IntlListFormatResolvedOptions, IntlLocaleBaseName, IntlLocaleCalendar, IntlLocaleCaseFirst, IntlLocaleCollation
     IntlLocaleConstructor, IntlLocaleHourCycle, IntlLocaleLanguage, IntlLocaleMaximize, IntlLocaleMinimize, IntlLocaleNumberingSystem
     IntlLocaleNumeric, IntlLocaleRegion, IntlLocaleScript, IntlLocaleToString, IntlPluralRulesConstructor, IntlPluralRulesResolvedOptions
-    IntlPluralRulesSelect, IntlPluralRulesSelectRange
+    IntlPluralRulesSelect, IntlPluralRulesSelectRange, UrlPatternConstructor, UrlPatternGet, UrlPatternHasRegExpGroups, UrlPatternTest
+    UrlPatternExec
     BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
 }
 
@@ -592,6 +593,11 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .UrlGet => url_get(mut vm, code, a)?
         .UrlSet => url_set(mut vm, code, a)?
         .UrlToString => url_to_string(mut vm, code, a)?
+        .UrlPatternConstructor => url_pattern_constructor(mut vm, code, a)?
+        .UrlPatternGet => url_pattern_get(mut vm, code, a)?
+        .UrlPatternHasRegExpGroups => url_pattern_has_regexp_groups(mut vm, code, a)?
+        .UrlPatternTest => url_pattern_test(mut vm, code, a)?
+        .UrlPatternExec => url_pattern_exec(mut vm, code, a)?
         .ParamsConstructor => params_constructor(mut vm, code, a)?
         .ParamsSize => params_size(mut vm, code, a)?
         .ParamsAppend => params_append(mut vm, code, a)?
@@ -759,5 +765,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .IntlPluralRulesConstructor | .IntlListFormatConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .IntlPluralRulesConstructor | .IntlListFormatConstructor | .UrlPatternConstructor
 }

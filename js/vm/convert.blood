@@ -110,6 +110,7 @@ priv fn kind_tag(k: Kind) -> str {
         .TypedArray(_) => "TypedArray"
         .DataView(_) => "DataView"
         .Url => "URL"
+        .UrlPattern => "URLPattern"
         .Params => "URLSearchParams"
         .Headers => "Headers"
         .TextEncoder => "TextEncoder"

@@ -152,6 +152,8 @@ pub enum Kind {
     FormData
     /// `items` holds the parts of the URL as strings: see [[URL_SCHEME]].
     Url
+    /// `items` holds compiled component patterns, regexps, group name arrays, and hasRegExpGroups.
+    UrlPattern
     /// `items` holds the URL the list belongs to, if any, then names and values in turn.
     Params
     /// The same, in the order of the names.

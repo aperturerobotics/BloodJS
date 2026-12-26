@@ -49,3 +49,79 @@ test "Atomics load, store, RMW, compareExchange, BigInt64, isLockFree, notify, a
     """
     assert eval(basic, Limits { stress: true }) == "[10,10,15,12,28,28,19,42,42,77,250,4,\"100\",\"123\",[true,true,true,true,false],0,\"[object Atomics]\",\"TypeError\",\"RangeError\",\"TypeError\"]"
 }
+
+test "URLPattern string, baseURL, dict init, groups, regex groups, ignoreCase, test, and exec" {
+    let r = eval("""
+        if (Object.prototype.toString.call(new URLPattern()) !== "[object URLPattern]") {
+            throw new Error("tag");
+        }
+        let noNew = false;
+        try { URLPattern("https://example.com"); } catch (e) { noNew = e instanceof TypeError; }
+        if (!noNew) throw new Error("requires new");
+
+        // Full URL pattern with named, regex, optional, and wildcard groups
+        let p = new URLPattern("https://*.example.com/books/:id(\\\\d+)/:chapter?");
+        if (p.protocol !== "https") throw new Error("proto " + p.protocol);
+        if (p.hostname !== "*.example.com") throw new Error("host " + p.hostname);
+        if (p.port !== "") throw new Error("port " + p.port);
+        if (p.pathname !== "/books/:id(\\\\d+)/:chapter?") throw new Error("path " + p.pathname);
+        if (p.hasRegExpGroups !== true) throw new Error("hasRegExpGroups");
+
+        if (!p.test("https://api.example.com/books/42")) throw new Error("test opt missing");
+        if (!p.test("https://api.example.com/books/42/intro")) throw new Error("test opt present");
+        if (p.test("https://api.example.com/books/abc")) throw new Error("test regex reject");
+        if (p.test("http://api.example.com/books/42")) throw new Error("test scheme reject");
+        if (p.test("https://api.example.com/books/42?x=1")) throw new Error("test query reject");
+
+        let m1 = p.exec("https://docs.example.com/books/99/ch1");
+        if (!m1) throw new Error("exec m1 null");
+        if (m1.hostname.groups["0"] !== "docs") throw new Error("host wildcard " + m1.hostname.groups["0"]);
+        if (m1.pathname.groups.id !== "99") throw new Error("id " + m1.pathname.groups.id);
+        if (m1.pathname.groups.chapter !== "ch1") throw new Error("chapter " + m1.pathname.groups.chapter);
+        if (m1.inputs.length !== 1 || m1.inputs[0] !== "https://docs.example.com/books/99/ch1") throw new Error("inputs");
+
+        let m2 = p.exec("https://docs.example.com/books/7");
+        if (!m2 || m2.pathname.groups.id !== "7" || m2.pathname.groups.chapter !== undefined) {
+            throw new Error("optional group");
+        }
+
+        // Relative pattern with baseURL
+        let rel = new URLPattern("/users/:name", "https://app.test");
+        if (rel.hasRegExpGroups !== false) throw new Error("no regexp groups");
+        if (!rel.test("/users/alice", "https://app.test")) throw new Error("rel test");
+        let rm = rel.exec("/users/bob", "https://app.test");
+        if (!rm || rm.pathname.groups.name !== "bob" || rm.inputs.length !== 2) throw new Error("rel exec");
+
+        // Dictionary init defaults omitted components to *
+        let dict = new URLPattern({ pathname: "/api/:ver/items" });
+        if (dict.protocol !== "*" || dict.hostname !== "*" || dict.search !== "*") throw new Error("dict defaults");
+        if (!dict.test("http://any.host:8080/api/v2/items?sort=asc#top")) throw new Error("dict test");
+        if (!dict.test({ pathname: "/api/v3/items" })) throw new Error("dict input test");
+        if (dict.test({ pathname: "/other" })) throw new Error("dict input reject");
+
+        // ignoreCase option
+        let ic = new URLPattern({ pathname: "/Hello/:Item" }, { ignoreCase: true });
+        let icm = ic.exec("https://example.com/hello/World");
+        if (!icm || icm.pathname.groups.Item !== "World") throw new Error("ignoreCase");
+
+        // Braced optional group
+        let br = new URLPattern({ pathname: "/files/{:name.}?:ext" });
+        let bm1 = br.exec({ pathname: "/files/report.pdf" });
+        let bm2 = br.exec({ pathname: "/files/txt" });
+        if (!bm1 || bm1.pathname.groups.name !== "report" || bm1.pathname.groups.ext !== "pdf") throw new Error("brace 1");
+        if (!bm2 || bm2.pathname.groups.name !== undefined || bm2.pathname.groups.ext !== "txt") throw new Error("brace 2");
+
+        // Error cases: relative without baseURL, dict + baseURL arg, duplicate group name
+        let relErr = false;
+        try { new URLPattern("/no-base"); } catch (e) { relErr = e instanceof TypeError; }
+        if (!relErr) throw new Error("relErr");
+        let dupErr = false;
+        try { new URLPattern({ pathname: "/:id/:id" }); } catch (e) { dupErr = e instanceof TypeError; }
+        if (!dupErr) throw new Error("dupErr");
+        let bothErr = false;
+        try { new URLPattern({ pathname: "/a" }, "https://example.com"); } catch (e) { bothErr = e instanceof TypeError; }
+        if (!bothErr) throw new Error("bothErr");
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

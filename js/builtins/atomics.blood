@@ -11,6 +11,7 @@ priv fn install_atomics(mut vm: Vm) {
     ])
     tag(mut vm, a, "Atomics")
     global(mut vm, "Atomics", .Object(a))
+    install_url_pattern(mut vm)
 }
 
 priv fn is_atomic_elem(e: Elem) -> bool {

@@ -313,6 +313,7 @@ priv fn helper_next(mut vm: Vm, code: Code, h: ObjId, op: HelperOp, count: u32) 
     }
     if op == .Drop {
         while i < count.to_f64() {
+            tick(mut vm, code)?
             i += 1.0
             set_item(mut vm.heap, h, 3, .Num(i))
             if step(mut vm, code, it, how)? is .None { return .None }
@@ -470,6 +471,8 @@ priv fn iterator_reduce(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     let here = savepoint(vm)
     let _ = hold(mut vm, acc)
     while iter_next(mut vm, code, at)? is .Some(v) {
+        let _ = hold(mut vm, v)
+        tick(mut vm, code)?
         acc = call(mut vm, code, f, .Undefined, [acc, v, .Num(i)]) catch {
             Fault.Throw(e) => fail close_with(mut vm, code, at, caught(mut vm, here, e))?
             Fault.Halt(k) => fail .Halt(k)

@@ -88,18 +88,27 @@ pub fn Normalizer.decompose(n: Normalizer, c: u32, compatible: bool, mut out: Ve
 pub fn Normalizer.reorder(n: Normalizer, mut s: Vec<u32>) {
     let i: u64 = 0
     while i < s.len() {
-        if n.class(s[i]) == 0 {
+        let first = n.class(s[i])
+        if first == 0 {
             i += 1
             continue
         }
-        let end = i
-        let run: Vec<(u32, u32)> = []
-        while end < s.len() && n.class(s[end]) != 0 {
-            run.push((n.class(s[end]), s[end]))
+        let end = i + 1
+        let prev = first
+        let ordered = true
+        while end < s.len() {
+            let c = n.class(s[end])
+            if c == 0 { break }
+            if c < prev { ordered = false }
+            prev = c
             end += 1
         }
-        run.sort_by { a, b => a.0.cmp(b.0) }
-        for k in 0..run.len() { s[i + k] = run[k].1 }
+        if !ordered {
+            let run: Vec<(u32, u32)> = Vec.with_capacity(end - i)
+            for k in i..end { run.push((n.class(s[k]), s[k])) }
+            run.sort_by { a, b => a.0.cmp(b.0) }
+            for k in 0..run.len() { s[i + k] = run[k].1 }
+        }
         i = end
     }
 }
@@ -112,7 +121,7 @@ priv fn Normalizer.pair(n: Normalizer, a: u32, b: u32) -> Option<u32> {
 
 /// Composes each character with the last starter that nothing between them blocks.
 priv fn Normalizer.compose(n: Normalizer, s: [u32]) -> Vec<u32> {
-    let out: Vec<u32> = []
+    let out: Vec<u32> = Vec.with_capacity(s.len())
     let starter: Option<u64> = .None
     let last: u32 = 0
     for c in s {
@@ -133,7 +142,8 @@ priv fn Normalizer.compose(n: Normalizer, s: [u32]) -> Vec<u32> {
 }
 
 pub fn Normalizer.text(n: Normalizer, t: Text, form: NormalForm) -> Text {
-    let s: Vec<u32> = []
+    if t is .Ascii(_) { return t.clone() }
+    let s: Vec<u32> = Vec.with_capacity(t.len())
     let i: u64 = 0
     while i < t.len() {
         let c = t.scalar(i)

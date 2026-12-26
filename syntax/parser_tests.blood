@@ -54,3 +54,18 @@ test "an error says where it is" {
     }
     assert line_col("a\nbc", 3) == (2, 2)
 }
+
+test "line_col counts code points after each kind of line" {
+    assert line_col("abc\ndef\nghi", 0) == (1, 1)
+    assert line_col("abc\ndef\nghi", 3) == (1, 4)
+    assert line_col("abc\ndef\nghi", 4) == (2, 1)
+    assert line_col("abc\ndef\nghi", 10) == (3, 3)
+    assert line_col("café\n😀x", 0) == (1, 1)
+    assert line_col("café\n😀x", 5) == (1, 5)
+    assert line_col("café\n😀x", 6) == (2, 1)
+    assert line_col("café\n😀x", 10) == (2, 2)
+    assert line_col("café\n😀x", 11) == (2, 3)
+
+    // Parser syntax error reports accurate line and column with preallocated arenas.
+    assert eval("const a = 1;\nconst b = 2;\nconst = 3;", Limits { steps: .Some(100_000) }) == "3:7 Unexpected token '='"
+}

@@ -542,3 +542,26 @@ test "dense array map, filter and reduce handle callback mutations" {
 test "fused step jumps and numeric assignments preserve slow paths" {
     check(r#"let s = 0; for (let i = 0; i < 10; i++) s = (s + i * 3) % 17; let str = "a"; for (let i = 0; i < 3; i++) str = str + i; let box = 0; for (let i = 0; i < 3; i++) box = { valueOf() { return i + 5 } } % 4; let big = 0n; for (let i = 0; i < 4; i++) big = big + 2n; let bad = "ok"; try { let v = 0; v = { valueOf() { throw new Error("boom") } } % 3 } catch (e) { bad = e.message } return [s, str, box, Number(big), bad]"#, r#"[16,"a012",3,8,"boom"]"#)
 }
+
+test "a result may share an object but not contain itself" {
+    // Shared non-circular object appears in sibling positions without false cycle detection.
+    check(r#"const shared = { ok: 'ascii', uni: 'café' }; return [shared, { a: shared, b: [shared] }]"#, r#"[{"ok":"ascii","uni":"café"},{"a":{"ok":"ascii","uni":"café"},"b":[{"ok":"ascii","uni":"café"}]}]"#)
+
+    // True circular reference still throws InvalidDataValue.
+    check(r#"const o = {}; o.self = o; return o"#, r#"threw InvalidDataValue: The result contains a circular reference."#)
+
+    // Deep nesting up to 200 levels succeeds; past CROSS_DEPTH (256) throws RangeError.
+    check(r#"let x = 'leaf'; for (let i = 0; i < 40; i++) x = { n: x }; let cur = x; for (let i = 0; i < 40; i++) cur = cur.n; return cur"#, r#""leaf""#)
+    check(r#"let x = 1; for (let i = 0; i < 260; i++) x = [x]; return x"#, r#"threw RangeError: Value exceeds the maximum depth of 256."#)
+
+    // Step and memory limits still hold during crossing.
+    assert eval(
+        r#"const a = []; for (let i = 0; i < 50000; i++) a.push(i); return a"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"const a = []; for (let i = 0; i < 5000; i++) a.push(String(i).padEnd(200, 'x')); return a"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

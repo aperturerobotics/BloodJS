@@ -54,11 +54,15 @@ priv struct Parser {
 
 /// Parses `src`, nested at most `nesting` deep, as a program body. A program that ends in an expression statement returns its value.
 pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
+    let expr_cap = std.num.min(src.len() / 8, 4096)
+    let stmt_cap = std.num.min(src.len() / 24, 1024)
     let p = Parser {
         lx: Lexer { src, pos: 0, names: new_names(), texts: [] }
         tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
         last_end: 0, ctx: Context { is_async: true, top: true }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
-        exprs: [], expr_pos: [], stmts: [], stmt_pos: [], funcs: [], classes: []
+        exprs: Vec.with_capacity(expr_cap), expr_pos: Vec.with_capacity(expr_cap)
+        stmts: Vec.with_capacity(stmt_cap), stmt_pos: Vec.with_capacity(stmt_cap)
+        funcs: [], classes: []
     }
     let body = parse_program(mut p) catch { e =>
         // `await(x)` waits even so, which is the likelier mistake.

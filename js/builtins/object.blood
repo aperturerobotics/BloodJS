@@ -90,10 +90,11 @@ priv fn plain_list_direct(vm: Vm, o: ObjId, mode: IterMode) -> bool {
     let row = vm.heap.objs.index(o)
     if !(vm.heap.objs.slots[row].value.kind is .Plain) || vm.heap.objs.slots[row].value.flags & O_LAZY != 0 { return false }
     let shape = vm.heap.objs.slots[row].value.shape
-    for p in vm.heap.shapes[shape].props {
-        if is_symbol(p.key) { continue }
-        if key_index(p.key) is .Some(_) { return false }
-        if mode != .Keys && has(p.flags, ENUMERABLE) && has(p.flags, ACCESSOR) { return false }
+    if vm.heap.shapes[shape].indexed { return false }
+    if mode != .Keys {
+        for p in vm.heap.shapes[shape].props {
+            if is_name(p.key) && has(p.flags, ENUMERABLE) && has(p.flags, ACCESSOR) { return false }
+        }
     }
     true
 }
@@ -105,9 +106,10 @@ priv fn list_entries(mut vm: Vm, code: Code, a: Args, mode: IterMode) -> Value n
     if plain_list_direct(vm, o, mode) {
         let shape = vm.heap.objs.get(o).shape
         let count = vm.heap.shapes[shape].props.len()
+        let floor = vm.roots.len()
         for i in 0..count {
             let prop = vm.heap.shapes[shape].props[i]
-            if is_symbol(prop.key) || !has(prop.flags, ENUMERABLE) { continue }
+            if !is_name(prop.key) || !has(prop.flags, ENUMERABLE) { continue }
             charge(mut vm.heap, 1)
             tick(mut vm, code)?
             if mode == .Keys {
@@ -117,8 +119,10 @@ priv fn list_entries(mut vm: Vm, code: Code, a: Args, mode: IterMode) -> Value n
             }
             let x = vm.heap.objs.get(o).slots[i]
             if mode == .Entries {
-                let s = key_value(mut vm.heap, prop.key)
+                let _ = hold(mut vm, x)
+                let s = hold(mut vm, key_value(mut vm.heap, prop.key))
                 x = .Object(new_array(mut vm, [s, x]))
+                vm.roots.truncate(floor)
             }
             push_item(mut vm.heap, out, x)
         }

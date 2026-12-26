@@ -68,7 +68,7 @@ test "RegExp Symbol.search fast path and SameValue lastIndex elision" {
     check(r#"
         let called = 0
         const r = /x/
-        r.exec = () => { called++; return { index: 7 } }
-        return ['abc'.search(r), called]
+        r.exec = () => { called++; return { 0: 'x', index: 7, length: 1 } }
+        return ['abcdefghij'.search(r), called]
     "#, r#"[7,1]"#)
 }

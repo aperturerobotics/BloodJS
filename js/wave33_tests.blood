@@ -45,3 +45,40 @@ test "crypto.subtle digest (SHA-1/256/384/512) and HMAC importKey/exportKey/sign
     let big = "const b = new Uint8Array(512 * 1024); return (await crypto.subtle.digest('SHA-256', b)).byteLength"
     assert eval(big, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 }
+
+test "Intl.getCanonicalLocales, Intl.Locale, Intl.PluralRules, and Intl.ListFormat" {
+    let basic = """
+        const canon = Intl.getCanonicalLocales(['EN-us', 'fr', 'en-US']);
+        const loc = new Intl.Locale('en-US', { hourCycle: 'h23', numeric: true, calendar: 'gregory' });
+        const maxLoc = new Intl.Locale('en').maximize();
+        const minLoc = maxLoc.minimize();
+
+        const prCard = new Intl.PluralRules('en-US');
+        const prOrd = new Intl.PluralRules('en-US', { type: 'ordinal' });
+        const prFrac = new Intl.PluralRules('en-US', { minimumFractionDigits: 1 });
+        const cardRes = [prCard.select(0), prCard.select(1), prCard.select(2), prFrac.select(1)];
+        const ordRes = [prOrd.select(1), prOrd.select(2), prOrd.select(3), prOrd.select(4), prOrd.select(11), prOrd.select(21), prOrd.selectRange(1, 2)];
+
+        const lfConj = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' });
+        const lfDisj = new Intl.ListFormat('en', { style: 'short', type: 'disjunction' });
+        const lfUnit = new Intl.ListFormat('en', { style: 'narrow', type: 'unit' });
+        const parts = lfConj.formatToParts(['A', 'B', 'C']).map(p => p.type + ':' + p.value);
+
+        let nonStrErr = '';
+        try { lfConj.format(['a', 2]); } catch (e) { nonStrErr = e.name; }
+        let badTagErr = '';
+        try { new Intl.Locale('not_a_valid_tag!'); } catch (e) { badTagErr = e.name; }
+
+        return [
+            canon,
+            loc.baseName, loc.language, loc.region, loc.hourCycle, loc.numeric, loc.calendar, loc.toString(),
+            maxLoc.toString(), minLoc.toString(),
+            cardRes, ordRes, prOrd.resolvedOptions().pluralCategories,
+            lfConj.format(['A', 'B', 'C']), lfDisj.format(['X', 'Y']), lfUnit.format(['1m', '2s']),
+            parts, lfConj.resolvedOptions().type,
+            Object.prototype.toString.call(Intl),
+            nonStrErr, badTagErr
+        ];
+    """
+    assert eval(basic, Limits { stress: true }) == "[[\"en-US\",\"fr\"],\"en-US\",\"en\",\"US\",\"h23\",true,\"gregory\",\"en-US-u-ca-gregory-hc-h23-kn\",\"en-Latn-US\",\"en\",[\"other\",\"one\",\"other\",\"other\"],[\"one\",\"two\",\"few\",\"other\",\"other\",\"one\",\"two\"],[\"one\",\"two\",\"few\",\"other\"],\"A, B, and C\",\"X or Y\",\"1m 2s\",[\"element:A\",\"literal:, \",\"element:B\",\"literal:, and \",\"element:C\"],\"conjunction\",\"[object Intl]\",\"TypeError\",\"RangeError\"]"
+}

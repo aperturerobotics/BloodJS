@@ -51,6 +51,7 @@ priv fn install_subtle_crypto(mut vm: Vm) {
     if find_data(vm, vm.realm.global, ck) is .Some(.Object(c)) {
         add_prop(mut vm.heap, c, name(mut vm.heap, "subtle"), .Object(subtle), F_ALL)
     }
+    install_intl(mut vm)
 }
 
 priv fn crypto_illegal_constructor(mut vm: Vm, code: Code, _a: Args) -> Value fails { Fault } {

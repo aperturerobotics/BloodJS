@@ -1,0 +1,573 @@
+/// ECMA-402 `Intl`: `Intl.getCanonicalLocales`, `Intl.Locale`, `Intl.PluralRules`, and `Intl.ListFormat`.
+namespace js
+
+priv fn install_intl(mut vm: Vm) {
+    let object = vm.realm.object
+    let intl = new_object(mut vm)
+    methods(mut vm, intl, [("getCanonicalLocales", 1, .IntlGetCanonicalLocales)])
+    tag(mut vm, intl, "Intl")
+
+    // Intl.Locale
+    let lp = proto_object(mut vm, object)
+    let lc = native_fn(mut vm, "Locale", 1, .IntlLocaleConstructor, [.Object(lp)])
+    add_prop(mut vm.heap, lc, K_PROTOTYPE, .Object(lp), F_NONE)
+    add_prop(mut vm.heap, lp, K_CONSTRUCTOR, .Object(lc), F_HIDDEN)
+    for g in [
+        ("baseName", Native.IntlLocaleBaseName), ("language", Native.IntlLocaleLanguage)
+        ("script", Native.IntlLocaleScript), ("region", Native.IntlLocaleRegion)
+        ("calendar", Native.IntlLocaleCalendar), ("numberingSystem", Native.IntlLocaleNumberingSystem)
+        ("collation", Native.IntlLocaleCollation), ("hourCycle", Native.IntlLocaleHourCycle)
+        ("caseFirst", Native.IntlLocaleCaseFirst), ("numeric", Native.IntlLocaleNumeric)
+    ] {
+        getter(mut vm, lp, name(mut vm.heap, g.0), g.0, g.1)
+    }
+    methods(mut vm, lp, [("toString", 0, .IntlLocaleToString)])
+    let lmax = native_fn(mut vm, "maximize", 0, .IntlLocaleMaximize, [.Object(lp)])
+    add_prop(mut vm.heap, lp, name(mut vm.heap, "maximize"), .Object(lmax), F_HIDDEN)
+    let lmin = native_fn(mut vm, "minimize", 0, .IntlLocaleMinimize, [.Object(lp)])
+    add_prop(mut vm.heap, lp, name(mut vm.heap, "minimize"), .Object(lmin), F_HIDDEN)
+    tag(mut vm, lp, "Intl.Locale")
+    add_prop(mut vm.heap, intl, name(mut vm.heap, "Locale"), .Object(lc), F_HIDDEN)
+
+    // Intl.PluralRules
+    let prp = proto_object(mut vm, object)
+    let prc = native_fn(mut vm, "PluralRules", 0, .IntlPluralRulesConstructor, [.Object(prp)])
+    add_prop(mut vm.heap, prc, K_PROTOTYPE, .Object(prp), F_NONE)
+    add_prop(mut vm.heap, prp, K_CONSTRUCTOR, .Object(prc), F_HIDDEN)
+    methods(mut vm, prp, [
+        ("select", 1, .IntlPluralRulesSelect), ("selectRange", 2, .IntlPluralRulesSelectRange)
+        ("resolvedOptions", 0, .IntlPluralRulesResolvedOptions)
+    ])
+    tag(mut vm, prp, "Intl.PluralRules")
+    add_prop(mut vm.heap, intl, name(mut vm.heap, "PluralRules"), .Object(prc), F_HIDDEN)
+
+    // Intl.ListFormat
+    let lfp = proto_object(mut vm, object)
+    let lfc = native_fn(mut vm, "ListFormat", 0, .IntlListFormatConstructor, [.Object(lfp)])
+    add_prop(mut vm.heap, lfc, K_PROTOTYPE, .Object(lfp), F_NONE)
+    add_prop(mut vm.heap, lfp, K_CONSTRUCTOR, .Object(lfc), F_HIDDEN)
+    methods(mut vm, lfp, [
+        ("format", 1, .IntlListFormatFormat), ("formatToParts", 1, .IntlListFormatFormatToParts)
+        ("resolvedOptions", 0, .IntlListFormatResolvedOptions)
+    ])
+    tag(mut vm, lfp, "Intl.ListFormat")
+    add_prop(mut vm.heap, intl, name(mut vm.heap, "ListFormat"), .Object(lfc), F_HIDDEN)
+
+    global(mut vm, "Intl", .Object(intl))
+}
+
+priv fn canonical_locale_tag(l: Locale) -> str {
+    let out = l.language.clone()
+    if !l.script.is_empty() { out.push("-"); out.push(l.script) }
+    if !l.area.is_empty() { out.push("-"); out.push(l.area) }
+    let has_u = !l.collation.is_empty() || !l.first.is_empty() || !l.numeric.is_empty() || !l.numbers.is_empty()
+    if has_u {
+        out.push("-u")
+        if !l.collation.is_empty() { out.push("-co-"); out.push(l.collation) }
+        if !l.first.is_empty() { out.push("-kf-"); out.push(l.first) }
+        if !l.numeric.is_empty() { out.push("-kn-"); out.push(l.numeric) }
+        if !l.numbers.is_empty() { out.push("-nu-"); out.push(l.numbers) }
+    }
+    out
+}
+
+priv fn intl_get_canonical_locales(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let v = arg(vm, a, 0)
+    if v is .Undefined {
+        vm.roots.truncate(floor)
+        return .Object(out)
+    }
+    let seen: Set<str> = Set.new()
+    if v is .Str(s) {
+        let raw = flat_text(mut vm, s).to_utf8()
+        let .Some(l) = read_locale(raw) else { fail range_error(mut vm, code, "Invalid language tag: $raw") }
+        let canon = canonical_locale_tag(l)
+        append_item(mut vm, code, out, str_value(mut vm.heap, canon))?
+        vm.roots.truncate(floor)
+        return .Object(out)
+    }
+    let o = hold_obj(mut vm, to_object(mut vm, code, v)?)
+    let len = length_of(mut vm, code, o)?.to_u64()
+    for i in 0..len {
+        tick(mut vm, code)?
+        if !has_index(mut vm, code, o, i)? { continue }
+        let item_v = hold(mut vm, get_index(mut vm, code, o, i)?)
+        if !(item_v is .Str(_) | .Object(_)) {
+            vm.roots.truncate(floor)
+            fail type_error(mut vm, code, "Language ID should be string or object.")
+        }
+        let raw = to_text(mut vm, code, item_v)?.to_utf8()
+        let .Some(l) = read_locale(raw) else {
+            vm.roots.truncate(floor)
+            fail range_error(mut vm, code, "Invalid language tag: $raw")
+        }
+        let canon = canonical_locale_tag(l)
+        if seen.insert(canon.clone()) { append_item(mut vm, code, out, str_value(mut vm.heap, canon))? }
+    }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+// Intl.Locale.
+
+priv fn this_intl_locale(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .IntlLocale { return o } }
+    fail type_error(mut vm, code, "Intl.Locale.prototype.$prop called on incompatible receiver.")
+}
+
+priv struct LocaleFields {
+    lang: str
+    script: str
+    area: str
+    cal: str
+    numsys: str
+    col: str
+    hc: str
+    kf: str
+    numeric: bool
+}
+
+priv fn make_intl_locale(mut vm: Vm, proto: ObjId, f: LocaleFields) -> ObjId {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, proto)
+    let v0 = hold(mut vm, str_value(mut vm.heap, f.lang))
+    let v1 = hold(mut vm, if f.script.is_empty() { .Undefined } else { str_value(mut vm.heap, f.script) })
+    let v2 = hold(mut vm, if f.area.is_empty() { .Undefined } else { str_value(mut vm.heap, f.area) })
+    let v3 = hold(mut vm, if f.cal.is_empty() { .Undefined } else { str_value(mut vm.heap, f.cal) })
+    let v4 = hold(mut vm, if f.numsys.is_empty() { .Undefined } else { str_value(mut vm.heap, f.numsys) })
+    let v5 = hold(mut vm, if f.col.is_empty() { .Undefined } else { str_value(mut vm.heap, f.col) })
+    let v6 = hold(mut vm, if f.hc.is_empty() { .Undefined } else { str_value(mut vm.heap, f.hc) })
+    let v7 = hold(mut vm, if f.kf.is_empty() { .Undefined } else { str_value(mut vm.heap, f.kf) })
+    let o = add_obj(mut vm.heap, .Some(proto), .IntlLocale)
+    set_items(mut vm.heap, o, [v0, v1, v2, v3, v4, v5, v6, v7, .Bool(f.numeric)])
+    vm.roots.truncate(floor)
+    o
+}
+
+priv fn locale_base_name_str(mut vm: Vm, o: ObjId) -> str {
+    let out = if item(vm.heap, o, 0) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "und" }
+    if item(vm.heap, o, 1) is .Str(s) { out.push("-"); out.push(flat_text(mut vm, s).to_utf8()) }
+    if item(vm.heap, o, 2) is .Str(s) { out.push("-"); out.push(flat_text(mut vm, s).to_utf8()) }
+    out
+}
+
+priv fn locale_full_tag_str(mut vm: Vm, o: ObjId) -> str {
+    let out = locale_base_name_str(mut vm, o)
+    let cal = if item(vm.heap, o, 3) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let col = if item(vm.heap, o, 5) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let hc = if item(vm.heap, o, 6) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let kf = if item(vm.heap, o, 7) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let num = item(vm.heap, o, 8) is .Bool(true)
+    let nu = if item(vm.heap, o, 4) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    if !cal.is_empty() || !col.is_empty() || !hc.is_empty() || !kf.is_empty() || num || !nu.is_empty() {
+        out.push("-u")
+        if !cal.is_empty() { out.push("-ca-"); out.push(cal) }
+        if !col.is_empty() { out.push("-co-"); out.push(col) }
+        if !hc.is_empty() { out.push("-hc-"); out.push(hc) }
+        if !kf.is_empty() { out.push("-kf-"); out.push(kf) }
+        if num { out.push("-kn") }
+        if !nu.is_empty() { out.push("-nu-"); out.push(nu) }
+    }
+    out
+}
+
+priv fn intl_locale_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Intl.Locale requires 'new'.") }
+    need_args(mut vm, code, a, "Intl.Locale", 1)?
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let tag_v = arg(vm, a, 0)
+    if !(tag_v is .Str(_) | .Object(_)) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Intl.Locale tag must be a string or Locale.")
+    }
+    let raw = if tag_v is .Object(to) && kind_of(vm.heap, to) is .IntlLocale {
+        locale_full_tag_str(mut vm, to)
+    } else {
+        to_text(mut vm, code, tag_v)?.to_utf8()
+    }
+    let .Some(parsed) = read_locale(raw) else {
+        vm.roots.truncate(floor)
+        fail range_error(mut vm, code, "Invalid language tag: $raw")
+    }
+    let lang = parsed.language
+    let script = parsed.script
+    let area = parsed.area
+    let cal = ""
+    let numsys = parsed.numbers
+    let col = parsed.collation
+    let hc = ""
+    let kf = parsed.first
+    let numeric = parsed.numeric == "true"
+
+    let opts = arg(vm, a, 1)
+    if opts is .Object(oo) {
+        let lv = get(mut vm, code, opts, oo, name(mut vm.heap, "language"))?
+        if !(lv is .Undefined) {
+            let ls = to_text(mut vm, code, lv)?.to_utf8()
+            if !is_letters(ls) || ls.len() < 2 || ls.len() > 3 { fail range_error(mut vm, code, "Invalid language: $ls") }
+            lang = std.text.ascii_lower_str(ls)
+        }
+        let sv = get(mut vm, code, opts, oo, name(mut vm.heap, "script"))?
+        if !(sv is .Undefined) {
+            let ss = to_text(mut vm, code, sv)?.to_utf8()
+            if ss.len() != 4 || !is_letters(ss) { fail range_error(mut vm, code, "Invalid script: $ss") }
+            script = "${std.text.upper(ss[0..1])}${std.text.lower(ss[1..])}"
+        }
+        let rv = get(mut vm, code, opts, oo, name(mut vm.heap, "region"))?
+        if !(rv is .Undefined) {
+            let rs = to_text(mut vm, code, rv)?.to_utf8()
+            if !(rs.len() == 2 && is_letters(rs) || rs.len() == 3 && is_digits(rs)) { fail range_error(mut vm, code, "Invalid region: $rs") }
+            area = std.text.ascii_upper_str(rs)
+        }
+        let cav = get(mut vm, code, opts, oo, name(mut vm.heap, "calendar"))?
+        if !(cav is .Undefined) { cal = std.text.ascii_lower_str(to_text(mut vm, code, cav)?.to_utf8()) }
+        let nsv = get(mut vm, code, opts, oo, name(mut vm.heap, "numberingSystem"))?
+        if !(nsv is .Undefined) { numsys = std.text.ascii_lower_str(to_text(mut vm, code, nsv)?.to_utf8()) }
+        let cov = get(mut vm, code, opts, oo, name(mut vm.heap, "collation"))?
+        if !(cov is .Undefined) { col = std.text.ascii_lower_str(to_text(mut vm, code, cov)?.to_utf8()) }
+        let hcv = get(mut vm, code, opts, oo, name(mut vm.heap, "hourCycle"))?
+        if !(hcv is .Undefined) {
+            let hs = to_text(mut vm, code, hcv)?.to_utf8()
+            if !(hs is "h11" | "h12" | "h23" | "h24") { fail range_error(mut vm, code, "Invalid hourCycle: $hs") }
+            hc = hs
+        }
+        let kfv = get(mut vm, code, opts, oo, name(mut vm.heap, "caseFirst"))?
+        if !(kfv is .Undefined) {
+            let ks = to_text(mut vm, code, kfv)?.to_utf8()
+            if !(ks is "upper" | "lower" | "false") { fail range_error(mut vm, code, "Invalid caseFirst: $ks") }
+            kf = ks
+        }
+        let numv = get(mut vm, code, opts, oo, name(mut vm.heap, "numeric"))?
+        if !(numv is .Undefined) { numeric = truthy(vm, numv) }
+    } else if !is_nullish(opts) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Intl.Locale options must be an object.")
+    }
+
+    let out = make_intl_locale(mut vm, proto, LocaleFields { lang, script, area, cal, numsys, col, hc, kf, numeric })
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn intl_locale_base_name(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_intl_locale(mut vm, code, a, "baseName")?
+    str_value(mut vm.heap, locale_base_name_str(mut vm, o))
+}
+priv fn intl_locale_slot(mut vm: Vm, code: Code, a: Args, prop: str, at: u64) -> Value fails { Fault } {
+    item(vm.heap, this_intl_locale(mut vm, code, a, prop)?, at)
+}
+priv fn intl_locale_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_intl_locale(mut vm, code, a, "toString")?
+    str_value(mut vm.heap, locale_full_tag_str(mut vm, o))
+}
+
+priv fn likely_subtags(lang: str) -> (str, str) {
+    match lang {
+        "en" => ("Latn", "US"), "fr" => ("Latn", "FR"), "de" => ("Latn", "DE"), "es" => ("Latn", "ES")
+        "pt" => ("Latn", "BR"), "it" => ("Latn", "IT"), "zh" => ("Hans", "CN"), "ja" => ("Jpan", "JP")
+        "ko" => ("Kore", "KR"), "ru" => ("Cyrl", "RU"), "ar" => ("Arab", "EG"), "hi" => ("Deva", "IN")
+        _ => ("Latn", "US")
+    }
+}
+
+priv fn intl_locale_maximize(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_intl_locale(mut vm, code, a, "maximize")?
+    let proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let lang = if item(vm.heap, o, 0) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "en" }
+    let (def_sc, def_reg) = likely_subtags(lang)
+    let sc = if item(vm.heap, o, 1) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { def_sc }
+    let reg = if item(vm.heap, o, 2) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { def_reg }
+    let cal = if item(vm.heap, o, 3) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let nu = if item(vm.heap, o, 4) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let col = if item(vm.heap, o, 5) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let hc = if item(vm.heap, o, 6) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let kf = if item(vm.heap, o, 7) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let num = item(vm.heap, o, 8) is .Bool(true)
+    .Object(make_intl_locale(mut vm, proto, LocaleFields { lang, script: sc, area: reg, cal, numsys: nu, col, hc, kf, numeric: num }))
+}
+
+priv fn intl_locale_minimize(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_intl_locale(mut vm, code, a, "minimize")?
+    let proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let lang = if item(vm.heap, o, 0) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "en" }
+    let (def_sc, def_reg) = likely_subtags(lang)
+    let sc = if item(vm.heap, o, 1) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let reg = if item(vm.heap, o, 2) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    if sc == def_sc { sc = "" }
+    if reg == def_reg && sc.is_empty() { reg = "" }
+    let cal = if item(vm.heap, o, 3) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let nu = if item(vm.heap, o, 4) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let col = if item(vm.heap, o, 5) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let hc = if item(vm.heap, o, 6) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let kf = if item(vm.heap, o, 7) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }
+    let num = item(vm.heap, o, 8) is .Bool(true)
+    .Object(make_intl_locale(mut vm, proto, LocaleFields { lang, script: sc, area: reg, cal, numsys: nu, col, hc, kf, numeric: num }))
+}
+
+// Intl.PluralRules.
+
+priv fn this_plural_rules(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .IntlPluralRules { return o } }
+    fail type_error(mut vm, code, "Intl.PluralRules.prototype.$prop called on incompatible receiver.")
+}
+
+priv fn intl_plural_rules_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, if a.target is .Undefined { usual } else { target_proto(mut vm, code, a.target, usual)? })
+    let loc = chosen_locale(mut vm, code, arg(vm, a, 0), "Intl.PluralRules")?
+    let loc_str = canonical_locale_tag(loc)
+    let ptype = "cardinal"
+    let min_int: f64 = 1.0
+    let min_frac: f64 = 0.0
+    let max_frac: f64 = 3.0
+    let opts = arg(vm, a, 1)
+    if opts is .Object(oo) {
+        let tv = get(mut vm, code, opts, oo, name(mut vm.heap, "type"))?
+        if !(tv is .Undefined) {
+            let ts = to_text(mut vm, code, tv)?.to_utf8()
+            if !(ts is "cardinal" | "ordinal") { fail range_error(mut vm, code, "Invalid PluralRules type: $ts") }
+            ptype = ts
+        }
+        let miv = get(mut vm, code, opts, oo, name(mut vm.heap, "minimumIntegerDigits"))?
+        if !(miv is .Undefined) {
+            let n = to_int(mut vm, code, miv)?
+            if n < 1.0 || n > 21.0 { fail range_error(mut vm, code, "minimumIntegerDigits out of range.") }
+            min_int = n
+        }
+        let mfv = get(mut vm, code, opts, oo, name(mut vm.heap, "minimumFractionDigits"))?
+        if !(mfv is .Undefined) {
+            let n = to_int(mut vm, code, mfv)?
+            if n < 0.0 || n > 20.0 { fail range_error(mut vm, code, "minimumFractionDigits out of range.") }
+            min_frac = n
+            if max_frac < min_frac { max_frac = min_frac }
+        }
+        let xfv = get(mut vm, code, opts, oo, name(mut vm.heap, "maximumFractionDigits"))?
+        if !(xfv is .Undefined) {
+            let n = to_int(mut vm, code, xfv)?
+            if n < min_frac || n > 20.0 { fail range_error(mut vm, code, "maximumFractionDigits out of range.") }
+            max_frac = n
+        }
+    } else if !is_nullish(opts) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Intl.PluralRules options must be an object.")
+    }
+    let lv = hold(mut vm, str_value(mut vm.heap, loc_str))
+    let pv = hold(mut vm, str_value(mut vm.heap, ptype))
+    let o = add_obj(mut vm.heap, .Some(proto), .IntlPluralRules)
+    set_items(mut vm.heap, o, [lv, pv, .Num(min_int), .Num(min_frac), .Num(max_frac)])
+    vm.roots.truncate(floor)
+    .Object(o)
+}
+
+priv fn select_plural_cat(is_ord: bool, min_frac: f64, n: f64) -> str {
+    if !n.is_finite() { return "other" }
+    let x = n.abs()
+    if is_ord {
+        let xi = x.trunc()
+        if xi != x { return "other" }
+        let m10 = xi % 10.0
+        let m100 = xi % 100.0
+        if m10 == 1.0 && m100 != 11.0 { return "one" }
+        if m10 == 2.0 && m100 != 12.0 { return "two" }
+        if m10 == 3.0 && m100 != 13.0 { return "few" }
+        return "other"
+    }
+    if x == 1.0 && min_frac == 0.0 { "one" } else { "other" }
+}
+
+priv fn intl_plural_rules_select(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_plural_rules(mut vm, code, a, "select")?
+    let n = to_number(mut vm, code, arg(vm, a, 0))?
+    let is_ord = item(vm.heap, o, 1) is .Str(s) && flat_text(mut vm, s).to_utf8() == "ordinal"
+    let min_frac = if item(vm.heap, o, 3) is .Num(mf) { mf } else { 0.0 }
+    str_value(mut vm.heap, select_plural_cat(is_ord, min_frac, n))
+}
+
+priv fn intl_plural_rules_select_range(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_plural_rules(mut vm, code, a, "selectRange")?
+    let sv = arg(vm, a, 0)
+    let ev = arg(vm, a, 1)
+    if sv is .Undefined || ev is .Undefined { fail type_error(mut vm, code, "Intl.PluralRules.selectRange requires start and end.") }
+    let sn = to_number(mut vm, code, sv)?
+    let en = to_number(mut vm, code, ev)?
+    if sn.is_nan() || en.is_nan() { fail range_error(mut vm, code, "Intl.PluralRules.selectRange received NaN.") }
+    let is_ord = item(vm.heap, o, 1) is .Str(s) && flat_text(mut vm, s).to_utf8() == "ordinal"
+    let min_frac = if item(vm.heap, o, 3) is .Num(mf) { mf } else { 0.0 }
+    str_value(mut vm.heap, select_plural_cat(is_ord, min_frac, en))
+}
+
+priv fn intl_plural_rules_resolved_options(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_plural_rules(mut vm, code, a, "resolvedOptions")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let out = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, out, name(mut vm.heap, "locale"), item(vm.heap, o, 0), F_ALL)
+    add_prop(mut vm.heap, out, name(mut vm.heap, "type"), item(vm.heap, o, 1), F_ALL)
+    add_prop(mut vm.heap, out, name(mut vm.heap, "minimumIntegerDigits"), item(vm.heap, o, 2), F_ALL)
+    add_prop(mut vm.heap, out, name(mut vm.heap, "minimumFractionDigits"), item(vm.heap, o, 3), F_ALL)
+    add_prop(mut vm.heap, out, name(mut vm.heap, "maximumFractionDigits"), item(vm.heap, o, 4), F_ALL)
+    let is_ord = item(vm.heap, o, 1) is .Str(s) && flat_text(mut vm, s).to_utf8() == "ordinal"
+    let cats = hold_obj(mut vm, new_array(mut vm, []))
+    if is_ord {
+        for c in ["one", "two", "few", "other"] { push_item(mut vm.heap, cats, str_value(mut vm.heap, c)) }
+    } else {
+        for c in ["one", "other"] { push_item(mut vm.heap, cats, str_value(mut vm.heap, c)) }
+    }
+    add_prop(mut vm.heap, out, name(mut vm.heap, "pluralCategories"), .Object(cats), F_ALL)
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+// Intl.ListFormat.
+
+priv fn this_list_format(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .IntlListFormat { return o } }
+    fail type_error(mut vm, code, "Intl.ListFormat.prototype.$prop called on incompatible receiver.")
+}
+
+priv fn intl_list_format_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Intl.ListFormat requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let loc = chosen_locale(mut vm, code, arg(vm, a, 0), "Intl.ListFormat")?
+    let loc_str = canonical_locale_tag(loc)
+    let ltype = "conjunction"
+    let style = "long"
+    let opts = arg(vm, a, 1)
+    if opts is .Object(oo) {
+        let tv = get(mut vm, code, opts, oo, name(mut vm.heap, "type"))?
+        if !(tv is .Undefined) {
+            let ts = to_text(mut vm, code, tv)?.to_utf8()
+            if !(ts is "conjunction" | "disjunction" | "unit") { fail range_error(mut vm, code, "Invalid ListFormat type: $ts") }
+            ltype = ts
+        }
+        let sv = get(mut vm, code, opts, oo, name(mut vm.heap, "style"))?
+        if !(sv is .Undefined) {
+            let ss = to_text(mut vm, code, sv)?.to_utf8()
+            if !(ss is "long" | "short" | "narrow") { fail range_error(mut vm, code, "Invalid ListFormat style: $ss") }
+            style = ss
+        }
+    } else if !is_nullish(opts) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Intl.ListFormat options must be an object.")
+    }
+    let lv = hold(mut vm, str_value(mut vm.heap, loc_str))
+    let tv = hold(mut vm, str_value(mut vm.heap, ltype))
+    let sv = hold(mut vm, str_value(mut vm.heap, style))
+    let o = add_obj(mut vm.heap, .Some(proto), .IntlListFormat)
+    set_items(mut vm.heap, o, [lv, tv, sv])
+    vm.roots.truncate(floor)
+    .Object(o)
+}
+
+priv fn collect_string_list(mut vm: Vm, code: Code, v: Value) -> ObjId needs { Host } fails { Fault } {
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    if v is .Undefined { return out }
+    let at = iter_operands(mut vm, code, v)?
+    while iter_next(mut vm, code, at)? is .Some(raw) {
+        let step_floor = vm.roots.len()
+        let x = hold(mut vm, raw)
+        tick(mut vm, code)?
+        if !(x is .Str(_)) {
+            drop_values(mut vm, 2)
+            vm.roots.truncate(step_floor)
+            fail type_error(mut vm, code, "Intl.ListFormat iterable elements must be strings.")
+        }
+        append_item(mut vm, code, out, x)?
+        vm.roots.truncate(step_floor)
+    }
+    drop_values(mut vm, 2)
+    out
+}
+
+priv fn list_separators(ltype: str, style: str) -> (str, str, str) {
+    // (pair_sep, mid_sep, end_sep)
+    match ltype {
+        "disjunction" => (" or ", ", ", ", or ")
+        "unit" => if style == "narrow" { (" ", " ", " ") } else { (", ", ", ", ", ") }
+        _ => match style {
+            "short" => (" & ", ", ", ", & ")
+            "narrow" => (", ", ", ", ", ")
+            _ => (" and ", ", ", ", and ")
+        }
+    }
+}
+
+priv fn intl_list_format_format(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_list_format(mut vm, code, a, "format")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let list = collect_string_list(mut vm, code, arg(vm, a, 0))?
+    let n = vm.heap.objs.get(list).items.len()
+    if n == 0 { vm.roots.truncate(floor); return str_value(mut vm.heap, "") }
+    if n == 1 { let r = item(vm.heap, list, 0); vm.roots.truncate(floor); return r }
+    let ltype = if item(vm.heap, o, 1) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "conjunction" }
+    let style = if item(vm.heap, o, 2) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "long" }
+    let (pair_sep, mid_sep, end_sep) = list_separators(ltype, style)
+    let out = TextBuilder.new()
+    for i in 0..n {
+        tick(mut vm, code)?
+        if i > 0 {
+            let sep = if n == 2 { pair_sep } else if i == n - 1 { end_sep } else { mid_sep }
+            out.push_str(sep)
+        }
+        if item(vm.heap, list, i) is .Str(s) { out.push_text(flat_text(mut vm, s)) }
+        if out.len() > MAX_STRING { vm.roots.truncate(floor); fail too_long(mut vm, code) }
+    }
+    let res = made_text(mut vm, code, out.finish())?
+    vm.roots.truncate(floor)
+    res
+}
+
+priv fn push_list_part(mut vm: Vm, code: Code, out: ObjId, ptype: str, val: Value) needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold(mut vm, val)
+    let obj = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, obj, name(mut vm.heap, "type"), str_value(mut vm.heap, ptype), F_ALL)
+    add_prop(mut vm.heap, obj, K_VALUE, val, F_ALL)
+    append_item(mut vm, code, out, .Object(obj))?
+    vm.roots.truncate(floor)
+}
+
+priv fn intl_list_format_format_to_parts(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_list_format(mut vm, code, a, "formatToParts")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let list = collect_string_list(mut vm, code, arg(vm, a, 0))?
+    let n = vm.heap.objs.get(list).items.len()
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let ltype = if item(vm.heap, o, 1) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "conjunction" }
+    let style = if item(vm.heap, o, 2) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "long" }
+    let (pair_sep, mid_sep, end_sep) = list_separators(ltype, style)
+    for i in 0..n {
+        tick(mut vm, code)?
+        if i > 0 {
+            let sep = if n == 2 { pair_sep } else if i == n - 1 { end_sep } else { mid_sep }
+            push_list_part(mut vm, code, out, "literal", str_value(mut vm.heap, sep))?
+        }
+        push_list_part(mut vm, code, out, "element", item(vm.heap, list, i))?
+    }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn intl_list_format_resolved_options(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_list_format(mut vm, code, a, "resolvedOptions")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let out = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, out, name(mut vm.heap, "locale"), item(vm.heap, o, 0), F_ALL)
+    add_prop(mut vm.heap, out, name(mut vm.heap, "type"), item(vm.heap, o, 1), F_ALL)
+    add_prop(mut vm.heap, out, name(mut vm.heap, "style"), item(vm.heap, o, 2), F_ALL)
+    vm.roots.truncate(floor)
+    .Object(out)
+}

@@ -114,7 +114,7 @@ priv fn kind_tag(k: Kind) -> str {
         .Headers => "Headers"
         .TextEncoder => "TextEncoder"
         .TextDecoder { .. } => "TextDecoder"
-        .Plain | .RawJson(_) | .DisposableStack { .. } | .AsyncDisposableStack { .. } | .Blob | .File | .FormData | .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .IterHelper { .. } | .IterWrapper | .AsyncFromSync | .RegExpIter | .Coroutine(_) | .Accessor | .PairIter { .. } | .Proxy { .. } | .Event | .EventTarget | .AbortSignal | .AbortController | .SubtleCrypto | .CryptoKey => "Object"
+        .Plain | .RawJson(_) | .DisposableStack { .. } | .AsyncDisposableStack { .. } | .Blob | .File | .FormData | .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .IterHelper { .. } | .IterWrapper | .AsyncFromSync | .RegExpIter | .Coroutine(_) | .Accessor | .PairIter { .. } | .Proxy { .. } | .Event | .EventTarget | .AbortSignal | .AbortController | .SubtleCrypto | .CryptoKey | .IntlLocale | .IntlPluralRules | .IntlListFormat => "Object"
     }
 }
 

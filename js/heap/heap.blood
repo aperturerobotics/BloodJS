@@ -158,6 +158,9 @@ pub enum Kind {
     Headers
     SubtleCrypto
     CryptoKey
+    IntlLocale
+    IntlPluralRules
+    IntlListFormat
     /// Goes through a list of pairs. `items` holds the list, or nothing once it is done.
     PairIter { at: u32, mode: IterMode }
     /// `items` holds the getter and the setter.

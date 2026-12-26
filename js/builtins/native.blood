@@ -101,7 +101,11 @@ pub enum Native {
     AbortSignalConstructor, AbortSignalAborted, AbortSignalReason, AbortSignalOnAbortGet, AbortSignalOnAbortSet, AbortSignalThrowIfAborted
     AbortSignalAbort, AbortSignalAny, AbortControllerConstructor, AbortControllerSignal, AbortControllerAbort, CryptoIllegalConstructor
     CryptoKeyAlgorithm, CryptoKeyExtractable, CryptoKeyType, CryptoKeyUsages, SubtleDigest, SubtleExportKey
-    SubtleImportKey, SubtleSign, SubtleVerify
+    SubtleImportKey, SubtleSign, SubtleVerify, IntlGetCanonicalLocales, IntlListFormatConstructor, IntlListFormatFormat
+    IntlListFormatFormatToParts, IntlListFormatResolvedOptions, IntlLocaleBaseName, IntlLocaleCalendar, IntlLocaleCaseFirst, IntlLocaleCollation
+    IntlLocaleConstructor, IntlLocaleHourCycle, IntlLocaleLanguage, IntlLocaleMaximize, IntlLocaleMinimize, IntlLocaleNumberingSystem
+    IntlLocaleNumeric, IntlLocaleRegion, IntlLocaleScript, IntlLocaleToString, IntlPluralRulesConstructor, IntlPluralRulesResolvedOptions
+    IntlPluralRulesSelect, IntlPluralRulesSelectRange
     BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
 }
 
@@ -647,6 +651,29 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .SubtleImportKey => subtle_import_key(mut vm, code, a)?
         .SubtleSign => subtle_sign(mut vm, code, a)?
         .SubtleVerify => subtle_verify(mut vm, code, a)?
+        .IntlGetCanonicalLocales => intl_get_canonical_locales(mut vm, code, a)?
+        .IntlListFormatConstructor => intl_list_format_constructor(mut vm, code, a)?
+        .IntlListFormatFormat => intl_list_format_format(mut vm, code, a)?
+        .IntlListFormatFormatToParts => intl_list_format_format_to_parts(mut vm, code, a)?
+        .IntlListFormatResolvedOptions => intl_list_format_resolved_options(mut vm, code, a)?
+        .IntlLocaleBaseName => intl_locale_base_name(mut vm, code, a)?
+        .IntlLocaleCalendar => intl_locale_slot(mut vm, code, a, "calendar", 3)?
+        .IntlLocaleCaseFirst => intl_locale_slot(mut vm, code, a, "caseFirst", 7)?
+        .IntlLocaleCollation => intl_locale_slot(mut vm, code, a, "collation", 5)?
+        .IntlLocaleConstructor => intl_locale_constructor(mut vm, code, a)?
+        .IntlLocaleHourCycle => intl_locale_slot(mut vm, code, a, "hourCycle", 6)?
+        .IntlLocaleLanguage => intl_locale_slot(mut vm, code, a, "language", 0)?
+        .IntlLocaleMaximize => intl_locale_maximize(mut vm, code, a)?
+        .IntlLocaleMinimize => intl_locale_minimize(mut vm, code, a)?
+        .IntlLocaleNumberingSystem => intl_locale_slot(mut vm, code, a, "numberingSystem", 4)?
+        .IntlLocaleNumeric => intl_locale_slot(mut vm, code, a, "numeric", 8)?
+        .IntlLocaleRegion => intl_locale_slot(mut vm, code, a, "region", 2)?
+        .IntlLocaleScript => intl_locale_slot(mut vm, code, a, "script", 1)?
+        .IntlLocaleToString => intl_locale_to_string(mut vm, code, a)?
+        .IntlPluralRulesConstructor => intl_plural_rules_constructor(mut vm, code, a)?
+        .IntlPluralRulesResolvedOptions => intl_plural_rules_resolved_options(mut vm, code, a)?
+        .IntlPluralRulesSelect => intl_plural_rules_select(mut vm, code, a)?
+        .IntlPluralRulesSelectRange => intl_plural_rules_select_range(mut vm, code, a)?
         .TextDecoderConstructor => text_decoder_constructor(mut vm, code, a)?
         .TextDecoderDecode => text_decoder_decode(mut vm, code, a)?
         .TextDecoderEncoding => text_decoder_encoding(mut vm, code, a)?
@@ -716,5 +743,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .IntlPluralRulesConstructor | .IntlListFormatConstructor
 }

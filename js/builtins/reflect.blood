@@ -111,6 +111,7 @@ priv fn reflect_own_keys(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
 }
 
 priv fn key_array(mut vm: Vm, keys: [Key]) -> ObjId {
+    charge(mut vm.heap, keys.len())
     let out: Vec<Value> = []
     for k in keys { out.push(key_value(mut vm.heap, k)) }
     new_array(mut vm, move out)
@@ -286,6 +287,7 @@ priv fn proxy_keys(mut vm: Vm, code: Code, p: ObjId) -> Vec<Key> needs { Host } 
     let open = extensible(mut vm, code, t)?
     let have = own_keys(mut vm, code, t)?
     for k in have {
+        tick(mut vm, code)?
         if seen.contains(k.bits) { continue }
         if !open || get_own(mut vm, code, t, k)? is .Some(x) && !has(x.flags, CONFIGURABLE) { fail broken(mut vm, code, "ownKeys", "trap result did not include the key", k) }
     }

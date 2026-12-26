@@ -1,0 +1,35 @@
+/// Wave 14 regression tests for Promise.race/combine_all, codec base64/hex metering, and Reflect/Proxy ownKeys metering.
+namespace js
+
+test "Promise.race shares resolvers and Promise.all respects gc stress and step limits" {
+    let race_ok = "const ps = []; for (let i = 0; i < 30; i++) ps.push(new Promise(() => {})); ps.push(Promise.resolve(42)); return Promise.race(ps)"
+    assert eval(race_ok, Limits { stress: true }) == "42"
+
+    let race_same = "const seen = []; const mk = () => { const p = new Promise(() => {}); p.then = (res, rej) => { seen.push([res, rej]) }; return p }; Promise.race([mk(), mk()]); return seen.length === 2 && seen[0][0] === seen[1][0] && seen[0][1] === seen[1][1]"
+    assert eval(race_same, Limits {}) == "true"
+
+    let step_all = "const arr = new Array(50000).fill(1); return Promise.all(arr)"
+    assert eval(step_all, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "codec base64 and hex ops stay exact and respect step and memory limits" {
+    let round = "const bytes = new Uint8Array([0, 1, 15, 16, 171, 205, 255]); const hex = bytes.toHex(); const back = Uint8Array.fromHex(hex); const b64 = bytes.toBase64(); const back2 = Uint8Array.fromBase64(b64); return [hex, Array.from(back), b64, Array.from(back2), atob(btoa('hello!'))]"
+    assert eval(round, Limits { stress: true }) == "[\"00010f10abcdff\",[0,1,15,16,171,205,255],\"AAEPEKvN/w==\",[0,1,15,16,171,205,255],\"hello!\"]"
+
+    let step_btoa = "const s = 'a'.repeat(40000); for (let i = 0; i < 40; i++) btoa(s); return 1"
+    assert eval(step_btoa, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let step_atob = "const s = btoa('a'.repeat(30000)); for (let i = 0; i < 40; i++) atob(s); return 1"
+    assert eval(step_atob, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let mem_hex = "const a = new Uint8Array(600000); const h = a.toHex(); return [a.length, h.length]"
+    assert eval(mem_hex, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
+}
+
+test "Reflect.ownKeys and Proxy ownKeys invariant loop respect gc stress and step limits" {
+    let basic = "const s = Symbol('x'); const target = { a: 1, [s]: 2 }; const p = new Proxy(target, { ownKeys(t) { return Reflect.ownKeys(t) } }); return Reflect.ownKeys(p).length"
+    assert eval(basic, Limits { stress: true }) == "2"
+
+    let step_proxy = "const target = {}; for (let i = 0; i < 400; i++) target['k' + i] = i; const p = new Proxy(target, { ownKeys(t) { return Reflect.ownKeys(t) } }); for (let i = 0; i < 200; i++) Reflect.ownKeys(p); return 1"
+    assert eval(step_proxy, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

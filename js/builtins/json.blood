@@ -253,6 +253,9 @@ priv fn json_string(mut vm: Vm, code: Code, mut r: Reader) -> Text fails { Fault
     let out = TextBuilder.new()
     out.push_range(r.text, from, r.at)
     while true {
+        let seg = r.at
+        r.at = plain_end(r.text, seg)
+        if r.at > seg { out.push_range(r.text, seg, r.at) }
         if r.at >= n { fail json_error(mut vm, code, r) }
         let u = r.text.unit(r.at)
         if u < 32 { fail json_error(mut vm, code, r) }

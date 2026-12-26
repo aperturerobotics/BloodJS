@@ -1,0 +1,45 @@
+/// Wave 13 regression tests for array copyWithin/fill, object keys/entries/assign, string split/fromCodePoint, and JSON string parsing.
+namespace js
+
+test "array copyWithin in place and fill respect overlaps, gc stress, and step limits" {
+    let basic = "const a = [1, 2, 3, 4, 5, 6]; a.copyWithin(2, 0, 4); const b = [1, 2, 3, 4, 5, 6]; b.copyWithin(0, 2, 6); const c = [1, 2, 3, 4]; c.copyWithin(1, 1, 3); return [a, b, c]"
+    assert eval(basic, Limits { stress: true }) == "[[1,2,1,2,3,4],[3,4,5,6,5,6],[1,2,3,4]]"
+
+    let step_cw = "const a = new Array(100000).fill(1); for (let i = 0; i < 40; i++) a.copyWithin(1, 0, 99999); return 1"
+    assert eval(step_cw, Limits { steps: .Some(100_000) }) == "halted HaltKind.Steps"
+
+    let step_fill = "const a = new Array(100000).fill(0); for (let i = 0; i < 40; i++) a.fill(7); return 1"
+    assert eval(step_fill, Limits { steps: .Some(100_000) }) == "halted HaltKind.Steps"
+}
+
+test "object keys values entries fast path and assign respect order, accessors, gc stress, and steps" {
+    let plain = "const sym = Symbol('s'); const o = { a: 1, b: 2, [sym]: 3 }; Object.defineProperty(o, 'h', { value: 4, enumerable: false }); return [Object.keys(o), Object.values(o), Object.entries(o)]"
+    assert eval(plain, Limits { stress: true }) == "[[\"a\",\"b\"],[1,2],[[\"a\",1],[\"b\",2]]]"
+
+    let indexed_and_acc = "const o = { b: 1, 2: 'two', 0: 'zero', get a() { return 9 } }; return [Object.keys(o), Object.values(o), Object.entries(o)]"
+    assert eval(indexed_and_acc, Limits { stress: true }) == "[[\"0\",\"2\",\"b\",\"a\"],[\"zero\",\"two\",1,9],[[\"0\",\"zero\"],[\"2\",\"two\"],[\"b\",1],[\"a\",9]]]"
+
+    let step_entries = "const o = {}; for (let i = 0; i < 400; i++) o['k' + i] = i; for (let i = 0; i < 200; i++) Object.entries(o); return 1"
+    assert eval(step_entries, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let step_assign = "const src = {}; for (let i = 0; i < 400; i++) src['k' + i] = i; for (let i = 0; i < 200; i++) Object.assign({}, src); return 1"
+    assert eval(step_assign, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
+
+test "string split, fromCodePoint, and escaped JSON string parsing stay exact and metered" {
+    let cp = "return [String.fromCodePoint(65), String.fromCodePoint(0x1f600).length, String.fromCharCode(65, 66, 67)]"
+    assert eval(cp, Limits { stress: true }) == "[\"A\",2,\"ABC\"]"
+
+    let split_ok = "return ['a,b,c'.split(','), 'abc'.split(''), 'a,b,c'.split(',', 2), ''.split(','), ''.split('')]"
+    assert eval(split_ok, Limits { stress: true }) == "[[\"a\",\"b\",\"c\"],[\"a\",\"b\",\"c\"],[\"a\",\"b\"],[\"\"],[]]"
+
+    let step_split_empty = "const s = 'a'.repeat(100000); for (let i = 0; i < 5; i++) s.split(''); return 1"
+    assert eval(step_split_empty, Limits { steps: .Some(100_000) }) == "halted HaltKind.Steps"
+
+    let step_split_sep = "const s = 'a,'.repeat(50000); for (let i = 0; i < 5; i++) s.split(','); return 1"
+    assert eval(step_split_sep, Limits { steps: .Some(100_000) }) == "halted HaltKind.Steps"
+
+    // Escaped JSON string with long plain segments between escapes and surrogate pairs.
+    let json_esc = "const q = String.fromCharCode(34); const bs = String.fromCharCode(92); const pad = 'a'.repeat(4000); const raw = q + bs + 'n' + pad + bs + 't' + pad + bs + 'u0041' + String.fromCodePoint(0x1f600) + pad + q; const out = JSON.parse(raw); return [out.length, out.charCodeAt(0), out.charCodeAt(4001), out.charCodeAt(8002)]"
+    assert eval(json_esc, Limits { stress: true }) == "[12005,10,9,65]"
+}

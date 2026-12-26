@@ -66,19 +66,36 @@ priv fn string_from_char_code(mut vm: Vm, code: Code, a: Args) -> Value needs { 
         let u = (to_uint32(arg_num(mut vm, code, a, 0)?) & 0xffff).to_u16()
         return .Str(unit_str(mut vm.heap, u))
     }
+    if a.count > 1 {
+        spend(mut vm.heap, a.count.to_u64())
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    }
     let out = TextBuilder.new()
     for i in 0..a.count { out.push_unit((to_uint32(arg_num(mut vm, code, a, i)?) & 0xffff).to_u16()) }
-    text_value(mut vm, out.finish())
+    made_text(mut vm, code, out.finish())?
 }
 
 priv fn string_from_code_point(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.count == 1 {
+        let n = arg_num(mut vm, code, a, 0)?
+        if n.trunc() != n || n < 0.0 || n > 1114111.0 || n.is_nan() { fail range_error(mut vm, code, "Arguments contain a value that is out of range of code points") }
+        let cp = n.to_u32()
+        if cp < 0x10000 { return .Str(unit_str(mut vm.heap, cp.to_u16())) }
+        let out = TextBuilder.new()
+        out.push_scalar(cp)
+        return made_text(mut vm, code, out.finish())?
+    }
+    if a.count > 1 {
+        spend(mut vm.heap, a.count.to_u64())
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    }
     let out = TextBuilder.new()
     for i in 0..a.count {
         let n = arg_num(mut vm, code, a, i)?
         if n.trunc() != n || n < 0.0 || n > 1114111.0 || n.is_nan() { fail range_error(mut vm, code, "Arguments contain a value that is out of range of code points") }
         out.push_scalar(n.to_u32())
     }
-    text_value(mut vm, out.finish())
+    made_text(mut vm, code, out.finish())?
 }
 
 priv fn string_raw(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -321,30 +338,41 @@ priv fn string_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     if sep is .Undefined { return .Object(new_array(mut vm, [.Str(s)])) }
     let n = str_len(vm.heap, s)
     let k = str_len(vm.heap, m)
-    let out: Vec<Value> = []
     if n == 0 {
-        if k > 0 { out.push(.Str(s)) }
-        return .Object(new_array(mut vm, move out))
+        return .Object(new_array(mut vm, if k > 0 { [.Str(s)] } else { [] }))
     }
     if k == 0 {
         let count = std.num.min(n, limit)
         check_length(mut vm, code, count)?
+        spend(mut vm.heap, count)
+        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
         charge(mut vm.heap, count)
+        let out: Vec<Value> = []
         for i in 0..count {
             let u = text_of(vm.heap, s).unit(i)
             out.push(.Str(unit_str(mut vm.heap, u)))
         }
         return .Object(new_array(mut vm, move out))
     }
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let count: u64 = 0
     let from: u64 = 0
-    while out.len() < limit {
+    while count < limit {
         let .Some(i) = text_of(vm.heap, s).find(text_of(vm.heap, m), from) else { break }
-        check_length(mut vm, code, out.len() + 2)?
-        out.push(sub_value(mut vm, s, from, i))
+        tick(mut vm, code)?
+        check_length(mut vm, code, count + 2)?
+        charge(mut vm.heap, 1)
+        let part = sub_value(mut vm, s, from, i)
+        push_item(mut vm.heap, out, part)
+        count += 1
         from = i + k
     }
-    if out.len() < limit { out.push(sub_value(mut vm, s, from, n)) }
-    .Object(new_array(mut vm, move out))
+    if count < limit {
+        charge(mut vm.heap, 1)
+        let part = sub_value(mut vm, s, from, n)
+        push_item(mut vm.heap, out, part)
+    }
+    .Object(out)
 }
 
 // Building.

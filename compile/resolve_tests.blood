@@ -1,0 +1,18 @@
+namespace js
+
+test "captures resolve through nested functions and empty scopes" {
+    check(r#"function outer(x) {
+        let y = x + 1;
+        { { {
+            const f1 = () => () => () => y + y + x;
+            const f2 = () => () => { { return f1()()() + y } };
+            return f2()();
+        } } }
+    }
+    return outer(10)"#, r#"43"#)
+
+    assert eval(
+        r#"const a = []; for (let i = 0; i < 5000; i++) a.push((() => { let x = i; return () => () => x })()()()); return a.length"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+}

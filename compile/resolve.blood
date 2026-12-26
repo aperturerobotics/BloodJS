@@ -331,7 +331,9 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
 priv fn lookup(r: Resolver, name: NameId) -> Option<SymId> {
     let s = r.scope
     while true {
-        if find_in(r, s, name) is .Some(sym) { return .Some(sym) }
+        if !r.out.scopes[s.at].syms.is_empty() {
+            if find_in(r, s, name) is .Some(sym) { return .Some(sym) }
+        }
         s = r.out.scopes[s.at].parent ?? break
     }
     .None
@@ -346,7 +348,8 @@ priv fn use_sym(mut r: Resolver, sym: SymId) -> bool {
         r.out.syms[sym.at].captured = true
         let f = r.func
         while f != s.func {
-            if !r.out.funcs[f.at].captures.contains(sym) { r.out.funcs[f.at].captures.push(sym) }
+            if r.out.funcs[f.at].captures.contains(sym) { break }
+            r.out.funcs[f.at].captures.push(sym)
             f = r.out.funcs[f.at].parent ?? break
         }
     }

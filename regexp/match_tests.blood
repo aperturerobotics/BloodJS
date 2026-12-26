@@ -172,3 +172,26 @@ test "regexp Matcher refill counters and ASCII vs Unicode reads" {
         Limits { steps: .Some(5_000) }
     ) == "halted HaltKind.Steps"
 }
+
+test "a pattern reserves counters only for repeats that need them" {
+    // Plain * and + on always-moving atoms allocate 0 counters; counted/empty repeats allocate only what they need.
+    let r_plain = compile_regex(Text.of("[a-z]+\\d*"), "") ?? Regex.default()
+    assert r_plain.counters == 0
+    let r_counted = compile_regex(Text.of("a{2,4}"), "") ?? Regex.default()
+    assert r_counted.counters == 1
+    let r_empty = compile_regex(Text.of("(a*)*"), "") ?? Regex.default()
+    assert r_empty.counters == 1
+
+    check(r#"return [
+        /[a-z]+\d*/.exec('abc123')[0],
+        /a{2,4}/.exec('aaaaa')[0],
+        /(?:a|)*b/.exec('aab')[0],
+        /\p{Lu}+/u.exec('HELLO world')[0],
+        /\p{Lu}+/u.exec('ΣΔΩ123')[0]
+    ]"#, r#"["abc123","aaaa","aab","HELLO","ΣΔΩ"]"#)
+
+    assert eval(
+        r#"let n = 0; for (let i = 0; i < 50000; i++) if (/[a-z]+\d*/.test('abc123')) n++; return n"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+}

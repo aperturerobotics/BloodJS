@@ -20,3 +20,22 @@ test "locale number formatting POW10 and currency" {
         Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
     ) == "halted HaltKind.Memory"
 }
+
+test "dates in a locale keep their digits and respect limits" {
+    check(r#"const d = new Date('2026-07-04T09:05:03.456Z'); return [
+        d.toLocaleDateString('en-US', { timeZone: 'UTC' }),
+        d.toLocaleDateString('en-GB', { timeZone: 'UTC' }),
+        d.toLocaleTimeString('en-US', { timeZone: 'UTC' }),
+        d.toLocaleTimeString('en-GB', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 2 })
+    ]"#, r#"["7/4/2026","04/07/2026","9:05:03 AM","09:05:03.45"]"#)
+
+    assert eval(
+        r#"const d = new Date(0); let n = 0; for (let i = 0; i < 50000; i++) n += d.toLocaleDateString('en-GB', { timeZone: 'UTC' }).length; return n"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"const d = new Date(0); const a = []; for (let i = 0; i < 10000; i++) a.push(d.toLocaleString('en-US', { timeZone: 'UTC' })); return a.length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

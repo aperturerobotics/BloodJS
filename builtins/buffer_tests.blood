@@ -1,0 +1,27 @@
+namespace js
+
+test "Buffer equals, compare and swap32 stay exact and spend steps" {
+    check(r#"
+        const a = Buffer.from('abcdef')
+        const b = Buffer.from('abcdef')
+        const c = Buffer.from('abc')
+        const d = Buffer.from('abXYef')
+        return [
+            a.equals(b), a.equals(c), a.equals(d),
+            Buffer.compare(a, b), a.compare(d, 0, 2, 0, 2),
+            a.compare(d, 2, 4, 2, 4) > 0
+        ]
+    "#, r#"[true,false,false,0,0,true]"#)
+
+    assert eval(r#"
+        const a = Buffer.alloc(100000), b = Buffer.alloc(100000)
+        for (let i = 0; i < 100; i++) a.equals(b)
+        return 1
+    "#, Limits { steps: .Some(500) }) == "halted HaltKind.Steps"
+
+    assert eval(r#"
+        const a = Buffer.alloc(100000)
+        for (let i = 0; i < 100; i++) a.swap32()
+        return 1
+    "#, Limits { steps: .Some(500) }) == "halted HaltKind.Steps"
+}

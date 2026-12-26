@@ -69,3 +69,24 @@ test "number toString radix fast path and BigInt fallback" {
         Limits { steps: .Some(5_000) }
     ) == "halted HaltKind.Steps"
 }
+
+test "Math.hypot scales large arguments and Math.sumPrecise spends steps" {
+    check(r#"
+        return [
+            Math.hypot(),
+            Math.hypot(-3),
+            Math.hypot(3, 4),
+            Math.hypot(3 * 2**500, 4 * 2**500) === 5 * 2**500,
+            Math.hypot(Infinity, NaN),
+            Number.isNaN(Math.hypot(NaN, 1)),
+            Object.is(Math.hypot(-0, -0), 0),
+            Math.hypot(2, 3, 6)
+        ]
+    "#, r#"[0,3,5,true,null,true,true,7]"#)
+
+    check(r#"return Math.sumPrecise([1e20, 0.1, -1e20])"#, r#"0.1"#)
+    assert eval(r#"
+        const gen = function*() { while (true) yield 1 }
+        return Math.sumPrecise(gen())
+    "#, Limits { steps: .Some(500) }) == "halted HaltKind.Steps"
+}

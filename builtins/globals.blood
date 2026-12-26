@@ -52,8 +52,15 @@ priv const UPPER_HEX: [u8; 16] = b"0123456789ABCDEF"
 priv fn encode(mut vm: Vm, code: Code, a: Args, name: str, also: str) -> Value needs { Host } fails { Fault } {
     let s = arg_str(mut vm, code, a, 0)?
     let t = taken_text(mut vm, s)
+    let n = t.len()
+    spend(mut vm.heap, n / 64)
+    tick(mut vm, code)?
+    let first: u64 = 0
+    while first < n && uri_keeps(t.unit(first), also) { first += 1 }
+    if first == n { return .Str(s) }
     let out = ""
-    let i: u64 = 0
+    for j in 0..first { out.push_byte(t.unit(j).to_u8() & 127) }
+    let i: u64 = first
     while i < t.len() {
         if out.len() > MAX_STRING { fail text_refused(mut vm, code, out.len()) }
         let u = t.unit(i)
@@ -91,8 +98,15 @@ priv fn percent_byte(t: Text, i: u64) -> Option<u8> {
 priv fn decode(mut vm: Vm, code: Code, a: Args, name: str, keep: str) -> Value needs { Host } fails { Fault } {
     let s = arg_str(mut vm, code, a, 0)?
     let t = taken_text(mut vm, s)
+    let n = t.len()
+    spend(mut vm.heap, n / 64)
+    tick(mut vm, code)?
+    let first: u64 = 0
+    while first < n && t.unit(first) != '%' { first += 1 }
+    if first == n { return .Str(s) }
     let out = TextBuilder.new()
-    let i: u64 = 0
+    if first > 0 { out.push_range(t, 0, first) }
+    let i: u64 = first
     while i < t.len() {
         let u = t.unit(i)
         if u != '%' {

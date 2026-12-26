@@ -1,0 +1,16 @@
+namespace js
+
+test "URI functions keep clean text and convert after a clean prefix" {
+    check(r#"
+        const clean = 'https://example.com/a-b_c.d~1?k=v'
+        return [
+            encodeURI(clean) === clean,
+            decodeURI(clean) === clean,
+            encodeURIComponent('abc_123-xyz.~!*()\'') === 'abc_123-xyz.~!*()\'',
+            decodeURIComponent('plain_text') === 'plain_text',
+            encodeURIComponent('prefix hello😀'),
+            decodeURIComponent('prefix%20hello%F0%9F%98%80'),
+            decodeURI('a%2Fb%20c')
+        ]
+    "#, r#"[true,true,true,true,"prefix%20hello%F0%9F%98%80","prefix hello😀","a%2Fb c"]"#)
+}

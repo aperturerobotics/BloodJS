@@ -3,7 +3,7 @@ namespace js
 
 priv fn install_json(mut vm: Vm) {
     let j = new_object(mut vm)
-    methods(mut vm, j, [("parse", 2, .JsonParse), ("stringify", 3, .JsonStringify)])
+    methods(mut vm, j, [("isRawJSON", 1, .JsonIsRawJson), ("parse", 2, .JsonParse), ("rawJSON", 1, .JsonRawJson), ("stringify", 3, .JsonStringify)])
     tag(mut vm, j, "JSON")
     global(mut vm, "JSON", .Object(j))
 }
@@ -32,10 +32,39 @@ priv fn json_parse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     revive(mut vm, code, root, K_EMPTY, record, f)?
 }
 
+priv fn is_json_space(u: u16) -> bool { u == ' ' || u == '\n' || u == '\r' || u == '\t' }
+
+priv fn json_is_raw_json(vm: Vm, _code: Code, a: Args) -> Value {
+    .Bool(arg(vm, a, 0) is .Object(o) && kind_of(vm.heap, o) is .RawJson(_))
+}
+
+priv fn json_raw_json(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(s))
+    let t = flat_text(mut vm, s).to_owned()
+    spend(mut vm.heap, t.len() / 16)
+    tick(mut vm, code)?
+    if t.is_empty() || is_json_space(t.unit(0)) || is_json_space(t.unit(t.len() - 1)) {
+        fail throw_error(mut vm, code, .SyntaxError, "JSON.rawJSON: invalid JSON text.")
+    }
+    let u = t.unit(0)
+    if u == '{' || u == '[' {
+        fail throw_error(mut vm, code, .SyntaxError, "JSON.rawJSON: value must not be an object or array.")
+    }
+    let r = Reader { text: t, at: 0 }
+    let _ = json_scalar(mut vm, code, mut r)?
+    if r.at < r.text.len() { fail json_error(mut vm, code, r) }
+    let o = hold_obj(mut vm, add_obj(mut vm.heap, .None, .RawJson(s)))
+    let k = name(mut vm.heap, "rawJSON")
+    add_prop(mut vm.heap, o, k, .Str(s), Flags { bits: ENUMERABLE })
+    restrict(mut vm, code, o, true, true)
+    .Object(o)
+}
+
 priv fn json_space(mut r: Reader) {
     while r.at < r.text.len() {
         let u = r.text.unit(r.at)
-        if u != ' ' && u != '\n' && u != '\r' && u != '\t' { return }
+        if !is_json_space(u) { return }
         r.at += 1
     }
 }
@@ -464,7 +493,13 @@ priv fn write_json(mut vm: Vm, code: Code, mut w: Writer, v: Value) needs { Host
         .Num(n) => if n.is_finite() { w.out.push_number(n) } else { w.out.push_str("null") }
         .Str(s) => push_quoted(mut w.out, flat_text(mut vm, s))
         .BigInt(_) => fail type_error(mut vm, code, "Do not know how to serialize a BigInt; convert it first, e.g. `String(n)`.")
-        .Object(o) => write_object(mut vm, code, mut w, o)?
+        .Object(o) => {
+            if kind_of(vm.heap, o) is .RawJson(s) {
+                w.out.push_text(flat_text(mut vm, s))
+            } else {
+                write_object(mut vm, code, mut w, o)?
+            }
+        }
     }
     if w.out.len() > MAX_STRING { fail too_long(mut vm, code) }
 }

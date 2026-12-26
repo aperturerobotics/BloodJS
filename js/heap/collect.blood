@@ -181,7 +181,7 @@ priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
             mark_maybe(mut h, mut m, h.closures.rows[row].home)
             for i in 0..h.closures.rows[row].cells.len() { mark_cell(mut h, mut m, h.closures.rows[row].cells[i]) }
         }
-        .String(s) => mark_str(mut h, mut m, s)
+        .String(s) | .RawJson(s) => mark_str(mut h, mut m, s)
         .Symbol(s) => mark_sym(mut h, mut m, s)
         .BigInt(b) => { let _ = arena_mark(mut h.bigs, b) }
         .Map(row) | .Set(row) => {

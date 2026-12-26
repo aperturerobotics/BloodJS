@@ -96,6 +96,7 @@ pub enum Kind {
     Boolean(bool)
     Number(f64)
     String(StrId)
+    RawJson(StrId)
     Symbol(SymbolId)
     BigInt(BigId)
     Date(f64)

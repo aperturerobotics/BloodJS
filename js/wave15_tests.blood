@@ -72,3 +72,35 @@ test "sparse array push_far stays exact under gc stress, inherited setters, and 
     let zero_push = "const a = []; a[2000000] = 1; Object.preventExtensions(a); return [a.push(), a.length]"
     assert eval(zero_push, Limits {}) == "[2000001,2000001]"
 }
+
+test "sparse push enforces non-writable length on 0-arg push, inherited setters on non-extensible arrays, and make_sparse 3n fuel" {
+    // Frozen sparse array zero-argument push must throw TypeError on non-writable length.
+    let frozen_zero = "const a = []; a[2000000] = 1; Object.freeze(a); try { a.push(); return 'ok' } catch (e) { return e.name }"
+    assert eval(frozen_zero, Limits {}) == "\"TypeError\""
+
+    // Non-extensible sparse array with an inherited setter at next index invokes setter and updates length.
+    let non_ext_setter = """
+        let calls = 0;
+        Object.defineProperty(Array.prototype, 2000001, {
+            configurable: true,
+            set() { calls++; },
+        });
+        try {
+            const a = [];
+            a[2000000] = 1;
+            Object.preventExtensions(a);
+            const ret = a.push(42);
+            const own = Object.prototype.hasOwnProperty.call(a, 2000001);
+            return [ret, a.length, calls, own];
+        } finally {
+            delete Array.prototype[2000001];
+        }
+    """
+    assert eval(non_ext_setter, Limits {}) == "[2000002,2000002,1,false]"
+
+    // make_sparse preflights full 3n fuel before taking elements (n=10000 -> 3n=30000 steps).
+    let setup_dense = "const a = new Array(10000).fill(1); return a.length"
+    assert eval(setup_dense, Limits { steps: .Some(25_000) }) == "10000"
+    let convert_sparse = "const a = new Array(10000).fill(1); a[2000000] = 2; return a.length"
+    assert eval(convert_sparse, Limits { steps: .Some(25_000) }) == "halted HaltKind.Steps"
+}

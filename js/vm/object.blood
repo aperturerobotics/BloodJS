@@ -408,7 +408,13 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
         vm.roots.truncate(floor)
         return out
     }
-    if !obj_has(vm.heap, r, O_EXTENSIBLE) { return if obj_has(vm.heap, r, O_FROZEN) && key_index(key) is .Some(_) { .ReadOnly } else { .NotExtensible } }
+    if !obj_has(vm.heap, r, O_EXTENSIBLE) {
+        if obj_has(vm.heap, r, O_FROZEN) && key_index(key) is .Some(i) {
+            if kind_of(vm.heap, r) is .Sparse { length } && i >= length { return .NotExtensible }
+            return .ReadOnly
+        }
+        return .NotExtensible
+    }
     if !add_own(mut vm, code, r, key, v)? { return .NotExtensible }
     .Done
 }

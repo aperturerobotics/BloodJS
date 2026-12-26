@@ -834,9 +834,17 @@ priv fn gen_repeat(mut r: Regex, names: [(Text, u32)], inner: Node, min: u32, ma
     // counter = 0; top: if counter >= min, choose between the body and the end; body; counter += 1;
     // go to top while counter < max.
     let counted = min > 1 || (max != NO_MAX)
-    let reg = r.counters
-    let mark = r.counters + 1
-    r.counters += 2
+    let check = !always_moves(inner)
+    let reg = if counted {
+        let c = r.counters
+        r.counters += 1
+        c
+    } else { 0 }
+    let mark = if check {
+        let c = r.counters
+        r.counters += 1
+        c
+    } else { 0 }
     if min == 1 && !counted { gen_body(mut r, names, inner, from, to, forget, back, mode)? }
     if counted { r.insts.push(.Set0(reg)) }
     let top = r.insts.len()
@@ -845,7 +853,6 @@ priv fn gen_repeat(mut r: Regex, names: [(Text, u32)], inner: Node, min: u32, ma
     r.insts.push(.Split { first: 0, second: 0 })
     let body = r.insts.len()
     if counted && min > 0 { r.insts[top] = .IfBelow { reg, n: min, to: body.to_u32() } }
-    let check = !always_moves(inner)
     if check { r.insts.push(.Mark(mark)) }
     gen_body(mut r, names, inner, from, to, forget, back, mode)?
     if counted { r.insts.push(.Count(reg)) }
@@ -872,6 +879,7 @@ priv fn tester(s: CharSet, fold: bool, unicode: bool) -> Tester {
     let ranges = if fold { fold_set(s.ranges, unicode) } else { s.ranges.clone() }
     let low = [false; 128]
     for r in ranges {
+        if r.lo >= 128 { break }
         for c in r.lo..std.num.min(r.hi + 1, 128) { low[c] = true }
     }
     Tester { low, ranges: move ranges, not: s.not }

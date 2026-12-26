@@ -56,18 +56,144 @@ priv fn install_intl(mut vm: Vm) {
     global(mut vm, "Intl", .Object(intl))
 }
 
-priv fn canonical_locale_tag(l: Locale) -> str {
+priv struct TagExtras {
+    variants: Vec<str>
+    u_attrs: Vec<str>
+    u_kws: Vec<(str, str)>
+    other_exts: Vec<(str, str)>
+    priv_use: str
+}
+
+priv fn sort_strs(mut v: Vec<str>) {
+    let n = v.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if v[j] < v[i] {
+                let tmp = v[i].clone()
+                v[i] = v[j].clone()
+                v[j] = tmp
+            }
+        }
+    }
+}
+
+priv fn sort_pairs(mut v: Vec<(str, str)>) {
+    let n = v.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if v[j].0 < v[i].0 {
+                let tmp = v[i].clone()
+                v[i] = v[j].clone()
+                v[j] = tmp
+            }
+        }
+    }
+}
+
+priv fn parse_tag_extras(raw: str) -> TagExtras {
+    let parts = raw.split("-")
+    let i: u64 = 1
+    if i < parts.len() && parts[i].len() == 4 && is_letters(parts[i]) { i += 1 }
+    if i < parts.len() && (parts[i].len() == 2 && is_letters(parts[i]) || parts[i].len() == 3 && is_digits(parts[i])) { i += 1 }
+    let variants: Vec<str> = []
+    while i < parts.len() && (is_subtag(parts[i], 5, 8) || is_subtag(parts[i], 4, 4) && is_digits(parts[i][0..1])) {
+        variants.push(std.text.lower(parts[i]))
+        i += 1
+    }
+    let u_attrs: Vec<str> = []
+    let u_kws: Vec<(str, str)> = []
+    let other_exts: Vec<(str, str)> = []
+    let priv_use = ""
+    while i < parts.len() {
+        let s = std.text.lower(parts[i])
+        if s == "x" {
+            let p = "x"
+            i += 1
+            while i < parts.len() {
+                p.push("-"); p.push(std.text.lower(parts[i]))
+                i += 1
+            }
+            priv_use = p
+            break
+        }
+        if s == "u" {
+            i += 1
+            while i < parts.len() && parts[i].len() > 1 {
+                let sub = std.text.lower(parts[i])
+                if sub.len() == 2 {
+                    let k = sub
+                    i += 1
+                    let val = ""
+                    while i < parts.len() && parts[i].len() > 2 {
+                        if !val.is_empty() { val.push("-") }
+                        val.push(std.text.lower(parts[i]))
+                        i += 1
+                    }
+                    let dup = false
+                    for pair in u_kws { if pair.0 == k { dup = true } }
+                    if !dup { u_kws.push((k, if val == "true" { "" } else { val })) }
+                } else {
+                    if !u_attrs.contains(sub) { u_attrs.push(sub) }
+                    i += 1
+                }
+            }
+            continue
+        }
+        if s.len() == 1 {
+            let key = s
+            let body = ""
+            i += 1
+            while i < parts.len() && parts[i].len() > 1 {
+                if !body.is_empty() { body.push("-") }
+                body.push(std.text.lower(parts[i]))
+                i += 1
+            }
+            other_exts.push((key, body))
+            continue
+        }
+        i += 1
+    }
+    sort_strs(mut variants)
+    sort_strs(mut u_attrs)
+    sort_pairs(mut u_kws)
+    sort_pairs(mut other_exts)
+    TagExtras { variants: move variants, u_attrs: move u_attrs, u_kws: move u_kws, other_exts: move other_exts, priv_use }
+}
+
+priv fn find_u_kw(kws: [(str, str)], key: str) -> str {
+    for pair in kws {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn canonical_locale_tag(raw: str, l: Locale) -> str {
+    let ex = parse_tag_extras(raw)
     let out = l.language.clone()
     if !l.script.is_empty() { out.push("-"); out.push(l.script) }
     if !l.area.is_empty() { out.push("-"); out.push(l.area) }
-    let has_u = !l.collation.is_empty() || !l.first.is_empty() || !l.numeric.is_empty() || !l.numbers.is_empty()
-    if has_u {
-        out.push("-u")
-        if !l.collation.is_empty() { out.push("-co-"); out.push(l.collation) }
-        if !l.first.is_empty() { out.push("-kf-"); out.push(l.first) }
-        if !l.numeric.is_empty() { out.push("-kn-"); out.push(l.numeric) }
-        if !l.numbers.is_empty() { out.push("-nu-"); out.push(l.numbers) }
+    for v in ex.variants { out.push("-"); out.push(v) }
+    let all_exts: Vec<(str, str)> = []
+    if !ex.u_attrs.is_empty() || !ex.u_kws.is_empty() {
+        let u_body = ""
+        for a in ex.u_attrs {
+            if !u_body.is_empty() { u_body.push("-") }
+            u_body.push(a)
+        }
+        for pair in ex.u_kws {
+            if !u_body.is_empty() { u_body.push("-") }
+            u_body.push(pair.0)
+            if !pair.1.is_empty() { u_body.push("-"); u_body.push(pair.1) }
+        }
+        all_exts.push(("u", u_body))
     }
+    for pair in ex.other_exts { all_exts.push(pair.clone()) }
+    sort_pairs(mut all_exts)
+    for pair in all_exts {
+        out.push("-"); out.push(pair.0)
+        if !pair.1.is_empty() { out.push("-"); out.push(pair.1) }
+    }
+    if !ex.priv_use.is_empty() { out.push("-"); out.push(ex.priv_use) }
     out
 }
 
@@ -83,7 +209,7 @@ priv fn intl_get_canonical_locales(mut vm: Vm, code: Code, a: Args) -> Value nee
     if v is .Str(s) {
         let raw = flat_text(mut vm, s).to_utf8()
         let .Some(l) = read_locale(raw) else { fail range_error(mut vm, code, "Invalid language tag: $raw") }
-        let canon = canonical_locale_tag(l)
+        let canon = canonical_locale_tag(raw, l)
         append_item(mut vm, code, out, str_value(mut vm.heap, canon))?
         vm.roots.truncate(floor)
         return .Object(out)
@@ -103,7 +229,7 @@ priv fn intl_get_canonical_locales(mut vm: Vm, code: Code, a: Args) -> Value nee
             vm.roots.truncate(floor)
             fail range_error(mut vm, code, "Invalid language tag: $raw")
         }
-        let canon = canonical_locale_tag(l)
+        let canon = canonical_locale_tag(raw, l)
         if seen.insert(canon.clone()) { append_item(mut vm, code, out, str_value(mut vm.heap, canon))? }
     }
     vm.roots.truncate(floor)
@@ -197,10 +323,11 @@ priv fn intl_locale_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs 
     let lang = parsed.language
     let script = parsed.script
     let area = parsed.area
-    let cal = ""
+    let extras = parse_tag_extras(raw)
+    let cal = find_u_kw(extras.u_kws, "ca")
     let numsys = parsed.numbers
     let col = parsed.collation
-    let hc = ""
+    let hc = find_u_kw(extras.u_kws, "hc")
     let kf = parsed.first
     let numeric = parsed.numeric == "true"
 
@@ -322,7 +449,7 @@ priv fn intl_plural_rules_constructor(mut vm: Vm, code: Code, a: Args) -> Value 
     let floor = vm.roots.len()
     let proto = hold_obj(mut vm, if a.target is .Undefined { usual } else { target_proto(mut vm, code, a.target, usual)? })
     let loc = chosen_locale(mut vm, code, arg(vm, a, 0), "Intl.PluralRules")?
-    let loc_str = canonical_locale_tag(loc)
+    let loc_str = canonical_locale_tag("", loc)
     let ptype = "cardinal"
     let min_int: f64 = 1.0
     let min_frac: f64 = 0.0
@@ -366,9 +493,19 @@ priv fn intl_plural_rules_constructor(mut vm: Vm, code: Code, a: Args) -> Value 
     .Object(o)
 }
 
-priv fn select_plural_cat(is_ord: bool, min_frac: f64, n: f64) -> str {
+priv fn select_plural_cat(is_ord: bool, min_frac: f64, max_frac: f64, n: f64) -> str {
     if !n.is_finite() { return "other" }
-    let x = n.abs()
+    let raw_x = n.abs()
+    let x = if max_frac <= 0.0 {
+        (raw_x + 0.5).floor()
+    } else {
+        let scale = std.f64.pow(10.0, max_frac)
+        if scale.is_finite() && (raw_x * scale).is_finite() {
+            (raw_x * scale + 0.5).floor() / scale
+        } else {
+            raw_x
+        }
+    }
     if is_ord {
         let xi = x.trunc()
         if xi != x { return "other" }
@@ -387,7 +524,8 @@ priv fn intl_plural_rules_select(mut vm: Vm, code: Code, a: Args) -> Value needs
     let n = to_number(mut vm, code, arg(vm, a, 0))?
     let is_ord = item(vm.heap, o, 1) is .Str(s) && flat_text(mut vm, s).to_utf8() == "ordinal"
     let min_frac = if item(vm.heap, o, 3) is .Num(mf) { mf } else { 0.0 }
-    str_value(mut vm.heap, select_plural_cat(is_ord, min_frac, n))
+    let max_frac = if item(vm.heap, o, 4) is .Num(xf) { xf } else { 3.0 }
+    str_value(mut vm.heap, select_plural_cat(is_ord, min_frac, max_frac, n))
 }
 
 priv fn intl_plural_rules_select_range(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -400,7 +538,8 @@ priv fn intl_plural_rules_select_range(mut vm: Vm, code: Code, a: Args) -> Value
     if sn.is_nan() || en.is_nan() { fail range_error(mut vm, code, "Intl.PluralRules.selectRange received NaN.") }
     let is_ord = item(vm.heap, o, 1) is .Str(s) && flat_text(mut vm, s).to_utf8() == "ordinal"
     let min_frac = if item(vm.heap, o, 3) is .Num(mf) { mf } else { 0.0 }
-    str_value(mut vm.heap, select_plural_cat(is_ord, min_frac, en))
+    let max_frac = if item(vm.heap, o, 4) is .Num(xf) { xf } else { 3.0 }
+    str_value(mut vm.heap, select_plural_cat(is_ord, min_frac, max_frac, en))
 }
 
 priv fn intl_plural_rules_resolved_options(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
@@ -439,7 +578,7 @@ priv fn intl_list_format_constructor(mut vm: Vm, code: Code, a: Args) -> Value n
     let floor = vm.roots.len()
     let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
     let loc = chosen_locale(mut vm, code, arg(vm, a, 0), "Intl.ListFormat")?
-    let loc_str = canonical_locale_tag(loc)
+    let loc_str = canonical_locale_tag("", loc)
     let ltype = "conjunction"
     let style = "long"
     let opts = arg(vm, a, 1)
@@ -478,6 +617,7 @@ priv fn collect_string_list(mut vm: Vm, code: Code, v: Value) -> ObjId needs { H
         let x = hold(mut vm, raw)
         tick(mut vm, code)?
         if !(x is .Str(_)) {
+            iter_close_quiet(mut vm, code, at)?
             drop_values(mut vm, 2)
             vm.roots.truncate(step_floor)
             fail type_error(mut vm, code, "Intl.ListFormat iterable elements must be strings.")

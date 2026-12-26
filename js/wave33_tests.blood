@@ -82,3 +82,41 @@ test "Intl.getCanonicalLocales, Intl.Locale, Intl.PluralRules, and Intl.ListForm
     """
     assert eval(basic, Limits { stress: true }) == "[[\"en-US\",\"fr\"],\"en-US\",\"en\",\"US\",\"h23\",true,\"gregory\",\"en-US-u-ca-gregory-hc-h23-kn\",\"en-Latn-US\",\"en\",[\"other\",\"one\",\"other\",\"other\"],[\"one\",\"two\",\"few\",\"other\",\"other\",\"one\",\"two\"],[\"one\",\"two\",\"few\",\"other\"],\"A, B, and C\",\"X or Y\",\"1m 2s\",[\"element:A\",\"literal:, \",\"element:B\",\"literal:, and \",\"element:C\"],\"conjunction\",\"[object Intl]\",\"TypeError\",\"RangeError\"]"
 }
+
+test "HMAC importKey length validation, Locale variants/extensions, PluralRules maxFractionDigits rounding, and ListFormat iterator close" {
+    let r = eval("""
+        // 1. HMAC importKey honors algorithm.length and rejects out-of-range length
+        let raw = new Uint8Array([1, 2, 3, 4]);
+        let k30 = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256", length: 30 }, false, ["sign"]);
+        if (k30.algorithm.length !== 30) throw new Error("len " + k30.algorithm.length);
+        let badLen = false;
+        try {
+            await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256", length: 16 }, false, ["sign"]);
+        } catch (e) { badLen = true; }
+        if (!badLen) throw new Error("expected badLen reject");
+
+        // 2. Locale canonicalization preserves variants and extensions (ca, hc, x)
+        let canon = Intl.getCanonicalLocales(["en-US-POSIX-u-hc-h23-ca-gregory-x-priv"]);
+        if (canon[0] !== "en-US-posix-u-ca-gregory-hc-h23-x-priv") throw new Error("canon: " + canon[0]);
+        let loc = new Intl.Locale("en-US-u-ca-iso8601-hc-h24");
+        if (loc.calendar !== "iso8601" || loc.hourCycle !== "h24") throw new Error("loc ext: " + loc.calendar + "," + loc.hourCycle);
+
+        // 3. PluralRules applies maximumFractionDigits rounding before selection
+        let pr0 = new Intl.PluralRules("en", { maximumFractionDigits: 0 });
+        if (pr0.select(1.2) !== "one" || pr0.select(1.6) !== "other") throw new Error("pr0: " + pr0.select(1.2) + "," + pr0.select(1.6));
+
+        // 4. ListFormat closes custom iterator when encountering a non-string element
+        let closed = false;
+        let it = {
+            i: 0,
+            [Symbol.iterator]() { return this; },
+            next() { return this.i++ === 0 ? { value: "a", done: false } : { value: 123, done: false }; },
+            return() { closed = true; return { value: undefined, done: true }; }
+        };
+        let lfErr = false;
+        try { new Intl.ListFormat("en").format(it); } catch (e) { lfErr = e instanceof TypeError; }
+        if (!lfErr || !closed) throw new Error("lf close: " + lfErr + "," + closed);
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

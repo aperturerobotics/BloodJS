@@ -118,12 +118,17 @@ priv const SHA512_K: [u64; 80] = [
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
 ]
 
+priv fn check_crypto_mem(vm: Vm, bytes: u64) fails { Fault } {
+    if bytes > vm.limits.memory || !has_room(vm, bytes / 16 + 1) { fail .Halt(.Memory) }
+}
+
 priv fn sha1_digest(mut vm: Vm, code: Code, data: [u8]) -> Vec<u8> needs { Host } fails { Fault } {
     let h0: u32 = 0x67452301
     let h1: u32 = 0xefcdab89
     let h2: u32 = 0x98badcfe
     let h3: u32 = 0x10325476
     let h4: u32 = 0xc3d2e1f0
+    check_crypto_mem(vm, data.len() + 72)?
     let pad = data.to_vec()
     let bit_len = data.len() * 8
     pad.push(0x80)
@@ -156,6 +161,7 @@ priv fn sha1_digest(mut vm: Vm, code: Code, data: [u8]) -> Vec<u8> needs { Host 
 
 priv fn sha256_digest(mut vm: Vm, code: Code, data: [u8]) -> Vec<u8> needs { Host } fails { Fault } {
     let h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    check_crypto_mem(vm, data.len() + 72)?
     let pad = data.to_vec()
     let bit_len = data.len() * 8
     pad.push(0x80)
@@ -205,6 +211,7 @@ priv fn sha512_family(mut vm: Vm, code: Code, data: [u8], is_384: bool) -> Vec<u
             0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179
         ]
     }
+    check_crypto_mem(vm, data.len() + 144)?
     let pad = data.to_vec()
     let bit_len = data.len() * 8
     pad.push(0x80)
@@ -262,6 +269,7 @@ priv fn compute_hmac(mut vm: Vm, code: Code, alg: HashAlg, key: [u8], data: [u8]
     } else {
         for i in 0..key.len() { kblock[i] = key[i] }
     }
+    check_crypto_mem(vm, bsize + data.len())?
     let inner: Vec<u8> = Vec.with_capacity(bsize + data.len())
     for i in 0..bsize { inner.push(kblock[i] ^ 0x36) }
     for b in data { inner.push(b) }
@@ -359,6 +367,15 @@ priv fn subtle_import_key(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
         let .Some(halg) = parse_hash_alg(hname) else {
             fail throw_error(mut vm, code, .Error, "Unsupported HMAC hash: $hname")
         }
+        let key_bit_len = (raw_bytes.len() * 8).to_f64()
+        let lv = get(mut vm, code, alg_v, ao, K_LENGTH)?
+        if !(lv is .Undefined) {
+            let req = to_int(mut vm, code, lv)?
+            if req <= 0.0 || req > key_bit_len || req <= key_bit_len - 8.0 {
+                fail throw_error(mut vm, code, .Error, "HMAC importKey length does not match raw key data.")
+            }
+            key_bit_len = req
+        }
         let extractable = truthy(vm, arg(vm, a, 3))
         let ulist = collect_values(mut vm, code, arg(vm, a, 4))?
         let un = vm.heap.objs.get(ulist).items.len()
@@ -382,7 +399,7 @@ priv fn subtle_import_key(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
         let alg_obj = hold_obj(mut vm, new_object(mut vm))
         add_prop(mut vm.heap, alg_obj, K_NAME, str_value(mut vm.heap, "HMAC"), F_ALL)
         add_prop(mut vm.heap, alg_obj, name(mut vm.heap, "hash"), .Object(hash_obj), F_ALL)
-        add_prop(mut vm.heap, alg_obj, K_LENGTH, .Num((raw_bytes.len() * 8).to_f64()), F_ALL)
+        add_prop(mut vm.heap, alg_obj, K_LENGTH, .Num(key_bit_len), F_ALL)
         let key_ab = buffer_from_vec(mut vm, code, raw_bytes)?
         let ktype = hold(mut vm, str_value(mut vm.heap, "secret"))
         let usage_bits: u32 = (if can_sign { 1 } else { 0 }) | (if can_verify { 2 } else { 0 })

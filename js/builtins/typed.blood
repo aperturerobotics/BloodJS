@@ -254,8 +254,8 @@ priv fn array_buffer_resize(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
             collect(mut vm, code)
             if vm.heap.buffer_bytes + grow > vm.limits.memory { fail .Halt(.Memory) }
         }
-        charge(mut vm.heap, grow / 16)
-        vm.heap.fuel -= (grow / 64).to_i64()
+        charge(mut vm.heap, new_size / 16)
+        vm.heap.fuel -= (new_size / 64).to_i64()
         tick(mut vm, code)?
         let grown: Vec<u8> = Vec.filled(new_size, 0)
         for i in 0..old_len { grown[i] = vm.heap.buffers.rows[row].bytes[i] }
@@ -263,6 +263,9 @@ priv fn array_buffer_resize(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
         vm.heap.buffer_bytes += grow
     } else if new_size < old_len {
         let shrink = old_len - new_size
+        charge(mut vm.heap, new_size / 16)
+        vm.heap.fuel -= (new_size / 64).to_i64()
+        tick(mut vm, code)?
         vm.heap.buffers.rows[row].bytes = vm.heap.buffers.rows[row].bytes.view_of()[0..new_size].to_vec()
         vm.heap.buffer_bytes -= shrink
     }
@@ -329,8 +332,12 @@ priv fn array_buffer_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
     let to = std.f64.max(relative(mut vm, code, a, 1, n, n)?, from)
     if buffer_detached(vm.heap, row) { fail type_error(mut vm, code, "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer") }
     let usual = vm.realm.array_buffer
-    let o = new_buffer(mut vm, code, to - from, usual)?
-    if kind_of(vm.heap, o) is .ArrayBuffer(at) { copy_bytes(mut vm.heap, row, from.to_u64(), at, 0, (to - from).to_u64()) }
+    let want = (to - from).to_u64()
+    let o = new_buffer(mut vm, code, want.to_f64(), usual)?
+    let start = from.to_u64()
+    let cur = vm.heap.buffers.rows[row].bytes.len()
+    let avail = if start < cur { std.num.min(want, cur - start) } else { 0 }
+    if kind_of(vm.heap, o) is .ArrayBuffer(at) { copy_bytes(mut vm.heap, row, start, at, 0, avail) }
     .Object(o)
 }
 
@@ -595,10 +602,12 @@ priv fn typed_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
 
 priv fn typed_subarray(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let (o, w) = this_typed(mut vm, code, a, "subarray")?
+    if buffer_detached(vm.heap, w.row) { fail type_error(mut vm, code, "Cannot perform %TypedArray%.prototype.subarray on a detached ArrayBuffer") }
     let n = view_len(vm.heap, w).to_f64()
     let from = relative(mut vm, code, a, 0, n, 0.0)?
     let keep_auto = view_is_auto(w) && arg(vm, a, 1) is .Undefined
     let to = std.f64.max(relative(mut vm, code, a, 1, n, n)?, from)
+    if buffer_detached(vm.heap, w.row) { fail type_error(mut vm, code, "Cannot perform %TypedArray%.prototype.subarray on a detached ArrayBuffer") }
     let .Object(b) = item(vm.heap, o, 0) else { return .Undefined }
     let proto = vm.realm.typed_protos[elem_index(w.elem)]
     let sub_len: Option<u64> = if keep_auto { .None } else { .Some((to - from).to_u64()) }

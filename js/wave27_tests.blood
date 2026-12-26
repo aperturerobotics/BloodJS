@@ -149,3 +149,47 @@ test "Resizable ArrayBuffer options, resize, transfer, and length-tracking views
     let mem = "const rab = new ArrayBuffer(64, { maxByteLength: 4 * 1024 * 1024 }); rab.resize(4 * 1024 * 1024); return rab.byteLength"
     assert eval(mem, Limits { memory: 128 * 1024 }) == "halted HaltKind.Memory"
 }
+
+
+test "Resizable ArrayBuffer audit regressions: slice shrink, setFromBase64 shrink, resize fuel, detached subarray" {
+    let reg = """
+        // 1. ArrayBuffer.prototype.slice when start/end coercion shrinks buffer without detaching.
+        const ab1 = new ArrayBuffer(8, { maxByteLength: 16 });
+        new Uint8Array(ab1).set([1, 2, 3, 4, 5, 6, 7, 8]);
+        const sl = ab1.slice(0, { valueOf() { ab1.resize(3); return 8; } });
+        const slBytes = Array.from(new Uint8Array(sl));
+
+        // 2. Uint8Array.prototype.setFromBase64 when option getter shrinks length-tracking destination.
+        const ab2 = new ArrayBuffer(8, { maxByteLength: 16 });
+        const u2 = new Uint8Array(ab2);
+        const prog = u2.setFromBase64('AQIDBAUG', {
+            get alphabet() { ab2.resize(3); return 'base64'; }
+        });
+        const u2Bytes = Array.from(u2);
+
+        // 4. Detached subarray throws TypeError both directly and via re-entrant coercion.
+        const ab3 = new ArrayBuffer(4);
+        const u3 = new Uint8Array(ab3);
+        ab3.transfer();
+        let subErr1 = '';
+        try { u3.subarray(0); } catch (e) { subErr1 = e.name; }
+        const ab4 = new ArrayBuffer(4);
+        const u4 = new Uint8Array(ab4);
+        let subErr2 = '';
+        try { u4.subarray({ valueOf() { ab4.transfer(); return 0; } }); } catch (e) { subErr2 = e.name; }
+
+        return [slBytes, prog.read, prog.written, u2Bytes, subErr1, subErr2];
+    """
+    assert eval(reg, Limits { stress: true }) == "[[1,2,3,0,0,0,0,0],4,3,[1,2,3],\"TypeError\",\"TypeError\"]"
+
+    // 3. Repeated 1-byte resize oscillations on a large buffer must halt on step limit.
+    let osc = """
+        const rab = new ArrayBuffer(65536, { maxByteLength: 65540 });
+        for (let i = 0; i < 200; i++) {
+            rab.resize(65535);
+            rab.resize(65536);
+        }
+        return rab.byteLength;
+    """
+    assert eval(osc, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

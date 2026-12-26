@@ -33,7 +33,8 @@ priv fn bytes_value(mut vm: Vm, code: Code, bytes: [u8]) -> Value fails { Fault 
 }
 
 priv fn write_bytes(mut h: Heap, w: View, bytes: [u8]) {
-    for i in 0..bytes.len() { h.buffers.rows[w.row].bytes[w.from + i] = bytes[i] }
+    let n = std.num.min(bytes.len(), view_byte_len(h, w))
+    for i in 0..n { h.buffers.rows[w.row].bytes[w.from + i] = bytes[i] }
 }
 
 /// A copy of the bytes `w` covers.
@@ -436,9 +437,15 @@ priv fn bytes_from_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
 
 priv fn bytes_set_from_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let w = this_bytes(mut vm, code, a, "setFromBase64")?
-    let b = read_base64(mut vm, code, a, "Uint8Array.prototype.setFromBase64", view_len(vm.heap, w))?
+    let name = "Uint8Array.prototype.setFromBase64"
+    let t = encoded_arg(mut vm, code, a, name)?
+    let url = option_among(mut vm, code, arg(vm, a, 1), name, "alphabet", ["base64", "base64url"])? == 1
+    let last: LastChunk = match option_among(mut vm, code, arg(vm, a, 1), name, "lastChunkHandling", ["loose", "strict", "stop-before-partial"])? { 1 => .Strict, 2 => .Stop, _ => .Loose }
     if view_oob(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.setFromBase64 on a detached or out-of-bounds ArrayBuffer") }
-    set_decoded(mut vm, code, w, b, "Uint8Array.prototype.setFromBase64", "base64")?
+    spend(mut vm.heap, t.len() / 16)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    let b = decode_base64(t, url, last, view_len(vm.heap, w))
+    set_decoded(mut vm, code, w, b, name, "base64")?
 }
 
 priv fn bytes_from_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {

@@ -104,6 +104,7 @@ priv fn enter_other(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host }
             enter_call(mut vm, code, vm.stack.len() - at - 2)?
         }
         .Proxy { callable, .. } if callable => {
+            tick(mut vm, code)?
             let args = vm.stack.view_of()[at + 2..].to_vec()
             let this = vm.stack[at + 1]
             let r = ascend(mut vm, vm.roots.len(), proxy_apply(mut vm, code, f, this, move args)?)
@@ -180,34 +181,47 @@ priv fn too_deep(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "M
 priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_target: Value) needs { Host } fails { Fault } {
     tick(mut vm, code)?
     let p = code.protos[proto]
-    if vm.frames.len() >= MAX_FRAMES || vm.stack.len() + p.slots.to_u64() > MAX_STACK { fail too_deep(mut vm, code) }
+    let slots = p.slots.to_u64()
+    if vm.frames.len() >= MAX_FRAMES || vm.stack.len() + slots > MAX_STACK { fail too_deep(mut vm, code) }
     let base = vm.stack.len() - argc
     let params = p.params.to_u64()
     if p.arguments is .None && p.rest is .None {
-        if argc > params { vm.stack.truncate(base + params) }
-        for _ in argc..params { vm.stack.push(.Undefined) }
-        for i in 0..p.captures.len() { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
-        for _ in params + p.captures.len()..p.slots.to_u64() { vm.stack.push(.Undefined) }
+        if argc != params {
+            if argc > params { vm.stack.truncate(base + params) } else { for _ in argc..params { vm.stack.push(.Undefined) } }
+        }
+        let caps = p.captures.len()
+        if caps > 0 {
+            for i in 0..caps { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
+        }
+        if params + caps < slots {
+            for _ in params + caps..slots { vm.stack.push(.Undefined) }
+        }
     } else {
-        let args = vm.stack.view_of()[base..].to_vec()
-        if argc > params { vm.stack.truncate(base + params) }
-        for _ in argc..params { vm.stack.push(.Undefined) }
-        for i in 0..p.captures.len() { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
-        for _ in params + p.captures.len()..p.slots.to_u64() { vm.stack.push(.Undefined) }
-        if p.rest is .Some(slot) {
-            let rest = if argc > params { args.view_of()[params..].to_vec() } else { [] }
-            let a = new_array(mut vm, move rest)
-            vm.stack[base + slot.to_u64()] = .Object(a)
-        }
-        if p.arguments is .Some(slot) {
-            let a = make_arguments(mut vm, move args)
-            vm.stack[base + slot.to_u64()] = .Object(a)
-        }
+        push_frame_extra(mut vm, p, row, base, argc)
     }
     let n = vm.frames.len()
     if n > 0 { vm.frames[n - 1].pc = vm.pc }
     vm.frames.push(Frame { proto, pc: 0, base: base.to_u32(), tries: vm.tries.len().to_u32(), new_target, co: .None, entry: false })
     vm.pc = 0
+}
+
+@inline(never)
+priv fn push_frame_extra(mut vm: Vm, p: Proto, row: u32, base: u64, argc: u64) {
+    let params = p.params.to_u64()
+    let args = vm.stack.view_of()[base..].to_vec()
+    if argc > params { vm.stack.truncate(base + params) }
+    for _ in argc..params { vm.stack.push(.Undefined) }
+    for i in 0..p.captures.len() { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
+    for _ in params + p.captures.len()..p.slots.to_u64() { vm.stack.push(.Undefined) }
+    if p.rest is .Some(slot) {
+        let rest = if argc > params { args.view_of()[params..].to_vec() } else { [] }
+        let a = new_array(mut vm, move rest)
+        vm.stack[base + slot.to_u64()] = .Object(a)
+    }
+    if p.arguments is .Some(slot) {
+        let a = make_arguments(mut vm, move args)
+        vm.stack[base + slot.to_u64()] = .Object(a)
+    }
 }
 
 priv fn make_arguments(mut vm: Vm, move args: Vec<Value>) -> ObjId {
@@ -242,7 +256,7 @@ priv fn enter_native(mut vm: Vm, code: Code, n: Native, argc: u64, target: Value
 /// Calls `f` from a built-in and waits for the result.
 @inline(always)
 priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Value needs { Host } fails { Fault } {
-    in_parts(call_through(mut vm, code, f, this, args, .None)?)
+    call_through(mut vm, code, f, this, args, .None)?
 }
 
 /// `new f(...args)` from a built-in.
@@ -276,8 +290,6 @@ priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64, target: Optio
     if vm.stack.len() > MAX_STACK { fail too_deep(mut vm, code) }
     descend(mut vm, code)?
 
-    // A built-in called for each of many elements spends no step of its own.
-    tick(mut vm, code)?
     let entered = if target is .Some(t) { enter_new(mut vm, code, argc, t)? } else { enter_call(mut vm, code, argc)? }
     if entered == .Value { return }
     vm.frames[floor].entry = true
@@ -341,6 +353,7 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
             enter_new(mut vm, code, vm.stack.len() - at - 2, to)?
         }
         _ => {
+            tick(mut vm, code)?
             let args = vm.stack.view_of()[at + 2..].to_vec()
             let r = ascend(mut vm, vm.roots.len(), proxy_construct(mut vm, code, f, move args, target)?)
             vm.stack.truncate(at)

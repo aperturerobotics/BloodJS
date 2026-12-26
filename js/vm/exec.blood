@@ -1496,22 +1496,13 @@ priv fn template_object(mut vm: Vm, code: Code, at: u32) -> ObjId {
 // Leaving frames.
 
 /// Returns the top of the stack from the running frame; whether that was an entry frame.
-@inline
+@inline(always)
 priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
     let n = vm.frames.len() - 1
     let at = vm.frames[n].proto
     let to = vm.frames[n].base.to_u64() - 2
     if code.protos[at].is_async || code.protos[at].is_generator || !(vm.frames[n].new_target is .Undefined) {
-        let p = code.protos[at]
-        let f = vm.frames[n]
-        vm.frames.truncate(n)
-        restore_pc(mut vm)
-        let v = pop(mut vm)
-        let r = leave_special(mut vm, code, f, p.is_async && !p.is_generator, v)?
-        vm.stack.truncate(to)
-        push(mut vm, r)
-        if f.co is .Some(_) && !f.entry { end_step(mut vm, code) }
-        return f.entry
+        return leave_frame_special(mut vm, code, n, at, to)?
     }
     let entry = vm.frames[n].entry
     vm.frames.truncate(n)
@@ -1519,6 +1510,20 @@ priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault
     move_value(mut vm, vm.stack.len() - 1, to)
     vm.stack.truncate(to + 1)
     entry
+}
+
+@inline(never)
+priv fn leave_frame_special(mut vm: Vm, code: Code, n: u64, at: u32, to: u64) -> bool needs { Host } fails { Fault } {
+    let p = code.protos[at]
+    let f = vm.frames[n]
+    vm.frames.truncate(n)
+    restore_pc(mut vm)
+    let v = pop(mut vm)
+    let r = leave_special(mut vm, code, f, p.is_async && !p.is_generator, v)?
+    vm.stack.truncate(to)
+    push(mut vm, r)
+    if f.co is .Some(_) && !f.entry { end_step(mut vm, code) }
+    f.entry
 }
 
 /// What a constructor, async function or generator gives its caller for returning `v`.

@@ -904,16 +904,21 @@ priv fn comparator(mut vm: Vm, code: Code, a: Args, name: str) -> Value fails { 
 priv fn array_sort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let f = comparator(mut vm, code, a, "Array.prototype.sort")?
     let o = this_array(mut vm, code, a, "sort", false)?
+    let n = vm.heap.objs.get(o).items.len()
+    if n < 2 { return .Object(o) }
     let all = vm.heap.objs.get(o).items.clone()
-    let n = all.len()
     all.retain { v => !(v is .Hole) }
     let c = hold_obj(mut vm, new_array(mut vm, move all))
     let out = sort_copy(mut vm, code, c, f)?
     out.reserve(n - out.len())
     for _ in out.len()..n { out.push(.Hole) }
 
-    // The comparator may have changed the array in any way. What it added past the end stays.
+    // The comparator may have changed the array in any way, and closed it with fewer elements than there are to put
+    // back. What it added past the end stays.
     let _ = this_array(mut vm, code, a, "sort", false)?
+    if obj_has(vm.heap, o, O_FROZEN) { fail type_error(mut vm, code, "Cannot assign to read only property '0'.") }
+    let left = vm.heap.objs.get(o).items.len()
+    if left < n && (obj_has(vm.heap, o, O_FIXED_LENGTH) || !obj_has(vm.heap, o, O_EXTENSIBLE)) { fail not_extensible(mut vm, code, pos_key(mut vm, left)) }
     let now = take_items(mut vm, o)
     if now.len() > n { append(mut out, now.view_of()[n..]) }
     put_items(mut vm, o, move out)

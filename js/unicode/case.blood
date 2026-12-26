@@ -35,6 +35,30 @@ priv const DOTTED_I: u32 = 0x130
 
 /// `t` in upper or lower case.
 pub fn CaseTables.change(k: CaseTables, t: Text, upper: bool) -> Text {
+    if t is .Ascii(s) {
+        let lo: u8 = if upper { 'a' } else { 'A' }
+        let hi: u8 = if upper { 'z' } else { 'Z' }
+        let first: Option<u64> = .None
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b >= lo && b <= hi {
+                first = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = first else { return t.clone() }
+        let bytes = Vec.with_capacity(s.len())
+        for i in 0..at { bytes.push(s.byte(i)) }
+        for i in at..s.len() {
+            let b = s.byte(i)
+            if b >= lo && b <= hi {
+                bytes.push(if upper { b - 32 } else { b + 32 })
+            } else {
+                bytes.push(b)
+            }
+        }
+        return .Ascii(str.from_utf8_lossy(bytes))
+    }
     let out = TextBuilder.new()
     // The text from here on is not in `out` yet. Characters with a rule of their own end a run of it.
     let from: u64 = 0

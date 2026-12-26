@@ -228,7 +228,7 @@ priv fn in_parts(v: Value) -> Value {
 
 /// The value `n` below the top.
 @inline(always)
-priv fn peek(vm: Vm, n: u64) -> Value { vm.stack[vm.stack.len() - 1 - n] }
+priv fn peek(vm: Vm, n: u64) -> Value { in_parts(vm.stack[vm.stack.len() - 1 - n]) }
 
 @inline(always)
 priv fn set_top(mut vm: Vm, v: Value) {

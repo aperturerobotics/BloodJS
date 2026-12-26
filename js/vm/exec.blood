@@ -616,18 +616,18 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     get_prop_slow(mut vm, code, name, ic)?
                 }
                 .GetSlotProp { slot, name, ic } => {
-                    let v = vm.stack[base + slot]
-                    push(mut vm, v)
-                    if v is .Object(o) {
+                    if vm.stack[base + slot] is .Object(o) {
                         if ic_get(vm, o, ic) is .Some(x) {
-                            set_top(mut vm, x)
+                            push(mut vm, x)
                             continue
                         }
                     }
+                    let v = in_parts(vm.stack[base + slot])
+                    push(mut vm, v)
                     get_prop_slow(mut vm, code, name, ic)?
                 }
                 .GetSlotMethod { slot, name, ic } => {
-                    let v = vm.stack[base + slot]
+                    let v = in_parts(vm.stack[base + slot])
                     push_method(mut vm, code, v, name, ic)?
                 }
                 .GetMethod { name, ic } => {
@@ -1093,7 +1093,7 @@ priv fn join_parts(mut vm: Vm, code: Code, n: u64) needs { Host } fails { Fault 
 
 // Property access with inline caches.
 
-@inline
+@inline(always)
 priv fn ic_get(vm: Vm, o: ObjId, ic: u32) -> Option<Value> {
     let row = vm.heap.objs.index(o)
     let c = vm.ics[ic]
@@ -1105,7 +1105,7 @@ priv fn ic_get(vm: Vm, o: ObjId, ic: u32) -> Option<Value> {
     .Some(vm.heap.objs.slots[row].value.slots[c.slot])
 }
 
-@inline
+@inline(always)
 priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
     let row = vm.heap.objs.index(o)
     let c = vm.ics[ic]

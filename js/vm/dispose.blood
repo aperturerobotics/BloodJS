@@ -289,18 +289,23 @@ priv fn async_disposable_stack_use(mut vm: Vm, code: Code, a: Args) -> Value nee
     if disposed { fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed AsyncDisposableStack.") }
     let v = arg(vm, a, 0)
     let f: Value = .Undefined
+    let sync_only = false
     if !is_nullish(v) {
         if !(v is .Object(_)) { fail type_error(mut vm, code, "AsyncDisposableStack.prototype.use requires an object, null or undefined, received ${describe(vm, v)}.") }
         f = get_method(mut vm, code, v, S_ASYNC_DISPOSE)?
-        if f is .Undefined { f = get_method(mut vm, code, v, S_DISPOSE)? }
+        if f is .Undefined {
+            f = get_method(mut vm, code, v, S_DISPOSE)?
+            sync_only = true
+        }
         if f is .Undefined { fail type_error(mut vm, code, "AsyncDisposableStack.prototype.use requires an object with a [Symbol.asyncDispose] or [Symbol.dispose] method.") }
     }
     if kind_of(vm.heap, o) is .AsyncDisposableStack { disposed: true } {
         fail throw_error(mut vm, code, .ReferenceError, "Cannot add a resource to an already disposed AsyncDisposableStack.")
     }
+    // Mode: 0 = sync Symbol.dispose (ignore return value), 1 = async method/defer, 2 = async adopt.
     push_item(mut vm.heap, o, if is_nullish(v) { .Undefined } else { v })
     push_item(mut vm.heap, o, f)
-    push_item(mut vm.heap, o, .Bool(false))
+    push_item(mut vm.heap, o, .Num(if sync_only { 0.0 } else { 1.0 }))
     charge(mut vm.heap, 3)
     v
 }
@@ -313,7 +318,7 @@ priv fn async_disposable_stack_adopt(mut vm: Vm, code: Code, a: Args) -> Value f
     if !is_callable(vm, f) { fail type_error(mut vm, code, "AsyncDisposableStack.prototype.adopt requires a callable callback.") }
     push_item(mut vm.heap, o, v)
     push_item(mut vm.heap, o, f)
-    push_item(mut vm.heap, o, .Bool(true))
+    push_item(mut vm.heap, o, .Num(2.0))
     charge(mut vm.heap, 3)
     v
 }
@@ -325,7 +330,7 @@ priv fn async_disposable_stack_defer(mut vm: Vm, code: Code, a: Args) -> Value f
     if !is_callable(vm, f) { fail type_error(mut vm, code, "AsyncDisposableStack.prototype.defer requires a callable callback.") }
     push_item(mut vm.heap, o, .Undefined)
     push_item(mut vm.heap, o, f)
-    push_item(mut vm.heap, o, .Bool(false))
+    push_item(mut vm.heap, o, .Num(1.0))
     charge(mut vm.heap, 3)
     .Undefined
 }
@@ -374,7 +379,8 @@ priv fn async_dispose_drive(mut vm: Vm, code: Code, result: ObjId, entries: ObjI
         tick(mut vm, code)?
         let step_floor = vm.roots.len()
         let erow = vm.heap.objs.index(entries)
-        let is_adopt = vm.heap.objs.slots[erow].value.items.try_pop() ?? .Bool(false)
+        let mode_val = vm.heap.objs.slots[erow].value.items.try_pop() ?? .Num(1.0)
+        let mode: u32 = if mode_val is .Num(n) { n.to_u32() } else { 1 }
         let f = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
         let v = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
         let here = savepoint(vm)
@@ -382,10 +388,13 @@ priv fn async_dispose_drive(mut vm: Vm, code: Code, result: ObjId, entries: ObjI
         let failed = false
         try {
             if !(f is .Undefined) {
-                r = if is_adopt is .Bool(true) {
-                    call(mut vm, code, f, .Undefined, [v])?
+                if mode == 0 {
+                    // Sync Symbol.dispose fallback: return value must be ignored (never awaited).
+                    let _ = call(mut vm, code, f, v, [])?
+                } else if mode == 2 {
+                    r = call(mut vm, code, f, .Undefined, [v])?
                 } else {
-                    call(mut vm, code, f, v, [])?
+                    r = call(mut vm, code, f, v, [])?
                 }
             }
         } catch {

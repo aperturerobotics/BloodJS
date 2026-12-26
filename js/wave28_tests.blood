@@ -94,7 +94,7 @@ test "AsyncDisposableStack async disposal, SuppressedError, move, and await usin
         const log = [];
         const s = new AsyncDisposableStack();
         s.use({ [Symbol.asyncDispose]() { log.push('async1'); return Promise.resolve(); } });
-        s.use({ [Symbol.dispose]() { log.push('sync2'); } });
+        s.use({ [Symbol.dispose]() { log.push('sync2'); return { then(_, rej) { rej(new Error('must-ignore')); } }; } });
         s.adopt('tok', async v => { await Promise.resolve(); log.push('adopt:' + v); });
         s.defer(async () => { log.push('defer'); });
         s.use(null);

@@ -1,0 +1,39 @@
+/// Wave 30 regression tests for WHATWG Blob, File, and FormData.
+namespace js
+
+test "Blob and File support parts, slice, async text/bytes/arrayBuffer, and limits" {
+    let basic = """
+        const u8 = new Uint8Array([0xef, 0xbb, 0xbf, 65, 66]); // UTF-8 BOM + "AB"
+        const b1 = new Blob(['hi ', u8.subarray(3), new ArrayBuffer(1)], { type: 'Text/Plain; Charset=UTF-8' });
+        const b2 = new Blob([b1, '!']);
+        const sl = b2.slice(0, -2, 'Application/JSON');
+        const bom = new Blob([u8]);
+        const crlf = new Blob(['a' + String.fromCharCode(13, 10) + 'b' + String.fromCharCode(13) + 'c'], { endings: 'native' });
+        const f = new File([b1, 'Z'], 'hello.txt', { type: 'TEXT/PLAIN', lastModified: 1700000000000 });
+        const fSlice = f.slice(0, 2);
+        const ab = await b1.arrayBuffer();
+        const bytes = await sl.bytes();
+        const txt = await bom.text();
+        const crlfTxt = await crlf.text();
+        const fTxt = await f.text();
+        let badRecv = '';
+        try { await Blob.prototype.text.call({}); } catch (e) { badRecv = e.name; }
+        let badEndings = '';
+        try { new Blob([], { endings: 'weird' }); } catch (e) { badEndings = e.name; }
+        return [
+            b1.size, b1.type, b2.size,
+            sl.size, sl.type,
+            ab instanceof ArrayBuffer, ab.byteLength, new Uint8Array(ab)[0],
+            bytes instanceof Uint8Array, Array.from(bytes),
+            txt, crlfTxt.length,
+            f instanceof File, f instanceof Blob, f.name, f.lastModified, f.type, f.size, fTxt.length,
+            fSlice instanceof Blob, !(fSlice instanceof File),
+            Object.prototype.toString.call(b1), Object.prototype.toString.call(f),
+            badRecv, badEndings
+        ];
+    """
+    assert eval(basic, Limits { stress: true }) == "[6,\"text/plain; charset=utf-8\",7,5,\"application/json\",true,6,104,true,[104,105,32,65,66],\"AB\",5,true,true,\"hello.txt\",1700000000000,\"text/plain\",7,7,true,true,\"[object Blob]\",\"[object File]\",\"TypeError\",\"TypeError\"]"
+
+    let mem = "const big = new Uint8Array(64 * 1024); return new Blob([big, big, big, big]).size"
+    assert eval(mem, Limits { memory: 128 * 1024 }) == "halted HaltKind.Memory"
+}

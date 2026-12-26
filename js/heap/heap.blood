@@ -142,6 +142,8 @@ pub enum Kind {
     TextEncoder
     /// Flags, and the bytes of a character its stream has not finished, under their count.
     TextDecoder { bits: u8, held: u32 }
+    Blob
+    File
     /// `items` holds the parts of the URL as strings: see [[URL_SCHEME]].
     Url
     /// `items` holds the URL the list belongs to, if any, then names and values in turn.

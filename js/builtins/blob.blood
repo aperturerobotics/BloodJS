@@ -1,0 +1,308 @@
+/// WHATWG `Blob` and `File`.
+namespace js
+
+priv fn install_blob(mut vm: Vm) {
+    let object = vm.realm.object
+
+    // Blob
+    let bp = proto_object(mut vm, object)
+    let bc = constructor(mut vm, "Blob", 0, .BlobConstructor, bp)
+    push_item(mut vm.heap, bc, .Object(bp))
+    getter(mut vm, bp, K_SIZE, "size", .BlobSize)
+    getter(mut vm, bp, name(mut vm.heap, "type"), "type", .BlobType)
+    let bslice = native_fn(mut vm, "slice", 0, .BlobSlice, [.Object(bp)])
+    add_prop(mut vm.heap, bp, name(mut vm.heap, "slice"), .Object(bslice), F_HIDDEN)
+    methods(mut vm, bp, [
+        ("arrayBuffer", 0, .BlobArrayBuffer), ("bytes", 0, .BlobBytes), ("text", 0, .BlobText)
+    ])
+    tag(mut vm, bp, "Blob")
+
+    // File (inherits from Blob.prototype)
+    let fp = proto_object(mut vm, bp)
+    let fc = constructor(mut vm, "File", 2, .FileConstructor, fp)
+    push_item(mut vm.heap, fc, .Object(fp))
+    getter(mut vm, fp, K_NAME, "name", .FileName)
+    getter(mut vm, fp, name(mut vm.heap, "lastModified"), "lastModified", .FileLastModified)
+    tag(mut vm, fp, "File")
+}
+
+priv fn normalize_mime_type(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b > 0x7e { return "" }
+        out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    str.from_utf8_lossy(out)
+}
+
+priv fn normalize_endings(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '\r' {
+            out.push('\n')
+            if i + 1 < n && s.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn blob_buffer(vm: Vm, o: ObjId) -> Option<u32> {
+    if item(vm.heap, o, 0) is .Object(ab) {
+        if kind_of(vm.heap, ab) is .ArrayBuffer(row) { return .Some(row) }
+    }
+    .None
+}
+
+priv fn this_blob(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .Blob | .File { return o }
+    }
+    fail type_error(mut vm, code, "Blob.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn this_file(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) {
+        if kind_of(vm.heap, o) is .File { return o }
+    }
+    fail type_error(mut vm, code, "File.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn parse_blob_options(mut vm: Vm, code: Code, v: Value, name_str: str) -> (str, bool) needs { Host } fails { Fault } {
+    if is_nullish(v) { return ("", false) }
+    let .Object(opts) = v else { fail type_error(mut vm, code, "$name_str options must be an object.") }
+    let endings_val = get(mut vm, code, v, opts, name(mut vm.heap, "endings"))?
+    let native_endings = false
+    if !(endings_val is .Undefined) {
+        let es = to_text(mut vm, code, endings_val)?.to_utf8()
+        if es == "native" {
+            native_endings = true
+        } else if es != "transparent" {
+            fail type_error(mut vm, code, "$name_str endings must be 'transparent' or 'native'.")
+        }
+    }
+    let type_val = get(mut vm, code, v, opts, name(mut vm.heap, "type"))?
+    let mime = if type_val is .Undefined { "" } else { normalize_mime_type(to_text(mut vm, code, type_val)?.to_utf8()) }
+    (mime, native_endings)
+}
+
+/// Collects `blobParts` into a newly allocated ArrayBuffer respecting memory and fuel limits.
+priv fn collect_blob_buffer(mut vm: Vm, code: Code, parts: Value, native_endings: bool) -> ObjId needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let chunks: Vec<Vec<u8>> = []
+    let total: u64 = 0
+    if !(parts is .Undefined) {
+        let at = iter_operands(mut vm, code, parts)?
+        while iter_next(mut vm, code, at)? is .Some(part) {
+            tick(mut vm, code)?
+            let bytes: Vec<u8> = []
+            if part is .Object(po) {
+                match kind_of(vm.heap, po) {
+                    .ArrayBuffer(row) => { bytes = vm.heap.buffers.rows[row].bytes.clone() }
+                    .TypedArray(vat) | .DataView(vat) => { bytes = view_bytes(vm.heap, vm.heap.views.rows[vat]) }
+                    .Blob | .File => {
+                        if blob_buffer(vm, po) is .Some(row) { bytes = vm.heap.buffers.rows[row].bytes.clone() }
+                    }
+                    _ => {
+                        let s = to_text(mut vm, code, part)?.to_utf8()
+                        bytes = if native_endings { normalize_endings(s) } else { std.bytes.of_str(s) }
+                    }
+                }
+            } else {
+                let s = to_text(mut vm, code, part)?.to_utf8()
+                bytes = if native_endings { normalize_endings(s) } else { std.bytes.of_str(s) }
+            }
+            if bytes.len().to_f64() + total.to_f64() > MAX_BUFFER {
+                drop_values(mut vm, 2)
+                vm.roots.truncate(floor)
+                fail range_error(mut vm, code, "Blob size exceeds maximum buffer length.")
+            }
+            total += bytes.len()
+            spend(mut vm.heap, bytes.len() / 64)
+            if total > vm.limits.memory || vm.heap.buffer_bytes + total > vm.limits.memory {
+                collect(mut vm, code)
+                if vm.heap.buffer_bytes + total > vm.limits.memory {
+                    drop_values(mut vm, 2)
+                    vm.roots.truncate(floor)
+                    fail .Halt(.Memory)
+                }
+            }
+            chunks.push(bytes)
+        }
+        drop_values(mut vm, 2)
+    }
+    let ab = hold_obj(mut vm, new_buffer(mut vm, code, total.to_f64(), vm.realm.array_buffer)?)
+    if kind_of(vm.heap, ab) is .ArrayBuffer(row) {
+        let pos: u64 = 0
+        for chunk in chunks {
+            for b in chunk {
+                vm.heap.buffers.rows[row].bytes[pos] = b
+                pos += 1
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+    ab
+}
+
+priv fn blob_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Blob requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let (mime, native_endings) = parse_blob_options(mut vm, code, arg(vm, a, 1), "Blob")?
+    let ab = hold_obj(mut vm, collect_blob_buffer(mut vm, code, arg(vm, a, 0), native_endings)?)
+    let mime_val = hold(mut vm, str_value(mut vm.heap, mime))
+    let o = add_obj(mut vm.heap, .Some(proto), .Blob)
+    set_items(mut vm.heap, o, [.Object(ab), mime_val])
+    vm.roots.truncate(floor)
+    .Object(o)
+}
+
+priv fn blob_size(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_blob(mut vm, code, a, "size")?
+    let n: u64 = if blob_buffer(vm, o) is .Some(row) { vm.heap.buffers.rows[row].bytes.len() } else { 0 }
+    .Num(n.to_f64())
+}
+
+priv fn blob_type(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_blob(mut vm, code, a, "type")?, 1)
+}
+
+priv fn blob_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_blob(mut vm, code, a, "slice")?
+    let blob_proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let _ = hold_obj(mut vm, blob_proto)
+    let size: f64 = if blob_buffer(vm, o) is .Some(row) { vm.heap.buffers.rows[row].bytes.len().to_f64() } else { 0.0 }
+    let from = relative(mut vm, code, a, 0, size, 0.0)?
+    let to = std.f64.max(relative(mut vm, code, a, 1, size, size)?, from)
+    let mime = if arg(vm, a, 2) is .Undefined { "" } else { normalize_mime_type(to_text(mut vm, code, arg(vm, a, 2))?.to_utf8()) }
+    let span = (to - from).to_u64()
+    let ab = hold_obj(mut vm, new_buffer(mut vm, code, span.to_f64(), vm.realm.array_buffer)?)
+    if blob_buffer(vm, o) is .Some(src_row) {
+        if kind_of(vm.heap, ab) is .ArrayBuffer(dst_row) {
+            copy_bytes(mut vm.heap, src_row, from.to_u64(), dst_row, 0, span)
+        }
+    }
+    let mime_val = hold(mut vm, str_value(mut vm.heap, mime))
+    let out = add_obj(mut vm.heap, .Some(blob_proto), .Blob)
+    set_items(mut vm.heap, out, [.Object(ab), mime_val])
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn blob_array_buffer(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let floor = vm.roots.len()
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let here = savepoint(vm)
+    let o = this_blob(mut vm, code, a, "arrayBuffer") catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let n: u64 = if blob_buffer(vm, o) is .Some(row) { vm.heap.buffers.rows[row].bytes.len() } else { 0 }
+    let ab = hold_obj(mut vm, new_buffer(mut vm, code, n.to_f64(), vm.realm.array_buffer)?)
+    if blob_buffer(vm, o) is .Some(src_row) {
+        if kind_of(vm.heap, ab) is .ArrayBuffer(dst_row) { copy_bytes(mut vm.heap, src_row, 0, dst_row, 0, n) }
+    }
+    settle(mut vm, p, .Fulfilled, .Object(ab))
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn blob_bytes(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let floor = vm.roots.len()
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let here = savepoint(vm)
+    let o = this_blob(mut vm, code, a, "bytes") catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let bytes: Vec<u8> = if blob_buffer(vm, o) is .Some(row) { vm.heap.buffers.rows[row].bytes.clone() } else { [] }
+    let out = hold(mut vm, bytes_value(mut vm, code, bytes)?)
+    settle(mut vm, p, .Fulfilled, out)
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn blob_text(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let here = savepoint(vm)
+    let o = this_blob(mut vm, code, a, "text") catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            vm.roots.truncate(floor)
+            return .Object(p)
+        }
+        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+    }
+    let bytes: Vec<u8> = if blob_buffer(vm, o) is .Some(row) { vm.heap.buffers.rows[row].bytes.clone() } else { [] }
+    spend(mut vm.heap, bytes.len() / 16)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    if bytes.len() / 3 > MAX_STRING {
+        let e = too_long(mut vm, code)
+        if e is .Throw(v) { reject_promise(mut vm, p, v) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let d = decode_utf8(bytes, false, true)
+    if d.text.len() > MAX_STRING {
+        let e = text_refused(mut vm, code, d.text.len())
+        if e is .Throw(v) { reject_promise(mut vm, p, v) }
+        vm.roots.truncate(floor)
+        return .Object(p)
+    }
+    let s = hold(mut vm, text_value(mut vm, d.text))
+    settle(mut vm, p, .Fulfilled, s)
+    vm.roots.truncate(floor)
+    .Object(p)
+}
+
+priv fn file_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor File requires 'new'.") }
+    need_args(mut vm, code, a, "File", 2)?
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let fname = arg_str(mut vm, code, a, 1)?
+    let _ = hold(mut vm, .Str(fname))
+    let opts = arg(vm, a, 2)
+    let (mime, native_endings) = parse_blob_options(mut vm, code, opts, "File")?
+    let last_mod: f64 = Host.now_ms().floor()
+    if opts is .Object(oo) {
+        let lm = get(mut vm, code, opts, oo, name(mut vm.heap, "lastModified"))?
+        if !(lm is .Undefined) { last_mod = to_int(mut vm, code, lm)? }
+    }
+    let ab = hold_obj(mut vm, collect_blob_buffer(mut vm, code, arg(vm, a, 0), native_endings)?)
+    let mime_val = hold(mut vm, str_value(mut vm.heap, mime))
+    let o = add_obj(mut vm.heap, .Some(proto), .File)
+    set_items(mut vm.heap, o, [.Object(ab), mime_val, .Str(fname), .Num(last_mod)])
+    vm.roots.truncate(floor)
+    .Object(o)
+}
+
+priv fn file_name(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_file(mut vm, code, a, "name")?, 2)
+}
+
+priv fn file_last_modified(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    item(vm.heap, this_file(mut vm, code, a, "lastModified")?, 3)
+}

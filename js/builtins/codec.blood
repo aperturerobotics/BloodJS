@@ -21,6 +21,7 @@ priv fn install_codecs(mut vm: Vm) {
         let x = native_fn(mut vm, f.0, 1, f.1, [])
         global(mut vm, f.0, .Object(x))
     }
+    install_blob(mut vm)
 }
 
 /// A new Uint8Array holding `bytes`.

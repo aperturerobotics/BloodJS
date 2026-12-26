@@ -15,6 +15,7 @@ pub enum Native {
     ArrayToString, ArrayUnshift, ArrayValues, ArrayWith, AsyncFromSyncNext, AsyncFromSyncReturn
     AsyncFromSyncThrow, AsyncGeneratorFailed, AsyncGeneratorNext, AsyncGeneratorReturn
     AsyncGeneratorReturned, AsyncGeneratorThrow, Atob, BigIntAsIntN, BigIntAsUintN
+    BlobArrayBuffer, BlobBytes, BlobConstructor, BlobSize, BlobSlice, BlobText, BlobType
     BigIntConstructor, BigIntToLocaleString, BigIntToString, BigIntValueOf, BooleanConstructor
     BooleanToString, BooleanValueOf, Btoa, BytesFromBase64, BytesFromHex, BytesSetFromBase64
     BytesSetFromHex, BytesToBase64, BytesToHex, CloseRejected, CombineElement, CombineFulfilled, CombineRejected
@@ -81,7 +82,7 @@ pub enum Native {
     TypedToReversed, TypedToSorted, TypedWith, WeakMapConstructor, WeakMapDelete, WeakMapGet
     WeakMapGetOrInsert, WeakMapGetOrInsertComputed
     WeakMapHas, WeakMapSet, WeakRefConstructor, WeakRefDeref, WeakSetAdd, WeakSetConstructor, WeakSetDelete, WeakSetHas
-    FinalizationRegistryConstructor, FinalizationRegistryRegister, FinalizationRegistryUnregister, WrapResult
+    FileConstructor, FileLastModified, FileName, FinalizationRegistryConstructor, FinalizationRegistryRegister, FinalizationRegistryUnregister, WrapResult
     WrapperNext, WrapperReturn
     UrlConstructor, UrlCanParse, UrlParse, UrlGet, UrlSet, UrlToString, ParamsConstructor, ParamsSize, ParamsAppend, ParamsDelete, ParamsGet, ParamsGetAll, ParamsHas, ParamsSet, ParamsSort, ParamsKeys, ParamsValues, ParamsEntries, ParamsToString, ParamsForEach, HeadersConstructor, HeadersAppend, HeadersDelete, HeadersGet, HeadersGetSetCookie, HeadersHas, HeadersSet, HeadersKeys, HeadersValues, HeadersEntries, HeadersForEach, CryptoRandomUuid, CryptoGetRandomValues
     BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
@@ -158,6 +159,13 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .AsyncGeneratorReturned => async_generator_returned(mut vm, code, a)?
         .AsyncGeneratorThrow => async_generator_throw(mut vm, code, a)?
         .Atob => atob(mut vm, code, a)?
+        .BlobArrayBuffer => blob_array_buffer(mut vm, code, a)?
+        .BlobBytes => blob_bytes(mut vm, code, a)?
+        .BlobConstructor => blob_constructor(mut vm, code, a)?
+        .BlobSize => blob_size(mut vm, code, a)?
+        .BlobSlice => blob_slice(mut vm, code, a)?
+        .BlobText => blob_text(mut vm, code, a)?
+        .BlobType => blob_type(mut vm, code, a)?
         .BigIntAsIntN => big_int_as_int_n(mut vm, code, a)?
         .BigIntAsUintN => big_int_as_uint_n(mut vm, code, a)?
         .BigIntConstructor => big_int_constructor(mut vm, code, a)?
@@ -608,6 +616,9 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .WeakMapSet => weak_map_set(mut vm, code, a)?
         .WeakRefConstructor => weak_ref_constructor(mut vm, code, a)?
         .WeakRefDeref => weak_ref_deref(mut vm, code, a)?
+        .FileConstructor => file_constructor(mut vm, code, a)?
+        .FileLastModified => file_last_modified(mut vm, code, a)?
+        .FileName => file_name(mut vm, code, a)?
         .FinalizationRegistryConstructor => finalization_registry_constructor(mut vm, code, a)?
         .FinalizationRegistryRegister => finalization_registry_register(mut vm, code, a)?
         .FinalizationRegistryUnregister => finalization_registry_unregister(mut vm, code, a)?
@@ -623,5 +634,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
 }

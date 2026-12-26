@@ -28,11 +28,39 @@ priv fn elem_name(e: Elem) -> str {
 
 @inline priv fn is_big_elem(e: Elem) -> bool { e is .BigInt64 | .BigUint64 }
 
-/// The bytes of an ArrayBuffer. They never move or change length, so a view's bounds hold for good.
-priv struct ByteData { bytes: Vec<u8> }
+/// The bytes of an ArrayBuffer, which may be detached.
+priv struct ByteData { bytes: Vec<u8>, detached: bool }
 
 impl std.Default for ByteData {
-    fn default() -> Self { ByteData { bytes: [] } }
+    fn default() -> Self { ByteData { bytes: [], detached: false } }
+}
+
+@inline priv fn buffer_detached(h: Heap, row: u32) -> bool { h.buffers.rows[row].detached }
+
+@inline priv fn buffer_byte_len(h: Heap, row: u32) -> u64 {
+    if h.buffers.rows[row].detached { 0 } else { h.buffers.rows[row].bytes.len() }
+}
+
+@inline priv fn view_detached(h: Heap, w: View) -> bool { h.buffers.rows[w.row].detached }
+
+@inline priv fn view_len(h: Heap, w: View) -> u64 {
+    if h.buffers.rows[w.row].detached { 0 } else { w.len }
+}
+
+@inline priv fn view_byte_offset(h: Heap, w: View) -> u64 {
+    if h.buffers.rows[w.row].detached { 0 } else { w.from }
+}
+
+@inline priv fn view_byte_len(h: Heap, w: View) -> u64 {
+    if h.buffers.rows[w.row].detached { 0 } else { w.len * elem_size(w.elem) }
+}
+
+priv fn detach_buffer(mut h: Heap, row: u32) {
+    if h.buffers.rows[row].detached { return }
+    let old = h.buffers.rows[row].bytes.len()
+    h.buffer_bytes -= old
+    h.buffers.rows[row].bytes = []
+    h.buffers.rows[row].detached = true
 }
 
 /// `len` elements from byte `from` of buffer row `row`. The view's object keeps the buffer's object, which owns

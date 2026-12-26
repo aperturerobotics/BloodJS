@@ -31,7 +31,7 @@ priv fn length_of(mut vm: Vm, code: Code, o: ObjId) -> f64 needs { Host } fails 
     let k = kind_of(vm.heap, o)
     if k is .Array { return vm.heap.objs.get(o).items.len().to_f64() }
     if k is .Sparse { length } { return length.to_f64() }
-    if typed_view(vm.heap, o) is .Some(w) { return w.len.to_f64() }
+    if typed_view(vm.heap, o) is .Some(w) { return view_len(vm.heap, w).to_f64() }
     let v = get(mut vm, code, .Object(o), o, K_LENGTH)?
     std.f64.min(std.f64.max(to_int(mut vm, code, v)?, 0.0), MAX_SAFE_INTEGER)
 }
@@ -46,7 +46,7 @@ priv fn get_index(mut vm: Vm, code: Code, o: ObjId, i: u64) -> Value needs { Hos
         let v = vm.heap.objs.slots[row].value.items[i]
         if !(v is .Hole) { return v }
     }
-    if typed_view(vm.heap, o) is .Some(w) { if i < w.len { return read_elem(mut vm, w, i) } }
+    if typed_view(vm.heap, o) is .Some(w) { if i < view_len(vm.heap, w) { return read_elem(mut vm, w, i) } }
     let k = pos_key(mut vm, i)
     get(mut vm, code, .Object(o), o, k)?
 }

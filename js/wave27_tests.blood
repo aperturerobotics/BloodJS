@@ -1,0 +1,89 @@
+/// Wave 27 regression tests for ES2024 ArrayBuffer transfer/detachment.
+namespace js
+
+test "ArrayBuffer.prototype.detached, transfer, and transferToFixedLength" {
+    let basic = """
+        const ab = new ArrayBuffer(4);
+        const u8 = new Uint8Array(ab);
+        u8[0] = 10; u8[1] = 20; u8[2] = 30; u8[3] = 40;
+        const before = [ab.detached, ab.byteLength, u8.length, u8.byteLength, u8.byteOffset];
+        const ab2 = ab.transfer();
+        const after = [ab.detached, ab.byteLength, u8.length, u8.byteLength, u8.byteOffset, u8[0]];
+        const u8b = new Uint8Array(ab2);
+        const moved = [ab2.detached, ab2.byteLength, u8b[0], u8b[1], u8b[2], u8b[3]];
+        const ab3 = ab2.transfer(6);
+        const u8c = new Uint8Array(ab3);
+        const grown = [ab2.detached, ab3.byteLength, u8c[0], u8c[3], u8c[4], u8c[5]];
+        const ab4 = ab3.transferToFixedLength(2);
+        const u8d = new Uint8Array(ab4);
+        const shrunk = [ab3.detached, ab4.byteLength, u8d[0], u8d[1]];
+        return [before, after, moved, grown, shrunk];
+    """
+    assert eval(basic, Limits { stress: true }) == "[[false,4,4,4,0],[true,0,0,0,0,null],[false,4,10,20,30,40],[true,6,10,40,0,0],[true,2,10,20]]"
+
+    // Detached errors and ToIndex ordering (valueOf runs before detached check).
+    let errs = """
+        const res = [];
+        const ab = new ArrayBuffer(4);
+        const dv = new DataView(ab);
+        const u8 = new Uint8Array(ab);
+        let valueOfRan = false;
+        ab.transfer();
+        try { ab.transfer({ valueOf() { valueOfRan = true; return 2; } }); } catch (e) { res.push(e.name + ':' + valueOfRan); }
+        try { ab.transferToFixedLength(); } catch (e) { res.push(e.name); }
+        try { ab.slice(0); } catch (e) { res.push(e.name); }
+        try { new DataView(ab); } catch (e) { res.push(e.name); }
+        try { dv.byteLength; } catch (e) { res.push(e.name); }
+        try { dv.byteOffset; } catch (e) { res.push(e.name); }
+        try { dv.getUint8(0); } catch (e) { res.push(e.name); }
+        try { dv.setUint8(0, 1); } catch (e) { res.push(e.name); }
+        try { new Uint8Array(ab); } catch (e) { res.push(e.name); }
+        try { new Uint8Array(u8); } catch (e) { res.push(e.name); }
+        try { u8.slice(0); } catch (e) { res.push(e.name); }
+        try { u8.fill(1); } catch (e) { res.push(e.name); }
+        try { u8.reverse(); } catch (e) { res.push(e.name); }
+        try { u8.sort(); } catch (e) { res.push(e.name); }
+        try { u8.map(x => x); } catch (e) { res.push(e.name); }
+        try { u8.toBase64(); } catch (e) { res.push(e.name); }
+        try { structuredClone(ab); } catch (e) { res.push(e.name); }
+        return res;
+    """
+    assert eval(errs, Limits { stress: true }) == "[\"TypeError:true\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\"]"
+}
+
+test "ArrayBuffer transfer reentrancy, detached views, and limits" {
+    // Re-entrancy: valueOf detaches buffer during transfer, slice, DataView.set, TypedArray.fill, and element assignment.
+    let reentrant = """
+        const out = [];
+        {
+            const ab = new ArrayBuffer(8);
+            try { ab.transfer({ valueOf() { ab.transfer(); return 4; } }); } catch (e) { out.push(e.name); }
+        }
+        {
+            const ab = new ArrayBuffer(8);
+            try { ab.slice({ valueOf() { ab.transfer(); return 0; } }); } catch (e) { out.push(e.name); }
+        }
+        {
+            const ab = new ArrayBuffer(8);
+            const dv = new DataView(ab);
+            try { dv.setUint8(0, { valueOf() { ab.transfer(); return 5; } }); } catch (e) { out.push(e.name); }
+        }
+        {
+            const ab = new ArrayBuffer(4);
+            const u8 = new Uint8Array(ab);
+            try { u8.fill({ valueOf() { ab.transfer(); return 9; } }); } catch (e) { out.push(e.name); }
+        }
+        {
+            const ab = new ArrayBuffer(4);
+            const u8 = new Uint8Array(ab);
+            u8[0] = { valueOf() { ab.transfer(); return 7; } };
+            out.push(u8.length + ':' + u8[0] + ':' + Object.keys(u8).length);
+        }
+        return out;
+    """
+    assert eval(reentrant, Limits { stress: true }) == "[\"TypeError\",\"TypeError\",\"TypeError\",\"TypeError\",\"0:undefined:0\"]"
+
+    // Memory limit respected when growing via transfer.
+    let mem = "const ab = new ArrayBuffer(64); return ab.transfer(4 * 1024 * 1024).byteLength"
+    assert eval(mem, Limits { memory: 128 * 1024 }) == "halted HaltKind.Memory"
+}

@@ -37,7 +37,11 @@ priv fn write_bytes(mut h: Heap, w: View, bytes: [u8]) {
 }
 
 /// A copy of the bytes `w` covers.
-priv fn view_bytes(h: Heap, w: View) -> Vec<u8> { h.buffers.rows[w.row].bytes.view_of()[w.from..w.from + w.len * elem_size(w.elem)].to_vec() }
+priv fn view_bytes(h: Heap, w: View) -> Vec<u8> {
+    let n = view_byte_len(h, w)
+    if n == 0 { return [] }
+    h.buffers.rows[w.row].bytes.view_of()[w.from..w.from + n].to_vec()
+}
 
 /// `{ read, written }`
 priv fn progress(mut vm: Vm, read: u64, written: u64) -> Value {
@@ -112,7 +116,7 @@ priv fn text_encoder_encode_into(mut vm: Vm, code: Code, a: Args) -> Value needs
     while read < t.len() {
         let c = t.scalar(read)
         let s = Text.from_scalar(c).to_utf8()
-        if written + s.len() > w.len { break }
+        if written + s.len() > view_len(vm.heap, w) { break }
         write_bytes(mut vm.heap, View { elem: w.elem, row: w.row, from: w.from + written, len: s.len() }, s)
         written += s.len()
         read += scalar_units(c)
@@ -391,7 +395,14 @@ priv fn hex_digit(c: u16) -> Option<u32> {
 /// The receiver of a method only Uint8Array has.
 priv fn this_bytes(mut vm: Vm, code: Code, a: Args, name: str) -> View fails { Fault } {
     let v = this_of(vm, a)
-    if v is .Object(o) { if typed_view(vm.heap, o) is .Some(w) { if w.elem == .Uint8 { return w } } }
+    if v is .Object(o) {
+        if typed_view(vm.heap, o) is .Some(w) {
+            if w.elem == .Uint8 {
+                if view_detached(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.$name on a detached ArrayBuffer") }
+                return w
+            }
+        }
+    }
     fail type_error(mut vm, code, "Uint8Array.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
 }
 
@@ -425,7 +436,8 @@ priv fn bytes_from_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
 
 priv fn bytes_set_from_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let w = this_bytes(mut vm, code, a, "setFromBase64")?
-    let b = read_base64(mut vm, code, a, "Uint8Array.prototype.setFromBase64", w.len)?
+    let b = read_base64(mut vm, code, a, "Uint8Array.prototype.setFromBase64", view_len(vm.heap, w))?
+    if view_detached(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.setFromBase64 on a detached ArrayBuffer") }
     set_decoded(mut vm, code, w, b, "Uint8Array.prototype.setFromBase64", "base64")?
 }
 
@@ -446,7 +458,8 @@ priv fn bytes_to_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     let name = "Uint8Array.prototype.toBase64"
     let url = option_among(mut vm, code, arg(vm, a, 0), name, "alphabet", ["base64", "base64url"])? == 1
     let bare = truthy(vm, option(mut vm, code, arg(vm, a, 0), name, "omitPadding")?)
-    spend(mut vm.heap, w.len / 16)
+    if view_detached(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.toBase64 on a detached ArrayBuffer") }
+    spend(mut vm.heap, view_len(vm.heap, w) / 16)
     if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     base64_value(mut vm, code, view_bytes(vm.heap, w), url, !bare)?
 }

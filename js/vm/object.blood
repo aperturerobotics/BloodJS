@@ -63,7 +63,7 @@ priv fn own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Own {
             if key == K_LENGTH { return .Length }
         }
         .TypedArray(at) => {
-            if key_index(key) is .Some(i) { return if i.to_u64() < vm.heap.views.rows[at].len { .Typed(i) } else { .NoElem } }
+            if key_index(key) is .Some(i) { return if i.to_u64() < view_len(vm.heap, vm.heap.views.rows[at]) { .Typed(i) } else { .NoElem } }
             if is_number_name(vm.heap, key) { return .NoElem }
         }
         .Proxy { .. } => return .Proxy
@@ -140,7 +140,7 @@ priv fn own_data(mut vm: Vm, o: ObjId, p: Own) -> Value {
         }
         .Typed(i) => {
             let w = typed_view(vm.heap, o) ?? return .Undefined
-            read_elem(mut vm, w, i.to_u64())
+            if i.to_u64() < view_len(vm.heap, w) { read_elem(mut vm, w, i.to_u64()) } else { .Undefined }
         }
         .Missing | .NoElem | .Proxy => .Undefined
     }
@@ -423,7 +423,7 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
 priv fn set_typed(mut vm: Vm, code: Code, o: ObjId, i: Option<u32>, v: Value) needs { Host } fails { Fault } {
     let .Some(w) = typed_view(vm.heap, o) else { return }
     let bits = to_elem(mut vm, code, w.elem, v)?
-    if i is .Some(at) { set_view_bits(mut vm.heap, w, at.to_u64(), bits) }
+    if i is .Some(at) && at.to_u64() < view_len(vm.heap, w) { set_view_bits(mut vm.heap, w, at.to_u64(), bits) }
 }
 
 /// Adds property `key`, which `o` lacks; whether it could.
@@ -703,7 +703,7 @@ priv fn plain_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> {
             length = true
         }
         .TypedArray(at) => {
-            for i in 0..vm.heap.views.rows[at].len { out.push(index_key(i.to_u32())) }
+            for i in 0..view_len(vm.heap, vm.heap.views.rows[at]) { out.push(index_key(i.to_u32())) }
         }
         _ => {}
     }

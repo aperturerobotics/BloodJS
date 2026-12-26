@@ -107,15 +107,26 @@ priv fn pass_outcome(vm: Vm, _code: Code, a: Args) -> Value fails { Fault } {
     fail .Throw(captured(vm, a, 0))
 }
 
-priv fn promise_resolve(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { .Object(promise_of(mut vm, code, arg(vm, a, 0))?) }
+priv fn require_promise_ctor(mut vm: Vm, code: Code, a: Args, name: str) fails { Fault } {
+    if !(this_of(vm, a) is .Object(_)) {
+        fail type_error(mut vm, code, "Promise.$name called on non-object.")
+    }
+}
 
-priv fn promise_reject(mut vm: Vm, _code: Code, a: Args) -> Value {
+priv fn promise_resolve(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    require_promise_ctor(mut vm, code, a, "resolve")?
+    .Object(promise_of(mut vm, code, arg(vm, a, 0))?)
+}
+
+priv fn promise_reject(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    require_promise_ctor(mut vm, code, a, "reject")?
     let p = new_promise(mut vm)
     reject_promise(mut vm, p, arg(vm, a, 0))
     .Object(p)
 }
 
-priv fn promise_with_resolvers(mut vm: Vm, _code: Code, _a: Args) -> Value {
+priv fn promise_with_resolvers(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    require_promise_ctor(mut vm, code, a, "withResolvers")?
     let p = new_promise(mut vm)
     let (ok, err) = resolving_functions(mut vm, p)
     let o = new_object(mut vm)
@@ -126,6 +137,7 @@ priv fn promise_with_resolvers(mut vm: Vm, _code: Code, _a: Args) -> Value {
 }
 
 priv fn promise_try(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    require_promise_ctor(mut vm, code, a, "try")?
     let f = arg(vm, a, 0)
     let p = hold_obj(mut vm, new_promise(mut vm))
     if !is_callable(vm, f) {
@@ -156,6 +168,7 @@ priv fn promise_try(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
 priv fn combine_name(how: Combine) -> str { match how { .All => "all", .Settled => "allSettled", .Any => "any", .Race => "race" } }
 
 priv fn combine(mut vm: Vm, code: Code, a: Args, how: Combine) -> Value needs { Host } fails { Fault } {
+    require_promise_ctor(mut vm, code, a, combine_name(how))?
     let out = hold_obj(mut vm, new_promise(mut vm))
     let list = arg(vm, a, 0)
     if is_nullish(list) || !(list is .Object(_) | .Str(_)) {

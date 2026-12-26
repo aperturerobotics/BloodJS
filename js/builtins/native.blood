@@ -376,13 +376,13 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .PromiseConstructor => promise_constructor(mut vm, code, a)?
         .PromiseFinally => promise_finally(mut vm, code, a)?
         .PromiseRace => promise_race(mut vm, code, a)?
-        .PromiseReject => promise_reject(mut vm, code, a)
+        .PromiseReject => promise_reject(mut vm, code, a)?
         .PromiseRejecter => promise_rejecter(mut vm, code, a)
         .PromiseResolve => promise_resolve(mut vm, code, a)?
         .PromiseResolver => promise_resolver(mut vm, code, a)?
         .PromiseThen => promise_then(mut vm, code, a)?
         .PromiseTry => promise_try(mut vm, code, a)?
-        .PromiseWithResolvers => promise_with_resolvers(mut vm, code, a)
+        .PromiseWithResolvers => promise_with_resolvers(mut vm, code, a)?
         .ProxyConstructor => proxy_constructor(mut vm, code, a)?
         .ProxyRevocable => proxy_revocable(mut vm, code, a)?
         .ProxyRevoke => proxy_revoke(mut vm, code, a)

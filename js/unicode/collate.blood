@@ -290,14 +290,22 @@ priv fn is_digit_at(t: Text, i: u64) -> bool { i < t.len() && t.unit(i) >= '0' &
 
 /// Decomposes more of the text, up to a digit or a character that starts anew. Reads at least one character.
 priv fn Weigher.fill(mut w: Weigher, t: Text, n: Normalizer) {
-    let rest = w.ready.view_of()[w.from..].to_vec()
-    w.ready = move rest
+    if w.from >= w.ready.len() {
+        w.ready.clear()
+    } else if w.from > 0 {
+        w.ready.drop_front(w.from)
+    }
     w.from = 0
+    let parts: Vec<u32> = []
     while w.at < t.len() && w.ready.len() < MOST_READY && !is_digit_at(t, w.at) {
         let c = t.scalar(w.at)
         if w.ready.len() >= LONGEST_LETTER * 2 && n.class(c) == 0 { break }
         w.at += scalar_units(c)
-        let parts: Vec<u32> = []
+        if c < 0xa0 {
+            w.ready.push(c)
+            continue
+        }
+        parts.clear()
         n.decompose(c, false, mut parts)
         for x in parts {
             let k = w.ready.len()
@@ -315,8 +323,7 @@ priv fn own_at(ready: [u32], from: u64, own: [OwnLetter], dotless: bool) -> Opti
     for i in 0..own.len() {
         let text: [u32] = own[i].text
         if text.len() <= size || from + text.len() > ready.len() { continue }
-        let same = true
-        for k in 0..text.len() { if lower_of(ready[from + k], dotless) != text[k] { same = false } }
+        let same = for k in 0..text.len() { if lower_of(ready[from + k], dotless) != text[k] { break false } } else { true }
         if same {
             best = .Some(i)
             size = text.len()

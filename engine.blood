@@ -37,7 +37,8 @@ priv fn run_to_json(mut vm: Vm, code: Code) -> str needs { Host } fails { Fault 
     let v = hold(mut vm, run_program(mut vm, code)?)
     let out = TextBuilder.new()
     let x = crossing(mut vm, code, v, K_EMPTY, true)?
-    cross(mut vm, code, mut out, x, [])?
+    let inside: Vec<ObjId> = []
+    cross_with(mut vm, code, mut out, x, mut inside)?
     out.finish().to_utf8()
 }
 
@@ -89,23 +90,33 @@ priv fn crossing(mut vm: Vm, code: Code, v0: Value, key: Key, root: bool) -> Val
 /// Writes a value [[crossing]] gave as JSON for the host. A Set crosses as its values, an error with
 /// its name and message first, search parameters as their text, and headers as an object.
 priv fn cross(mut vm: Vm, code: Code, mut out: TextBuilder, v: Value, inside: Vec<ObjId>) needs { Host } fails { Fault } {
+    let stack = inside.clone()
+    cross_with(mut vm, code, mut out, v, mut stack)?
+}
+
+priv fn cross_with(mut vm: Vm, code: Code, mut out: TextBuilder, v: Value, mut inside: Vec<ObjId>) needs { Host } fails { Fault } {
     if inside.len() > CROSS_DEPTH { fail range_error(mut vm, code, "Value exceeds the maximum depth of $CROSS_DEPTH.") }
     match v {
         .Undefined | .Null | .Hole | .Cell(_) => out.push_str("null")
         .Bool(b) => out.push_str(if b { "true" } else { "false" })
         .Num(n) => out.push_str(if n.is_nan() || n.is_infinite() { "null" } else { num_to_str(n) })
         .Str(s) => {
-            let t = Text.of(flat_text(mut vm, s).to_utf8())
-            push_quoted(mut out, t)
+            let raw = flat_text(mut vm, s)
+            if raw is .Ascii(_) {
+                push_quoted(mut out, raw)
+            } else {
+                push_quoted(mut out, Text.of(raw.to_utf8()))
+            }
         }
         .Symbol(_) => out.push_str("{}")
         .BigInt(_) => fail invalid_data(mut vm, code, "A BigInt cannot cross to the host; pass text instead, e.g. `String(n)`.")
         .Object(o) => {
             if inside.contains(o) { fail invalid_data(mut vm, code, "The result contains a circular reference.") }
             tick(mut vm, code)?
-            let within = inside.clone()
-            within.push(o)
-            cross_object(mut vm, code, mut out, o, within)?
+            inside.push(o)
+            let res = try cross_object(mut vm, code, mut out, o, mut inside)
+            let _ = inside.try_pop()
+            res?
         }
     }
     if out.len() > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
@@ -117,15 +128,15 @@ priv fn is_thenable(mut vm: Vm, code: Code, v: Value) -> bool needs { Host } fai
     is_callable(vm, then)
 }
 
-priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, inside: Vec<ObjId>) needs { Host } fails { Fault } {
+priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, mut inside: Vec<ObjId>) needs { Host } fails { Fault } {
     let kind = kind_of(vm.heap, o)
     if kind is .Set(row) {
         let list = hold_obj(mut vm, new_array(mut vm, members(mut vm, row)))
-        cross_items(mut vm, code, mut out, list, inside)?
+        cross_items(mut vm, code, mut out, list, mut inside)?
         return
     }
     if is_array(vm, .Object(o)) {
-        cross_items(mut vm, code, mut out, o, inside)?
+        cross_items(mut vm, code, mut out, o, mut inside)?
         return
     }
     if kind is .Params {
@@ -157,7 +168,7 @@ priv fn cross_object(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, ins
         push_quoted(mut out, Text.of(key_show(vm.heap, k)))
         out.push_str(":")
         first = false
-        cross(mut vm, code, mut out, x, inside)?
+        cross_with(mut vm, code, mut out, x, mut inside)?
     }
     vm.roots.truncate(start)
     out.push_str("}")
@@ -187,7 +198,7 @@ priv fn cross_headers(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId) ne
     out.push_str("}")
 }
 
-priv fn cross_items(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, inside: Vec<ObjId>) needs { Host } fails { Fault } {
+priv fn cross_items(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, mut inside: Vec<ObjId>) needs { Host } fails { Fault } {
     out.push_str("[")
     for i in 0..walked_length(mut vm, code, o)? {
         tick(mut vm, code)?
@@ -196,7 +207,7 @@ priv fn cross_items(mut vm: Vm, code: Code, mut out: TextBuilder, o: ObjId, insi
         let k = pos_key(mut vm, i)
         let floor = vm.roots.len()
         let x = crossing(mut vm, code, v, k, false)?
-        cross(mut vm, code, mut out, x, inside)?
+        cross_with(mut vm, code, mut out, x, mut inside)?
         vm.roots.truncate(floor)
     }
     out.push_str("]")

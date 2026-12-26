@@ -318,7 +318,17 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     let n = vm.stack.len()
                     if vm.stack[n - 2] is .Num(x) {
                         if vm.stack[n - 1] is .Num(y) {
-                            if !(b is .Eq | .Ne | .In | .InstanceOf) {
+                            if b == .Eq {
+                                let _ = pop(mut vm)
+                                vm.stack[n - 2] = .Bool(x == y)
+                                continue
+                            }
+                            if b == .Ne {
+                                let _ = pop(mut vm)
+                                vm.stack[n - 2] = .Bool(x != y)
+                                continue
+                            }
+                            if !(b is .In | .InstanceOf) {
                                 let _ = pop(mut vm)
                                 vm.stack[n - 2] = .Num(num_op(b, x, y))
                                 continue
@@ -649,17 +659,24 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                             set_top(mut vm, x)
                             continue
                         }
+                    } else if v is .Str(s) && code.names[name] == K_LENGTH {
+                        set_top(mut vm, .Num(str_len(vm.heap, s).to_f64()))
+                        continue
                     }
                     get_prop_slow(mut vm, code, name, ic)?
                 }
                 .GetSlotProp { slot, name, ic } => {
-                    if vm.stack[base + slot] is .Object(o) {
+                    let sv = vm.stack[base + slot]
+                    if sv is .Object(o) {
                         if ic_get(vm, o, ic) is .Some(x) {
                             push(mut vm, x)
                             continue
                         }
+                    } else if sv is .Str(s) && code.names[name] == K_LENGTH {
+                        push(mut vm, .Num(str_len(vm.heap, s).to_f64()))
+                        continue
                     }
-                    let v = in_parts(vm.stack[base + slot])
+                    let v = in_parts(sv)
                     push(mut vm, v)
                     get_prop_slow(mut vm, code, name, ic)?
                 }
@@ -749,13 +766,15 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     push(mut vm, o)
                 }
                 .SetElem => {
-                    let v = peek(vm, 0)
-                    set_elem(mut vm, code)?
+                    let n = vm.stack.len()
+                    let v = vm.stack[n - 1]
+                    if !set_elem_fast(mut vm, vm.stack[n - 3], vm.stack[n - 2], v) { set_elem(mut vm, code)? }
                     drop_values(mut vm, 2)
                     set_top(mut vm, v)
                 }
                 .PutElem => {
-                    set_elem(mut vm, code)?
+                    let n = vm.stack.len()
+                    if !set_elem_fast(mut vm, vm.stack[n - 3], vm.stack[n - 2], vm.stack[n - 1]) { set_elem(mut vm, code)? }
                     drop_values(mut vm, 3)
                 }
                 .DelProp(name) => {
@@ -1358,6 +1377,24 @@ priv fn key_text(mut vm: Vm, k: Value) -> str {
 }
 
 /// `object[key] = v` for the top three values, leaving them.
+/// Writes an existing non-hole dense array slot directly in the hot loop.
+@inline
+priv fn set_elem_fast(mut vm: Vm, target: Value, k: Value, v: Value) -> bool {
+    if target is .Object(o) && k is .Num(n) {
+        let row = vm.heap.objs.index(o)
+        if vm.heap.objs.slots[row].value.kind is .Array {
+            let i = n.to_u64()
+            if i.to_f64() == n && vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) == 0 && vm.heap.objs.slots[row].value.flags & O_EXTENSIBLE != 0 {
+                if i < vm.heap.objs.slots[row].value.items.len() && !(vm.heap.objs.slots[row].value.items[i] is .Hole) {
+                    vm.heap.objs.slots[row].value.items[i] = v
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
     let k = peek(vm, 1)

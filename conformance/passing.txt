@@ -9,6 +9,7 @@ pass array_buffer_inspect
 pass array_cap_edges_more
 pass array_concat_presize
 pass array_copy_within
+pass array_copy_within_each
 pass array_ctor_holes
 pass array_entries_keys
 pass array_fill
@@ -262,6 +263,7 @@ pass error_decode_uri
 pass error_null_property
 pass error_reduce_empty
 pass error_stack_async
+pass error_stack_edges_01
 pass error_uncaught_accessor
 pass error_uncaught_type
 pass error_uncaught_value
@@ -387,6 +389,7 @@ pass infinite_recursion_range_error
 pass int_text_concat
 pass iter_proto_bad_values
 pass iter_proto_getters
+pass iter_proto_return
 pass iter_proto_throwing_getters
 pass iterable_array_walk
 pass iterator_close_protocol
@@ -763,6 +766,7 @@ pass promise_result_reaction_order_01
 pass promise_result_reaction_order_02
 pass promise_result_reaction_order_03
 pass promise_result_reaction_order_04
+pass promise_stack_many_awaiters
 pass promise_then_chain
 pass promise_thenable_late_throw_01
 pass promise_try_delegated_next_01
@@ -858,6 +862,7 @@ pass string_last_index_of
 pass string_limit_replace_joins
 pass string_line_separators
 pass string_locale_compare
+pass string_locale_compare_options
 pass string_lone_surrogates
 pass string_normalize
 pass string_pad
@@ -1029,6 +1034,7 @@ pass tdz_switch
 pass tdz_typeof
 pass this_prop
 pass throw_error_shared_data
+pass throw_same_value_stack_names_01
 pass throw_shared_array_values
 pass to_locale_string_forms
 pass to_primitive_ops

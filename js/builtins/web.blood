@@ -1115,31 +1115,48 @@ priv fn listener_matches(mut vm: Vm, entry: ObjId, kind: StrId, cb: Value, captu
     same_value(mut vm, .Str(es), .Str(kind)) && same_value(mut vm, item(vm.heap, entry, 1), cb)
 }
 
-priv fn remove_listener_entry(mut vm: Vm, target: ObjId, kind: StrId, cb: Value, capture: bool) {
+priv fn remove_listener_entry(mut vm: Vm, code: Code, target: ObjId, kind: StrId, cb: Value, capture: bool) needs { Host } fails { Fault } {
     let .Some(list) = target_listeners(vm, target) else { return }
-    let items = vm.heap.objs.get(list).items.clone()
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, list)
+    let _ = hold(mut vm, .Str(kind))
+    let _ = hold(mut vm, cb)
+    let n = vm.heap.objs.get(list).items.len()
     let keep: Vec<Value> = []
-    for x in items {
+    for i in 0..n {
+        tick(mut vm, code)?
+        let x = item(vm.heap, list, i)
         if x is .Object(entry) && listener_matches(mut vm, entry, kind, cb, capture) {
-            let f: u32 = if item(vm.heap, entry, 2) is .Num(n) { n.to_u32() } else { 0 }
+            let f: u32 = if item(vm.heap, entry, 2) is .Num(fv) { fv.to_u32() } else { 0 }
             set_item(mut vm.heap, entry, 2, .Num((f | L_REMOVED).to_f64()))
             continue
         }
         keep.push(x)
     }
     set_items(mut vm.heap, list, keep)
+    vm.roots.truncate(floor)
 }
 
-priv fn add_listener_raw(mut vm: Vm, target: ObjId, kind: StrId, cb: Value, flags: u32) {
+priv fn add_listener_raw(mut vm: Vm, code: Code, target: ObjId, kind: StrId, cb: Value, flags: u32) needs { Host } fails { Fault } {
     let .Some(list) = target_listeners(vm, target) else { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, list)
+    let _ = hold(mut vm, .Str(kind))
+    let _ = hold(mut vm, cb)
     let capture = flags & L_CAPTURE != 0
-    let items = vm.heap.objs.get(list).items.clone()
-    for x in items {
-        if x is .Object(entry) && listener_matches(mut vm, entry, kind, cb, capture) { return }
+    let n = vm.heap.objs.get(list).items.len()
+    for i in 0..n {
+        tick(mut vm, code)?
+        let x = item(vm.heap, list, i)
+        if x is .Object(entry) && listener_matches(mut vm, entry, kind, cb, capture) {
+            vm.roots.truncate(floor)
+            return
+        }
     }
     let entry = new_array(mut vm, [.Str(kind), cb, .Num(flags.to_f64())])
     push_item(mut vm.heap, list, .Object(entry))
     charge(mut vm.heap, 4)
+    vm.roots.truncate(floor)
 }
 
 priv fn event_target_add(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -1180,22 +1197,15 @@ priv fn event_target_add(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     } else if truthy(vm, opts) {
         flags |= L_CAPTURE
     }
-    add_listener_raw(mut vm, target, kind, cb, flags)
+    add_listener_raw(mut vm, code, target, kind, cb, flags)?
     if sig_opt is .Some(sig) {
-        let abort_str = if str_value(mut vm.heap, "abort") is .Str(s) { s } else { key_str(K_EMPTY) }
-        let remover = hold_obj(mut vm, native_fn(mut vm, "", 0, .EventTargetAbortRemove, [.Object(target), .Str(kind), cb, .Bool(flags & L_CAPTURE != 0)]))
-        add_listener_raw(mut vm, sig, abort_str, .Object(remover), L_ONCE)
+        if item(vm.heap, sig, 4) is .Object(deps) {
+            let rec = new_array(mut vm, [.Object(target), .Str(kind), cb, .Bool(flags & L_CAPTURE != 0)])
+            push_item(mut vm.heap, deps, .Object(rec))
+            charge(mut vm.heap, 4)
+        }
     }
     vm.roots.truncate(floor)
-    .Undefined
-}
-
-priv fn event_target_abort_remove(mut vm: Vm, _code: Code, a: Args) -> Value {
-    let .Object(target) = captured(vm, a, 0) else { return .Undefined }
-    let .Str(kind) = captured(vm, a, 1) else { return .Undefined }
-    let cb = captured(vm, a, 2)
-    let capture = captured(vm, a, 3) is .Bool(true)
-    remove_listener_entry(mut vm, target, kind, cb, capture)
     .Undefined
 }
 
@@ -1212,7 +1222,7 @@ priv fn event_target_remove(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     } else {
         truthy(vm, opts)
     }
-    remove_listener_entry(mut vm, target, kind, cb, capture)
+    remove_listener_entry(mut vm, code, target, kind, cb, capture)?
     .Undefined
 }
 
@@ -1247,16 +1257,17 @@ priv fn dispatch_event_inner(mut vm: Vm, code: Code, target: ObjId, ev: ObjId, d
     set_item(mut vm.heap, ev, 3, .Object(target))
     set_item(mut vm.heap, ev, 4, .Num(2.0))
 
-    let thrown: Option<Fault> = .None
+    let halted: Option<HaltKind> = .None
     let n = vm.heap.objs.get(snap_arr).items.len()
     for i in 0..n {
         if event_flags(vm, ev) & EV_STOP_IMMEDIATE != 0 { break }
         tick(mut vm, code)?
         let .Object(entry) = item(vm.heap, snap_arr, i) else { continue }
-        let ef: u32 = if item(vm.heap, entry, 2) is .Num(n) { n.to_u32() } else { 0 }
+        let ef: u32 = if item(vm.heap, entry, 2) is .Num(fv) { fv.to_u32() } else { 0 }
         if ef & L_REMOVED != 0 { continue }
+        let step_floor = vm.roots.len()
         let cb = hold(mut vm, item(vm.heap, entry, 1))
-        if ef & L_ONCE != 0 { remove_listener_entry(mut vm, target, kind, cb, ef & L_CAPTURE != 0) }
+        if ef & L_ONCE != 0 { remove_listener_entry(mut vm, code, target, kind, cb, ef & L_CAPTURE != 0)? }
         if ef & L_PASSIVE != 0 { set_event_flags(mut vm, ev, event_flags(vm, ev) | EV_IN_PASSIVE) }
         let here = savepoint(vm)
         try {
@@ -1267,23 +1278,23 @@ priv fn dispatch_event_inner(mut vm: Vm, code: Code, target: ObjId, ev: ObjId, d
                 if is_callable(vm, he) { let _ = call(mut vm, code, he, cb, [.Object(ev)])? }
             }
         } catch {
-            Fault.Throw(e) => {
-                thrown = .Some(.Throw(caught(mut vm, here, e)))
-                break
-            }
+            // Per WHATWG DOM, an exception thrown by one listener does not abort remaining listeners.
+            Fault.Throw(e) => { let _ = caught(mut vm, here, e) }
             Fault.Halt(k) => {
-                thrown = .Some(.Halt(k))
+                halted = .Some(k)
+                vm.roots.truncate(step_floor)
                 break
             }
         }
         set_event_flags(mut vm, ev, event_flags(vm, ev) & ~EV_IN_PASSIVE)
+        vm.roots.truncate(step_floor)
     }
     set_event_flags(mut vm, ev, event_flags(vm, ev) & ~(EV_DISPATCHING | EV_IN_PASSIVE))
     set_item(mut vm.heap, ev, 3, .Null)
     set_item(mut vm.heap, ev, 4, .Num(0.0))
     let ok = event_flags(vm, ev) & EV_DEFAULT_PREVENTED == 0
     vm.roots.truncate(floor)
-    if thrown is .Some(err) { fail err }
+    if halted is .Some(k) { fail .Halt(k) }
     ok
 }
 
@@ -1323,7 +1334,10 @@ priv fn abort_signal_run(mut vm: Vm, code: Code, root_sig: ObjId, raw_reason: Va
     let _ = hold_obj(mut vm, root_sig)
     let dom_exc = if item(vm.heap, root_sig, 5) is .Object(p) { p } else { vm.realm.errors[0] }
     let reason = hold(mut vm, if raw_reason is .Undefined { default_abort_reason(mut vm, code, dom_exc) } else { raw_reason })
+    // Phase 1: mark the source signal and all dependent AbortSignals aborted with the winning
+    // reason and execute internal listener removals BEFORE firing any user abort listeners.
     let queue = hold_obj(mut vm, new_array(mut vm, [.Object(root_sig)]))
+    let to_fire = hold_obj(mut vm, new_array(mut vm, []))
     let qi: u64 = 0
     while qi < vm.heap.objs.get(queue).items.len() {
         tick(mut vm, code)?
@@ -1332,19 +1346,48 @@ priv fn abort_signal_run(mut vm: Vm, code: Code, root_sig: ObjId, raw_reason: Va
         if item(vm.heap, sig, 1) is .Bool(true) { continue }
         set_item(mut vm.heap, sig, 1, .Bool(true))
         set_item(mut vm.heap, sig, 2, reason)
+        push_item(mut vm.heap, to_fire, .Object(sig))
         if item(vm.heap, sig, 4) is .Object(deps) {
             let drow = vm.heap.objs.index(deps)
             let moved = std.mem.take(mut vm.heap.objs.slots[drow].value.items)
-            for d in moved {
-                if d is .Object(ds) && item(vm.heap, ds, 1) is .Bool(false) { push_item(mut vm.heap, queue, d) }
+            let moved_arr = hold_obj(mut vm, new_array(mut vm, moved))
+            let mn = vm.heap.objs.get(moved_arr).items.len()
+            for mi in 0..mn {
+                tick(mut vm, code)?
+                let d = item(vm.heap, moved_arr, mi)
+                if d is .Object(do_obj) {
+                    if kind_of(vm.heap, do_obj) is .AbortSignal {
+                        if item(vm.heap, do_obj, 1) is .Bool(false) { push_item(mut vm.heap, queue, d) }
+                    } else if kind_of(vm.heap, do_obj) is .Array {
+                        if item(vm.heap, do_obj, 0) is .Object(t_obj) {
+                            if item(vm.heap, do_obj, 1) is .Str(ks) {
+                                let cb = item(vm.heap, do_obj, 2)
+                                let cap = item(vm.heap, do_obj, 3) is .Bool(true)
+                                remove_listener_entry(mut vm, code, t_obj, ks, cb, cap)?
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+    // Phase 2: fire onabort and abort events on every newly aborted signal.
+    let fn_count = vm.heap.objs.get(to_fire).items.len()
+    for fi in 0..fn_count {
+        tick(mut vm, code)?
+        let .Object(sig) = item(vm.heap, to_fire, fi) else { continue }
         let s_dom = if item(vm.heap, sig, 5) is .Object(p) { p } else { vm.realm.errors[0] }
         let s_ev = if item(vm.heap, sig, 6) is .Object(p) { p } else { vm.realm.object }
         let abort_name = if str_value(mut vm.heap, "abort") is .Str(s) { s } else { key_str(K_EMPTY) }
         let ev = hold_obj(mut vm, make_event(mut vm, s_ev, abort_name, 0))
         let oa = item(vm.heap, sig, 3)
-        if is_callable(vm, oa) { let _ = call(mut vm, code, oa, .Object(sig), [.Object(ev)])? }
+        if is_callable(vm, oa) {
+            let here = savepoint(vm)
+            try { let _ = call(mut vm, code, oa, .Object(sig), [.Object(ev)])? } catch {
+                Fault.Throw(e) => { let _ = caught(mut vm, here, e) }
+                Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+            }
+        }
         let _ = dispatch_event_inner(mut vm, code, sig, ev, s_dom)?
     }
     vm.roots.truncate(floor)

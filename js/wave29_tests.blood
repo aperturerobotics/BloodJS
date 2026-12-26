@@ -92,3 +92,47 @@ test "AbortController and AbortSignal abort, reason, throwIfAborted, onabort, an
     """
     assert eval(basic, Limits { stress: true }) == "[[true,true,false,null],true,\"AbortError:20\",true,\"boom\",true,\"second\",true,\"boom\",[\"onabort:abort:AbortError\",\"listener:abort\",\"any:second\"],\"TypeError\",\"TypeError\"]"
 }
+
+
+test "Wave 29 audit regressions: abort propagation order, signal removal isolation, listener throw, listener metering" {
+    let reg = """
+        // 1. Dependent AbortSignal.any is already aborted with winning reason before source listener runs.
+        const c1 = new AbortController();
+        const c2 = new AbortController();
+        const dep = AbortSignal.any([c1.signal, c2.signal]);
+        let seenDuringSource = null;
+        c1.signal.addEventListener('abort', () => {
+            c2.abort('second');
+            seenDuringSource = [dep.aborted, dep.reason];
+        });
+        c1.abort('first');
+
+        // 2. Synthetic abort event on AbortSignal must NOT remove EventTarget listener registered with { signal }.
+        const c3 = new AbortController();
+        const et = new EventTarget();
+        const hits = [];
+        et.addEventListener('x', () => hits.push('fired'), { signal: c3.signal });
+        c3.signal.dispatchEvent(new Event('abort'));
+        et.dispatchEvent(new Event('x')); // must still fire!
+        c3.abort();
+        et.dispatchEvent(new Event('x')); // now removed!
+
+        // 3. Throwing listener does not abort remaining listeners.
+        const et2 = new EventTarget();
+        const order = [];
+        et2.addEventListener('y', () => { order.push(1); throw new Error('boom'); });
+        et2.addEventListener('y', () => { order.push(2); });
+        et2.dispatchEvent(new Event('y'));
+
+        return [seenDuringSource, dep.reason, hits, order];
+    """
+    assert eval(reg, Limits { stress: true }) == "[[true,\"first\"],\"first\",[\"fired\"],[1,2]]"
+
+    // 4. Repeated listener registrations scanning a growing list must halt on step limit.
+    let quad = """
+        const et = new EventTarget();
+        for (let i = 0; i < 400; i++) et.addEventListener('e', () => {});
+        return true;
+    """
+    assert eval(quad, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

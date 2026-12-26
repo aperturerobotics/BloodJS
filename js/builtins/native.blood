@@ -92,7 +92,7 @@ pub enum Native {
     EventConstructor, EventType, EventBubbles, EventCancelable, EventComposed, EventDefaultPrevented
     EventTargetProp, EventCurrentTarget, EventPhase, EventIsTrusted, EventTimeStamp, EventCancelBubbleGet, EventCancelBubbleSet
     EventReturnValueGet, EventReturnValueSet, EventPreventDefault, EventStopPropagation, EventStopImmediatePropagation, EventComposedPath
-    EventTargetConstructor, EventTargetAdd, EventTargetRemove, EventTargetDispatch, EventTargetAbortRemove
+    EventTargetConstructor, EventTargetAdd, EventTargetRemove, EventTargetDispatch
     AbortSignalConstructor, AbortSignalAborted, AbortSignalReason, AbortSignalOnAbortGet, AbortSignalOnAbortSet
     AbortSignalThrowIfAborted, AbortSignalAbort, AbortSignalAny
     AbortControllerConstructor, AbortControllerSignal, AbortControllerAbort
@@ -620,7 +620,6 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .EventTargetAdd => event_target_add(mut vm, code, a)?
         .EventTargetRemove => event_target_remove(mut vm, code, a)?
         .EventTargetDispatch => event_target_dispatch(mut vm, code, a)?
-        .EventTargetAbortRemove => event_target_abort_remove(mut vm, code, a)
         .AbortSignalConstructor => abort_signal_constructor(mut vm, code, a)?
         .AbortSignalAborted => abort_signal_aborted(mut vm, code, a)?
         .AbortSignalReason => abort_signal_reason(mut vm, code, a)?

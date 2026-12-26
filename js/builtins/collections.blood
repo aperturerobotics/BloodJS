@@ -604,15 +604,18 @@ priv fn check_weak_target(mut vm: Vm, code: Code, v: Value, what: str) fails { F
     if !ok { fail type_error(mut vm, code, "$what: ${describe(vm, v)} cannot be held weakly.") }
 }
 
-/// ES2021 AddToKeptObjects: keeps `v` reachable until the end of the current job.
+/// ES2021 AddToKeptObjects: keeps `v` reachable until the end of the current job in O(1) time.
 priv fn add_to_kept_objects(mut vm: Vm, v: Value) {
-    for existing in vm.kept_objects {
-        let same = match (existing, v) {
-            (.Object(a), .Object(b)) => a == b
-            (.Symbol(a), .Symbol(b)) => a == b
-            _ => false
+    match v {
+        .Object(o) => {
+            if vm.heap.objs.slots[o.slot].value.kept { return }
+            vm.heap.objs.slots[o.slot].value.kept = true
         }
-        if same { return }
+        .Symbol(s) => {
+            if vm.heap.symbols[s.at].kept { return }
+            vm.heap.symbols[s.at].kept = true
+        }
+        _ => return
     }
     vm.kept_objects.push(v)
     charge(mut vm.heap, 1)

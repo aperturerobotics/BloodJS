@@ -68,6 +68,8 @@ priv struct Symbol {
     live: bool = true
     /// Reached during the current mark phase.
     marked: bool = false
+    /// Whether this symbol is currently in `vm.kept_objects`.
+    kept: bool = false
 }
 
 /// Concatenations at least this long stay ropes.

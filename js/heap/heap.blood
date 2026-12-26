@@ -173,6 +173,7 @@ pub struct Obj {
     /// The first of the empty shapes of objects whose prototype this is, or zero.
     priv root: u32
     priv flags: u8
+    priv kept: bool
     priv kind: Kind
     /// Property values, in the shape's order.
     priv slots: Vec<Value>
@@ -180,7 +181,7 @@ pub struct Obj {
 }
 
 impl std.Default for Obj {
-    fn default() -> Self { Obj { shape: 0, root: 0, flags: 0, kind: .Plain, slots: [], items: [] } }
+    fn default() -> Self { Obj { shape: 0, root: 0, flags: 0, kept: false, kind: .Plain, slots: [], items: [] } }
 }
 
 /// A function's code and the variables it captured.
@@ -420,7 +421,7 @@ priv fn add_shaped(mut h: Heap, shape: u32, kind: Kind) -> ObjId {
         return ObjId.of(at, gen)
     }
     let at = h.objs.slots.len().to_u32()
-    h.objs.slots.push(Slot<Obj> { gen: 1, marked: false, value: Obj { shape, root: 0, flags: O_EXTENSIBLE, kind, slots: [], items: [] } })
+    h.objs.slots.push(Slot<Obj> { gen: 1, marked: false, value: Obj { shape, root: 0, flags: O_EXTENSIBLE, kept: false, kind, slots: [], items: [] } })
     ObjId.of(at, 1)
 }
 

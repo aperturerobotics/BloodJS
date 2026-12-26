@@ -120,10 +120,30 @@ priv fn pop_pending_finalizer(mut h: Heap) -> Option<(ObjId, Value)> {
     .None
 }
 
+/// ES2021 ClearKeptObjects: clears per-object kept flags and empties the list.
+priv fn clear_kept_objects(mut vm: Vm) {
+    for v in vm.kept_objects {
+        match v {
+            .Object(o) => {
+                if o.slot.to_u64() < vm.heap.objs.slots.len() && vm.heap.objs.slots[o.slot].gen == o.gen {
+                    vm.heap.objs.slots[o.slot].value.kept = false
+                }
+            }
+            .Symbol(s) => {
+                if s.at.to_u64() < vm.heap.symbols.len() {
+                    vm.heap.symbols[s.at].kept = false
+                }
+            }
+            _ => {}
+        }
+    }
+    vm.kept_objects.clear()
+}
+
 /// Runs jobs until `until` settles, or none are left.
 priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fails { Fault } {
     // End of the preceding script/evaluation job: ClearKeptObjects.
-    vm.kept_objects.clear()
+    clear_kept_objects(mut vm)
     while true {
         if until is .Some(p) {
             if promise_row(vm, .Object(p)) is .Some(row) {
@@ -139,10 +159,18 @@ priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fa
             let _ = hold(mut vm, held)
             if kind_of(vm.heap, reg) is .FinalizationRegistry(row) {
                 let cleanup = vm.heap.registries.rows[row].cleanup
-                let _ = call(mut vm, code, cleanup, .Undefined, [held])?
+                match try call(mut vm, code, cleanup, .Undefined, [held]) {
+                    .Ok(_) => {}
+                    .Err(.Throw(_)) => {}
+                    .Err(f) => {
+                        vm.roots.truncate(floor)
+                        clear_kept_objects(mut vm)
+                        fail f
+                    }
+                }
             }
             vm.roots.truncate(floor)
-            vm.kept_objects.clear()
+            clear_kept_objects(mut vm)
             continue
         }
 
@@ -152,7 +180,7 @@ priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fa
         let floor = vm.roots.len()
         run_job(mut vm, code, j)?
         vm.roots.truncate(floor)
-        vm.kept_objects.clear()
+        clear_kept_objects(mut vm)
     }
 }
 

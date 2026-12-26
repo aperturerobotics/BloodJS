@@ -516,3 +516,46 @@ test "dead non registered symbols are reclaimed under memory limit" {
         return last;
     """, Limits { memory: 1 << 20 }) == "\"xxxx\""
 }
+
+test "throwing FinalizationRegistry cleanup callback does not abort later finalizers" {
+    assert eval("""
+        const seen = [];
+        let done;
+        const p = new Promise(r => { done = r });
+        const r1 = new FinalizationRegistry(v => {
+            seen.push("throw:" + v);
+            throw new Error("boom");
+        });
+        const r2 = new FinalizationRegistry(v => {
+            seen.push("ok:" + v);
+            done(seen.join(","));
+        });
+        (() => {
+            r1.register({ id: 1 }, "first");
+            r2.register({ id: 2 }, "second");
+        })();
+        for (let i = 0; i < 60; i++) { const g = [i, i + 1] }
+        return p;
+    """, Limits { stress: true }) == "\"throw:first,ok:second\""
+}
+
+test "reused non registered symbol slot does not alias cleared weak entries" {
+    assert eval("""
+        const wm = new WeakMap();
+        const fr = new FinalizationRegistry(() => {});
+        const liveTarget = {};
+        let wr;
+        (() => {
+            const oldSym = Symbol("old-ephemeral");
+            wm.set(oldSym, 123);
+            wr = new WeakRef(oldSym);
+            fr.register(liveTarget, "should-not-unregister", oldSym);
+        })();
+        return Promise.resolve().then(() => {
+            for (let i = 0; i < 60; i++) { const g = [i, i + 1] }
+            const freshSym = Symbol("fresh");
+            const unregistered = fr.unregister(freshSym);
+            return [wr.deref() === undefined, wm.has(freshSym), unregistered].join(",");
+        });
+    """, Limits { stress: true }) == "\"true,false,false\""
+}

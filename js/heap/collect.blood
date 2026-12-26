@@ -265,6 +265,7 @@ priv fn sweep(mut h: Heap) {
         let keep = h.symbols[i].registered || i < SYMBOLS.len() || h.symbols[i].marked
         if h.symbols[i].live && !keep {
             h.symbols[i].live = false
+            h.symbols[i].kept = false
             h.symbols[i].text = .None
             h.free_symbols.push(i.to_u32())
         }

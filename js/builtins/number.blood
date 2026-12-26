@@ -225,7 +225,7 @@ priv fn to_big(mut vm: Vm, code: Code, v: Value) -> Value needs { Host } fails {
         .BigInt(b) => .BigInt(b)
         .Bool(b) => add_big(mut vm, std.bigint.BigInt.from_u64(if b { 1 } else { 0 }))
         .Str(s) => {
-            let t = flat_text(mut vm, s).to_owned()
+            let t = taken_text(mut vm, s)
             let .Some(b) = text_to_bigint(mut vm, code, t)? else { fail throw_error(mut vm, code, .SyntaxError, "Cannot convert \"${t.to_utf8()}\" to a BigInt.") }
             big_value(mut vm, code, move b)?
         }

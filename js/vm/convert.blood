@@ -206,8 +206,7 @@ priv fn num_str(mut vm: Vm, n: f64) -> StrId {
 /// ToString as text of its own.
 priv fn to_text(mut vm: Vm, code: Code, v: Value) -> Text needs { Host } fails { Fault } {
     let s = to_str(mut vm, code, v)?
-    flatten(mut vm.heap, s)
-    text_of(vm.heap, s).to_owned()
+    taken_text(mut vm, s)
 }
 
 /// The key for array index or integer `n`.
@@ -302,7 +301,7 @@ priv fn loose_equal(mut vm: Vm, code: Code, a: Value, b: Value) -> bool needs { 
         (.BigInt(x), .Num(y)) => big_cmp_num(vm.heap.bigs.get(x), y) is .Some(o) && o == .Equal
         (.Num(x), .BigInt(y)) => big_cmp_num(vm.heap.bigs.get(y), x) is .Some(o) && o == .Equal
         (.BigInt(x), .Str(s)) => {
-            let t = flat_text(mut vm, s).to_owned()
+            let t = taken_text(mut vm, s)
             big_cmp_text(mut vm, x, t) is .Some(o) && o == .Equal
         }
         (.Str(_), .BigInt(_)) => loose_equal(mut vm, code, b, a)?
@@ -420,13 +419,13 @@ priv fn compare(mut vm: Vm, code: Code, a0: Value, b0: Value) -> Option<Ordering
             return .Some(text_of(vm.heap, x).cmp(text_of(vm.heap, y)))
         }
         if b is .BigInt(y) {
-            let t = flat_text(mut vm, x).to_owned()
+            let t = taken_text(mut vm, x)
             return if big_cmp_text(mut vm, y, t) is .Some(o) { .Some(flip(o)) } else { .None }
         }
     }
     if a is .BigInt(x) {
         if b is .Str(y) {
-            let t = flat_text(mut vm, y).to_owned()
+            let t = taken_text(mut vm, y)
             return big_cmp_text(mut vm, x, t)
         }
     }
@@ -448,6 +447,13 @@ priv fn compare(mut vm: Vm, code: Code, a0: Value, b0: Value) -> Option<Ordering
 priv fn flat_text(mut vm: Vm, s: StrId) -> view Text from { vm } {
     flatten(mut vm.heap, s)
     text_of(vm.heap, s)
+}
+
+/// The text of `s` as text of its own, which it spends: a program can have the same one copied again and again.
+priv fn taken_text(mut vm: Vm, s: StrId) -> Text {
+    let t = flat_text(mut vm, s).to_owned()
+    spend(mut vm.heap, t.len() / 16)
+    t
 }
 
 // Operators.

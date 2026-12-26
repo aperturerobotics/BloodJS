@@ -115,7 +115,7 @@ priv fn date_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
         }
         if !made {
             let p = to_primitive(mut vm, code, v, .Default)?
-            if p is .Str(s) { t = parse_date(flat_text(mut vm, s).to_utf8()) } else { t = time_clip(to_number(mut vm, code, p)?) }
+            if p is .Str(s) { t = parse_date(taken_text(mut vm, s).to_utf8()) } else { t = time_clip(to_number(mut vm, code, p)?) }
         }
     }
     let usual = vm.realm.date
@@ -127,7 +127,7 @@ priv fn date_now(_vm: Vm, _code: Code, _a: Args) -> Value needs { Host } { .Num(
 
 priv fn date_parse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = arg_str(mut vm, code, a, 0)?
-    .Num(parse_date(flat_text(mut vm, s).to_utf8()))
+    .Num(parse_date(taken_text(mut vm, s).to_utf8()))
 }
 
 priv fn date_utc(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { .Num(time_from_args(mut vm, code, a)?) }

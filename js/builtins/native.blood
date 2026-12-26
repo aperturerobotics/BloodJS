@@ -23,10 +23,10 @@ pub enum Native {
     DateGetDay, DateGetFullYear, DateGetHours, DateGetMilliseconds, DateGetMinutes, DateGetMonth
     DateGetSeconds, DateGetTime, DateGetTimezoneOffset, DateGetUtcDate, DateGetUtcDay
     DateGetUtcFullYear, DateGetUtcHours, DateGetUtcMilliseconds, DateGetUtcMinutes, DateGetUtcMonth
-    DateGetUtcSeconds, DateNow, DateParse, DateSetDate, DateSetFullYear, DateSetHours
+    DateGetUtcSeconds, DateGetYear, DateNow, DateParse, DateSetDate, DateSetFullYear, DateSetHours
     DateSetMilliseconds, DateSetMinutes, DateSetMonth, DateSetSeconds, DateSetTime, DateSetUtcDate
     DateSetUtcFullYear, DateSetUtcHours, DateSetUtcMilliseconds, DateSetUtcMinutes, DateSetUtcMonth
-    DateSetUtcSeconds, DateToDateString, DateToIsoString, DateToJson, DateToLocaleDateString
+    DateSetUtcSeconds, DateSetYear, DateToDateString, DateToIsoString, DateToJson, DateToLocaleDateString
     DateToLocaleString, DateToLocaleTimeString, DateToPrimitive, DateToString, DateToTimeString
     DateToUtcString, DateUtc, DateValueOf, DecodeUri, DecodeUriComponent, EncodeUri
     EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString
@@ -205,6 +205,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .DateGetUtcMinutes => date_get_utc_minutes(mut vm, code, a)?
         .DateGetUtcMonth => date_get_utc_month(mut vm, code, a)?
         .DateGetUtcSeconds => date_get_utc_seconds(mut vm, code, a)?
+        .DateGetYear => date_get_year(mut vm, code, a)?
         .DateNow => date_now(vm, code, a)
         .DateParse => date_parse(mut vm, code, a)?
         .DateSetDate => date_set_date(mut vm, code, a)?
@@ -222,6 +223,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .DateSetUtcMinutes => date_set_utc_minutes(mut vm, code, a)?
         .DateSetUtcMonth => date_set_utc_month(mut vm, code, a)?
         .DateSetUtcSeconds => date_set_utc_seconds(mut vm, code, a)?
+        .DateSetYear => date_set_year(mut vm, code, a)?
         .DateToDateString => date_to_date_string(mut vm, code, a)?
         .DateToIsoString => date_to_iso_string(mut vm, code, a)?
         .DateToJson => date_to_json(mut vm, code, a)?

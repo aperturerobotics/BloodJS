@@ -26,6 +26,7 @@ priv fn install_date(mut vm: Vm) {
         ("setMinutes", 3, .DateSetMinutes), ("setUTCMinutes", 3, .DateSetUtcMinutes), ("setHours", 4, .DateSetHours), ("setUTCHours", 4, .DateSetUtcHours)
         ("setDate", 1, .DateSetDate), ("setUTCDate", 1, .DateSetUtcDate), ("setMonth", 2, .DateSetMonth), ("setUTCMonth", 2, .DateSetUtcMonth)
         ("setFullYear", 3, .DateSetFullYear), ("setUTCFullYear", 3, .DateSetUtcFullYear)
+        ("getYear", 0, .DateGetYear), ("setYear", 1, .DateSetYear)
         ("toISOString", 0, .DateToIsoString), ("toJSON", 1, .DateToJson), ("toString", 0, .DateToString), ("toUTCString", 0, .DateToUtcString)
         ("toDateString", 0, .DateToDateString), ("toTimeString", 0, .DateToTimeString), ("toLocaleString", 0, .DateToLocaleString)
         ("toLocaleDateString", 0, .DateToLocaleDateString), ("toLocaleTimeString", 0, .DateToLocaleTimeString)
@@ -223,6 +224,28 @@ priv fn date_set_month(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
 priv fn date_set_utc_month(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setUTCMonth", .Month, 2)? }
 priv fn date_set_full_year(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setFullYear", .Year, 3)? }
 priv fn date_set_utc_full_year(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { date_set(mut vm, code, a, "setUTCFullYear", .Year, 3)? }
+
+priv fn date_get_year(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, "getYear")?
+    if t.is_nan() { return .Num(t) }
+    .Num((civil(t).year - 1900).to_f64())
+}
+
+priv fn date_set_year(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (o, t) = this_date(mut vm, code, a, "setYear")?
+    let y = arg_num(mut vm, code, a, 0)?
+    if y.is_nan() {
+        set_kind(mut vm.heap, o, .Date(std.f64.NAN))
+        return .Num(std.f64.NAN)
+    }
+    if t.is_nan() { t = 0.0 }
+    let yi = y.trunc()
+    let year = if yi >= 0.0 && yi <= 99.0 { 1900.0 + yi } else { yi }
+    let c = civil(t)
+    let v = time_clip(time_of([year, c.month.to_f64(), c.day.to_f64(), c.hour.to_f64(), c.minute.to_f64(), c.second.to_f64(), c.ms.to_f64()]))
+    set_kind(mut vm.heap, o, .Date(v))
+    .Num(v)
+}
 
 // Writing as text.
 

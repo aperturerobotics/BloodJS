@@ -466,8 +466,8 @@ priv fn params_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let (o, k) = params_named(mut vm, code, a, "get", 1)?
     let i: u64 = 1
     while i + 1 < vm.heap.objs.get(o).items.len() {
+        tick(mut vm, code)?
         if item_is(mut vm, o, i, k) { return item(vm.heap, o, i + 1) }
-        spend(mut vm.heap, 1)
         i += 2
     }
     .Null
@@ -475,14 +475,16 @@ priv fn params_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
 
 priv fn params_get_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let (o, k) = params_named(mut vm, code, a, "getAll", 1)?
-    let out: Vec<Value> = []
     let n = vm.heap.objs.get(o).items.len()
     spend(mut vm.heap, n / 2)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    let out: Vec<Value> = []
     let i: u64 = 1
     while i + 1 < n {
         if item_is(mut vm, o, i, k) { out.push(item(vm.heap, o, i + 1)) }
         i += 2
     }
+    charge(mut vm.heap, out.len())
     .Object(new_array(mut vm, move out))
 }
 
@@ -491,8 +493,8 @@ priv fn params_has(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let v = params_value(mut vm, code, a)?
     let i: u64 = 1
     while i + 1 < vm.heap.objs.get(o).items.len() {
+        tick(mut vm, code)?
         if item_is(mut vm, o, i, k) && (v is .None || v is .Some(x) && item_is(mut vm, o, i + 1, x)) { return .Bool(true) }
-        spend(mut vm.heap, 1)
         i += 2
     }
     .Bool(false)
@@ -507,6 +509,8 @@ priv fn params_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
 
 priv fn params_sort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_params(mut vm, code, a, "sort")?
+    spend(mut vm.heap, vm.heap.objs.get(o).items.len() / 2)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     let list: Vec<(StrId, u64)> = []
     let i: u64 = 1
     while i + 1 < vm.heap.objs.get(o).items.len() {
@@ -744,19 +748,22 @@ priv fn quota_error(mut vm: Vm, code: Code, message: str) -> Fault {
 
 priv fn random_bytes(mut vm: Vm, code: Code, n: u64) -> Vec<u8> needs { Host } fails { Fault } {
     spend(mut vm.heap, n / 8)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     Host.random_bytes(n) ?? fail throw_error(mut vm, code, .Error, "This host has no source of random bytes.")
 }
 
 priv fn crypto_random_uuid(mut vm: Vm, code: Code, _a: Args) -> Value needs { Host } fails { Fault } {
     let b = random_bytes(mut vm, code, 16)?
-    let out = ""
+    let out = Vec.with_capacity(36)
     for i in 0..16u64 {
-        if i is 4 | 6 | 8 | 10 { out.push("-") }
+        if i is 4 | 6 | 8 | 10 { out.push('-') }
         let x = if i == 6 { b[i] & 15 | 0x40 } else if i == 8 { b[i] & 0x3f | 0x80 } else { b[i] }
-        out.push(num_to_radix((x >> 4).to_f64(), 16))
-        out.push(num_to_radix((x & 15).to_f64(), 16))
+        let hi = x >> 4
+        let lo = x & 15
+        out.push(if hi < 10 { hi + '0' } else { hi + 87 })
+        out.push(if lo < 10 { lo + '0' } else { lo + 87 })
     }
-    str_value(mut vm.heap, out)
+    str_value(mut vm.heap, str.from_utf8_lossy(out))
 }
 
 priv fn crypto_get_random_values(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {

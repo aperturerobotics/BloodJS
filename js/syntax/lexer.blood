@@ -140,7 +140,7 @@ priv fn skip_trivia(mut lx: Lexer) -> bool fails { SyntaxError } {
     let nl = false
     while lx.pos < lx.src.len() {
         let c = lx.src[lx.pos]
-        if c == ' ' || c == '\t' {
+        if c == ' ' || c == '\t' || c == 0x0b || c == 0x0c {
             lx.pos += 1
         } else if c == '\n' || c == '\r' {
             nl = true

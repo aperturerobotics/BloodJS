@@ -159,6 +159,8 @@ priv fn skip_trivia(mut lx: Lexer) -> bool fails { SyntaxError } {
             lx.pos += 2
         } else if c == '#' && lx.pos == 0 && peek_at(lx, 1) == '!' {
             while lx.pos < lx.src.len() && !is_line_end(lx.src, lx.pos) { lx.pos += 1 }
+        } else if c < 0x80 {
+            break
         } else {
             let (s, n) = scalar_at(lx.src, lx.pos)
             if !is_js_space(s) { break }

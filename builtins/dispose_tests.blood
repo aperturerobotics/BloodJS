@@ -85,3 +85,30 @@ test "AsyncDisposableStack async disposal, SuppressedError, move, and await usin
     """
     assert eval(async_js, Limits { stress: true }) == "[[true,false,true,\"[object AsyncDisposableStack]\"],true,\"TypeError\",[\"defer\",\"adopt:tok\",\"sync2\",\"async1\",\"await-using\"],[true,\"first\",\"second\"]]"
 }
+
+test "using and await using dispose in reverse and chain errors" {
+    check(r#"const log = [];
+    {
+        using a = { [Symbol.dispose]() { log.push('a'); } };
+        using b = { [Symbol.dispose]() { log.push('b'); } };
+        log.push('body');
+    }
+    return log"#, r#"["body","b","a"]"#)
+
+    check(r#"const log = [];
+    try {
+        using a = { [Symbol.dispose]() { log.push('a'); throw new Error('e1'); } };
+        using b = { [Symbol.dispose]() { log.push('b'); throw new Error('e2'); } };
+        throw new Error('body');
+    } catch (e) {
+        return [e.name, e.error.message, e.suppressed.name, e.suppressed.error.message, e.suppressed.suppressed.message, log];
+    }"#, r#"["SuppressedError","e1","SuppressedError","e2","body",["b","a"]]"#)
+
+    check(r#"const log = [];
+    {
+        await using a = { async [Symbol.asyncDispose]() { log.push('a'); } };
+        await using b = { [Symbol.dispose]() { log.push('b'); } };
+        log.push('body');
+    }
+    return log"#, r#"["body","b","a"]"#)
+}

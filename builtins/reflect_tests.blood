@@ -12,3 +12,33 @@ test "Reflect.ownKeys enforces array length limit" {
     let got = eval("const o = { a: 1, b: 2, c: 3 }; try { Reflect.ownKeys(o); return 'ok'; } catch (e) { return e.name; }", Limits { array: 2 })
     assert got == "\"RangeError\""
 }
+
+test "a revocable Proxy runs its traps until revoked, and generators delegate under limits" {
+    check(r#"const log = [];
+    const target = { x: 1 };
+    const { proxy, revoke } = Proxy.revocable(target, {
+        get(t, k) { log.push('get:' + String(k)); return t[k] * 10; },
+        set(t, k, v) { log.push('set:' + String(k)); t[k] = v; return true; },
+        has(t, k) { log.push('has:' + String(k)); return k in t; }
+    });
+    proxy.y = 2;
+    const vals = [proxy.x, proxy.y, 'x' in proxy];
+    revoke();
+    let revoked = '';
+    try { proxy.x; } catch (e) { revoked = e.name; }
+    return [vals, revoked, log]"#, r#"[[10,20,true],"TypeError",["set:y","get:x","get:y","has:x"]]"#)
+
+    check(r#"function* inner() { yield 2; yield 3; return 99; }
+    function* outer() { yield 1; const r = yield* inner(); yield r; }
+    return [...outer()]"#, r#"[1,2,3,99]"#)
+
+    assert eval(
+        r#"function* loop() { while (true) yield 1; } const it = loop(); for (const x of it) {} return 0"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"const a = []; for (let i = 0; i < 5000; i++) a.push(new ArrayBuffer(128)); return a.length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

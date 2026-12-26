@@ -114,6 +114,8 @@ priv fn kind_tag(k: Kind) -> str {
         .BroadcastChannel => "BroadcastChannel"
         .IntlRelativeTimeFormat => "Intl.RelativeTimeFormat"
         .IntlDisplayNames => "Intl.DisplayNames"
+        .MessageChannel => "MessageChannel"
+        .MessagePort => "MessagePort"
         .Params => "URLSearchParams"
         .Headers => "Headers"
         .TextEncoder => "TextEncoder"

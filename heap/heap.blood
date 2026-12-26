@@ -171,6 +171,8 @@ pub enum Kind {
     BroadcastChannel
     IntlRelativeTimeFormat
     IntlDisplayNames
+    MessageChannel
+    MessagePort
     /// `items` holds the URL the list belongs to, if any, then names and values in turn.
     Params
     /// The same, in the order of the names.

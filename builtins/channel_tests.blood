@@ -1,0 +1,62 @@
+namespace js
+
+test "MessageChannel and MessagePort cloning, queuing, start, onmessage, addEventListener, and close" {
+    let r = eval("""
+        let ch = new MessageChannel();
+        if (Object.prototype.toString.call(ch) !== "[object MessageChannel]") throw new Error("ch tag");
+        if (Object.prototype.toString.call(ch.port1) !== "[object MessagePort]") throw new Error("p1 tag");
+        let directErr = false;
+        try { new MessagePort(); } catch (e) { directErr = e instanceof TypeError; }
+        if (!directErr) throw new Error("direct MessagePort");
+
+        // Messages posted before start() are queued and structured-cloned
+        let payload = { items: [1, 2] };
+        ch.port1.postMessage(payload);
+        payload.items.push(3);
+        ch.port1.postMessage("second");
+
+        let received = [];
+        ch.port2.addEventListener("message", e => { received.push("L:" + JSON.stringify(e.data)); });
+        await Promise.resolve();
+        await Promise.resolve();
+        if (received.length !== 0) throw new Error("delivered before start");
+
+        // Setting onmessage implicitly calls start() and delivers queued messages in FIFO order
+        ch.port2.onmessage = e => { received.push("O:" + JSON.stringify(e.data)); };
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        if (received.join("|") !== 'O:{"items":[1,2]}|L:{"items":[1,2]}|O:"second"|L:"second"') {
+            throw new Error("order: " + received.join("|"));
+        }
+
+        // Bidirectional reply from port2 -> port1 with explicit start()
+        let replies = [];
+        ch.port1.addEventListener("message", e => { replies.push(e.data); }, { once: true });
+        ch.port1.start();
+        ch.port2.postMessage("pong1");
+        ch.port2.postMessage("pong2");
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        if (replies.join(",") !== "pong1") throw new Error("once listener: " + replies.join(","));
+
+        // Uncloneable value throws synchronously
+        let symErr = false;
+        try { ch.port1.postMessage(Symbol("x")); } catch (e) { symErr = e instanceof TypeError; }
+        if (!symErr) throw new Error("symbol clone err");
+
+        // close() disentangles ports and drops further messages
+        let afterClose = 0;
+        ch.port2.onmessage = () => { afterClose++; };
+        ch.port1.close();
+        ch.port1.postMessage("ignored");
+        ch.port2.postMessage("ignored2");
+        await Promise.resolve();
+        await Promise.resolve();
+        if (afterClose !== 0) throw new Error("afterClose: " + afterClose);
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

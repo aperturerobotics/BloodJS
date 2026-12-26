@@ -1,0 +1,359 @@
+/// WHATWG HTML `MessageChannel` and `MessagePort` builtins.
+///
+/// `MessageChannel` items: `[0: port1, 1: port2]`.
+/// `MessagePort` items:
+///   0: peer (`Object(MessagePort)` or `Null`)
+///   1: queue (`Object(Array)` of cloned message payloads)
+///   2: started (`Bool`)
+///   3: closed (`Bool`)
+///   4: onmessage (`Object` callable or `Null`)
+///   5: onmessageerror (`Object` callable or `Null`)
+///   6: listeners (`Object(Array)` of `[type_str, cb, once_bool]` entries)
+///   7: drain_scheduled (`Bool`)
+///   8: queue_head (`Num` O(1) dequeue index into queue)
+namespace js
+
+priv const MP_PEER: u64 = 0
+priv const MP_QUEUE: u64 = 1
+priv const MP_STARTED: u64 = 2
+priv const MP_CLOSED: u64 = 3
+priv const MP_ONMESSAGE: u64 = 4
+priv const MP_ONMESSAGEERROR: u64 = 5
+priv const MP_LISTENERS: u64 = 6
+priv const MP_DRAINING: u64 = 7
+priv const MP_HEAD: u64 = 8
+
+priv fn install_message_channel(mut vm: Vm) {
+    let port_proto = proto_object(mut vm, vm.realm.object)
+    let port_ctor = native_fn(mut vm, "MessagePort", 0, .MessagePortConstructor, [])
+    add_prop(mut vm.heap, port_ctor, K_PROTOTYPE, .Object(port_proto), Flags { bits: 0 })
+    add_prop(mut vm.heap, port_proto, K_CONSTRUCTOR, .Object(port_ctor), Flags { bits: WRITABLE | CONFIGURABLE })
+    methods(mut vm, port_proto, [
+        ("postMessage", 1, .MessagePortPostMessage), ("start", 0, .MessagePortStart)
+        ("close", 0, .MessagePortClose), ("addEventListener", 2, .MessagePortAddListener)
+        ("removeEventListener", 2, .MessagePortRemoveListener)
+    ])
+    let om_get = native_fn(mut vm, "get onmessage", 0, .MessagePortGetOnMessage, [.Num(MP_ONMESSAGE.to_f64())])
+    let om_set = native_fn(mut vm, "set onmessage", 1, .MessagePortSetOnMessage, [.Num(MP_ONMESSAGE.to_f64())])
+    add_prop(mut vm.heap, port_proto, name(mut vm.heap, "onmessage"), accessor_pair(mut vm, .Object(om_get), .Object(om_set)), Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+    let ome_get = native_fn(mut vm, "get onmessageerror", 0, .MessagePortGetOnMessage, [.Num(MP_ONMESSAGEERROR.to_f64())])
+    let ome_set = native_fn(mut vm, "set onmessageerror", 1, .MessagePortSetOnMessage, [.Num(MP_ONMESSAGEERROR.to_f64())])
+    add_prop(mut vm.heap, port_proto, name(mut vm.heap, "onmessageerror"), accessor_pair(mut vm, .Object(ome_get), .Object(ome_set)), Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+    tag(mut vm, port_proto, "MessagePort")
+    global(mut vm, "MessagePort", .Object(port_ctor))
+
+    let chan_proto = proto_object(mut vm, vm.realm.object)
+    let chan_ctor = native_fn(mut vm, "MessageChannel", 0, .MessageChannelConstructor, [.Object(chan_proto), .Object(port_proto)])
+    add_prop(mut vm.heap, chan_ctor, K_PROTOTYPE, .Object(chan_proto), Flags { bits: 0 })
+    add_prop(mut vm.heap, chan_proto, K_CONSTRUCTOR, .Object(chan_ctor), Flags { bits: WRITABLE | CONFIGURABLE })
+    let p1_get = native_fn(mut vm, "get port1", 0, .MessageChannelPort, [.Num(0.0)])
+    add_prop(mut vm.heap, chan_proto, name(mut vm.heap, "port1"), accessor_pair(mut vm, .Object(p1_get), .Undefined), Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+    let p2_get = native_fn(mut vm, "get port2", 0, .MessageChannelPort, [.Num(1.0)])
+    add_prop(mut vm.heap, chan_proto, name(mut vm.heap, "port2"), accessor_pair(mut vm, .Object(p2_get), .Undefined), Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+    tag(mut vm, chan_proto, "MessageChannel")
+    global(mut vm, "MessageChannel", .Object(chan_ctor))
+}
+
+priv fn make_message_port(mut vm: Vm, proto: ObjId) -> ObjId {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, proto)
+    let q = hold_obj(mut vm, new_array(mut vm, []))
+    let listeners = hold_obj(mut vm, new_array(mut vm, []))
+    let port = add_obj(mut vm.heap, .Some(proto), .MessagePort)
+    set_items(mut vm.heap, port, [.Null, .Object(q), .Bool(false), .Bool(false), .Null, .Null, .Object(listeners), .Bool(false), .Num(0.0)])
+    vm.roots.truncate(floor)
+    port
+}
+
+priv fn message_port_constructor(mut vm: Vm, code: Code, _a: Args) -> Value fails { Fault } {
+    fail type_error(mut vm, code, "Illegal constructor: MessagePort cannot be constructed directly.")
+}
+
+priv fn message_channel_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor MessageChannel requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let port_proto = if captured(vm, a, 1) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, port_proto)
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let p1 = hold_obj(mut vm, make_message_port(mut vm, port_proto))
+    let p2 = hold_obj(mut vm, make_message_port(mut vm, port_proto))
+    set_item(mut vm.heap, p1, MP_PEER, .Object(p2))
+    set_item(mut vm.heap, p2, MP_PEER, .Object(p1))
+    let ch = add_obj(mut vm.heap, .Some(proto), .MessageChannel)
+    set_items(mut vm.heap, ch, [.Object(p1), .Object(p2)])
+    vm.roots.truncate(floor)
+    .Object(ch)
+}
+
+priv fn this_message_channel(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .MessageChannel { return o } }
+    fail type_error(mut vm, code, "MessageChannel.prototype.$prop called on incompatible receiver.")
+}
+
+priv fn message_channel_port(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let idx: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { 0 }
+    let ch = this_message_channel(mut vm, code, a, if idx == 0 { "port1" } else { "port2" })?
+    item(vm.heap, ch, idx)
+}
+
+priv fn this_message_port(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .MessagePort { return o } }
+    fail type_error(mut vm, code, "MessagePort.prototype.$method called on incompatible receiver.")
+}
+
+priv fn port_has_queued(vm: Vm, port: ObjId) -> bool {
+    if item(vm.heap, port, MP_QUEUE) is .Object(q) {
+        let head = if item(vm.heap, port, MP_HEAD) is .Num(n) { n.to_u64() } else { 0 }
+        return head < vm.heap.objs.get(q).items.len()
+    }
+    false
+}
+
+priv fn schedule_port_drain(mut vm: Vm, port: ObjId) {
+    if item(vm.heap, port, MP_CLOSED) is .Bool(true) { return }
+    if !(item(vm.heap, port, MP_STARTED) is .Bool(true)) { return }
+    if item(vm.heap, port, MP_DRAINING) is .Bool(true) { return }
+    if !port_has_queued(vm, port) { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, port)
+    set_item(mut vm.heap, port, MP_DRAINING, .Bool(true))
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    settle(mut vm, p, .Fulfilled, .Undefined)
+    let cb = hold_obj(mut vm, native_fn(mut vm, "", 1, .MessagePortDrain, [.Object(port)]))
+    let _ = then(mut vm, p, .Object(cb), .Undefined)
+    vm.roots.truncate(floor)
+}
+
+priv fn make_message_event(mut vm: Vm, payload: Value) -> ObjId {
+    let floor = vm.roots.len()
+    let _ = hold(mut vm, payload)
+    let ev = hold_obj(mut vm, new_object(mut vm))
+    let ports = hold_obj(mut vm, new_array(mut vm, []))
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "type"), str_value(mut vm.heap, "message"), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "data"), payload, Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "origin"), str_value(mut vm.heap, ""), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "lastEventId"), str_value(mut vm.heap, ""), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "source"), .Null, Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "ports"), .Object(ports), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    vm.roots.truncate(floor)
+    ev
+}
+
+priv fn message_port_drain(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(port) = captured(vm, a, 0) else { return .Undefined }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, port)
+    set_item(mut vm.heap, port, MP_DRAINING, .Bool(false))
+    if item(vm.heap, port, MP_CLOSED) is .Bool(true) || !(item(vm.heap, port, MP_STARTED) is .Bool(true)) {
+        vm.roots.truncate(floor)
+        return .Undefined
+    }
+    let .Object(q) = item(vm.heap, port, MP_QUEUE) else {
+        vm.roots.truncate(floor)
+        return .Undefined
+    }
+    let head = if item(vm.heap, port, MP_HEAD) is .Num(n) { n.to_u64() } else { 0 }
+    let qlen = vm.heap.objs.get(q).items.len()
+    if head >= qlen {
+        vm.roots.truncate(floor)
+        return .Undefined
+    }
+
+    let payload = hold(mut vm, item(vm.heap, q, head))
+    set_item(mut vm.heap, q, head, .Undefined)
+    let next_head = head + 1
+    if next_head >= qlen {
+        set_items(mut vm.heap, q, [])
+        set_item(mut vm.heap, port, MP_HEAD, .Num(0.0))
+    } else {
+        set_item(mut vm.heap, port, MP_HEAD, .Num(next_head.to_f64()))
+    }
+
+    // Schedule next queued message on a subsequent microtask turn before invoking handlers.
+    if next_head < qlen { schedule_port_drain(mut vm, port) }
+
+    let ev = hold_obj(mut vm, make_message_event(mut vm, payload))
+    let om = item(vm.heap, port, MP_ONMESSAGE)
+    if om is .Object(_) {
+        let _ = hold(mut vm, om)
+        let _ = call(mut vm, code, om, .Object(port), [.Object(ev)])?
+    }
+
+    if item(vm.heap, port, MP_LISTENERS) is .Object(list) {
+        let snap_n = vm.heap.objs.get(list).items.len()
+        let snap: Vec<Value> = []
+        for i in 0..snap_n {
+            tick(mut vm, code)?
+            let e = item(vm.heap, list, i)
+            let _ = hold(mut vm, e)
+            snap.push(e)
+        }
+        for e in snap {
+            tick(mut vm, code)?
+            if e is .Object(eo) {
+                if item(vm.heap, eo, 0) is .Str(ts) && flat_text(mut vm, ts).to_utf8() == "message" {
+                    if item(vm.heap, eo, 3) is .Bool(true) { continue }
+                    let cb = hold(mut vm, item(vm.heap, eo, 1))
+                    if item(vm.heap, eo, 2) is .Bool(true) {
+                        set_item(mut vm.heap, eo, 3, .Bool(true))
+                        remove_port_listener_entry(mut vm, code, port, eo)?
+                    }
+                    let _ = call(mut vm, code, cb, .Object(port), [.Object(ev)])?
+                }
+            }
+        }
+    }
+
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn message_port_post_message(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let port = this_message_port(mut vm, code, a, "postMessage")?
+    if a.count == 0 { fail type_error(mut vm, code, "MessagePort.prototype.postMessage requires 1 argument.") }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, port)
+    let c = Cloner { seen: Map.new() }
+    let cloned = hold(mut vm, clone_value(mut vm, code, mut c, arg(vm, a, 0))?)
+    if item(vm.heap, port, MP_CLOSED) is .Bool(true) {
+        vm.roots.truncate(floor)
+        return .Undefined
+    }
+    if item(vm.heap, port, MP_PEER) is .Object(peer) {
+        if !(item(vm.heap, peer, MP_CLOSED) is .Bool(true)) {
+            let _ = hold_obj(mut vm, peer)
+            if item(vm.heap, peer, MP_QUEUE) is .Object(q) {
+                append_item(mut vm, code, q, cloned)?
+                schedule_port_drain(mut vm, peer)
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn message_port_start(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let port = this_message_port(mut vm, code, a, "start")?
+    if !(item(vm.heap, port, MP_STARTED) is .Bool(true)) {
+        set_item(mut vm.heap, port, MP_STARTED, .Bool(true))
+        schedule_port_drain(mut vm, port)
+    }
+    .Undefined
+}
+
+priv fn message_port_close(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let port = this_message_port(mut vm, code, a, "close")?
+    set_item(mut vm.heap, port, MP_CLOSED, .Bool(true))
+    set_item(mut vm.heap, port, MP_HEAD, .Num(0.0))
+    if item(vm.heap, port, MP_QUEUE) is .Object(q) { set_items(mut vm.heap, q, []) }
+    if item(vm.heap, port, MP_PEER) is .Object(peer) {
+        set_item(mut vm.heap, peer, MP_PEER, .Null)
+        set_item(mut vm.heap, port, MP_PEER, .Null)
+    }
+    .Undefined
+}
+
+priv fn message_port_get_onmessage(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let slot: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { MP_ONMESSAGE }
+    let port = this_message_port(mut vm, code, a, if slot == MP_ONMESSAGE { "onmessage" } else { "onmessageerror" })?
+    item(vm.heap, port, slot)
+}
+
+priv fn message_port_set_onmessage(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let slot: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { MP_ONMESSAGE }
+    let port = this_message_port(mut vm, code, a, if slot == MP_ONMESSAGE { "onmessage" } else { "onmessageerror" })?
+    let v = arg(vm, a, 0)
+    if is_callable(vm, v) {
+        set_item(mut vm.heap, port, slot, v)
+    } else {
+        set_item(mut vm.heap, port, slot, .Null)
+    }
+    if slot == MP_ONMESSAGE && !(item(vm.heap, port, MP_STARTED) is .Bool(true)) {
+        set_item(mut vm.heap, port, MP_STARTED, .Bool(true))
+        schedule_port_drain(mut vm, port)
+    }
+    .Undefined
+}
+
+priv fn remove_port_listener_entry(mut vm: Vm, code: Code, port: ObjId, target_entry: ObjId) needs { Host } fails { Fault } {
+    let .Object(list) = item(vm.heap, port, MP_LISTENERS) else { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, list)
+    let _ = hold_obj(mut vm, target_entry)
+    let n = vm.heap.objs.get(list).items.len()
+    let keep: Vec<Value> = []
+    for i in 0..n {
+        tick(mut vm, code)?
+        let x = item(vm.heap, list, i)
+        if x is .Object(eo) && eo == target_entry { continue }
+        keep.push(x)
+    }
+    set_items(mut vm.heap, list, keep)
+    vm.roots.truncate(floor)
+}
+
+priv fn message_port_add_listener(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let port = this_message_port(mut vm, code, a, "addEventListener")?
+    if a.count < 2 { fail type_error(mut vm, code, "MessagePort.prototype.addEventListener requires 2 arguments.") }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, port)
+    let kind = to_str(mut vm, code, arg(vm, a, 0))?
+    let _ = hold(mut vm, .Str(kind))
+    let cb = arg(vm, a, 1)
+    if is_nullish(cb) { vm.roots.truncate(floor); return .Undefined }
+    if !is_callable(vm, cb) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "MessagePort.prototype.addEventListener callback must be callable.")
+    }
+    let _ = hold(mut vm, cb)
+    let once = false
+    let opts = arg(vm, a, 2)
+    if opts is .Object(oo) {
+        once = truthy(vm, get(mut vm, code, opts, oo, name(mut vm.heap, "once"))?)
+    }
+    if item(vm.heap, port, MP_LISTENERS) is .Object(list) {
+        let n = vm.heap.objs.get(list).items.len()
+        for i in 0..n {
+            tick(mut vm, code)?
+            if item(vm.heap, list, i) is .Object(eo) {
+                if same_value(mut vm, item(vm.heap, eo, 0), .Str(kind)) && same_value(mut vm, item(vm.heap, eo, 1), cb) {
+                    vm.roots.truncate(floor)
+                    return .Undefined
+                }
+            }
+        }
+        let entry = hold_obj(mut vm, new_array(mut vm, [.Str(kind), cb, .Bool(once), .Bool(false)]))
+        append_item(mut vm, code, list, .Object(entry))?
+    }
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn message_port_remove_listener(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let port = this_message_port(mut vm, code, a, "removeEventListener")?
+    if a.count < 2 { fail type_error(mut vm, code, "MessagePort.prototype.removeEventListener requires 2 arguments.") }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, port)
+    let kind = to_str(mut vm, code, arg(vm, a, 0))?
+    let _ = hold(mut vm, .Str(kind))
+    let cb = hold(mut vm, arg(vm, a, 1))
+    if item(vm.heap, port, MP_LISTENERS) is .Object(list) {
+        let n = vm.heap.objs.get(list).items.len()
+        let keep: Vec<Value> = []
+        for i in 0..n {
+            tick(mut vm, code)?
+            let x = item(vm.heap, list, i)
+            if x is .Object(eo) && same_value(mut vm, item(vm.heap, eo, 0), .Str(kind)) && same_value(mut vm, item(vm.heap, eo, 1), cb) {
+                set_item(mut vm.heap, eo, 3, .Bool(true))
+                continue
+            }
+            keep.push(x)
+        }
+        set_items(mut vm.heap, list, keep)
+    }
+    vm.roots.truncate(floor)
+    .Undefined
+}

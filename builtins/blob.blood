@@ -26,6 +26,7 @@ priv fn install_blob(mut vm: Vm) {
     tag(mut vm, fp, "File")
     install_form_data(mut vm, fp)
     install_broadcast_channel(mut vm)
+    install_message_channel(mut vm)
 }
 
 priv fn normalize_mime_type(s: str) -> str {

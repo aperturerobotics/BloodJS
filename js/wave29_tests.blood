@@ -136,3 +136,42 @@ test "Wave 29 audit regressions: abort propagation order, signal removal isolati
     """
     assert eval(quad, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 }
+
+test "EventTarget abort signal uses registration identity, skips duplicates, and roots getter signal" {
+    let r = eval("""
+        let et = new EventTarget();
+        let hits = 0;
+        function fn() { hits++; }
+
+        // 1. Removing and re-adding same callback: old signal must NOT remove replacement.
+        let c1 = new AbortController();
+        et.addEventListener("x", fn, { signal: c1.signal });
+        et.removeEventListener("x", fn);
+        et.addEventListener("x", fn);
+        c1.abort();
+        et.dispatchEvent(new Event("x"));
+        if (hits !== 1) throw new Error("old signal removed replacement: " + hits);
+
+        // 2. Duplicate registration with a new signal must NOT install an abort record.
+        let c2 = new AbortController();
+        et.addEventListener("x", fn, { signal: c2.signal });
+        c2.abort();
+        et.dispatchEvent(new Event("x"));
+        if (hits !== 2) throw new Error("dup signal removed existing: " + hits);
+
+        // 3. Freshly allocated signal returned by options getter must survive GC during listener scan.
+        let c3;
+        let opts = {
+            get signal() {
+                c3 = new AbortController();
+                return c3.signal;
+            }
+        };
+        et.addEventListener("y", fn, opts);
+        c3.abort();
+        et.dispatchEvent(new Event("y"));
+        if (hits !== 2) throw new Error("getter signal did not remove listener: " + hits);
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

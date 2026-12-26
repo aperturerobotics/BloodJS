@@ -1137,8 +1137,29 @@ priv fn remove_listener_entry(mut vm: Vm, code: Code, target: ObjId, kind: StrId
     vm.roots.truncate(floor)
 }
 
-priv fn add_listener_raw(mut vm: Vm, code: Code, target: ObjId, kind: StrId, cb: Value, flags: u32) needs { Host } fails { Fault } {
+priv fn remove_listener_by_entry(mut vm: Vm, code: Code, target: ObjId, want: ObjId) needs { Host } fails { Fault } {
     let .Some(list) = target_listeners(vm, target) else { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, list)
+    let _ = hold_obj(mut vm, want)
+    let n = vm.heap.objs.get(list).items.len()
+    let keep: Vec<Value> = []
+    for i in 0..n {
+        tick(mut vm, code)?
+        let x = item(vm.heap, list, i)
+        if x is .Object(entry) && entry == want {
+            let f: u32 = if item(vm.heap, entry, 2) is .Num(fv) { fv.to_u32() } else { 0 }
+            set_item(mut vm.heap, entry, 2, .Num((f | L_REMOVED).to_f64()))
+            continue
+        }
+        keep.push(x)
+    }
+    set_items(mut vm.heap, list, keep)
+    vm.roots.truncate(floor)
+}
+
+priv fn add_listener_raw(mut vm: Vm, code: Code, target: ObjId, kind: StrId, cb: Value, flags: u32) -> Option<ObjId> needs { Host } fails { Fault } {
+    let .Some(list) = target_listeners(vm, target) else { return .None }
     let floor = vm.roots.len()
     let _ = hold_obj(mut vm, list)
     let _ = hold(mut vm, .Str(kind))
@@ -1150,13 +1171,14 @@ priv fn add_listener_raw(mut vm: Vm, code: Code, target: ObjId, kind: StrId, cb:
         let x = item(vm.heap, list, i)
         if x is .Object(entry) && listener_matches(mut vm, entry, kind, cb, capture) {
             vm.roots.truncate(floor)
-            return
+            return .None
         }
     }
     let entry = new_array(mut vm, [.Str(kind), cb, .Num(flags.to_f64())])
     push_item(mut vm.heap, list, .Object(entry))
     charge(mut vm.heap, 4)
     vm.roots.truncate(floor)
+    .Some(entry)
 }
 
 priv fn event_target_add(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -1188,6 +1210,7 @@ priv fn event_target_add(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
                     vm.roots.truncate(floor)
                     return .Undefined
                 }
+                let _ = hold_obj(mut vm, so)
                 sig_opt = .Some(so)
             } else {
                 vm.roots.truncate(floor)
@@ -1197,12 +1220,14 @@ priv fn event_target_add(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     } else if truthy(vm, opts) {
         flags |= L_CAPTURE
     }
-    add_listener_raw(mut vm, code, target, kind, cb, flags)?
-    if sig_opt is .Some(sig) {
-        if item(vm.heap, sig, 4) is .Object(deps) {
-            let rec = new_array(mut vm, [.Object(target), .Str(kind), cb, .Bool(flags & L_CAPTURE != 0)])
-            push_item(mut vm.heap, deps, .Object(rec))
-            charge(mut vm.heap, 4)
+    if add_listener_raw(mut vm, code, target, kind, cb, flags)? is .Some(entry) {
+        let _ = hold_obj(mut vm, entry)
+        if sig_opt is .Some(sig) {
+            if item(vm.heap, sig, 4) is .Object(deps) {
+                let rec = new_array(mut vm, [.Object(target), .Object(entry)])
+                push_item(mut vm.heap, deps, .Object(rec))
+                charge(mut vm.heap, 4)
+            }
         }
     }
     vm.roots.truncate(floor)
@@ -1360,10 +1385,8 @@ priv fn abort_signal_run(mut vm: Vm, code: Code, root_sig: ObjId, raw_reason: Va
                         if item(vm.heap, do_obj, 1) is .Bool(false) { push_item(mut vm.heap, queue, d) }
                     } else if kind_of(vm.heap, do_obj) is .Array {
                         if item(vm.heap, do_obj, 0) is .Object(t_obj) {
-                            if item(vm.heap, do_obj, 1) is .Str(ks) {
-                                let cb = item(vm.heap, do_obj, 2)
-                                let cap = item(vm.heap, do_obj, 3) is .Bool(true)
-                                remove_listener_entry(mut vm, code, t_obj, ks, cb, cap)?
+                            if item(vm.heap, do_obj, 1) is .Object(entry_obj) {
+                                remove_listener_by_entry(mut vm, code, t_obj, entry_obj)?
                             }
                         }
                     }

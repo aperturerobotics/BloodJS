@@ -244,7 +244,7 @@ priv fn drop_values(mut vm: Vm, n: u64) { vm.stack.truncate(vm.stack.len() - n) 
 /// Keeps `v` alive until the running built-in returns, or the running instruction is over.
 @inline
 priv fn hold(mut vm: Vm, v: Value) -> Value {
-    if v is .Object(_) | .Str(_) | .BigInt(_) { vm.roots.push(v) }
+    if v is .Object(_) | .Str(_) | .BigInt(_) | .Symbol(_) { vm.roots.push(v) }
     v
 }
 
@@ -254,10 +254,11 @@ priv fn hold_obj(mut vm: Vm, o: ObjId) -> ObjId {
     o
 }
 
-/// As [[hold]], for the string of a name key. An index needs none, and symbols are never freed.
+/// As [[hold]], for the string or symbol of a key. An index needs none.
 @inline
 priv fn hold_key(mut vm: Vm, k: Key) -> Key {
     if is_name(k) { vm.roots.push(.Str(key_str(k))) }
+    else if is_symbol(k) { vm.roots.push(.Symbol(key_symbol(k))) }
     k
 }
 

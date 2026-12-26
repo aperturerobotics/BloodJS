@@ -481,16 +481,46 @@ test "boxed symbol keeps weak target alive across gc" {
         const wm = new WeakMap();
         let boxed;
         let wr;
-        {
+        (() => {
             const sym = Symbol("boxed-secret");
             boxed = Object(sym);
             wm.set(sym, 42);
             wr = new WeakRef(sym);
-        }
-        for (let i = 0; i < 4000; i++) { const tmp = { a: i, b: "pad-" + i }; }
-        const recovered = Symbol.prototype.valueOf.call(boxed);
-        return [wr.deref() === recovered, wm.get(recovered)].join(",");
-    """, Limits { memory: 1 << 20 }) == "\"true,42\""
+        })();
+        return Promise.resolve().then(() => {
+            for (let i = 0; i < 60; i++) { const tmp = { a: i, b: "pad-" + i }; }
+            const recovered = Symbol.prototype.valueOf.call(boxed);
+            return [wr.deref() === recovered, wm.get(recovered)].join(",");
+        });
+    """, Limits { stress: true }) == "\"true,42\""
+}
+
+test "computed non registered symbol key survives stress gc during Object.defineProperty" {
+    assert eval("""
+        const target = {};
+        const keyObj = {
+            toString() {
+                return "unused";
+            },
+            [Symbol.toPrimitive]() {
+                return Symbol("define-prop-secret");
+            }
+        };
+        const desc = {
+            get value() {
+                for (let i = 0; i < 40; i++) {
+                    const tmp = Symbol("churn-" + i);
+                    if (!tmp) throw new Error("unreachable");
+                }
+                return 77;
+            },
+            enumerable: true,
+            configurable: true
+        };
+        Object.defineProperty(target, keyObj, desc);
+        const syms = Object.getOwnPropertySymbols(target);
+        return [syms.length, syms[0].description, target[syms[0]]].join(",");
+    """, Limits { stress: true }) == "\"1,define-prop-secret,77\""
 }
 
 test "repeated WeakRef deref in one job does not duplicate kept_objects" {

@@ -76,8 +76,10 @@ priv fn json_token(mut r: Reader) -> JsonToken {
     if u == '-' || is_digit_unit(u) { return json_number_token(mut r) }
     if is_word_unit(u) {
         for w in ["true", "false", "null"] {
-            if r.text.matches_at(.Ascii(w.clone()), r.at) {
-                r.at += w.len()
+            let end = r.at + w.len()
+            let boundary = end >= n || !(is_word_unit(r.text.unit(end)) || is_digit_unit(r.text.unit(end)))
+            if boundary && r.text.matches_at(.Ascii(w.clone()), r.at) {
+                r.at = end
                 return .Scalar
             }
         }

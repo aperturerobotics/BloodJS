@@ -451,6 +451,7 @@ priv fn for_in_init(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Faul
             let keys = own_keys(mut vm, code, x)?
             for k in keys {
                 if is_symbol(k) || seen.contains(k.bits) { continue }
+                tick(mut vm, code)?
                 let .Some(p) = get_own(mut vm, code, x, k)? else { continue }
                 seen.insert(k.bits)
                 if has(p.flags, ENUMERABLE) {
@@ -471,6 +472,7 @@ priv fn for_in_next(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Ho
     let .Num(n) = vm.stack[at + 1] else { return .None }
     let i = n.to_u64()
     while i < vm.heap.objs.get(list).items.len() {
+        tick(mut vm, code)?
         let k = item(vm.heap, list, i)
         i += 1
         vm.stack[at + 1] = .Num(i.to_f64())

@@ -753,6 +753,7 @@ priv fn enumerable_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Ho
     let out: Vec<Key> = []
     for k in keys {
         if is_symbol(k) { continue }
+        tick(mut vm, code)?
         if get_own(mut vm, code, o, k)? is .Some(p) {
             if has(p.flags, ENUMERABLE) { out.push(k) }
         }
@@ -766,9 +767,39 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
     let floor = vm.roots.len()
     let from = to_object(mut vm, code, v)?
     let _ = hold_obj(mut vm, from)
+    let skip_set: Option<Set<u64>> = if skip.len() > 8 {
+        let set: Set<u64> = Set.new()
+        for k in skip { let _ = set.insert(k.bits) }
+        .Some(set)
+    } else { .None }
+    let row = vm.heap.objs.index(from)
+    if vm.heap.objs.slots[row].value.kind is .Plain && vm.heap.objs.slots[row].value.flags & O_LAZY == 0 {
+        let shape = vm.heap.objs.slots[row].value.shape
+        if vm.heap.shapes[shape].shared && !vm.heap.shapes[shape].indexed {
+            let n = vm.heap.shapes[shape].props.len()
+            let no_accessor = for i in 0..n {
+                if has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) { break false }
+            } else { true }
+            if no_accessor {
+                for i in 0..n {
+                    let prop = vm.heap.shapes[shape].props[i]
+                    if !has(prop.flags, ENUMERABLE) { continue }
+                    let excluded = match skip_set { .Some(set) => set.contains(prop.key.bits), .None => skip.contains(prop.key) }
+                    if excluded { continue }
+                    tick(mut vm, code)?
+                    let x = vm.heap.objs.slots[row].value.slots[i]
+                    define_field(mut vm, code, o, prop.key, x)?
+                }
+                vm.roots.truncate(floor)
+                return
+            }
+        }
+    }
     let keys = own_keys(mut vm, code, from)?
     for k in keys {
-        if skip.contains(k) { continue }
+        let excluded = match skip_set { .Some(set) => set.contains(k.bits), .None => skip.contains(k) }
+        if excluded { continue }
+        tick(mut vm, code)?
         if get_own(mut vm, code, from, k)? is .Some(p) {
             if !has(p.flags, ENUMERABLE) { continue }
             let x = if has(p.flags, ACCESSOR) || kind_of(vm.heap, from) is .Proxy { .. } { get(mut vm, code, v, from, k)? } else { p.value }
@@ -806,6 +837,7 @@ priv fn restrict(mut vm: Vm, code: Code, o: ObjId, seal: bool, freeze: bool) {
 /// Whether `o`, which is not extensible, is sealed, or frozen when `frozen` is set.
 priv fn is_restricted(mut vm: Vm, code: Code, o: ObjId, frozen: bool) -> bool needs { Host } fails { Fault } {
     for k in own_keys(mut vm, code, o)? {
+        tick(mut vm, code)?
         if get_own(mut vm, code, o, k)? is .Some(p) {
             if has(p.flags, CONFIGURABLE) || (frozen && !has(p.flags, ACCESSOR) && has(p.flags, WRITABLE)) { return false }
         }

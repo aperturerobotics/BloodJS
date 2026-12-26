@@ -129,12 +129,13 @@ priv fn list_entries(mut vm: Vm, code: Code, a: Args, mode: IterMode) -> Value n
         return .Object(out)
     }
     let keys = own_keys(mut vm, code, o)?
+    let floor = vm.roots.len()
     for k in keys {
         if is_symbol(k) { continue }
-        let .Some(p) = get_own(mut vm, code, o, k)? else { continue }
-        if !has(p.flags, ENUMERABLE) { continue }
         charge(mut vm.heap, 1)
         tick(mut vm, code)?
+        let .Some(p) = get_own(mut vm, code, o, k)? else { continue }
+        if !has(p.flags, ENUMERABLE) { continue }
         if mode == .Keys {
             let s = key_value(mut vm.heap, k)
             push_item(mut vm.heap, out, s)
@@ -142,8 +143,10 @@ priv fn list_entries(mut vm: Vm, code: Code, a: Args, mode: IterMode) -> Value n
         }
         let x = if has(p.flags, ACCESSOR) || kind_of(vm.heap, o) is .Proxy { .. } { get(mut vm, code, .Object(o), o, k)? } else { p.value }
         if mode == .Entries {
-            let s = key_value(mut vm.heap, k)
+            let _ = hold(mut vm, x)
+            let s = hold(mut vm, key_value(mut vm.heap, k))
             x = .Object(new_array(mut vm, [s, x]))
+            vm.roots.truncate(floor)
         }
         push_item(mut vm.heap, out, x)
     }

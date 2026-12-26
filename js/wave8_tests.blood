@@ -72,3 +72,38 @@ test "RegExp Symbol.search fast path and SameValue lastIndex elision" {
         return ['abcdefghij'.search(r), called]
     "#, r#"[7,1]"#)
 }
+
+test "wave8 audit Object.values and entries root synthesized primitives under GC stress" {
+    let stress_limits = Limits { steps: .Some(1_000_000), memory: 4 * 1024 * 1024, stress: true }
+    assert eval(r#"return Object.values("é")"#, stress_limits.clone()) == r#"["é"]"#
+    assert eval(r#"return Object.entries("😀").map(([k, v]) => k + ":" + v.charCodeAt(0))"#, stress_limits.clone()) == r#"["0:55357","1:56832"]"#
+    assert eval(r#"return Object.values(new BigInt64Array([123n]))[0].toString()"#, stress_limits) == r#""123""#
+}
+
+test "wave8 audit Symbol.search reads exec once and restores lastIndex before result.index" {
+    check(r#"
+        let execGets = 0;
+        const events = [];
+        const obj = {
+            _lastIndex: 7,
+            get lastIndex() { return this._lastIndex; },
+            set lastIndex(v) { events.push("set:" + v); this._lastIndex = v; },
+            get exec() {
+                execGets++;
+                return function(s) {
+                    events.push("exec:" + s);
+                    this.lastIndex = 99;
+                    return {
+                        get index() {
+                            events.push("index:last=" + obj._lastIndex);
+                            return 2;
+                        },
+                        length: 1
+                    };
+                };
+            }
+        };
+        const out = RegExp.prototype[Symbol.search].call(obj, "abc");
+        return [execGets, out, events];
+    "#, r#"[1,2,["set:0","exec:abc","set:99","set:7","index:last=7"]]"#)
+}

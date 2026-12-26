@@ -517,14 +517,35 @@ priv fn reg_exp_search(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     let s = arg_str(mut vm, code, a, 0)?
     let last = hold(mut vm, get(mut vm, code, .Object(o), o, K_LAST_INDEX)?)
     if !same_value(mut vm, last, .Num(0.0)) { set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))? }
-    let at: f64 = if plain_exec(mut vm, code, o)? is .Some(row) {
-        match exec_bounds(mut vm, code, o, row, s)? { .Some(b) => b[0].to_f64(), .None => -1.0 }
+    let exec_fn = hold(mut vm, get(mut vm, code, .Object(o), o, K_EXEC)?)
+    if kind_of(vm.heap, o) is .RegExp(row) && is_same_obj(exec_fn, vm.realm.regexp_exec) {
+        let at: f64 = match exec_bounds(mut vm, code, o, row, s)? { .Some(b) => b[0].to_f64(), .None => -1.0 }
+        let cur = get(mut vm, code, .Object(o), o, K_LAST_INDEX)?
+        if !same_value(mut vm, cur, last) { set(mut vm, code, o, K_LAST_INDEX, last)? }
+        return .Num(at)
+    }
+    let res = if is_callable(vm, exec_fn) {
+        let v = call(mut vm, code, exec_fn, .Object(o), [.Str(s)])?
+        if !(v is .Object(_) | .Null) {
+            fail type_error(mut vm, code, "RegExp exec method returned something other than an Object or null")
+        }
+        hold(mut vm, v)
+    } else if kind_of(vm.heap, o) is .RegExp(row) {
+        let b = exec_bounds(mut vm, code, o, row, s)?
+        hold(mut vm, match b { .Some(x) => match_array(mut vm, row, s, x)?, .None => .Null })
     } else {
-        match exec_found(mut vm, code, o, s)? { .Some(x) => x.from.to_f64(), .None => -1.0 }
+        fail type_error(mut vm, code, "RegExp.prototype.exec called on incompatible receiver")
     }
     let cur = get(mut vm, code, .Object(o), o, K_LAST_INDEX)?
     if !same_value(mut vm, cur, last) { set(mut vm, code, o, K_LAST_INDEX, last)? }
-    .Num(at)
+    if res is .Null { return .Num(-1.0) }
+    let .Object(ro) = res else { return .Num(-1.0) }
+    let at = to_int(mut vm, code, get(mut vm, code, res, ro, K_INDEX)?)?
+    let n = to_int(mut vm, code, get(mut vm, code, res, ro, K_LENGTH)?)?
+    if n > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
+    for _ in 1..std.num.max(n, 1.0).to_u64() { tick(mut vm, code)? }
+    let from = std.num.min(std.num.max(at, 0.0).to_u64(), str_len(vm.heap, s))
+    .Num(from.to_f64())
 }
 
 priv fn reg_exp_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {

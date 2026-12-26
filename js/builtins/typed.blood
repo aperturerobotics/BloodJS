@@ -199,13 +199,17 @@ priv fn array_buffer_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
 }
 
 /// Copies `n` bytes between buffer rows, which may be one row, as if by way of another.
-priv fn copy_bytes(mut h: Heap, row: u32, from: u64, to_row: u32, to: u64, n: u64) {
-    h.fuel -= (n / 64).to_i64()
+priv fn copy_bytes_raw(mut h: Heap, row: u32, from: u64, to_row: u32, to: u64, n: u64) {
     if row != to_row || to <= from {
         for i in 0..n { h.buffers.rows[to_row].bytes[to + i] = h.buffers.rows[row].bytes[from + i] }
     } else {
         for k in 0..n { h.buffers.rows[to_row].bytes[to + n - 1 - k] = h.buffers.rows[row].bytes[from + n - 1 - k] }
     }
+}
+
+priv fn copy_bytes(mut h: Heap, row: u32, from: u64, to_row: u32, to: u64, n: u64) {
+    h.fuel -= (n / 64).to_i64()
+    copy_bytes_raw(mut h, row, from, to_row, to, n)
 }
 
 // DataView.
@@ -455,9 +459,9 @@ priv fn typed_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let n = w.len.to_f64()
     let from = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
     let to = relative(mut vm, code, a, 2, n, n)?.to_u64()
+    spend(mut vm.heap, w.len / 64)
+    tick(mut vm, code)?
     if to > from {
-        spend(mut vm.heap, (to - from) / 64)
-        tick(mut vm, code)?
         if elem_size(w.elem) == 1 {
             let b = (bits & 255).to_u8()
             for i in from..to { vm.heap.buffers.rows[w.row].bytes[w.from + i] = b }
@@ -480,13 +484,12 @@ priv fn typed_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
         let bytes = count.to_u64() * size
         spend(mut vm.heap, bytes / 64)
         tick(mut vm, code)?
-        copy_bytes(mut vm.heap, w.row, w.from + from.to_u64() * size, w.row, w.from + to.to_u64() * size, bytes)
+        copy_bytes_raw(mut vm.heap, w.row, w.from + from.to_u64() * size, w.row, w.from + to.to_u64() * size, bytes)
     }
     .Object(o)
 }
 
 priv fn reverse_view(mut h: Heap, w: View) {
-    h.fuel -= (w.len / 64).to_i64()
     for i in 0..w.len / 2 {
         let x = view_bits(h, w, i)
         let y = view_bits(h, w, w.len - 1 - i)

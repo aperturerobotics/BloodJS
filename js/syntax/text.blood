@@ -42,6 +42,38 @@ pub fn Text.from_scalar(c: u32) -> Text {
     b.finish()
 }
 
+/// Repeats `t` `count` times using doubling copies.
+pub fn Text.repeat(t: Text, count: u64) -> Text {
+    if count == 0 || t.is_empty() { return .Ascii("") }
+    if count == 1 { return t.clone() }
+    match t {
+        .Ascii(s) => {
+            let total = s.len() * count
+            let out = ""
+            out.push(s)
+            while out.len() * 2 <= total {
+                let chunk = out.clone()
+                out.push(chunk)
+            }
+            let rem = total - out.len()
+            if rem > 0 { let tail = out[0..rem].clone(); out.push(tail) }
+            .Ascii(move out)
+        }
+        .Wide(w) => {
+            let total = w.len() * count
+            let out: Vec<u16> = Vec.with_capacity(total)
+            for u in w { out.push(u) }
+            while out.len() * 2 <= total {
+                let cur = out.len()
+                for i in 0..cur { out.push(out[i]) }
+            }
+            let rem = total - out.len()
+            for i in 0..rem { out.push(out[i]) }
+            .Wide(move out)
+        }
+    }
+}
+
 /// Length in UTF-16 code units.
 @inline
 pub fn Text.len(t: Text) -> u64 {

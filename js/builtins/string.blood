@@ -368,11 +368,12 @@ priv fn string_repeat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     if n < 0.0 || n.is_infinite() { fail range_error(mut vm, code, "String.repeat expects a finite non-negative count.") }
     let len = str_len(vm.heap, s)
     if len == 0 || n == 0.0 { return word(K_EMPTY) }
-    if len.to_f64() * n > MAX_STRING.to_f64() { fail range_error(mut vm, code, "Invalid string length") }
-    let out = TextBuilder.new()
-    let t = text_of(vm.heap, s)
-    for _ in 0..n.to_u64() { out.push_text(t) }
-    text_value(mut vm, out.finish())
+    if len.to_f64() * n > MAX_STRING.to_f64() { fail text_refused(mut vm, code, MAX_STRING) }
+    let count = n.to_u64()
+    let total = len * count
+    spend(mut vm.heap, total / 16)
+    tick(mut vm, code)?
+    made_text(mut vm, code, text_of(vm.heap, s).repeat(count))?
 }
 
 priv fn padded(mut vm: Vm, code: Code, a: Args, start: bool, name: str) -> Value needs { Host } fails { Fault } {
@@ -382,15 +383,16 @@ priv fn padded(mut vm: Vm, code: Code, a: Args, start: bool, name: str) -> Value
     let fill: Text = .Ascii(" ")
     if !(arg(vm, a, 1) is .Undefined) { fill = to_text(mut vm, code, arg(vm, a, 1))? }
     if to <= len.to_f64() || fill.is_empty() { return .Str(s) }
-    if to > MAX_STRING.to_f64() { fail range_error(mut vm, code, "Invalid string length") }
+    if to > MAX_STRING.to_f64() { fail text_refused(mut vm, code, MAX_STRING) }
     let need = to.to_u64() - len
+    spend(mut vm.heap, to.to_u64() / 16)
+    tick(mut vm, code)?
+    let full = need / fill.len()
+    let rem = need % fill.len()
     let out = TextBuilder.new()
     if !start { out.push_text(text_of(vm.heap, s)) }
-    while need >= fill.len() {
-        out.push_text(fill)
-        need -= fill.len()
-    }
-    if need > 0 { out.push_text(fill.slice(0, need)) }
+    if full > 0 { out.push_text(fill.repeat(full)) }
+    if rem > 0 { out.push_text(fill.slice(0, rem)) }
     if start { out.push_text(text_of(vm.heap, s)) }
     made_text(mut vm, code, out.finish())?
 }

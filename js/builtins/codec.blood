@@ -404,6 +404,8 @@ priv fn read_base64(mut vm: Vm, code: Code, a: Args, name: str, most: u64) -> By
     let t = encoded_arg(mut vm, code, a, name)?
     let url = option_among(mut vm, code, arg(vm, a, 1), name, "alphabet", ["base64", "base64url"])? == 1
     let last: LastChunk = match option_among(mut vm, code, arg(vm, a, 1), name, "lastChunkHandling", ["loose", "strict", "stop-before-partial"])? { 1 => .Strict, 2 => .Stop, _ => .Loose }
+    spend(mut vm.heap, t.len() / 16)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     decode_base64(t, url, last, most)
 }
 
@@ -443,27 +445,35 @@ priv fn bytes_to_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     let name = "Uint8Array.prototype.toBase64"
     let url = option_among(mut vm, code, arg(vm, a, 0), name, "alphabet", ["base64", "base64url"])? == 1
     let bare = truthy(vm, option(mut vm, code, arg(vm, a, 0), name, "omitPadding")?)
+    spend(mut vm.heap, w.len / 16)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     base64_value(mut vm, code, view_bytes(vm.heap, w), url, !bare)?
 }
 
 priv fn bytes_to_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let w = this_bytes(mut vm, code, a, "toHex")?
     if w.len > MAX_STRING / 2 { fail too_long(mut vm, code) }
-    str_value(mut vm.heap, hex_text(view_bytes(vm.heap, w)))
+    spend(mut vm.heap, w.len / 16)
+    made_text(mut vm, code, Text.of(hex_text(view_bytes(vm.heap, w))))?
 }
 
 priv fn hex_text(bytes: [u8]) -> str {
-    let out = ""
+    let out = Vec.with_capacity(bytes.len() * 2)
     for b in bytes {
-        for x in [b >> 4, b & 15] { out.push_byte((if x < 10 { x + '0' } else { x + 87 }) & 127) }
+        let hi = b >> 4
+        let lo = b & 15
+        out.push(if hi < 10 { hi + '0' } else { hi + 87 })
+        out.push(if lo < 10 { lo + '0' } else { lo + 87 })
     }
-    out
+    str.from_utf8_lossy(out)
 }
 
 priv fn btoa(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     if a.count == 0 { fail type_error(mut vm, code, "btoa requires 1 argument (a string)") }
     let t = to_text(mut vm, code, arg(vm, a, 0))?
-    let bytes: Vec<u8> = []
+    spend(mut vm.heap, t.len() / 16)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    let bytes = Vec.with_capacity(t.len())
     for i in 0..t.len() {
         if t.unit(i) > 255 { fail throw_error(mut vm, code, .Error, "InvalidCharacterError: btoa found a character outside of the Latin1 range.") }
         bytes.push(t.unit(i).to_u8())
@@ -473,8 +483,11 @@ priv fn btoa(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fa
 
 priv fn atob(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     if a.count == 0 { fail type_error(mut vm, code, "atob requires 1 argument (a string)") }
-    let b = decode_base64(to_text(mut vm, code, arg(vm, a, 0))?, false, .Loose, MAX_STRING)
+    let t = to_text(mut vm, code, arg(vm, a, 0))?
+    spend(mut vm.heap, t.len() / 16)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    let b = decode_base64(t, false, .Loose, MAX_STRING)
     if !b.ok { fail throw_error(mut vm, code, .Error, "InvalidCharacterError: the string to be decoded is not correctly encoded.") }
     let units = [x.to_u16() for x in b.bytes]
-    text_value(mut vm, Text.from_units(units))
+    made_text(mut vm, code, Text.from_units(units))?
 }

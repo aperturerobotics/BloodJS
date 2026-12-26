@@ -37,3 +37,42 @@ test "Blob and File support parts, slice, async text/bytes/arrayBuffer, and limi
     let mem = "const big = new Uint8Array(64 * 1024); return new Blob([big, big, big, big]).size"
     assert eval(mem, Limits { memory: 128 * 1024 }) == "halted HaltKind.Memory"
 }
+
+test "FormData append, set, delete, get, getAll, Blob/File wrapping, and iteration" {
+    let basic = """
+        const fd = new FormData();
+        fd.append('a', '1');
+        fd.append('b', 2);
+        fd.append('a', '3');
+        const blob = new Blob(['xyz'], { type: 'text/plain' });
+        fd.append('file1', blob);
+        fd.append('file2', blob, 'custom.txt');
+        const origFile = new File(['abc'], 'orig.txt', { type: 'text/csv', lastModified: 1234 });
+        fd.append('file3', origFile);
+
+        const f1 = fd.get('file1');
+        const f2 = fd.get('file2');
+        const f3 = fd.get('file3');
+        const init = [
+            fd.has('a'), fd.has('missing'), fd.get('a'), fd.get('missing'), fd.getAll('a'),
+            f1 instanceof File, f1.name, f1.type, await f1.text(),
+            f2 instanceof File, f2.name, await f2.text(),
+            f3 === origFile, f3.name, f3.lastModified
+        ];
+
+        // set replaces first occurrence in place and removes duplicates.
+        fd.set('a', '99');
+        const afterSet = [fd.getAll('a'), Array.from(fd.keys())];
+        fd.delete('b');
+        const pairs = [];
+        for (const [k, v] of fd) { pairs.push(k + ':' + (v instanceof File ? v.name : v)); }
+        const seen = [];
+        fd.forEach((v, k) => seen.push(k + '=' + (v instanceof File ? v.size : v)));
+
+        // Filename for non-Blob throws TypeError.
+        let badFname = '';
+        try { fd.append('x', 'str', 'nope.txt'); } catch (e) { badFname = e.name; }
+        return [init, afterSet, pairs, seen, Object.prototype.toString.call(fd), fd[Symbol.iterator] === fd.entries, badFname];
+    """
+    assert eval(basic, Limits { stress: true }) == "[[true,false,\"1\",null,[\"1\",\"3\"],true,\"blob\",\"text/plain\",\"xyz\",true,\"custom.txt\",\"xyz\",true,\"orig.txt\",1234],[[\"99\"],[\"a\",\"b\",\"file1\",\"file2\",\"file3\"]],[\"a:99\",\"file1:blob\",\"file2:custom.txt\",\"file3:orig.txt\"],[\"a=99\",\"file1=3\",\"file2=3\",\"file3=3\"],\"[object FormData]\",true,\"TypeError\"]"
+}

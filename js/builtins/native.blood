@@ -82,7 +82,9 @@ pub enum Native {
     TypedToReversed, TypedToSorted, TypedWith, WeakMapConstructor, WeakMapDelete, WeakMapGet
     WeakMapGetOrInsert, WeakMapGetOrInsertComputed
     WeakMapHas, WeakMapSet, WeakRefConstructor, WeakRefDeref, WeakSetAdd, WeakSetConstructor, WeakSetDelete, WeakSetHas
-    FileConstructor, FileLastModified, FileName, FinalizationRegistryConstructor, FinalizationRegistryRegister, FinalizationRegistryUnregister, WrapResult
+    FileConstructor, FileLastModified, FileName, FinalizationRegistryConstructor
+    FormDataAppend, FormDataConstructor, FormDataDelete, FormDataEntries, FormDataForEach
+    FormDataGet, FormDataGetAll, FormDataHas, FormDataKeys, FormDataSet, FormDataValues, FinalizationRegistryRegister, FinalizationRegistryUnregister, WrapResult
     WrapperNext, WrapperReturn
     UrlConstructor, UrlCanParse, UrlParse, UrlGet, UrlSet, UrlToString, ParamsConstructor, ParamsSize, ParamsAppend, ParamsDelete, ParamsGet, ParamsGetAll, ParamsHas, ParamsSet, ParamsSort, ParamsKeys, ParamsValues, ParamsEntries, ParamsToString, ParamsForEach, HeadersConstructor, HeadersAppend, HeadersDelete, HeadersGet, HeadersGetSetCookie, HeadersHas, HeadersSet, HeadersKeys, HeadersValues, HeadersEntries, HeadersForEach, CryptoRandomUuid, CryptoGetRandomValues
     BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
@@ -619,6 +621,17 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .FileConstructor => file_constructor(mut vm, code, a)?
         .FileLastModified => file_last_modified(mut vm, code, a)?
         .FileName => file_name(mut vm, code, a)?
+        .FormDataAppend => form_data_append(mut vm, code, a)?
+        .FormDataConstructor => form_data_constructor(mut vm, code, a)?
+        .FormDataDelete => form_data_delete(mut vm, code, a)?
+        .FormDataEntries => form_data_iter(mut vm, code, a, "entries", .Entries)?
+        .FormDataForEach => form_data_for_each(mut vm, code, a)?
+        .FormDataGet => form_data_get(mut vm, code, a)?
+        .FormDataGetAll => form_data_get_all(mut vm, code, a)?
+        .FormDataHas => form_data_has(mut vm, code, a)?
+        .FormDataKeys => form_data_iter(mut vm, code, a, "keys", .Keys)?
+        .FormDataSet => form_data_set(mut vm, code, a)?
+        .FormDataValues => form_data_iter(mut vm, code, a, "values", .Values)?
         .FinalizationRegistryConstructor => finalization_registry_constructor(mut vm, code, a)?
         .FinalizationRegistryRegister => finalization_registry_register(mut vm, code, a)?
         .FinalizationRegistryUnregister => finalization_registry_unregister(mut vm, code, a)?
@@ -634,5 +647,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor
 }

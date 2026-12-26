@@ -144,6 +144,7 @@ pub enum Kind {
     TextDecoder { bits: u8, held: u32 }
     Blob
     File
+    FormData
     /// `items` holds the parts of the URL as strings: see [[URL_SCHEME]].
     Url
     /// `items` holds the URL the list belongs to, if any, then names and values in turn.

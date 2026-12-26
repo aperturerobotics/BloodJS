@@ -24,6 +24,7 @@ priv fn install_blob(mut vm: Vm) {
     getter(mut vm, fp, K_NAME, "name", .FileName)
     getter(mut vm, fp, name(mut vm.heap, "lastModified"), "lastModified", .FileLastModified)
     tag(mut vm, fp, "File")
+    install_form_data(mut vm, fp)
 }
 
 priv fn normalize_mime_type(s: str) -> str {
@@ -305,4 +306,217 @@ priv fn file_name(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
 
 priv fn file_last_modified(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     item(vm.heap, this_file(mut vm, code, a, "lastModified")?, 3)
+}
+
+
+// FormData.
+
+priv fn install_form_data(mut vm: Vm, file_proto: ObjId) {
+    let fdp = proto_object(mut vm, vm.realm.object)
+    let fdc = constructor(mut vm, "FormData", 0, .FormDataConstructor, fdp)
+    push_item(mut vm.heap, fdc, .Object(fdp))
+    let fd_iter = iter_proto(mut vm, "FormData Iterator")
+    let f_append = native_fn(mut vm, "append", 2, .FormDataAppend, [.Object(file_proto)])
+    add_prop(mut vm.heap, fdp, name(mut vm.heap, "append"), .Object(f_append), F_HIDDEN)
+    let f_set = native_fn(mut vm, "set", 2, .FormDataSet, [.Object(file_proto)])
+    add_prop(mut vm.heap, fdp, name(mut vm.heap, "set"), .Object(f_set), F_HIDDEN)
+    methods(mut vm, fdp, [
+        ("delete", 1, .FormDataDelete), ("get", 1, .FormDataGet), ("getAll", 1, .FormDataGetAll)
+        ("has", 1, .FormDataHas), ("forEach", 1, .FormDataForEach)
+    ])
+    for it in [("keys", Native.FormDataKeys), ("values", Native.FormDataValues), ("entries", Native.FormDataEntries)] {
+        let f = native_fn(mut vm, it.0, 0, it.1, [.Object(fd_iter)])
+        add_prop(mut vm.heap, fdp, name(mut vm.heap, it.0), .Object(f), F_HIDDEN)
+    }
+    alias_entries(mut vm, fdp)
+    tag(mut vm, fdp, "FormData")
+}
+
+priv fn this_form_data(mut vm: Vm, code: Code, a: Args, prop: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .FormData { return o } }
+    fail type_error(mut vm, code, "FormData.prototype.$prop called on incompatible receiver ${describe(vm, v)}.")
+}
+
+priv fn form_data_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor FormData requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    let o = add_obj(mut vm.heap, .Some(proto), .FormData)
+    set_items(mut vm.heap, o, [.Undefined])
+    .Object(o)
+}
+
+priv fn form_data_entry_value(mut vm: Vm, code: Code, a: Args, method: str) -> Value needs { Host } fails { Fault } {
+    let v = arg(vm, a, 1)
+    let has_fname = a.count >= 3 && !(arg(vm, a, 2) is .Undefined)
+    if v is .Object(vo) {
+        let k = kind_of(vm.heap, vo)
+        if k is .Blob | .File {
+            if k is .File && !has_fname { return v }
+            let file_proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+            let floor = vm.roots.len()
+            let _ = hold_obj(mut vm, vo)
+            let _ = hold_obj(mut vm, file_proto)
+            let fname = if has_fname {
+                arg_str(mut vm, code, a, 2)?
+            } else {
+                if str_value(mut vm.heap, "blob") is .Str(s) { s } else { key_str(K_EMPTY) }
+            }
+            let _ = hold(mut vm, .Str(fname))
+            let ab = item(vm.heap, vo, 0)
+            let mime = item(vm.heap, vo, 1)
+            let last_mod: f64 = Host.now_ms().floor()
+            let f = add_obj(mut vm.heap, .Some(file_proto), .File)
+            set_items(mut vm.heap, f, [ab, mime, .Str(fname), .Num(last_mod)])
+            vm.roots.truncate(floor)
+            return .Object(f)
+        }
+    }
+    if has_fname {
+        fail type_error(mut vm, code, "FormData.prototype.$method: filename argument is only allowed when value is a Blob.")
+    }
+    .Str(arg_str(mut vm, code, a, 1)?)
+}
+
+priv fn form_data_append(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_form_data(mut vm, code, a, "append")?
+    need_args(mut vm, code, a, "FormData.prototype.append", 2)?
+    let floor = vm.roots.len()
+    let k = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(k))
+    let v = hold(mut vm, form_data_entry_value(mut vm, code, a, "append")?)
+    push_item(mut vm.heap, o, .Str(k))
+    push_item(mut vm.heap, o, v)
+    charge(mut vm.heap, 2)
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn form_data_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_form_data(mut vm, code, a, "set")?
+    need_args(mut vm, code, a, "FormData.prototype.set", 2)?
+    let floor = vm.roots.len()
+    let k = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(k))
+    let v = hold(mut vm, form_data_entry_value(mut vm, code, a, "set")?)
+    let old = vm.heap.objs.get(o).items.clone()
+    let next: Vec<Value> = [.Undefined]
+    let placed = false
+    let i: u64 = 1
+    while i + 1 < old.len() {
+        tick(mut vm, code)?
+        if same_value(mut vm, old[i], .Str(k)) {
+            if !placed {
+                next.push(.Str(k))
+                next.push(v)
+                placed = true
+            }
+        } else {
+            next.push(old[i])
+            next.push(old[i + 1])
+        }
+        i += 2
+    }
+    if !placed {
+        next.push(.Str(k))
+        next.push(v)
+    }
+    set_items(mut vm.heap, o, next)
+    charge(mut vm.heap, 2)
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn form_data_delete(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_form_data(mut vm, code, a, "delete")?
+    need_args(mut vm, code, a, "FormData.prototype.delete", 1)?
+    let k = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(k))
+    let old = vm.heap.objs.get(o).items.clone()
+    let next: Vec<Value> = [.Undefined]
+    let i: u64 = 1
+    while i + 1 < old.len() {
+        tick(mut vm, code)?
+        if !same_value(mut vm, old[i], .Str(k)) {
+            next.push(old[i])
+            next.push(old[i + 1])
+        }
+        i += 2
+    }
+    set_items(mut vm.heap, o, next)
+    .Undefined
+}
+
+priv fn form_data_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_form_data(mut vm, code, a, "get")?
+    need_args(mut vm, code, a, "FormData.prototype.get", 1)?
+    let k = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(k))
+    let n = vm.heap.objs.get(o).items.len()
+    let i: u64 = 1
+    while i + 1 < n {
+        tick(mut vm, code)?
+        if same_value(mut vm, item(vm.heap, o, i), .Str(k)) { return item(vm.heap, o, i + 1) }
+        i += 2
+    }
+    .Null
+}
+
+priv fn form_data_get_all(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_form_data(mut vm, code, a, "getAll")?
+    need_args(mut vm, code, a, "FormData.prototype.getAll", 1)?
+    let floor = vm.roots.len()
+    let k = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(k))
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let n = vm.heap.objs.get(o).items.len()
+    let i: u64 = 1
+    while i + 1 < n {
+        tick(mut vm, code)?
+        if same_value(mut vm, item(vm.heap, o, i), .Str(k)) { append_item(mut vm, code, out, item(vm.heap, o, i + 1))? }
+        i += 2
+    }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn form_data_has(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_form_data(mut vm, code, a, "has")?
+    need_args(mut vm, code, a, "FormData.prototype.has", 1)?
+    let k = arg_str(mut vm, code, a, 0)?
+    let _ = hold(mut vm, .Str(k))
+    let n = vm.heap.objs.get(o).items.len()
+    let i: u64 = 1
+    while i + 1 < n {
+        tick(mut vm, code)?
+        if same_value(mut vm, item(vm.heap, o, i), .Str(k)) { return .Bool(true) }
+        i += 2
+    }
+    .Bool(false)
+}
+
+priv fn form_data_iter(mut vm: Vm, code: Code, a: Args, prop: str, mode: IterMode) -> Value fails { Fault } {
+    let o = this_form_data(mut vm, code, a, prop)?
+    let proto = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.iterator }
+    let it = add_obj(mut vm.heap, .Some(proto), .PairIter { at: 1, mode })
+    set_items(mut vm.heap, it, [.Object(o)])
+    .Object(it)
+}
+
+priv fn form_data_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_form_data(mut vm, code, a, "forEach")?
+    let f = arg_fn(mut vm, code, a, 0, "FormData.forEach")?
+    let recv = arg(vm, a, 1)
+    let floor = vm.roots.len()
+    let i: u64 = 1
+    while i + 1 < vm.heap.objs.get(o).items.len() {
+        tick(mut vm, code)?
+        let k = hold(mut vm, item(vm.heap, o, i))
+        let v = hold(mut vm, item(vm.heap, o, i + 1))
+        let _ = call(mut vm, code, f, recv, [v, k, .Object(o)])?
+        vm.roots.truncate(floor)
+        i += 2
+    }
+    .Undefined
 }

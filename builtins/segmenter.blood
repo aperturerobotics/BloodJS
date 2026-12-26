@@ -188,26 +188,11 @@ priv fn is_combining_extend(cp: u32) -> bool {
     (cp >= 0xE0100 && cp <= 0xE01EF)
 }
 
-priv fn is_ext_pictographic(cp: u32) -> bool {
-    // Excludes regional indicators (0x1F1E6..0x1F1FF); matches Unicode Extended_Pictographic core ranges.
-    if is_regional_indicator(cp) { return false }
-    cp == 0x00A9 || cp == 0x00AE || cp == 0x203C || cp == 0x2049 ||
-    cp == 0x2122 || cp == 0x2139 ||
-    (cp >= 0x2194 && cp <= 0x2199) || (cp >= 0x21A9 && cp <= 0x21AA) ||
-    (cp >= 0x231A && cp <= 0x231B) || cp == 0x2328 || cp == 0x23CF ||
-    (cp >= 0x23E9 && cp <= 0x23F3) || (cp >= 0x23F8 && cp <= 0x23FA) ||
-    cp == 0x24C2 || (cp >= 0x25AA && cp <= 0x25AB) ||
-    cp == 0x25B6 || cp == 0x25C0 || (cp >= 0x25FB && cp <= 0x25FE) ||
-    (cp >= 0x2600 && cp <= 0x27BF) || (cp >= 0x2934 && cp <= 0x2935) ||
-    (cp >= 0x2B05 && cp <= 0x2B07) || (cp >= 0x2B1B && cp <= 0x2B1C) ||
-    cp == 0x2B50 || cp == 0x2B55 || cp == 0x3030 || cp == 0x303D ||
-    cp == 0x3297 || cp == 0x3299 || cp == 0x1F004 || cp == 0x1F0CF ||
-    (cp >= 0x1F170 && cp <= 0x1F171) || (cp >= 0x1F17E && cp <= 0x1F17F) ||
-    cp == 0x1F18E || (cp >= 0x1F191 && cp <= 0x1F19A) ||
-    (cp >= 0x1F201 && cp <= 0x1F202) || cp == 0x1F21A || cp == 0x1F22F ||
-    (cp >= 0x1F232 && cp <= 0x1F23A) || (cp >= 0x1F250 && cp <= 0x1F251) ||
-    (cp >= 0x1F300 && cp <= 0x1F3FA) || (cp >= 0x1F400 && cp <= 0x1F6FF) ||
-    (cp >= 0x1F90C && cp <= 0x1FAFF)
+/// Whether `cp` has the property Extended_Pictographic, whose set the first call reads.
+priv fn is_ext_pictographic(mut vm: Vm, cp: u32) -> bool {
+    if cp < 0xA9 { return false }
+    if vm.tables.pictographic.is_empty() { vm.tables.pictographic = property_set("Extended_Pictographic") ?? [] }
+    in_ranges(vm.tables.pictographic, cp)
 }
 
 priv fn is_regional_indicator(cp: u32) -> bool {
@@ -260,7 +245,8 @@ priv fn next_segment_bound(mut vm: Vm, code: Code, t: Text, start: u64, gran: st
             let (cp1, w1) = cp_at(t, pos)
             if is_regional_indicator(cp1) { return (pos + w1, false) }
         }
-        let ext_pic = is_ext_pictographic(cp0)
+        // The character a ZWJ may join to the next, or 0 once a ZWJ joined nothing.
+        let base = cp0
         while pos < n {
             tick(mut vm, code)?
             let (cp, w) = cp_at(t, pos)
@@ -272,15 +258,15 @@ priv fn next_segment_bound(mut vm: Vm, code: Code, t: Text, start: u64, gran: st
                 // GB9: Extend (including ZWJ) attaches to the preceding base.
                 pos += w
                 // GB11: Extended_Pictographic Extend* ZWJ x Extended_Pictographic.
-                if ext_pic && pos < n {
+                if pos < n && is_ext_pictographic(mut vm, base) {
                     let (ncp, w2) = cp_at(t, pos)
-                    if is_ext_pictographic(ncp) {
+                    if is_ext_pictographic(mut vm, ncp) {
                         pos += w2
-                        ext_pic = true
+                        base = ncp
                         continue
                     }
                 }
-                ext_pic = false
+                base = 0
                 continue
             }
             break

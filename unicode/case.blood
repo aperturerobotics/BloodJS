@@ -21,6 +21,8 @@ priv struct TextTables {
     case: Option<CaseTables>
     normal: Option<Normalizer>
     domain: Option<DomainTables>
+    /// The Extended_Pictographic characters, or nothing before a text needs them.
+    pictographic: Vec<CharRange>
     /// The letters with places of their own in the tailoring text was last compared by, and its row in
     /// [[LETTER_ORDERS]].
     own: Vec<OwnLetter>

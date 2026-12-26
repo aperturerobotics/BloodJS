@@ -111,3 +111,25 @@ test "MessagePort isolates its listeners and checks transfer lists" {
     """, Limits { stress: true })
     assert r == "\"ok\""
 }
+
+test "postMessage reads Symbol.iterator of a transfer list once" {
+    let r = eval("""
+        // The getter makes its method anew, so that only the reader keeps it alive.
+        let reads = 0;
+        const once = (values) => ({
+            get [Symbol.iterator]() {
+                reads++;
+                return () => values[Symbol.iterator]();
+            }
+        });
+        const count = (f) => { reads = 0; f(); return reads; };
+        const port = new MessageChannel().port1;
+        const swapped = { get [Symbol.iterator]() { reads++; return reads === 1 ? () => [][Symbol.iterator]() : null; } };
+        return [
+            count(() => port.postMessage("x", once([new ArrayBuffer(4)]))),
+            count(() => port.postMessage("x", swapped)),
+            count(() => port.postMessage("x", { transfer: once([new ArrayBuffer(4)]) })),
+        ].join("|");
+    """, Limits { stress: true })
+    assert r == "\"1|1|1\""
+}

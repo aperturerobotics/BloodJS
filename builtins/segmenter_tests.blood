@@ -63,3 +63,22 @@ test "Intl.Segmenter joins only emoji over a ZWJ" {
     """, Limits { stress: true })
     assert r == "\"ok\""
 }
+
+test "Intl.Segmenter joins exactly the Extended_Pictographic characters over a ZWJ" {
+    let r = eval("""
+        const seg = new Intl.Segmenter("en", { granularity: "grapheme" });
+        const joins = (c) => [...seg.segment("\\u00A9\\u200D" + String.fromCodePoint(c))].length === 1;
+        const named = [0x2710, 0x2712, 0x1F7E0, 0x1F7EB, 0x1F469, 0x1F1FA, 0x61].map(joins).join();
+
+        // Skin tones and marks join anything, as extending characters.
+        const wrong = [];
+        for (const [lo, hi] of [[0x203C, 0x203C], [0x2100, 0x27BF], [0x2900, 0x2BFF], [0x1F000, 0x1FAFF]]) {
+            for (let c = lo; c <= hi; c++) {
+                if (/\\p{M}|\\p{EMod}/u.test(String.fromCodePoint(c))) continue;
+                if (joins(c) !== /\\p{ExtPict}/u.test(String.fromCodePoint(c))) wrong.push(c.toString(16));
+            }
+        }
+        return named + "|" + wrong.join();
+    """, Limits {})
+    assert r == "\"false,true,true,true,true,false,false|\""
+}

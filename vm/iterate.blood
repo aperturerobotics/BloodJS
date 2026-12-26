@@ -56,8 +56,8 @@ priv fn plain_array(mut vm: Vm, v: Value) -> Option<ObjId> {
 @derive(Copy, Eq)
 priv enum Wants { Loop, AwaitLoop, Spread, Pattern, Delegate, Promises(Combine) }
 
-/// Opens an iterator over the top of the stack in slots `at` and `at + 1`.
-priv fn iter_init(mut vm: Vm, code: Code, at: u32, wants: Wants) needs { Host } fails { Fault } {
+/// Opens an iterator over the top of the stack in slots `at` and `at + 1`, with `method` as in [[open_iterator]].
+priv fn iter_init(mut vm: Vm, code: Code, at: u32, wants: Wants, method: Option<Value> = .None) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
     let delegate = wants == .Delegate
     if !delegate && plain_array(mut vm, v) is .Some(_) {
@@ -67,7 +67,7 @@ priv fn iter_init(mut vm: Vm, code: Code, at: u32, wants: Wants) needs { Host } 
         return
     }
     vm.stack[at] = .Undefined
-    let it = open_iterator(mut vm, code, v, wants)?
+    let it = open_iterator(mut vm, code, v, wants, method)?
     vm.stack[at] = .Object(it)
     let next = get(mut vm, code, .Object(it), it, K_NEXT)?
     if !is_callable(vm, next) { fail type_error(mut vm, code, "Iterator next must be a function.") }
@@ -75,9 +75,10 @@ priv fn iter_init(mut vm: Vm, code: Code, at: u32, wants: Wants) needs { Host } 
     let _ = pop(mut vm)
 }
 
-/// Calls the iterator method of `v`.
-priv fn open_iterator(mut vm: Vm, code: Code, v: Value, wants: Wants = .Loop) -> ObjId needs { Host } fails { Fault } {
-    let f: Value = if is_nullish(v) { .Undefined } else { get_value(mut vm, code, v, S_ITERATOR)? }
+/// Calls the iterator method of `v`. A program can see each read of it, so a caller that has read it already
+/// passes it as `method`, and holds it.
+priv fn open_iterator(mut vm: Vm, code: Code, v: Value, wants: Wants = .Loop, method: Option<Value> = .None) -> ObjId needs { Host } fails { Fault } {
+    let f: Value = if method is .Some(m) { m } else if is_nullish(v) { .Undefined } else { get_value(mut vm, code, v, S_ITERATOR)? }
     if is_nullish(f) {
         fail type_error(mut vm, code, match wants {
             .Loop => "for...of requires an iterable value, received ${describe(vm, v)}."
@@ -295,13 +296,14 @@ priv fn array_spread(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     drop_values(mut vm, 3)
 }
 
-/// Opens an iterator over `v` for a built-in, in two operands it later drops with [[close_operands]].
-priv fn iter_operands(mut vm: Vm, code: Code, v: Value, wants: Wants = .Loop) -> u32 needs { Host } fails { Fault } {
+/// Opens an iterator over `v` for a built-in, in two operands it later drops with [[close_operands]]. `method` is
+/// as in [[open_iterator]].
+priv fn iter_operands(mut vm: Vm, code: Code, v: Value, wants: Wants = .Loop, method: Option<Value> = .None) -> u32 needs { Host } fails { Fault } {
     let at = vm.stack.len().to_u32()
     push(mut vm, .Undefined)
     push(mut vm, .Undefined)
     push(mut vm, v)
-    iter_init(mut vm, code, at, wants)?
+    iter_init(mut vm, code, at, wants, method)?
     at
 }
 

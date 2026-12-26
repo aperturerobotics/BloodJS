@@ -1,0 +1,540 @@
+/// ECMA-402 `Intl.RelativeTimeFormat` and `Intl.DisplayNames` builtins.
+///
+/// `IntlRelativeTimeFormat` items: `[0: locale_str, 1: style_str, 2: numeric_str, 3: numbering_system_str]`.
+/// `IntlDisplayNames` items: `[0: locale_str, 1: style_str, 2: type_str, 3: fallback_str, 4: language_display_str]`.
+namespace js
+
+/// Adds the two constructors to `intl`, the object that becomes the global `Intl`.
+priv fn install_intl_extra(mut vm: Vm, intl: ObjId) {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, intl)
+
+    let rtf_proto = hold_obj(mut vm, proto_object(mut vm, vm.realm.object))
+    let rtf_ctor = hold_obj(mut vm, native_fn(mut vm, "RelativeTimeFormat", 0, .RtfConstructor, [.Object(rtf_proto)]))
+    add_prop(mut vm.heap, rtf_ctor, K_PROTOTYPE, .Object(rtf_proto), Flags { bits: 0 })
+    add_prop(mut vm.heap, rtf_proto, K_CONSTRUCTOR, .Object(rtf_ctor), Flags { bits: WRITABLE | CONFIGURABLE })
+    methods(mut vm, rtf_ctor, [("supportedLocalesOf", 1, .IntlExtraSupportedLocalesOf)])
+    methods(mut vm, rtf_proto, [
+        ("format", 2, .RtfFormat), ("formatToParts", 2, .RtfFormatToParts)
+        ("resolvedOptions", 0, .RtfResolvedOptions)
+    ])
+    tag(mut vm, rtf_proto, "Intl.RelativeTimeFormat")
+    add_prop(mut vm.heap, intl, name(mut vm.heap, "RelativeTimeFormat"), .Object(rtf_ctor), Flags { bits: WRITABLE | CONFIGURABLE })
+
+    let dn_proto = hold_obj(mut vm, proto_object(mut vm, vm.realm.object))
+    let dn_ctor = hold_obj(mut vm, native_fn(mut vm, "DisplayNames", 2, .DnConstructor, [.Object(dn_proto)]))
+    add_prop(mut vm.heap, dn_ctor, K_PROTOTYPE, .Object(dn_proto), Flags { bits: 0 })
+    add_prop(mut vm.heap, dn_proto, K_CONSTRUCTOR, .Object(dn_ctor), Flags { bits: WRITABLE | CONFIGURABLE })
+    methods(mut vm, dn_ctor, [("supportedLocalesOf", 1, .IntlExtraSupportedLocalesOf)])
+    methods(mut vm, dn_proto, [("of", 1, .DnOf), ("resolvedOptions", 0, .DnResolvedOptions)])
+    tag(mut vm, dn_proto, "Intl.DisplayNames")
+    add_prop(mut vm.heap, intl, name(mut vm.heap, "DisplayNames"), .Object(dn_ctor), Flags { bits: WRITABLE | CONFIGURABLE })
+
+    vm.roots.truncate(floor)
+}
+
+priv fn ie_canon_locale(l: Locale) -> str {
+    let out = l.language.clone()
+    if !l.script.is_empty() { out.push("-"); out.push(l.script) }
+    if !l.area.is_empty() { out.push("-"); out.push(l.area) }
+    out
+}
+
+priv fn ie_read_locale(mut vm: Vm, code: Code, v: Value) -> str needs { Host } fails { Fault } {
+    if v is .Undefined { return "en" }
+    if v is .Str(s) {
+        let raw = flat_text(mut vm, s).to_utf8()
+        let .Some(l) = read_locale(raw) else { fail range_error(mut vm, code, "Invalid language tag: $raw") }
+        return ie_canon_locale(l)
+    }
+    let o = hold_obj(mut vm, to_object(mut vm, code, v)?)
+    let len = length_of(mut vm, code, o)?.to_u64()
+    for i in 0..len {
+        tick(mut vm, code)?
+        if !has_index(mut vm, code, o, i)? { continue }
+        let iv = hold(mut vm, get_index(mut vm, code, o, i)?)
+        if !(iv is .Str(_) | .Object(_)) { fail type_error(mut vm, code, "Language ID must be string or object.") }
+        let raw = to_text(mut vm, code, iv)?.to_utf8()
+        let .Some(l) = read_locale(raw) else { fail range_error(mut vm, code, "Invalid language tag: $raw") }
+        return ie_canon_locale(l)
+    }
+    "en"
+}
+
+priv fn intl_extra_supported_locales_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let v = arg(vm, a, 0)
+    if v is .Undefined { vm.roots.truncate(floor); return .Object(out) }
+    if v is .Str(s) {
+        let raw = flat_text(mut vm, s).to_utf8()
+        let .Some(l) = read_locale(raw) else { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid language tag: $raw") }
+        append_item(mut vm, code, out, str_value(mut vm.heap, ie_canon_locale(l)))?
+        vm.roots.truncate(floor)
+        return .Object(out)
+    }
+    let o = hold_obj(mut vm, to_object(mut vm, code, v)?)
+    let len = length_of(mut vm, code, o)?.to_u64()
+    let seen: Set<str> = Set.new()
+    for i in 0..len {
+        tick(mut vm, code)?
+        if !has_index(mut vm, code, o, i)? { continue }
+        let iv = hold(mut vm, get_index(mut vm, code, o, i)?)
+        if !(iv is .Str(_) | .Object(_)) { vm.roots.truncate(floor); fail type_error(mut vm, code, "Language ID must be string or object.") }
+        let raw = to_text(mut vm, code, iv)?.to_utf8()
+        let .Some(l) = read_locale(raw) else { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid language tag: $raw") }
+        let c = ie_canon_locale(l)
+        if !seen.contains(c) {
+            seen.insert(c.clone())
+            append_item(mut vm, code, out, str_value(mut vm.heap, c))?
+        }
+    }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+// Intl.RelativeTimeFormat
+
+priv fn rtf_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Intl.RelativeTimeFormat requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let loc_str = ie_read_locale(mut vm, code, arg(vm, a, 0))?
+    let style = "long"
+    let numeric = "always"
+    let opts = arg(vm, a, 1)
+    if opts is .Object(oo) {
+        let lm = get(mut vm, code, opts, oo, name(mut vm.heap, "localeMatcher"))?
+        if !(lm is .Undefined) {
+            let lms = to_text(mut vm, code, lm)?.to_utf8()
+            if lms != "lookup" && lms != "best fit" { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid localeMatcher: $lms") }
+        }
+        let sv = get(mut vm, code, opts, oo, name(mut vm.heap, "style"))?
+        if !(sv is .Undefined) {
+            let ss = to_text(mut vm, code, sv)?.to_utf8()
+            if ss != "long" && ss != "short" && ss != "narrow" { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid style: $ss") }
+            style = ss
+        }
+        let nv = get(mut vm, code, opts, oo, name(mut vm.heap, "numeric"))?
+        if !(nv is .Undefined) {
+            let ns = to_text(mut vm, code, nv)?.to_utf8()
+            if ns != "always" && ns != "auto" { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid numeric: $ns") }
+            numeric = ns
+        }
+    } else if !is_nullish(opts) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Intl.RelativeTimeFormat options must be an object.")
+    }
+    let lv = hold(mut vm, str_value(mut vm.heap, loc_str))
+    let sv = hold(mut vm, str_value(mut vm.heap, style))
+    let nv = hold(mut vm, str_value(mut vm.heap, numeric))
+    let nsv = hold(mut vm, str_value(mut vm.heap, "latn"))
+    let obj = add_obj(mut vm.heap, .Some(proto), .IntlRelativeTimeFormat)
+    set_items(mut vm.heap, obj, [lv, sv, nv, nsv])
+    vm.roots.truncate(floor)
+    .Object(obj)
+}
+
+priv fn this_rtf(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .IntlRelativeTimeFormat { return o } }
+    fail type_error(mut vm, code, "Intl.RelativeTimeFormat.prototype.$method called on incompatible receiver.")
+}
+
+priv fn singular_rtf_unit(u: str) -> Option<str> {
+    match u {
+        "year" | "years" => .Some("year")
+        "quarter" | "quarters" => .Some("quarter")
+        "month" | "months" => .Some("month")
+        "week" | "weeks" => .Some("week")
+        "day" | "days" => .Some("day")
+        "hour" | "hours" => .Some("hour")
+        "minute" | "minutes" => .Some("minute")
+        "second" | "seconds" => .Some("second")
+        _ => .None
+    }
+}
+
+priv fn rtf_auto_phrase(unit: str, val: f64) -> Option<str> {
+    if val == 0.0 {
+        return match unit {
+            "year" => .Some("this year")
+            "quarter" => .Some("this quarter")
+            "month" => .Some("this month")
+            "week" => .Some("this week")
+            "day" => .Some("today")
+            "hour" => .Some("this hour")
+            "minute" => .Some("this minute")
+            "second" => .Some("now")
+            _ => .None
+        }
+    }
+    if val == -1.0 {
+        return match unit {
+            "year" => .Some("last year")
+            "quarter" => .Some("last quarter")
+            "month" => .Some("last month")
+            "week" => .Some("last week")
+            "day" => .Some("yesterday")
+            _ => .None
+        }
+    }
+    if val == 1.0 {
+        return match unit {
+            "year" => .Some("next year")
+            "quarter" => .Some("next quarter")
+            "month" => .Some("next month")
+            "week" => .Some("next week")
+            "day" => .Some("tomorrow")
+            _ => .None
+        }
+    }
+    .None
+}
+
+priv struct RtfUnitSpec {
+    unit: str
+    style: str
+    plural: bool
+}
+
+priv fn rtf_unit_label(spec: RtfUnitSpec) -> str {
+    if spec.style == "narrow" {
+        return match spec.unit {
+            "year" => "yr."
+            "quarter" => "qtr."
+            "month" => "mo."
+            "week" => "wk."
+            "day" => "d"
+            "hour" => "h"
+            "minute" => "m"
+            "second" => "s"
+            _ => spec.unit.clone()
+        }
+    }
+    if spec.style == "short" {
+        return match spec.unit {
+            "year" => "yr."
+            "quarter" => if spec.plural { "qtrs." } else { "qtr." }
+            "month" => "mo."
+            "week" => "wk."
+            "day" => if spec.plural { "days" } else { "day" }
+            "hour" => "hr."
+            "minute" => "min."
+            "second" => "sec."
+            _ => spec.unit.clone()
+        }
+    }
+    if spec.plural { "${spec.unit}s" } else { spec.unit.clone() }
+}
+
+priv struct RtfParts {
+    prefix: str
+    num_str: str
+    suffix: str
+    auto_only: Option<str>
+    unit: str
+}
+
+priv fn compute_rtf(mut vm: Vm, code: Code, o: ObjId, a: Args) -> RtfParts needs { Host } fails { Fault } {
+    let val = to_number(mut vm, code, arg(vm, a, 0))?
+    if !val.is_finite() { fail range_error(mut vm, code, "Value need to be finite number for Intl.RelativeTimeFormat.") }
+    let raw_unit = to_text(mut vm, code, arg(vm, a, 1))?.to_utf8()
+    let .Some(unit) = singular_rtf_unit(raw_unit) else {
+        fail range_error(mut vm, code, "Invalid unit argument for Intl.RelativeTimeFormat: $raw_unit")
+    }
+    let style = if item(vm.heap, o, 1) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "long" }
+    let numeric = if item(vm.heap, o, 2) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "always" }
+    if numeric == "auto" {
+        if rtf_auto_phrase(unit, val) is .Some(phrase) {
+            return RtfParts { prefix: "", num_str: "", suffix: "", auto_only: .Some(phrase), unit }
+        }
+    }
+    let is_neg = val < 0.0 || (val == 0.0 && (1.0 / val) < 0.0)
+    let abs_v = val.abs()
+    let num_str = num_to_str(abs_v)
+    let label = rtf_unit_label(RtfUnitSpec { unit: unit.clone(), style: style.clone(), plural: abs_v != 1.0 })
+    let space = if style == "narrow" && (unit == "day" || unit == "hour" || unit == "minute" || unit == "second") { "" } else { " " }
+    if is_neg {
+        RtfParts { prefix: "", num_str, suffix: "$space$label ago", auto_only: .None, unit }
+    } else {
+        RtfParts { prefix: "in ", num_str, suffix: "$space$label", auto_only: .None, unit }
+    }
+}
+
+priv fn rtf_format(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_rtf(mut vm, code, a, "format")?
+    let parts = compute_rtf(mut vm, code, o, a)?
+    if parts.auto_only is .Some(p) { return str_value(mut vm.heap, p) }
+    str_value(mut vm.heap, "${parts.prefix}${parts.num_str}${parts.suffix}")
+}
+
+priv fn make_part_obj(mut vm: Vm, kind: str, val: str, unit_opt: Option<str>) -> ObjId {
+    let floor = vm.roots.len()
+    let obj = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, obj, name(mut vm.heap, "type"), str_value(mut vm.heap, kind), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, obj, K_VALUE, str_value(mut vm.heap, val), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    if unit_opt is .Some(u) {
+        add_prop(mut vm.heap, obj, name(mut vm.heap, "unit"), str_value(mut vm.heap, u), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    }
+    vm.roots.truncate(floor)
+    obj
+}
+
+priv fn rtf_format_to_parts(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_rtf(mut vm, code, a, "formatToParts")?
+    let floor = vm.roots.len()
+    let parts = compute_rtf(mut vm, code, o, a)?
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    if parts.auto_only is .Some(p) {
+        let po = hold_obj(mut vm, make_part_obj(mut vm, "literal", p, .None))
+        append_item(mut vm, code, out, .Object(po))?
+        vm.roots.truncate(floor)
+        return .Object(out)
+    }
+    if !parts.prefix.is_empty() {
+        let po = hold_obj(mut vm, make_part_obj(mut vm, "literal", parts.prefix, .None))
+        append_item(mut vm, code, out, .Object(po))?
+    }
+    let dot_idx: Option<u64> = .None
+    for i in 0..parts.num_str.len() {
+        if parts.num_str.byte(i) == 46 { dot_idx = .Some(i); break }
+    }
+    if dot_idx is .Some(di) {
+        let io = hold_obj(mut vm, make_part_obj(mut vm, "integer", parts.num_str[0..di].clone(), .Some(parts.unit.clone())))
+        append_item(mut vm, code, out, .Object(io))?
+        let do_ = hold_obj(mut vm, make_part_obj(mut vm, "decimal", ".", .Some(parts.unit.clone())))
+        append_item(mut vm, code, out, .Object(do_))?
+        let fo = hold_obj(mut vm, make_part_obj(mut vm, "fraction", parts.num_str[di + 1..].clone(), .Some(parts.unit)))
+        append_item(mut vm, code, out, .Object(fo))?
+    } else {
+        let no = hold_obj(mut vm, make_part_obj(mut vm, "integer", parts.num_str, .Some(parts.unit)))
+        append_item(mut vm, code, out, .Object(no))?
+    }
+    if !parts.suffix.is_empty() {
+        let so = hold_obj(mut vm, make_part_obj(mut vm, "literal", parts.suffix, .None))
+        append_item(mut vm, code, out, .Object(so))?
+    }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn rtf_resolved_options(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_rtf(mut vm, code, a, "resolvedOptions")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let res = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, res, name(mut vm.heap, "locale"), item(vm.heap, o, 0), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, res, name(mut vm.heap, "style"), item(vm.heap, o, 1), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, res, name(mut vm.heap, "numeric"), item(vm.heap, o, 2), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, res, name(mut vm.heap, "numberingSystem"), item(vm.heap, o, 3), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    vm.roots.truncate(floor)
+    .Object(res)
+}
+
+// Intl.DisplayNames
+
+priv fn dn_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Intl.DisplayNames requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let loc_str = ie_read_locale(mut vm, code, arg(vm, a, 0))?
+    let opts = arg(vm, a, 1)
+    let .Object(oo) = opts else {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Intl.DisplayNames requires an options object.")
+    }
+    let lm = get(mut vm, code, opts, oo, name(mut vm.heap, "localeMatcher"))?
+    if !(lm is .Undefined) {
+        let lms = to_text(mut vm, code, lm)?.to_utf8()
+        if lms != "lookup" && lms != "best fit" { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid localeMatcher: $lms") }
+    }
+    let style = "long"
+    let sv = get(mut vm, code, opts, oo, name(mut vm.heap, "style"))?
+    if !(sv is .Undefined) {
+        let ss = to_text(mut vm, code, sv)?.to_utf8()
+        if ss != "long" && ss != "short" && ss != "narrow" { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid style: $ss") }
+        style = ss
+    }
+    let tv = get(mut vm, code, opts, oo, name(mut vm.heap, "type"))?
+    if tv is .Undefined {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Intl.DisplayNames requires options.type.")
+    }
+    let dtype = to_text(mut vm, code, tv)?.to_utf8()
+    if dtype != "language" && dtype != "region" && dtype != "script" && dtype != "currency" && dtype != "calendar" && dtype != "dateTimeField" {
+        vm.roots.truncate(floor)
+        fail range_error(mut vm, code, "Invalid DisplayNames type: $dtype")
+    }
+    let fallback = "code"
+    let fv = get(mut vm, code, opts, oo, name(mut vm.heap, "fallback"))?
+    if !(fv is .Undefined) {
+        let fs = to_text(mut vm, code, fv)?.to_utf8()
+        if fs != "code" && fs != "none" { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid fallback: $fs") }
+        fallback = fs
+    }
+    let lang_disp = "dialect"
+    let ldv = get(mut vm, code, opts, oo, name(mut vm.heap, "languageDisplay"))?
+    if !(ldv is .Undefined) {
+        let lds = to_text(mut vm, code, ldv)?.to_utf8()
+        if lds != "dialect" && lds != "standard" { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid languageDisplay: $lds") }
+        lang_disp = lds
+    }
+    let lv = hold(mut vm, str_value(mut vm.heap, loc_str))
+    let stv = hold(mut vm, str_value(mut vm.heap, style))
+    let tpv = hold(mut vm, str_value(mut vm.heap, dtype))
+    let fbv = hold(mut vm, str_value(mut vm.heap, fallback))
+    let ldv_s = hold(mut vm, str_value(mut vm.heap, lang_disp))
+    let obj = add_obj(mut vm.heap, .Some(proto), .IntlDisplayNames)
+    set_items(mut vm.heap, obj, [lv, stv, tpv, fbv, ldv_s])
+    vm.roots.truncate(floor)
+    .Object(obj)
+}
+
+priv fn this_dn(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .IntlDisplayNames { return o } }
+    fail type_error(mut vm, code, "Intl.DisplayNames.prototype.$method called on incompatible receiver.")
+}
+
+priv fn dn_lookup_language(code: str) -> Option<str> {
+    match code {
+        "en" => .Some("English"), "fr" => .Some("French"), "de" => .Some("German")
+        "es" => .Some("Spanish"), "ja" => .Some("Japanese"), "zh" => .Some("Chinese")
+        "ko" => .Some("Korean"), "pt" => .Some("Portuguese"), "ru" => .Some("Russian")
+        "ar" => .Some("Arabic"), "it" => .Some("Italian"), "nl" => .Some("Dutch")
+        "sv" => .Some("Swedish"), "pl" => .Some("Polish"), "hi" => .Some("Hindi")
+        "tr" => .Some("Turkish"), "vi" => .Some("Vietnamese"), "th" => .Some("Thai")
+        "uk" => .Some("Ukrainian"), "he" => .Some("Hebrew"), "el" => .Some("Greek")
+        _ => .None
+    }
+}
+
+priv fn dn_lookup_region(code: str) -> Option<str> {
+    match code {
+        "US" => .Some("United States"), "GB" => .Some("United Kingdom"), "CA" => .Some("Canada")
+        "AU" => .Some("Australia"), "DE" => .Some("Germany"), "FR" => .Some("France")
+        "JP" => .Some("Japan"), "CN" => .Some("China"), "KR" => .Some("South Korea")
+        "IN" => .Some("India"), "BR" => .Some("Brazil"), "MX" => .Some("Mexico")
+        "ES" => .Some("Spain"), "IT" => .Some("Italy"), "NL" => .Some("Netherlands")
+        "SE" => .Some("Sweden"), "CH" => .Some("Switzerland"), "SG" => .Some("Singapore")
+        "TW" => .Some("Taiwan"), "HK" => .Some("Hong Kong"), "NZ" => .Some("New Zealand")
+        "IE" => .Some("Ireland"), "UA" => .Some("Ukraine"), "PL" => .Some("Poland")
+        _ => .None
+    }
+}
+
+priv fn dn_lookup_script(code: str) -> Option<str> {
+    match code {
+        "Latn" => .Some("Latin"), "Cyrl" => .Some("Cyrillic"), "Arab" => .Some("Arabic")
+        "Hans" => .Some("Simplified"), "Hant" => .Some("Traditional"), "Jpan" => .Some("Japanese")
+        "Kore" => .Some("Korean"), "Deva" => .Some("Devanagari"), "Grek" => .Some("Greek")
+        "Hebr" => .Some("Hebrew"), "Thai" => .Some("Thai")
+        _ => .None
+    }
+}
+
+priv fn dn_lookup_currency(code: str) -> Option<str> {
+    match code {
+        "USD" => .Some("US Dollar"), "EUR" => .Some("Euro"), "GBP" => .Some("British Pound")
+        "JPY" => .Some("Japanese Yen"), "CNY" => .Some("Chinese Yuan"), "CAD" => .Some("Canadian Dollar")
+        "AUD" => .Some("Australian Dollar"), "CHF" => .Some("Swiss Franc"), "INR" => .Some("Indian Rupee")
+        "KRW" => .Some("South Korean Won"), "BRL" => .Some("Brazilian Real"), "MXN" => .Some("Mexican Peso")
+        _ => .None
+    }
+}
+
+priv fn dn_lookup_calendar(code: str) -> Option<str> {
+    match code {
+        "gregory" => .Some("Gregorian Calendar"), "iso8601" => .Some("ISO-8601 Calendar")
+        "japanese" => .Some("Japanese Calendar"), "chinese" => .Some("Chinese Calendar")
+        "hebrew" => .Some("Hebrew Calendar"), "islamic" => .Some("Islamic Calendar")
+        "buddhist" => .Some("Buddhist Calendar"), "persian" => .Some("Persian Calendar")
+        _ => .None
+    }
+}
+
+priv fn dn_lookup_field(code: str) -> Option<str> {
+    match code {
+        "era" => .Some("era"), "year" => .Some("year"), "quarter" => .Some("quarter")
+        "month" => .Some("month"), "weekOfYear" => .Some("week"), "weekday" => .Some("day of the week")
+        "day" => .Some("day"), "dayPeriod" => .Some("AM/PM"), "hour" => .Some("hour")
+        "minute" => .Some("minute"), "second" => .Some("second"), "timeZoneName" => .Some("time zone")
+        _ => .None
+    }
+}
+
+priv fn dn_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_dn(mut vm, code, a, "of")?
+    let raw = to_text(mut vm, code, arg(vm, a, 0))?.to_utf8()
+    let dtype = if item(vm.heap, o, 2) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "language" }
+    let fallback = if item(vm.heap, o, 3) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "code" }
+
+    let (canon, found): (str, Option<str>) = match dtype {
+        "language" => {
+            let .Some(l) = read_locale(raw) else { fail range_error(mut vm, code, "Invalid language code: $raw") }
+            let c = ie_canon_locale(l)
+            let hit: Option<str> = if l.area.is_empty() && l.script.is_empty() {
+                dn_lookup_language(l.language)
+            } else if dn_lookup_language(l.language) is .Some(ln) {
+                if !l.area.is_empty() {
+                    if dn_lookup_region(l.area) is .Some(rn) { .Some("$ln ($rn)") } else { .Some("$ln (${l.area})") }
+                } else {
+                    .Some(ln)
+                }
+            } else { .None }
+            (c, hit)
+        }
+        "region" => {
+            if !((raw.len() == 2 && is_letters(raw)) || (raw.len() == 3 && is_digits(raw))) {
+                fail range_error(mut vm, code, "Invalid region code: $raw")
+            }
+            let c = std.text.upper(raw)
+            let hit = dn_lookup_region(c)
+            (c, hit)
+        }
+        "script" => {
+            if raw.len() != 4 || !is_letters(raw) { fail range_error(mut vm, code, "Invalid script code: $raw") }
+            let c = "${std.text.upper(raw[0..1])}${std.text.lower(raw[1..])}"
+            let hit = dn_lookup_script(c)
+            (c, hit)
+        }
+        "currency" => {
+            if raw.len() != 3 || !is_letters(raw) { fail range_error(mut vm, code, "Invalid currency code: $raw") }
+            let c = std.text.upper(raw)
+            let hit = dn_lookup_currency(c)
+            (c, hit)
+        }
+        "calendar" => {
+            if !is_subtag(raw, 3, 8) { fail range_error(mut vm, code, "Invalid calendar code: $raw") }
+            let c = std.text.lower(raw)
+            let hit = dn_lookup_calendar(c)
+            (c, hit)
+        }
+        _ => {
+            let .Some(hit) = dn_lookup_field(raw) else { fail range_error(mut vm, code, "Invalid dateTimeField code: $raw") }
+            (raw, .Some(hit))
+        }
+    }
+    if found is .Some(name_str) { return str_value(mut vm.heap, name_str) }
+    if fallback == "none" { return .Undefined }
+    str_value(mut vm.heap, canon)
+}
+
+priv fn dn_resolved_options(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_dn(mut vm, code, a, "resolvedOptions")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let res = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, res, name(mut vm.heap, "locale"), item(vm.heap, o, 0), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, res, name(mut vm.heap, "style"), item(vm.heap, o, 1), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, res, name(mut vm.heap, "type"), item(vm.heap, o, 2), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, res, name(mut vm.heap, "fallback"), item(vm.heap, o, 3), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    if item(vm.heap, o, 2) is .Str(ts) && flat_text(mut vm, ts).to_utf8() == "language" {
+        add_prop(mut vm.heap, res, name(mut vm.heap, "languageDisplay"), item(vm.heap, o, 4), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    }
+    vm.roots.truncate(floor)
+    .Object(res)
+}

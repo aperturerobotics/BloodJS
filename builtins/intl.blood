@@ -53,6 +53,7 @@ priv fn install_intl(mut vm: Vm) {
     tag(mut vm, lfp, "Intl.ListFormat")
     add_prop(mut vm.heap, intl, name(mut vm.heap, "ListFormat"), .Object(lfc), F_HIDDEN)
 
+    install_intl_extra(mut vm, intl)
     global(mut vm, "Intl", .Object(intl))
 }
 

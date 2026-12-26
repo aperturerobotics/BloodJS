@@ -1,0 +1,361 @@
+/// WHATWG HTML `BroadcastChannel` builtin.
+///
+/// `BroadcastChannel` items:
+///   0: name (`Str`)
+///   1: closed (`Bool`)
+///   2: onmessage (`Object` callable or `Null`)
+///   3: onmessageerror (`Object` callable or `Null`)
+///   4: listeners (`Object(Array)` of `[type_str, cb, once_bool, removed_bool]` entries)
+///   5: registry (`Object(Array)` of open `BroadcastChannel` instances in this realm)
+namespace js
+
+priv const BC_NAME: u64 = 0
+priv const BC_CLOSED: u64 = 1
+priv const BC_ONMESSAGE: u64 = 2
+priv const BC_ONMESSAGEERROR: u64 = 3
+priv const BC_LISTENERS: u64 = 4
+priv const BC_REGISTRY: u64 = 5
+
+priv fn install_broadcast_channel(mut vm: Vm) {
+    let floor = vm.roots.len()
+    let registry = hold_obj(mut vm, new_array(mut vm, []))
+    let proto = hold_obj(mut vm, proto_object(mut vm, vm.realm.object))
+    let ctor = hold_obj(mut vm, native_fn(mut vm, "BroadcastChannel", 1, .BroadcastChannelConstructor, [.Object(proto), .Object(registry)]))
+    add_prop(mut vm.heap, ctor, K_PROTOTYPE, .Object(proto), Flags { bits: 0 })
+    add_prop(mut vm.heap, proto, K_CONSTRUCTOR, .Object(ctor), Flags { bits: WRITABLE | CONFIGURABLE })
+
+    let name_get = native_fn(mut vm, "get name", 0, .BroadcastChannelName, [])
+    add_prop(mut vm.heap, proto, K_NAME, accessor_pair(mut vm, .Object(name_get), .Undefined), Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+
+    let om_get = native_fn(mut vm, "get onmessage", 0, .BroadcastChannelGetHandler, [.Num(BC_ONMESSAGE.to_f64())])
+    let om_set = native_fn(mut vm, "set onmessage", 1, .BroadcastChannelSetHandler, [.Num(BC_ONMESSAGE.to_f64())])
+    add_prop(mut vm.heap, proto, name(mut vm.heap, "onmessage"), accessor_pair(mut vm, .Object(om_get), .Object(om_set)), Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+
+    let ome_get = native_fn(mut vm, "get onmessageerror", 0, .BroadcastChannelGetHandler, [.Num(BC_ONMESSAGEERROR.to_f64())])
+    let ome_set = native_fn(mut vm, "set onmessageerror", 1, .BroadcastChannelSetHandler, [.Num(BC_ONMESSAGEERROR.to_f64())])
+    add_prop(mut vm.heap, proto, name(mut vm.heap, "onmessageerror"), accessor_pair(mut vm, .Object(ome_get), .Object(ome_set)), Flags { bits: ENUMERABLE | CONFIGURABLE | ACCESSOR })
+
+    methods(mut vm, proto, [
+        ("postMessage", 1, .BroadcastChannelPostMessage), ("close", 0, .BroadcastChannelClose)
+        ("addEventListener", 2, .BroadcastChannelAddListener), ("removeEventListener", 2, .BroadcastChannelRemoveListener)
+    ])
+    tag(mut vm, proto, "BroadcastChannel")
+    global(mut vm, "BroadcastChannel", .Object(ctor))
+    vm.roots.truncate(floor)
+}
+
+priv fn broadcast_channel_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor BroadcastChannel requires 'new'.") }
+    if a.count == 0 { fail type_error(mut vm, code, "new BroadcastChannel(...) requires a channel name.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let .Object(registry) = captured(vm, a, 1) else { fail type_error(mut vm, code, "BroadcastChannel registry missing.") }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, registry)
+    let cname = to_str(mut vm, code, arg(vm, a, 0))?
+    let _ = hold(mut vm, .Str(cname))
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let listeners = hold_obj(mut vm, new_array(mut vm, []))
+    let ch = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), .BroadcastChannel))
+    set_items(mut vm.heap, ch, [.Str(cname), .Bool(false), .Null, .Null, .Object(listeners), .Object(registry)])
+    vm.roots.truncate(floor)
+    .Object(ch)
+}
+
+priv fn this_broadcast_channel(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .BroadcastChannel { return o } }
+    fail type_error(mut vm, code, "BroadcastChannel.prototype.$method called on incompatible receiver.")
+}
+
+priv fn broadcast_channel_name(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let ch = this_broadcast_channel(mut vm, code, a, "name")?
+    item(vm.heap, ch, BC_NAME)
+}
+
+priv fn broadcast_channel_get_handler(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let slot: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { BC_ONMESSAGE }
+    let ch = this_broadcast_channel(mut vm, code, a, if slot == BC_ONMESSAGE { "onmessage" } else { "onmessageerror" })?
+    item(vm.heap, ch, slot)
+}
+
+priv fn bc_sync_registry(mut vm: Vm, code: Code, ch: ObjId) needs { Host } fails { Fault } {
+    if item(vm.heap, ch, BC_CLOSED) is .Bool(true) { return }
+    let .Object(reg) = item(vm.heap, ch, BC_REGISTRY) else { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, ch)
+    let _ = hold_obj(mut vm, reg)
+    let active = !(item(vm.heap, ch, BC_ONMESSAGE) is .Null) || !(item(vm.heap, ch, BC_ONMESSAGEERROR) is .Null)
+    if !active && item(vm.heap, ch, BC_LISTENERS) is .Object(list) {
+        let _ = hold_obj(mut vm, list)
+        let ln = vm.heap.objs.get(list).items.len()
+        for i in 0..ln {
+            tick(mut vm, code)?
+            if item(vm.heap, list, i) is .Object(eo) && !(item(vm.heap, eo, 3) is .Bool(true)) {
+                if item(vm.heap, eo, 0) is .Str(ts) {
+                    let ev_name = flat_text(mut vm, ts).to_utf8()
+                    if ev_name == "message" || ev_name == "messageerror" {
+                        active = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let n = vm.heap.objs.get(reg).items.len()
+    let present = for i in 0..n {
+        tick(mut vm, code)?
+        if item(vm.heap, reg, i) is .Object(o) && o == ch { break true }
+    } else { false }
+    if active && !present {
+        append_item(mut vm, code, reg, .Object(ch))?
+    } else if !active && present {
+        let keep: Vec<Value> = []
+        for i in 0..n {
+            tick(mut vm, code)?
+            let x = item(vm.heap, reg, i)
+            if x is .Object(o) && o == ch { continue }
+            keep.push(x)
+        }
+        set_items(mut vm.heap, reg, keep)
+    }
+    vm.roots.truncate(floor)
+}
+
+priv fn broadcast_channel_set_handler(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let slot: u64 = if captured(vm, a, 0) is .Num(n) { n.to_u64() } else { BC_ONMESSAGE }
+    let ch = this_broadcast_channel(mut vm, code, a, if slot == BC_ONMESSAGE { "onmessage" } else { "onmessageerror" })?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, ch)
+    let v = arg(vm, a, 0)
+    let callable = is_callable(vm, v)
+    if callable { set_item(mut vm.heap, ch, slot, v) } else { set_item(mut vm.heap, ch, slot, .Null) }
+    if slot == BC_ONMESSAGE {
+        if item(vm.heap, ch, BC_LISTENERS) is .Object(list) {
+            let n = vm.heap.objs.get(list).items.len()
+            let found_entry: Option<ObjId> = .None
+            for i in 0..n {
+                tick(mut vm, code)?
+                if item(vm.heap, list, i) is .Object(eo) && item(vm.heap, eo, 4) is .Bool(true) {
+                    found_entry = .Some(eo)
+                    break
+                }
+            }
+            if callable {
+                if found_entry is .Some(eo) {
+                    set_item(mut vm.heap, eo, 1, v)
+                } else {
+                    let msg_k = hold(mut vm, str_value(mut vm.heap, "message"))
+                    let entry = hold_obj(mut vm, new_array(mut vm, [msg_k, v, .Bool(false), .Bool(false), .Bool(true)]))
+                    append_item(mut vm, code, list, .Object(entry))?
+                }
+            } else if found_entry is .Some(eo) {
+                set_item(mut vm.heap, eo, 3, .Bool(true))
+                remove_bc_listener_entry(mut vm, code, ch, eo)?
+            }
+        }
+    }
+    bc_sync_registry(mut vm, code, ch)?
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn make_bc_event(mut vm: Vm, payload: Value) -> ObjId {
+    let floor = vm.roots.len()
+    let _ = hold(mut vm, payload)
+    let ev = hold_obj(mut vm, new_object(mut vm))
+    let ports = hold_obj(mut vm, new_array(mut vm, []))
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "type"), str_value(mut vm.heap, "message"), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "data"), payload, Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "origin"), str_value(mut vm.heap, ""), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "lastEventId"), str_value(mut vm.heap, ""), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "source"), .Null, Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, ev, name(mut vm.heap, "ports"), .Object(ports), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    vm.roots.truncate(floor)
+    ev
+}
+
+priv fn broadcast_channel_deliver(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(ch) = captured(vm, a, 0) else { return .Undefined }
+    let payload = captured(vm, a, 1)
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, ch)
+    let _ = hold(mut vm, payload)
+    if item(vm.heap, ch, BC_CLOSED) is .Bool(true) {
+        vm.roots.truncate(floor)
+        return .Undefined
+    }
+    let ev = hold_obj(mut vm, make_bc_event(mut vm, payload))
+    if item(vm.heap, ch, BC_LISTENERS) is .Object(list) {
+        let snap_n = vm.heap.objs.get(list).items.len()
+        let snap: Vec<Value> = []
+        for i in 0..snap_n {
+            tick(mut vm, code)?
+            let e = item(vm.heap, list, i)
+            let _ = hold(mut vm, e)
+            snap.push(e)
+        }
+        for e in snap {
+            tick(mut vm, code)?
+            if e is .Object(eo) {
+                if item(vm.heap, eo, 0) is .Str(ts) && flat_text(mut vm, ts).to_utf8() == "message" {
+                    if item(vm.heap, eo, 3) is .Bool(true) { continue }
+                    let cb = hold(mut vm, item(vm.heap, eo, 1))
+                    if item(vm.heap, eo, 2) is .Bool(true) {
+                        set_item(mut vm.heap, eo, 3, .Bool(true))
+                        remove_bc_listener_entry(mut vm, code, ch, eo)?
+                        bc_sync_registry(mut vm, code, ch)?
+                    }
+                    let here = savepoint(vm)
+                    try {
+                        let _ = call(mut vm, code, cb, .Object(ch), [.Object(ev)])?
+                    } catch {
+                        Fault.Throw(err) => { let _ = caught(mut vm, here, err) }
+                        Fault.Halt(k) => { vm.roots.truncate(floor); fail .Halt(k) }
+                    }
+                }
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn broadcast_channel_post_message(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let ch = this_broadcast_channel(mut vm, code, a, "postMessage")?
+    if a.count == 0 { fail type_error(mut vm, code, "BroadcastChannel.prototype.postMessage requires 1 argument.") }
+    if item(vm.heap, ch, BC_CLOSED) is .Bool(true) {
+        fail throw_error(mut vm, code, .Error, "InvalidStateError: BroadcastChannel is closed.")
+    }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, ch)
+    let c0 = Cloner { seen: Map.new() }
+    let base_clone = hold(mut vm, clone_value(mut vm, code, mut c0, arg(vm, a, 0))?)
+    let my_name = hold(mut vm, item(vm.heap, ch, BC_NAME))
+    if item(vm.heap, ch, BC_REGISTRY) is .Object(reg) {
+        let n = vm.heap.objs.get(reg).items.len()
+        for i in 0..n {
+            tick(mut vm, code)?
+            if item(vm.heap, reg, i) is .Object(other) {
+                if other == ch { continue }
+                if item(vm.heap, other, BC_CLOSED) is .Bool(true) { continue }
+                if same_value(mut vm, item(vm.heap, other, BC_NAME), my_name) {
+                    let _ = hold_obj(mut vm, other)
+                    let ci = Cloner { seen: Map.new() }
+                    let copy_i = hold(mut vm, clone_value(mut vm, code, mut ci, base_clone)?)
+                    let p = hold_obj(mut vm, new_promise(mut vm))
+                    settle(mut vm, p, .Fulfilled, .Undefined)
+                    let cb = hold_obj(mut vm, native_fn(mut vm, "", 1, .BroadcastChannelDeliver, [.Object(other), copy_i]))
+                    let _ = then(mut vm, p, .Object(cb), .Undefined)
+                }
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn broadcast_channel_close(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let ch = this_broadcast_channel(mut vm, code, a, "close")?
+    if item(vm.heap, ch, BC_CLOSED) is .Bool(true) { return .Undefined }
+    set_item(mut vm.heap, ch, BC_CLOSED, .Bool(true))
+    if item(vm.heap, ch, BC_REGISTRY) is .Object(reg) {
+        let floor = vm.roots.len()
+        let _ = hold_obj(mut vm, reg)
+        let n = vm.heap.objs.get(reg).items.len()
+        let keep: Vec<Value> = []
+        for i in 0..n {
+            tick(mut vm, code)?
+            let x = item(vm.heap, reg, i)
+            if x is .Object(o) && o == ch { continue }
+            keep.push(x)
+        }
+        set_items(mut vm.heap, reg, keep)
+        vm.roots.truncate(floor)
+    }
+    .Undefined
+}
+
+priv fn remove_bc_listener_entry(mut vm: Vm, code: Code, ch: ObjId, target_entry: ObjId) needs { Host } fails { Fault } {
+    let .Object(list) = item(vm.heap, ch, BC_LISTENERS) else { return }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, list)
+    let _ = hold_obj(mut vm, target_entry)
+    let n = vm.heap.objs.get(list).items.len()
+    let keep: Vec<Value> = []
+    for i in 0..n {
+        tick(mut vm, code)?
+        let x = item(vm.heap, list, i)
+        if x is .Object(eo) && eo == target_entry { continue }
+        keep.push(x)
+    }
+    set_items(mut vm.heap, list, keep)
+    vm.roots.truncate(floor)
+}
+
+priv fn broadcast_channel_add_listener(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let ch = this_broadcast_channel(mut vm, code, a, "addEventListener")?
+    if a.count < 2 { fail type_error(mut vm, code, "BroadcastChannel.prototype.addEventListener requires 2 arguments.") }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, ch)
+    let kind = to_str(mut vm, code, arg(vm, a, 0))?
+    let _ = hold(mut vm, .Str(kind))
+    let cb = arg(vm, a, 1)
+    if is_nullish(cb) { vm.roots.truncate(floor); return .Undefined }
+    if !is_callable(vm, cb) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "BroadcastChannel.prototype.addEventListener callback must be callable.")
+    }
+    let _ = hold(mut vm, cb)
+    let once = false
+    let opts = arg(vm, a, 2)
+    if opts is .Object(oo) {
+        once = truthy(vm, get(mut vm, code, opts, oo, name(mut vm.heap, "once"))?)
+    }
+    if item(vm.heap, ch, BC_LISTENERS) is .Object(list) {
+        let n = vm.heap.objs.get(list).items.len()
+        for i in 0..n {
+            tick(mut vm, code)?
+            if item(vm.heap, list, i) is .Object(eo) {
+                if !(item(vm.heap, eo, 4) is .Bool(true)) && same_value(mut vm, item(vm.heap, eo, 0), .Str(kind)) && same_value(mut vm, item(vm.heap, eo, 1), cb) {
+                    vm.roots.truncate(floor)
+                    return .Undefined
+                }
+            }
+        }
+        let entry = hold_obj(mut vm, new_array(mut vm, [.Str(kind), cb, .Bool(once), .Bool(false), .Bool(false)]))
+        append_item(mut vm, code, list, .Object(entry))?
+        let kname = flat_text(mut vm, kind).to_utf8()
+        if kname == "message" || kname == "messageerror" {
+            bc_sync_registry(mut vm, code, ch)?
+        }
+    }
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn broadcast_channel_remove_listener(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let ch = this_broadcast_channel(mut vm, code, a, "removeEventListener")?
+    if a.count < 2 { fail type_error(mut vm, code, "BroadcastChannel.prototype.removeEventListener requires 2 arguments.") }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, ch)
+    let kind = to_str(mut vm, code, arg(vm, a, 0))?
+    let _ = hold(mut vm, .Str(kind))
+    let cb = hold(mut vm, arg(vm, a, 1))
+    if item(vm.heap, ch, BC_LISTENERS) is .Object(list) {
+        let n = vm.heap.objs.get(list).items.len()
+        let keep: Vec<Value> = []
+        for i in 0..n {
+            tick(mut vm, code)?
+            let x = item(vm.heap, list, i)
+            if x is .Object(eo) && !(item(vm.heap, eo, 4) is .Bool(true)) && same_value(mut vm, item(vm.heap, eo, 0), .Str(kind)) && same_value(mut vm, item(vm.heap, eo, 1), cb) {
+                set_item(mut vm.heap, eo, 3, .Bool(true))
+                continue
+            }
+            keep.push(x)
+        }
+        set_items(mut vm.heap, list, keep)
+        bc_sync_registry(mut vm, code, ch)?
+    }
+    vm.roots.truncate(floor)
+    .Undefined
+}

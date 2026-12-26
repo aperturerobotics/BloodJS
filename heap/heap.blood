@@ -168,6 +168,9 @@ pub enum Kind {
     Url
     /// `items` holds compiled component patterns, regexps, group name arrays, and hasRegExpGroups.
     UrlPattern
+    BroadcastChannel
+    IntlRelativeTimeFormat
+    IntlDisplayNames
     /// `items` holds the URL the list belongs to, if any, then names and values in turn.
     Params
     /// The same, in the order of the names.

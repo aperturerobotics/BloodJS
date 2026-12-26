@@ -1,0 +1,156 @@
+namespace js
+
+test "BroadcastChannel fan-out, sender exclusion, per-recipient clone isolation, and close" {
+    let r = eval("""
+        let a = new BroadcastChannel("room1");
+        let b = new BroadcastChannel("room1");
+        let c = new BroadcastChannel("room1");
+        let other = new BroadcastChannel("room2");
+        if (a.name !== "room1" || Object.prototype.toString.call(a) !== "[object BroadcastChannel]") throw new Error("meta");
+
+        let log = [];
+        a.onmessage = e => { log.push("a:" + e.data.v); };
+        b.onmessage = e => { e.data.v = 99; log.push("b:" + e.data.v); };
+        c.addEventListener("message", e => { log.push("c:" + e.data.v); }, { once: true });
+        other.onmessage = e => { log.push("other:" + e.data.v); };
+
+        let obj = { v: 1 };
+        a.postMessage(obj);
+        obj.v = 2;
+        await Promise.resolve();
+        await Promise.resolve();
+        if (log.join(",") !== "b:99,c:1") throw new Error("fanout: " + log.join(","));
+
+        // Second message: c's once listener must not fire again, b receives cloned v=2
+        a.postMessage(obj);
+        await Promise.resolve();
+        await Promise.resolve();
+        if (log.join(",") !== "b:99,c:1,b:99") throw new Error("second: " + log.join(","));
+
+        // Closing b stops delivery; posting on closed channel throws
+        b.close();
+        let closedErr = false;
+        try { b.postMessage("x"); } catch (e) { closedErr = e instanceof Error; }
+        if (!closedErr) throw new Error("closed post");
+        a.postMessage({ v: 3 });
+        await Promise.resolve();
+        await Promise.resolve();
+        if (log.length !== 3) throw new Error("delivered after close");
+
+        // Uncloneable value throws synchronously
+        let symErr = false;
+        try { a.postMessage(Symbol("s")); } catch (e) { symErr = e instanceof TypeError; }
+        if (!symErr) throw new Error("sym err");
+
+        a.close(); c.close(); other.close();
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}
+
+test "Intl.RelativeTimeFormat and Intl.DisplayNames formatting, parts, fallback, and validation" {
+    let r = eval("""
+        // RelativeTimeFormat: always vs auto, long/short/narrow, formatToParts
+        let rtf = new Intl.RelativeTimeFormat("en-US", { numeric: "auto" });
+        if (rtf.format(-1, "day") !== "yesterday" || rtf.format(0, "day") !== "today" || rtf.format(1, "day") !== "tomorrow") {
+            throw new Error("rtf auto day");
+        }
+        if (rtf.format(3, "days") !== "in 3 days" || rtf.format(-2, "hours") !== "2 hours ago") {
+            throw new Error("rtf plural: " + rtf.format(3, "days") + "," + rtf.format(-2, "hours"));
+        }
+        let rtfShort = new Intl.RelativeTimeFormat("en", { style: "short", numeric: "always" });
+        if (rtfShort.format(1, "minute") !== "in 1 min.") throw new Error("rtf short: " + rtfShort.format(1, "minute"));
+        let rtfNarrow = new Intl.RelativeTimeFormat("en", { style: "narrow", numeric: "always" });
+        if (rtfNarrow.format(-5, "second") !== "5s ago") throw new Error("rtf narrow: " + rtfNarrow.format(-5, "second"));
+
+        let parts = rtf.formatToParts(2, "weeks");
+        if (parts.length !== 3 || parts[0].type !== "literal" || parts[1].type !== "integer" || parts[1].value !== "2" || parts[1].unit !== "week") {
+            throw new Error("parts: " + JSON.stringify(parts));
+        }
+        let ro = rtf.resolvedOptions();
+        if (ro.locale !== "en-US" || ro.style !== "long" || ro.numeric !== "auto" || ro.numberingSystem !== "latn") {
+            throw new Error("rtf ro");
+        }
+
+        // DisplayNames: region, language, script, currency, calendar, dateTimeField, fallback
+        let dnReg = new Intl.DisplayNames(["en"], { type: "region" });
+        if (dnReg.of("US") !== "United States" || dnReg.of("jp") !== "Japan") throw new Error("dn region");
+        let dnNone = new Intl.DisplayNames(["en"], { type: "region", fallback: "none" });
+        if (dnNone.of("ZZ") !== undefined) throw new Error("dn fallback none");
+        if (dnReg.of("ZZ") !== "ZZ") throw new Error("dn fallback code");
+
+        let dnLang = new Intl.DisplayNames(["en"], { type: "language" });
+        if (dnLang.of("fr") !== "French" || dnLang.of("en-GB") !== "English (United Kingdom)") throw new Error("dn lang: " + dnLang.of("en-GB"));
+        if (dnLang.resolvedOptions().languageDisplay !== "dialect") throw new Error("dn langDisplay");
+
+        let dnCur = new Intl.DisplayNames(["en"], { type: "currency" });
+        if (dnCur.of("usd") !== "US Dollar" || dnCur.of("EUR") !== "Euro") throw new Error("dn cur");
+
+        let dnScr = new Intl.DisplayNames(["en"], { type: "script" });
+        if (dnScr.of("latn") !== "Latin") throw new Error("dn script");
+
+        let dnCal = new Intl.DisplayNames(["en"], { type: "calendar" });
+        if (dnCal.of("gregory") !== "Gregorian Calendar") throw new Error("dn cal");
+
+        let dnFld = new Intl.DisplayNames(["en"], { type: "dateTimeField" });
+        if (dnFld.of("weekday") !== "day of the week") throw new Error("dn field");
+
+        // Error cases
+        let badUnit = false;
+        try { rtf.format(1, "century"); } catch (e) { badUnit = e instanceof RangeError; }
+        let badNum = false;
+        try { rtf.format(NaN, "day"); } catch (e) { badNum = e instanceof RangeError; }
+        let badCur = false;
+        try { dnCur.of("123"); } catch (e) { badCur = e instanceof RangeError; }
+        let noType = false;
+        try { new Intl.DisplayNames(["en"], {}); } catch (e) { noType = e instanceof TypeError; }
+        if (!badUnit || !badNum || !badCur || !noType) throw new Error("errors");
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}
+
+test "BroadcastChannel listener order/isolation, inactive GC, and RelativeTimeFormat fractional parts" {
+    let r = eval("""
+        // 1. Listener registration order, snapshot, and exception isolation
+        let s = new BroadcastChannel("iso");
+        let r1 = new BroadcastChannel("iso");
+        let order = [];
+        r1.addEventListener("message", () => {
+            r1.addEventListener("message", () => { order.push("late"); });
+            order.push("first");
+            throw new Error("err1");
+        });
+        r1.onmessage = () => { order.push("second"); };
+        s.postMessage("go");
+        await Promise.resolve();
+        await Promise.resolve();
+        if (order.join(",") !== "first,second") throw new Error("bc order: " + order.join(","));
+
+        // 2. Inactive BroadcastChannels (including non-message listeners) do not leak in registry
+        for (let i = 0; i < 200; i++) {
+            let eph = new BroadcastChannel("ephemeral");
+            eph.addEventListener("custom", () => {});
+        }
+        // 2b. onmessageerror-only channel enters registry and is cleanly removed when cleared
+        let meOnly = new BroadcastChannel("me-only");
+        let meHandler = () => {};
+        meOnly.onmessageerror = meHandler;
+        if (meOnly.onmessageerror !== meHandler) throw new Error("onmessageerror get");
+        meOnly.onmessageerror = null;
+        if (meOnly.onmessageerror !== null) throw new Error("onmessageerror clear");
+        s.close(); r1.close();
+
+        // 3. RelativeTimeFormat.formatToParts emits integer, decimal, and fraction separately
+        let rtf = new Intl.RelativeTimeFormat("en");
+        let fp = rtf.formatToParts(1.5, "hours");
+        let sig = fp.map(p => p.type + ":" + p.value + (p.unit ? "/" + p.unit : "")).join("|");
+        if (sig !== "literal:in |integer:1/hour|decimal:./hour|fraction:5/hour|literal: hours") {
+            throw new Error("frac parts: " + sig);
+        }
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

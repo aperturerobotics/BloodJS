@@ -455,8 +455,16 @@ priv fn typed_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let n = w.len.to_f64()
     let from = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
     let to = relative(mut vm, code, a, 2, n, n)?.to_u64()
-    vm.heap.fuel -= (w.len / 64).to_i64()
-    for i in from..to { set_view_bits(mut vm.heap, w, i, bits) }
+    if to > from {
+        spend(mut vm.heap, (to - from) / 64)
+        tick(mut vm, code)?
+        if elem_size(w.elem) == 1 {
+            let b = (bits & 255).to_u8()
+            for i in from..to { vm.heap.buffers.rows[w.row].bytes[w.from + i] = b }
+        } else {
+            for i in from..to { set_view_bits(mut vm.heap, w, i, bits) }
+        }
+    }
     .Object(o)
 }
 
@@ -469,7 +477,10 @@ priv fn typed_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     let count = std.f64.min(end - from, n - to)
     if count > 0.0 {
         let size = elem_size(w.elem)
-        copy_bytes(mut vm.heap, w.row, w.from + from.to_u64() * size, w.row, w.from + to.to_u64() * size, count.to_u64() * size)
+        let bytes = count.to_u64() * size
+        spend(mut vm.heap, bytes / 64)
+        tick(mut vm, code)?
+        copy_bytes(mut vm.heap, w.row, w.from + from.to_u64() * size, w.row, w.from + to.to_u64() * size, bytes)
     }
     .Object(o)
 }
@@ -484,8 +495,10 @@ priv fn reverse_view(mut h: Heap, w: View) {
     }
 }
 
-priv fn typed_reverse(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn typed_reverse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let (o, w) = this_typed(mut vm, code, a, "reverse")?
+    spend(mut vm.heap, w.len / 64)
+    tick(mut vm, code)?
     reverse_view(mut vm.heap, w)
     .Object(o)
 }
@@ -503,8 +516,10 @@ priv fn copy_view(mut vm: Vm, code: Code, w: View) -> (ObjId, View) fails { Faul
     (o, x)
 }
 
-priv fn typed_to_reversed(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn typed_to_reversed(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let (_, w) = this_typed(mut vm, code, a, "toReversed")?
+    spend(mut vm.heap, w.len / 64)
+    tick(mut vm, code)?
     let (o, x) = copy_view(mut vm, code, w)?
     reverse_view(mut vm.heap, x)
     .Object(o)

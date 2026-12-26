@@ -283,6 +283,7 @@ priv fn combine_all(mut vm: Vm, code: Code, ctor: Value, resolve: Value, reject:
     let here = savepoint(vm)
     while iter_next(mut vm, code, at)? is .Some(v) {
         let _ = hold(mut vm, v)
+        tick(mut vm, code)?
         try {
             let p = hold(mut vm, if use_intrinsic { .Object(promise_of(mut vm, code, v)?) } else { call(mut vm, code, ctor_resolve, ctor, [v])? })
             let ok: Value = .Undefined

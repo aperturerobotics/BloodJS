@@ -107,12 +107,14 @@ priv fn reflect_prevent_extensions(mut vm: Vm, code: Code, a: Args) -> Value nee
 
 priv fn reflect_own_keys(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = target_arg(mut vm, code, a, "ownKeys")?
-    .Object(key_array(mut vm, own_keys(mut vm, code, o)?))
+    .Object(key_array(mut vm, code, own_keys(mut vm, code, o)?)?)
 }
 
-priv fn key_array(mut vm: Vm, keys: [Key]) -> ObjId {
+priv fn key_array(mut vm: Vm, code: Code, keys: [Key]) -> ObjId fails { Fault } {
+    check_length(mut vm, code, keys.len())?
+    if !has_room(vm, keys.len()) { fail .Halt(.Memory) }
     charge(mut vm.heap, keys.len())
-    let out: Vec<Value> = []
+    let out: Vec<Value> = Vec.with_capacity(keys.len())
     for k in keys { out.push(key_value(mut vm.heap, k)) }
     new_array(mut vm, move out)
 }

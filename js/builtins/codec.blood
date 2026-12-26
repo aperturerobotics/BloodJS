@@ -450,10 +450,16 @@ priv fn bytes_to_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     base64_value(mut vm, code, view_bytes(vm.heap, w), url, !bare)?
 }
 
-priv fn bytes_to_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+priv fn bytes_to_hex(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let w = this_bytes(mut vm, code, a, "toHex")?
     if w.len > MAX_STRING / 2 { fail too_long(mut vm, code) }
     spend(mut vm.heap, w.len / 16)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+    let need = (w.len * 2 + 15) / 16
+    if need > 0 && !has_room(vm, need) {
+        collect(mut vm, code)
+        if !has_room(vm, need) { fail .Halt(.Memory) }
+    }
     made_text(mut vm, code, Text.of(hex_text(view_bytes(vm.heap, w))))?
 }
 

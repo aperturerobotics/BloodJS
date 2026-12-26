@@ -33,3 +33,13 @@ test "Reflect.ownKeys and Proxy ownKeys invariant loop respect gc stress and ste
     let step_proxy = "const target = {}; for (let i = 0; i < 400; i++) target['k' + i] = i; const p = new Proxy(target, { ownKeys(t) { return Reflect.ownKeys(t) } }); for (let i = 0; i < 200; i++) Reflect.ownKeys(p); return 1"
     assert eval(step_proxy, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 }
+
+test "Promise.all holds freshly yielded iterator objects across GC stress ticks" {
+    let got = eval("let n = 0; const iter = { [Symbol.iterator]() { return { next() { if (n >= 10) return { done: true }; n++; return { done: false, value: { id: n, tag: 'v' + n } }; } }; } }; return Promise.all(iter).then(xs => xs.map(x => x.tag).join(','));", Limits { stress: true })
+    assert got == "\"v1,v2,v3,v4,v5,v6,v7,v8,v9,v10\""
+}
+
+test "Reflect.ownKeys enforces array length limit" {
+    let got = eval("const o = { a: 1, b: 2, c: 3 }; try { Reflect.ownKeys(o); return 'ok'; } catch (e) { return e.name; }", Limits { array: 2 })
+    assert got == "\"RangeError\""
+}

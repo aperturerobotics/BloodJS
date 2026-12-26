@@ -397,7 +397,9 @@ priv fn math_atanh(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     if n.is_nan() || n < -1.0 || n > 1.0 { return .Num(std.f64.NAN) }
     if n == 1.0 { return .Num(std.f64.INFINITY) }
     if n == -1.0 { return .Num(-std.f64.INFINITY) }
-    .Num(0.5 * std.f64.log1p(2.0 * n / (1.0 - n)))
+    let mag = if n < 0.0 { -n } else { n }
+    let res = 0.5 * std.f64.log1p(2.0 * mag / (1.0 - mag))
+    .Num(if n < 0.0 { -res } else { res })
 }
 
 priv fn math_cbrt(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {

@@ -49,3 +49,118 @@ test "Date.prototype.getYear and setYear follow Annex B semantics" {
         return out.join(",");
     """, Limits {}) == "\"126,1998,98,1900,0,2050,150,true,2025,0,1,true\""
 }
+
+test "Math.atanh preserves precision near negative one" {
+    assert eval("""
+        const nearNegOne = -1 + Math.pow(2, -53);
+        const nearPosOne = 1 - Math.pow(2, -53);
+        const a = Math.atanh(nearNegOne);
+        const b = Math.atanh(nearPosOne);
+        return [
+            a === -18.714973875118524,
+            b === 18.714973875118524,
+            a === -b,
+        ].join(",");
+    """, Limits {}) == "\"true,true,true\""
+}
+
+test "Promise static methods reject ordinary objects and non-constructable functions" {
+    assert eval("""
+        const arrow = () => 1;
+        const names = [];
+        for (const call of [
+            () => Promise.resolve.call({}, 1),
+            () => Promise.resolve.call(arrow, 1),
+            () => Promise.reject.call({}, 1),
+            () => Promise.reject.call(arrow, 1),
+            () => Promise.withResolvers.call({}),
+            () => Promise.withResolvers.call(arrow),
+            () => Promise.try.call({}, () => 1),
+            () => Promise.try.call(arrow, () => 1),
+            () => Promise.all.call({}, []),
+            () => Promise.all.call(arrow, []),
+            () => Promise.allSettled.call({}, []),
+            () => Promise.any.call({}, []),
+            () => Promise.race.call({}, []),
+            () => Promise.race.call(arrow, []),
+        ]) {
+            try { call(); names.push("ok"); } catch (e) { names.push(e.name); }
+        }
+        return names.every((n) => n === "TypeError") + ":" + names.length;
+    """, Limits {}) == "\"true:14\""
+}
+
+test "Promise static methods preserve constructor identity and subclass constructors" {
+    assert eval("""
+        class SubPromise extends Promise {}
+        const p = SubPromise.resolve(7);
+        const same = SubPromise.resolve(p) === p;
+        const pBase = Promise.resolve(9);
+        const wrapped = SubPromise.resolve(pBase);
+        const rej = SubPromise.reject("err");
+        rej.catch(() => {});
+        const wr = SubPromise.withResolvers();
+        wr.resolve(3);
+        const tr = SubPromise.try(() => 4);
+        const allP = SubPromise.all([1, 2]);
+        const settledP = SubPromise.allSettled([1]);
+        const anyP = SubPromise.any([1]);
+        const raceP = SubPromise.race([1]);
+        const customHolder = {};
+        const pCustom = Promise.resolve(5);
+        pCustom.constructor = customHolder;
+        const identityShortcut = Promise.resolve.call(customHolder, pCustom) === pCustom;
+        return [
+            p instanceof SubPromise,
+            same,
+            wrapped instanceof SubPromise,
+            wrapped !== pBase,
+            rej instanceof SubPromise,
+            wr.promise instanceof SubPromise,
+            tr instanceof SubPromise,
+            allP instanceof SubPromise,
+            settledP instanceof SubPromise,
+            anyP instanceof SubPromise,
+            raceP instanceof SubPromise,
+            identityShortcut,
+        ].join(",");
+    """, Limits {}) == "\"true,true,true,true,true,true,true,true,true,true,true,true\""
+}
+
+test "Promise combinators read Promise.resolve once before iterable checks and honor overrides" {
+    assert eval("""
+        const origDesc = Object.getOwnPropertyDescriptor(Promise, "resolve");
+        let reads = 0;
+        Object.defineProperty(Promise, "resolve", {
+            configurable: true,
+            get() {
+                reads++;
+                return origDesc.value;
+            },
+        });
+        let emptyReads = 0;
+        let nullReads = 0;
+        try {
+            Promise.all([]);
+            emptyReads = reads;
+            reads = 0;
+            Promise.all(null).catch(() => {});
+            nullReads = reads;
+        } finally {
+            Object.defineProperty(Promise, "resolve", origDesc);
+        }
+
+        const origResolve = Promise.resolve;
+        let overrideCalls = 0;
+        Promise.resolve = function (v) {
+            overrideCalls++;
+            return origResolve.call(this, v * 10);
+        };
+        try {
+            Promise.all([1, 2, 3]);
+        } finally {
+            Promise.resolve = origResolve;
+        }
+        return [emptyReads, nullReads, overrideCalls].join(",");
+    """, Limits {}) == "\"1,1,3\""
+}

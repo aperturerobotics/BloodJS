@@ -49,7 +49,8 @@ pub enum Native {
     ObjectHasOwnProperty, ObjectIs, ObjectIsExtensible, ObjectIsFrozen, ObjectIsPrototypeOf
     ObjectIsSealed, ObjectKeys, ObjectPreventExtensions, ObjectPropertyIsEnumerable, ObjectSeal
     ObjectSetPrototypeOf, ObjectToLocaleString, ObjectToString, ObjectValueOf, ObjectValues
-    ParseFloat, ParseInt, PassOutcome, PromiseAll, PromiseAllSettled, PromiseAny, PromiseCatch
+    ParseFloat, ParseInt, PassOutcome, PromiseAll, PromiseAllSettled, PromiseAny
+    PromiseCapabilityExecutor, PromiseCatch
     PromiseConstructor, PromiseFinally, PromiseRace, PromiseReject, PromiseRejecter, PromiseResolve
     PromiseResolver, PromiseThen, PromiseTry, PromiseWithResolvers, ProxyConstructor, ProxyRevocable
     ProxyRevoke, QueueMicrotask, Require, ReflectApply, ReflectConstruct, ReflectDefineProperty
@@ -374,6 +375,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .PromiseAll => promise_all(mut vm, code, a)?
         .PromiseAllSettled => promise_all_settled(mut vm, code, a)?
         .PromiseAny => promise_any(mut vm, code, a)?
+        .PromiseCapabilityExecutor => promise_capability_executor(mut vm, code, a)?
         .PromiseCatch => promise_catch(mut vm, code, a)?
         .PromiseConstructor => promise_constructor(mut vm, code, a)?
         .PromiseFinally => promise_finally(mut vm, code, a)?

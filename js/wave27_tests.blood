@@ -87,3 +87,65 @@ test "ArrayBuffer transfer reentrancy, detached views, and limits" {
     let mem = "const ab = new ArrayBuffer(64); return ab.transfer(4 * 1024 * 1024).byteLength"
     assert eval(mem, Limits { memory: 128 * 1024 }) == "halted HaltKind.Memory"
 }
+
+test "Resizable ArrayBuffer options, resize, transfer, and length-tracking views" {
+    let basic = """
+        const fixed = new ArrayBuffer(4);
+        const rab = new ArrayBuffer(4, { maxByteLength: 16 });
+        const autoU16 = new Uint16Array(rab);
+        const fixedU16 = new Uint16Array(rab, 0, 2);
+        const autoDv = new DataView(rab, 2);
+        const fixedDv = new DataView(rab, 0, 4);
+        autoU16[0] = 0x1122;
+        autoU16[1] = 0x3344;
+        const init = [fixed.resizable, fixed.maxByteLength, rab.resizable, rab.byteLength, rab.maxByteLength, autoU16.length, fixedU16.length, autoDv.byteLength, fixedDv.byteLength];
+
+        // Grow to 10 bytes: auto views track growth, fixed views stay fixed.
+        rab.resize(10);
+        autoU16[4] = 0x5566;
+        const grown = [rab.byteLength, autoU16.length, autoU16[0], autoU16[4], fixedU16.length, autoDv.byteLength, autoDv.getUint16(6, true)];
+
+        // Shrink to 3 bytes: fixed views go out-of-bounds, autoU16 drops to 1 element, autoDv drops to 1 byte.
+        rab.resize(3);
+        let dvErr = '';
+        try { fixedDv.byteLength; } catch (e) { dvErr = e.name; }
+        let taErr = '';
+        try { fixedU16.slice(0); } catch (e) { taErr = e.name; }
+        const shrunk = [rab.byteLength, autoU16.length, autoU16[0], autoU16[1], fixedU16.length, fixedU16.byteOffset, autoDv.byteLength, dvErr, taErr];
+
+        // Grow back to 6 bytes: fixed views become valid again!
+        rab.resize(6);
+        const regrown = [fixedU16.length, fixedU16[0], fixedDv.byteLength, autoU16.length];
+
+        // Subarray of auto-length view with omitted end also tracks length.
+        const subAuto = autoU16.subarray(1);
+        const subFixed = autoU16.subarray(1, 2);
+        rab.resize(12);
+        const subs = [subAuto.length, subFixed.length];
+
+        // transfer preserves resizability & maxByteLength; transferToFixedLength makes fixed-length and can exceed old maxByteLength.
+        const t1 = rab.transfer(8);
+        const t1Info = [rab.detached, t1.resizable, t1.byteLength, t1.maxByteLength];
+        const t2 = t1.transferToFixedLength(20);
+        const t2Info = [t1.detached, t2.resizable, t2.byteLength, t2.maxByteLength];
+        return [init, grown, shrunk, regrown, subs, t1Info, t2Info];
+    """
+    assert eval(basic, Limits { stress: true }) == "[[false,4,true,4,16,2,2,2,4],[10,5,4386,21862,2,8,21862],[3,1,4386,null,0,0,1,\"TypeError\",\"TypeError\"],[2,4386,4,3],[5,1],[true,true,8,16],[true,false,20,20]]"
+
+    let errs = """
+        const res = [];
+        try { new ArrayBuffer(8, { maxByteLength: 4 }); } catch (e) { res.push(e.name); }
+        try { new ArrayBuffer(4).resize(4); } catch (e) { res.push(e.name); }
+        const rab = new ArrayBuffer(4, { maxByteLength: 8 });
+        try { rab.resize(9); } catch (e) { res.push(e.name); }
+        try { rab.transfer(9); } catch (e) { res.push(e.name); }
+        // Re-entrant detach during resize ToIndex must throw TypeError.
+        try { rab.resize({ valueOf() { rab.transfer(); return 6; } }); } catch (e) { res.push(e.name); }
+        return res;
+    """
+    assert eval(errs, Limits { stress: true }) == "[\"RangeError\",\"TypeError\",\"RangeError\",\"RangeError\",\"TypeError\"]"
+
+    // Memory limit respected when growing via resize.
+    let mem = "const rab = new ArrayBuffer(64, { maxByteLength: 4 * 1024 * 1024 }); rab.resize(4 * 1024 * 1024); return rab.byteLength"
+    assert eval(mem, Limits { memory: 128 * 1024 }) == "halted HaltKind.Memory"
+}

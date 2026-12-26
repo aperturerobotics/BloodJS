@@ -398,7 +398,7 @@ priv fn this_bytes(mut vm: Vm, code: Code, a: Args, name: str) -> View fails { F
     if v is .Object(o) {
         if typed_view(vm.heap, o) is .Some(w) {
             if w.elem == .Uint8 {
-                if view_detached(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.$name on a detached ArrayBuffer") }
+                if view_oob(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.$name on a detached or out-of-bounds ArrayBuffer") }
                 return w
             }
         }
@@ -437,7 +437,7 @@ priv fn bytes_from_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
 priv fn bytes_set_from_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let w = this_bytes(mut vm, code, a, "setFromBase64")?
     let b = read_base64(mut vm, code, a, "Uint8Array.prototype.setFromBase64", view_len(vm.heap, w))?
-    if view_detached(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.setFromBase64 on a detached ArrayBuffer") }
+    if view_oob(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.setFromBase64 on a detached or out-of-bounds ArrayBuffer") }
     set_decoded(mut vm, code, w, b, "Uint8Array.prototype.setFromBase64", "base64")?
 }
 
@@ -449,7 +449,7 @@ priv fn bytes_from_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault }
 
 priv fn bytes_set_from_hex(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let w = this_bytes(mut vm, code, a, "setFromHex")?
-    let b = decode_hex(encoded_arg(mut vm, code, a, "Uint8Array.prototype.setFromHex")?, w.len)
+    let b = decode_hex(encoded_arg(mut vm, code, a, "Uint8Array.prototype.setFromHex")?, view_len(vm.heap, w))
     set_decoded(mut vm, code, w, b, "Uint8Array.prototype.setFromHex", "hex")?
 }
 
@@ -458,7 +458,7 @@ priv fn bytes_to_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     let name = "Uint8Array.prototype.toBase64"
     let url = option_among(mut vm, code, arg(vm, a, 0), name, "alphabet", ["base64", "base64url"])? == 1
     let bare = truthy(vm, option(mut vm, code, arg(vm, a, 0), name, "omitPadding")?)
-    if view_detached(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.toBase64 on a detached ArrayBuffer") }
+    if view_oob(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform Uint8Array.prototype.toBase64 on a detached or out-of-bounds ArrayBuffer") }
     spend(mut vm.heap, view_len(vm.heap, w) / 16)
     if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     base64_value(mut vm, code, view_bytes(vm.heap, w), url, !bare)?
@@ -466,10 +466,11 @@ priv fn bytes_to_base64(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
 
 priv fn bytes_to_hex(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let w = this_bytes(mut vm, code, a, "toHex")?
-    if w.len > MAX_STRING / 2 { fail too_long(mut vm, code) }
-    spend(mut vm.heap, w.len / 16)
+    let n = view_len(vm.heap, w)
+    if n > MAX_STRING / 2 { fail too_long(mut vm, code) }
+    spend(mut vm.heap, n / 16)
     if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
-    let need = (w.len * 2 + 15) / 16
+    let need = (n * 2 + 15) / 16
     if need > 0 && !has_room(vm, need) {
         collect(mut vm, code)
         if !has_room(vm, need) { fail .Halt(.Memory) }

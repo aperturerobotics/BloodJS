@@ -28,32 +28,48 @@ priv fn elem_name(e: Elem) -> str {
 
 @inline priv fn is_big_elem(e: Elem) -> bool { e is .BigInt64 | .BigUint64 }
 
-/// The bytes of an ArrayBuffer, which may be detached.
-priv struct ByteData { bytes: Vec<u8>, detached: bool }
+/// The bytes of an ArrayBuffer, which may be resizable or detached.
+priv struct ByteData { bytes: Vec<u8>, max_len: Option<u64>, detached: bool }
 
 impl std.Default for ByteData {
-    fn default() -> Self { ByteData { bytes: [], detached: false } }
+    fn default() -> Self { ByteData { bytes: [], max_len: .None, detached: false } }
 }
 
 @inline priv fn buffer_detached(h: Heap, row: u32) -> bool { h.buffers.rows[row].detached }
+
+@inline priv fn buffer_resizable(h: Heap, row: u32) -> bool { h.buffers.rows[row].max_len is .Some(_) }
 
 @inline priv fn buffer_byte_len(h: Heap, row: u32) -> u64 {
     if h.buffers.rows[row].detached { 0 } else { h.buffers.rows[row].bytes.len() }
 }
 
-@inline priv fn view_detached(h: Heap, w: View) -> bool { h.buffers.rows[w.row].detached }
+@inline priv fn buffer_max_byte_len(h: Heap, row: u32) -> u64 {
+    if h.buffers.rows[row].detached { return 0 }
+    if h.buffers.rows[row].max_len is .Some(m) { m } else { h.buffers.rows[row].bytes.len() }
+}
+
+/// Sentinel `View.len` value for length-tracking views over a resizable ArrayBuffer.
+priv const AUTO_LEN: u64 = 0xffff_ffff_ffff_ffff
+
+@inline priv fn view_is_auto(w: View) -> bool { w.len == AUTO_LEN }
+
+@inline priv fn view_oob(h: Heap, w: View) -> bool {
+    if h.buffers.rows[w.row].detached { return true }
+    let blen = h.buffers.rows[w.row].bytes.len()
+    if w.from > blen { return true }
+    !view_is_auto(w) && w.from + w.len * elem_size(w.elem) > blen
+}
 
 @inline priv fn view_len(h: Heap, w: View) -> u64 {
-    if h.buffers.rows[w.row].detached { 0 } else { w.len }
+    if view_oob(h, w) { return 0 }
+    if view_is_auto(w) { (h.buffers.rows[w.row].bytes.len() - w.from) / elem_size(w.elem) } else { w.len }
 }
 
 @inline priv fn view_byte_offset(h: Heap, w: View) -> u64 {
-    if h.buffers.rows[w.row].detached { 0 } else { w.from }
+    if view_oob(h, w) { 0 } else { w.from }
 }
 
-@inline priv fn view_byte_len(h: Heap, w: View) -> u64 {
-    if h.buffers.rows[w.row].detached { 0 } else { w.len * elem_size(w.elem) }
-}
+@inline priv fn view_byte_len(h: Heap, w: View) -> u64 { view_len(h, w) * elem_size(w.elem) }
 
 priv fn detach_buffer(mut h: Heap, row: u32) {
     if h.buffers.rows[row].detached { return }
@@ -63,8 +79,8 @@ priv fn detach_buffer(mut h: Heap, row: u32) {
     h.buffers.rows[row].detached = true
 }
 
-/// `len` elements from byte `from` of buffer row `row`. The view's object keeps the buffer's object, which owns
-/// the row, in its first item.
+/// `len` elements from byte `from` of buffer row `row` (or length-tracking when `len == AUTO_LEN`).
+/// The view's object keeps the buffer's object, which owns the row, in its first item.
 @derive(Copy)
 priv struct View { elem: Elem, row: u32, from: u64, len: u64 }
 

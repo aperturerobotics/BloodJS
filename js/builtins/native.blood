@@ -6,7 +6,8 @@ pub enum Native {
     AggregateErrorConstructor, AsyncDisposableStackAdopt, AsyncDisposableStackConstructor, AsyncDisposableStackDefer
     AsyncDisposableStackDisposeAsync, AsyncDisposableStackDisposed, AsyncDisposableStackMove, AsyncDisposableStackUse
     AsyncDisposeCatch, AsyncDisposeStep, AsyncIteratorDispose, ArrayAt, ArrayBufferByteLength, ArrayBufferConstructor
-    ArrayBufferDetached, ArrayBufferIsView, ArrayBufferSlice, ArrayBufferTransfer, ArrayBufferTransferToFixedLength
+    ArrayBufferDetached, ArrayBufferIsView, ArrayBufferMaxByteLength, ArrayBufferResizable, ArrayBufferResize
+    ArrayBufferSlice, ArrayBufferTransfer, ArrayBufferTransferToFixedLength, ArrayConcat, ArrayConstructor, ArrayCopyWithin
     ArrayConcat, ArrayConstructor, ArrayCopyWithin
     ArrayEntries, ArrayEvery, ArrayFill, ArrayFilter, ArrayFind, ArrayFindIndex, ArrayFindLast
     ArrayFindLastIndex, ArrayFlat, ArrayFlatMap, ArrayForEach, ArrayFrom, ArrayFromAsync, ArrayIncludes
@@ -110,6 +111,9 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ArrayBufferConstructor => array_buffer_constructor(mut vm, code, a)?
         .ArrayBufferDetached => array_buffer_detached(mut vm, code, a)?
         .ArrayBufferIsView => array_buffer_is_view(vm, code, a)
+        .ArrayBufferMaxByteLength => array_buffer_max_byte_length(mut vm, code, a)?
+        .ArrayBufferResizable => array_buffer_resizable(mut vm, code, a)?
+        .ArrayBufferResize => array_buffer_resize(mut vm, code, a)?
         .ArrayBufferSlice => array_buffer_slice(mut vm, code, a)?
         .ArrayBufferTransfer => array_buffer_transfer(mut vm, code, a)?
         .ArrayBufferTransferToFixedLength => array_buffer_transfer_to_fixed_length(mut vm, code, a)?

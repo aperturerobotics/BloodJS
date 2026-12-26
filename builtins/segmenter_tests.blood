@@ -1,0 +1,45 @@
+namespace js
+
+test "Intl.Segmenter grapheme, word, sentence, containing, resolvedOptions, and supportedLocalesOf" {
+    let r = eval("""
+        // Grapheme segmentation: combining marks, CRLF, ZWJ emoji, and flag pairs
+        let gs = new Intl.Segmenter("en-US", { granularity: "grapheme" });
+        let ro = gs.resolvedOptions();
+        if (ro.locale !== "en-US" || ro.granularity !== "grapheme") throw new Error("ro: " + JSON.stringify(ro));
+        if (Object.prototype.toString.call(gs) !== "[object Intl.Segmenter]") throw new Error("seg tag");
+
+        let gSegs = gs.segment("a\\u0301\\r\\n\\u{1F1FA}\\u{1F1F8}");
+        let gList = [...gSegs].map(x => [x.segment, x.index]);
+        if (gList.length !== 3 || gList[0][0] !== "a\\u0301" || gList[0][1] !== 0 || gList[1][0] !== "\\r\\n" || gList[1][1] !== 2 || gList[2][1] !== 4) {
+            throw new Error("graphemes: " + JSON.stringify(gList));
+        }
+        let c1 = gSegs.containing(1);
+        if (!c1 || c1.segment !== "a\\u0301" || c1.index !== 0 || "isWordLike" in c1) throw new Error("containing 1");
+        if (gSegs.containing(-1) !== undefined || gSegs.containing(99) !== undefined) throw new Error("containing oob");
+
+        // Word segmentation: words, mid-word apostrophe, numbers, whitespace, punctuation
+        let ws = new Intl.Segmenter("en", { granularity: "word" });
+        let wSegs = ws.segment("Don't stop, 3.14!");
+        let words = [...wSegs].filter(x => x.isWordLike).map(x => x.segment);
+        if (words.join("|") !== "Don't|stop|3.14") throw new Error("words: " + words.join("|"));
+        let wAt = wSegs.containing(2);
+        if (!wAt || wAt.segment !== "Don't" || wAt.isWordLike !== true) throw new Error("word containing");
+
+        // Sentence segmentation: skips decimals, preserves trailing whitespace
+        let ss = new Intl.Segmenter("en", { granularity: "sentence" });
+        let sList = [...ss.segment("Pi is 3.14! Next sentence?")].map(x => x.segment);
+        if (sList.length !== 2 || sList[0] !== "Pi is 3.14! " || sList[1] !== "Next sentence?") {
+            throw new Error("sentences: " + JSON.stringify(sList));
+        }
+
+        // supportedLocalesOf and error cases
+        let sup = Intl.Segmenter.supportedLocalesOf(["en-us", "fr-CA", "EN-US"]);
+        if (sup.join(",") !== "en-US,fr-CA") throw new Error("sup: " + sup.join(","));
+        let badGran = false;
+        try { new Intl.Segmenter("en", { granularity: "paragraph" }); } catch (e) { badGran = e instanceof RangeError; }
+        if (!badGran) throw new Error("badGran");
+
+        return "ok";
+    """, Limits { stress: true })
+    assert r == "\"ok\""
+}

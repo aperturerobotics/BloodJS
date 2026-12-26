@@ -137,6 +137,7 @@ pub enum Native {
     WritableWriterReleaseLock, WritableWriterWrite, WritableOpErr, WritableCloseOk, WritableAbortOk, WritableStartOk, WritableStartErr, WritableWriteDone
     BroadcastChannelConstructor, BroadcastChannelName, BroadcastChannelGetHandler, BroadcastChannelSetHandler, BroadcastChannelPostMessage, BroadcastChannelClose, BroadcastChannelAddListener, BroadcastChannelRemoveListener, BroadcastChannelDeliver, IntlExtraSupportedLocalesOf, RtfConstructor, RtfFormat, RtfFormatToParts, RtfResolvedOptions, DnConstructor, DnOf, DnResolvedOptions
     MessageChannelConstructor, MessageChannelPort, MessagePortConstructor, MessagePortPostMessage, MessagePortStart, MessagePortClose, MessagePortGetOnMessage, MessagePortSetOnMessage, MessagePortAddListener, MessagePortRemoveListener, MessagePortDrain
+    SegmenterConstructor, SegmenterSupportedLocalesOf, SegmenterSegment, SegmenterResolvedOptions, SegmentsContaining, SegmentsIterator, SegmentIterNext
     BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
 }
 
@@ -770,6 +771,13 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .MessagePortAddListener => message_port_add_listener(mut vm, code, a)?
         .MessagePortRemoveListener => message_port_remove_listener(mut vm, code, a)?
         .MessagePortDrain => message_port_drain(mut vm, code, a)?
+        .SegmenterConstructor => segmenter_constructor(mut vm, code, a)?
+        .SegmenterSupportedLocalesOf => segmenter_supported_locales_of(mut vm, code, a)?
+        .SegmenterSegment => segmenter_segment(mut vm, code, a)?
+        .SegmenterResolvedOptions => segmenter_resolved_options(mut vm, code, a)?
+        .SegmentsContaining => segments_containing(mut vm, code, a)?
+        .SegmentsIterator => segments_iterator(mut vm, code, a)?
+        .SegmentIterNext => segment_iter_next(mut vm, code, a)?
         .ParamsConstructor => params_constructor(mut vm, code, a)?
         .ParamsSize => params_size(mut vm, code, a)?
         .ParamsAppend => params_append(mut vm, code, a)?
@@ -937,5 +945,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .IntlPluralRulesConstructor | .IntlListFormatConstructor | .UrlPatternConstructor | .PerfMarkConstructor | .PerfIllegalConstructor | .ResponseConstructor | .RequestConstructor | .CountQueuingStrategyConstructor | .ByteLengthQueuingStrategyConstructor | .ReadableStreamConstructor | .ReadableReaderConstructor | .WritableStreamConstructor | .WritableWriterConstructor | .TransformStreamConstructor | .StreamIllegalConstructor | .BroadcastChannelConstructor | .RtfConstructor | .DnConstructor | .MessageChannelConstructor | .MessagePortConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .IntlPluralRulesConstructor | .IntlListFormatConstructor | .UrlPatternConstructor | .PerfMarkConstructor | .PerfIllegalConstructor | .ResponseConstructor | .RequestConstructor | .CountQueuingStrategyConstructor | .ByteLengthQueuingStrategyConstructor | .ReadableStreamConstructor | .ReadableReaderConstructor | .WritableStreamConstructor | .WritableWriterConstructor | .TransformStreamConstructor | .StreamIllegalConstructor | .BroadcastChannelConstructor | .RtfConstructor | .DnConstructor | .MessageChannelConstructor | .MessagePortConstructor | .SegmenterConstructor
 }

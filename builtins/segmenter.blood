@@ -1,0 +1,424 @@
+/// ECMA-402 `Intl.Segmenter`, `Segments`, and `Segmenter String Iterator`.
+///
+/// `IntlSegmenter` items: `[0: locale_str, 1: granularity_str, 2: segments_proto, 3: iter_proto]`.
+/// `IntlSegments` items: `[0: granularity_str, 1: input_str, 2: iter_proto]`.
+/// `IntlSegmentIter` items: `[0: granularity_str, 1: input_str, 2: utf16_offset_num]`.
+namespace js
+
+priv fn install_segmenter(mut vm: Vm, intl: ObjId) {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, intl)
+
+    let iter_proto = hold_obj(mut vm, proto_object(mut vm, vm.realm.iterator))
+    methods(mut vm, iter_proto, [("next", 0, .SegmentIterNext)])
+    tag(mut vm, iter_proto, "Segmenter String Iterator")
+
+    let segs_proto = hold_obj(mut vm, proto_object(mut vm, vm.realm.object))
+    methods(mut vm, segs_proto, [("containing", 1, .SegmentsContaining)])
+    let sym_iter = native_fn(mut vm, "[Symbol.iterator]", 0, .SegmentsIterator, [])
+    add_prop(mut vm.heap, segs_proto, S_ITERATOR, .Object(sym_iter), Flags { bits: WRITABLE | CONFIGURABLE })
+
+    let seg_proto = hold_obj(mut vm, proto_object(mut vm, vm.realm.object))
+    let ctor = hold_obj(mut vm, native_fn(mut vm, "Segmenter", 0, .SegmenterConstructor, [.Object(seg_proto), .Object(segs_proto), .Object(iter_proto)]))
+    add_prop(mut vm.heap, ctor, K_PROTOTYPE, .Object(seg_proto), Flags { bits: 0 })
+    add_prop(mut vm.heap, seg_proto, K_CONSTRUCTOR, .Object(ctor), Flags { bits: WRITABLE | CONFIGURABLE })
+    methods(mut vm, ctor, [("supportedLocalesOf", 1, .SegmenterSupportedLocalesOf)])
+    methods(mut vm, seg_proto, [("segment", 1, .SegmenterSegment), ("resolvedOptions", 0, .SegmenterResolvedOptions)])
+    tag(mut vm, seg_proto, "Intl.Segmenter")
+    add_prop(mut vm.heap, intl, name(mut vm.heap, "Segmenter"), .Object(ctor), Flags { bits: WRITABLE | CONFIGURABLE })
+    vm.roots.truncate(floor)
+}
+
+priv fn seg_read_locale_arg(mut vm: Vm, code: Code, v: Value) -> str needs { Host } fails { Fault } {
+    if v is .Undefined { return "en" }
+    if v is .Str(s) {
+        let raw = flat_text(mut vm, s).to_utf8()
+        let .Some(l) = read_locale(raw) else { fail range_error(mut vm, code, "Invalid language tag: $raw") }
+        return seg_canon_locale(l)
+    }
+    let o = hold_obj(mut vm, to_object(mut vm, code, v)?)
+    let len = length_of(mut vm, code, o)?.to_u64()
+    for i in 0..len {
+        tick(mut vm, code)?
+        if !has_index(mut vm, code, o, i)? { continue }
+        let iv = hold(mut vm, get_index(mut vm, code, o, i)?)
+        if !(iv is .Str(_) | .Object(_)) { fail type_error(mut vm, code, "Language ID must be string or object.") }
+        let raw = to_text(mut vm, code, iv)?.to_utf8()
+        let .Some(l) = read_locale(raw) else { fail range_error(mut vm, code, "Invalid language tag: $raw") }
+        return seg_canon_locale(l)
+    }
+    "en"
+}
+
+priv fn seg_canon_locale(l: Locale) -> str {
+    let out = l.language.clone()
+    if !l.script.is_empty() { out.push("-"); out.push(l.script) }
+    if !l.area.is_empty() { out.push("-"); out.push(l.area) }
+    out
+}
+
+priv fn segmenter_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Intl.Segmenter requires 'new'.") }
+    let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let segs_proto = if captured(vm, a, 1) is .Object(p) { p } else { vm.realm.object }
+    let iter_proto = if captured(vm, a, 2) is .Object(p) { p } else { vm.realm.iterator }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, segs_proto)
+    let _ = hold_obj(mut vm, iter_proto)
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+
+    let loc_str = seg_read_locale_arg(mut vm, code, arg(vm, a, 0))?
+    let gran = "grapheme"
+    let opts = arg(vm, a, 1)
+    if opts is .Object(oo) {
+        let lm = get(mut vm, code, opts, oo, name(mut vm.heap, "localeMatcher"))?
+        if !(lm is .Undefined) {
+            let lms = to_text(mut vm, code, lm)?.to_utf8()
+            if lms != "lookup" && lms != "best fit" {
+                vm.roots.truncate(floor)
+                fail range_error(mut vm, code, "Invalid localeMatcher: $lms")
+            }
+        }
+        let gv = get(mut vm, code, opts, oo, name(mut vm.heap, "granularity"))?
+        if !(gv is .Undefined) {
+            let gs = to_text(mut vm, code, gv)?.to_utf8()
+            if gs != "grapheme" && gs != "word" && gs != "sentence" {
+                vm.roots.truncate(floor)
+                fail range_error(mut vm, code, "Invalid granularity: $gs")
+            }
+            gran = gs
+        }
+    } else if !is_nullish(opts) {
+        vm.roots.truncate(floor)
+        fail type_error(mut vm, code, "Intl.Segmenter options must be an object.")
+    }
+
+    let lv = hold(mut vm, str_value(mut vm.heap, loc_str))
+    let gv = hold(mut vm, str_value(mut vm.heap, gran))
+    let obj = add_obj(mut vm.heap, .Some(proto), .IntlSegmenter)
+    set_items(mut vm.heap, obj, [lv, gv, .Object(segs_proto), .Object(iter_proto)])
+    vm.roots.truncate(floor)
+    .Object(obj)
+}
+
+priv fn segmenter_supported_locales_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let v = arg(vm, a, 0)
+    if v is .Undefined { vm.roots.truncate(floor); return .Object(out) }
+    if v is .Str(s) {
+        let raw = flat_text(mut vm, s).to_utf8()
+        let .Some(l) = read_locale(raw) else { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid language tag: $raw") }
+        append_item(mut vm, code, out, str_value(mut vm.heap, seg_canon_locale(l)))?
+        vm.roots.truncate(floor)
+        return .Object(out)
+    }
+    let o = hold_obj(mut vm, to_object(mut vm, code, v)?)
+    let len = length_of(mut vm, code, o)?.to_u64()
+    let seen: Set<str> = Set.new()
+    for i in 0..len {
+        tick(mut vm, code)?
+        if !has_index(mut vm, code, o, i)? { continue }
+        let iv = hold(mut vm, get_index(mut vm, code, o, i)?)
+        if !(iv is .Str(_) | .Object(_)) { vm.roots.truncate(floor); fail type_error(mut vm, code, "Language ID must be string or object.") }
+        let raw = to_text(mut vm, code, iv)?.to_utf8()
+        let .Some(l) = read_locale(raw) else { vm.roots.truncate(floor); fail range_error(mut vm, code, "Invalid language tag: $raw") }
+        let c = seg_canon_locale(l)
+        if !seen.contains(c) {
+            seen.insert(c.clone())
+            append_item(mut vm, code, out, str_value(mut vm.heap, c))?
+        }
+    }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn this_segmenter(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .IntlSegmenter { return o } }
+    fail type_error(mut vm, code, "Intl.Segmenter.prototype.$method called on incompatible receiver.")
+}
+
+priv fn segmenter_resolved_options(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_segmenter(mut vm, code, a, "resolvedOptions")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let res = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, res, name(mut vm.heap, "locale"), item(vm.heap, o, 0), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, res, name(mut vm.heap, "granularity"), item(vm.heap, o, 1), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    vm.roots.truncate(floor)
+    .Object(res)
+}
+
+priv fn segmenter_segment(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_segmenter(mut vm, code, a, "segment")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let input_sid = to_str(mut vm, code, arg(vm, a, 0))?
+    let _ = hold(mut vm, .Str(input_sid))
+    let segs_proto = if item(vm.heap, o, 2) is .Object(p) { p } else { vm.realm.object }
+    let segs = add_obj(mut vm.heap, .Some(segs_proto), .IntlSegments)
+    set_items(mut vm.heap, segs, [item(vm.heap, o, 1), .Str(input_sid), item(vm.heap, o, 3)])
+    vm.roots.truncate(floor)
+    .Object(segs)
+}
+
+// Code point helpers over `Text` (UTF-16 code unit indexing).
+
+priv fn cp_at(t: Text, i: u64) -> (u32, u64) {
+    let u = t.unit(i)
+    if u >= 0xD800 && u <= 0xDBFF && i + 1 < t.len() {
+        let lo = t.unit(i + 1)
+        if lo >= 0xDC00 && lo <= 0xDFFF {
+            let cp = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
+            return (cp, 2)
+        }
+    }
+    (u.to_u32(), 1)
+}
+
+priv fn is_combining_extend(cp: u32) -> bool {
+    (cp >= 0x0300 && cp <= 0x036F) ||
+    (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+    (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+    (cp >= 0x20D0 && cp <= 0x20FF) ||
+    (cp >= 0xFE00 && cp <= 0xFE0F) ||
+    (cp >= 0xFE20 && cp <= 0xFE2F) ||
+    (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+    (cp >= 0xE0100 && cp <= 0xE01EF)
+}
+
+priv fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6 && cp <= 0x1F1FF
+}
+
+priv fn is_seg_ws(cp: u32) -> bool {
+    cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D || cp == 0x0B || cp == 0x0C || cp == 0xA0 || cp == 0x3000
+}
+
+priv fn is_cjk(cp: u32) -> bool {
+    (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x3040 && cp <= 0x30FF)
+}
+
+priv fn is_word_cp(cp: u32) -> bool {
+    (cp >= 0x30 && cp <= 0x39) ||
+    (cp >= 0x41 && cp <= 0x5A) ||
+    (cp >= 0x61 && cp <= 0x7A) ||
+    cp == 0x5F ||
+    (cp >= 0xC0 && cp <= 0x24F && cp != 0xD7 && cp != 0xF7) ||
+    (cp >= 0x0370 && cp <= 0x052F) ||
+    (cp >= 0x0590 && cp <= 0x06FF) ||
+    is_combining_extend(cp)
+}
+
+priv fn is_mid_word(cp: u32) -> bool {
+    cp == 0x27 || cp == 0x2019 || cp == 0x2E || cp == 0x2D
+}
+
+priv fn is_sentence_term(cp: u32) -> bool {
+    cp == 0x2E || cp == 0x21 || cp == 0x3F || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F
+}
+
+priv fn is_sentence_close(cp: u32) -> bool {
+    cp == 0x22 || cp == 0x27 || cp == 0x29 || cp == 0x5D || cp == 0x7D || cp == 0x201D || cp == 0x2019 || cp == 0x300D
+}
+
+/// Returns `(end_utf16, is_word_like)` for the segment starting at `start`.
+priv fn next_segment_bound(mut vm: Vm, code: Code, t: Text, start: u64, gran: str) -> (u64, bool) needs { Host } fails { Fault } {
+    let n = t.len()
+    if start >= n { return (n, false) }
+
+    if gran == "grapheme" {
+        let (cp0, w0) = cp_at(t, start)
+        let pos = start + w0
+        // CR + LF stays a single grapheme cluster.
+        if cp0 == 0x0D && pos < n && t.unit(pos) == 0x0A { return (pos + 1, false) }
+        // Regional Indicator pairs (flags).
+        if is_regional_indicator(cp0) && pos < n {
+            let (cp1, w1) = cp_at(t, pos)
+            if is_regional_indicator(cp1) { return (pos + w1, false) }
+        }
+        while pos < n {
+            tick(mut vm, code)?
+            let (cp, w) = cp_at(t, pos)
+            if is_combining_extend(cp) {
+                pos += w
+                continue
+            }
+            if cp == 0x200D {
+                pos += w
+                if pos < n {
+                    let (_, w2) = cp_at(t, pos)
+                    pos += w2
+                }
+                continue
+            }
+            break
+        }
+        return (pos, false)
+    }
+
+    if gran == "word" {
+        let (cp0, w0) = cp_at(t, start)
+        let pos = start + w0
+        if is_cjk(cp0) { return (pos, true) }
+        if is_word_cp(cp0) {
+            while pos < n {
+                tick(mut vm, code)?
+                let (cp, w) = cp_at(t, pos)
+                if is_word_cp(cp) && !is_cjk(cp) {
+                    pos += w
+                    continue
+                }
+                if is_mid_word(cp) && pos + w < n {
+                    let (ncp, _) = cp_at(t, pos + w)
+                    if is_word_cp(ncp) && !is_cjk(ncp) {
+                        pos += w
+                        continue
+                    }
+                }
+                break
+            }
+            return (pos, true)
+        }
+        if is_seg_ws(cp0) {
+            if cp0 == 0x0D && pos < n && t.unit(pos) == 0x0A { return (pos + 1, false) }
+            while pos < n {
+                tick(mut vm, code)?
+                let (cp, w) = cp_at(t, pos)
+                if is_seg_ws(cp) && cp != 0x0A && cp != 0x0D { pos += w; continue }
+                break
+            }
+            return (pos, false)
+        }
+        return (pos, false)
+    }
+
+    // "sentence"
+    let pos = start
+    while pos < n {
+        tick(mut vm, code)?
+        let (cp, w) = cp_at(t, pos)
+        pos += w
+        if is_sentence_term(cp) {
+            // Avoid splitting decimal numbers like `3.14`.
+            if cp == 0x2E && pos < n && pos >= start + 2 {
+                let prev = t.unit(pos - 2)
+                let next = t.unit(pos)
+                if prev >= 0x30 && prev <= 0x39 && next >= 0x30 && next <= 0x39 { continue }
+            }
+            while pos < n {
+                tick(mut vm, code)?
+                let (c2, w2) = cp_at(t, pos)
+                if is_sentence_term(c2) || is_sentence_close(c2) { pos += w2; continue }
+                break
+            }
+            while pos < n {
+                tick(mut vm, code)?
+                let (c3, w3) = cp_at(t, pos)
+                if is_seg_ws(c3) { pos += w3; continue }
+                break
+            }
+            break
+        }
+        if cp == 0x0A || cp == 0x0D {
+            if cp == 0x0D && pos < n && t.unit(pos) == 0x0A { pos += 1 }
+            break
+        }
+    }
+    (pos, false)
+}
+
+priv fn make_segment_data(mut vm: Vm, input_sid: StrId, start: u64, end: u64, gran: str, word_like: bool) -> Value {
+    let floor = vm.roots.len()
+    let _ = hold(mut vm, .Str(input_sid))
+    let t = flat_text(mut vm, input_sid)
+    let sub = add_str(mut vm.heap, t.slice(start, end))
+    let _ = hold(mut vm, .Str(sub))
+    let obj = hold_obj(mut vm, new_object(mut vm))
+    add_prop(mut vm.heap, obj, name(mut vm.heap, "segment"), .Str(sub), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, obj, name(mut vm.heap, "index"), .Num(start.to_f64()), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    add_prop(mut vm.heap, obj, name(mut vm.heap, "input"), .Str(input_sid), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    if gran == "word" {
+        add_prop(mut vm.heap, obj, name(mut vm.heap, "isWordLike"), .Bool(word_like), Flags { bits: WRITABLE | ENUMERABLE | CONFIGURABLE })
+    }
+    vm.roots.truncate(floor)
+    .Object(obj)
+}
+
+priv fn this_segments(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fails { Fault } {
+    let v = this_of(vm, a)
+    if v is .Object(o) { if kind_of(vm.heap, o) is .IntlSegments { return o } }
+    fail type_error(mut vm, code, "Segments.prototype.$method called on incompatible receiver.")
+}
+
+priv fn segments_containing(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_segments(mut vm, code, a, "containing")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let idx_f = if a.count == 0 || arg(vm, a, 0) is .Undefined { 0.0 } else { to_int(mut vm, code, arg(vm, a, 0))? }
+    let .Str(input_sid) = item(vm.heap, o, 1) else { vm.roots.truncate(floor); return .Undefined }
+    let t = taken_text(mut vm, input_sid)
+    let n = t.len()
+    if idx_f < 0.0 || idx_f >= n.to_f64() {
+        vm.roots.truncate(floor)
+        return .Undefined
+    }
+    let want = idx_f.to_u64()
+    let gran = if item(vm.heap, o, 0) is .Str(gs) { flat_text(mut vm, gs).to_utf8() } else { "grapheme" }
+    let pos: u64 = 0
+    while pos < n {
+        tick(mut vm, code)?
+        let (end, wl) = next_segment_bound(mut vm, code, t, pos, gran)?
+        if want >= pos && want < end {
+            let res = make_segment_data(mut vm, input_sid, pos, end, gran, wl)
+            vm.roots.truncate(floor)
+            return res
+        }
+        if end <= pos { break }
+        pos = end
+    }
+    vm.roots.truncate(floor)
+    .Undefined
+}
+
+priv fn segments_iterator(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let o = this_segments(mut vm, code, a, "[Symbol.iterator]")?
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let iter_proto = if item(vm.heap, o, 2) is .Object(p) { p } else { vm.realm.iterator }
+    let it = add_obj(mut vm.heap, .Some(iter_proto), .IntlSegmentIter)
+    set_items(mut vm.heap, it, [item(vm.heap, o, 0), item(vm.heap, o, 1), .Num(0.0)])
+    vm.roots.truncate(floor)
+    .Object(it)
+}
+
+priv fn segment_iter_next(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let v = this_of(vm, a)
+    let .Object(it) = v else { fail type_error(mut vm, code, "Segmenter String Iterator.prototype.next called on incompatible receiver.") }
+    if !(kind_of(vm.heap, it) is .IntlSegmentIter) {
+        fail type_error(mut vm, code, "Segmenter String Iterator.prototype.next called on incompatible receiver.")
+    }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, it)
+    let .Str(input_sid) = item(vm.heap, it, 1) else {
+        let res = iter_result(mut vm, .Undefined, true)
+        vm.roots.truncate(floor)
+        return res
+    }
+    let pos = if item(vm.heap, it, 2) is .Num(p) { p.to_u64() } else { 0 }
+    let t = taken_text(mut vm, input_sid)
+    let n = t.len()
+    if pos >= n {
+        let res = iter_result(mut vm, .Undefined, true)
+        vm.roots.truncate(floor)
+        return res
+    }
+    let gran = if item(vm.heap, it, 0) is .Str(gs) { flat_text(mut vm, gs).to_utf8() } else { "grapheme" }
+    let (end, wl) = next_segment_bound(mut vm, code, t, pos, gran)?
+    set_item(mut vm.heap, it, 2, .Num(end.to_f64()))
+    let data = hold(mut vm, make_segment_data(mut vm, input_sid, pos, end, gran, wl))
+    let res = iter_result(mut vm, data, false)
+    vm.roots.truncate(floor)
+    res
+}

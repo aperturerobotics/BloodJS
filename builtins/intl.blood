@@ -54,6 +54,7 @@ priv fn install_intl(mut vm: Vm) {
     add_prop(mut vm.heap, intl, name(mut vm.heap, "ListFormat"), .Object(lfc), F_HIDDEN)
 
     install_intl_extra(mut vm, intl)
+    install_segmenter(mut vm, intl)
     global(mut vm, "Intl", .Object(intl))
 }
 

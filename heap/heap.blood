@@ -173,6 +173,9 @@ pub enum Kind {
     IntlDisplayNames
     MessageChannel
     MessagePort
+    IntlSegmenter
+    IntlSegments
+    IntlSegmentIter
     /// `items` holds the URL the list belongs to, if any, then names and values in turn.
     Params
     /// The same, in the order of the names.

@@ -413,30 +413,30 @@ priv fn set_like(mut vm: Vm, code: Code, v: Value, name: str) -> SetLike needs {
 /// Whether `s` has a key that is in table `row`, or that is not when `member` is false. It reads no
 /// key past the first such one, so an endless iterator may still have an answer.
 priv fn like_finds(mut vm: Vm, code: Code, s: SetLike, name: str, row: u32, member: bool) -> bool needs { Host } fails { Fault } {
-    let (it, next) = like_iterator(mut vm, code, s, name)?
-    while step_object(mut vm, code, it, next)? is .Some(v) {
+    let (it, how) = like_iterator(mut vm, code, s, name)?
+    while step(mut vm, code, it, how)? is .Some(v) {
         if table_get(mut vm, row, v) is .Some(_) == member {
-            close_source(mut vm, code, it)?
+            close_source(mut vm, code, .Object(it))?
             return true
         }
     }
     false
 }
 
-/// The iterator over the keys of `s` and its `next` method, both held.
-priv fn like_iterator(mut vm: Vm, code: Code, s: SetLike, name: str) -> (Value, Value) needs { Host } fails { Fault } {
+/// The iterator over the keys of `s` and how to step it, both held.
+priv fn like_iterator(mut vm: Vm, code: Code, s: SetLike, name: str) -> (ObjId, Value) needs { Host } fails { Fault } {
     let it = call(mut vm, code, s.keys, s.value, [])?
     let .Object(o) = it else { fail type_error(mut vm, code, "Set.$name expects 'keys' to return an iterator object.") }
     let _ = hold(mut vm, it)
     let next = hold(mut vm, get(mut vm, code, it, o, K_NEXT)?)
-    (it, next)
+    (o, stepper(vm, o, next))
 }
 
 /// The keys of `s` in a new held array.
 priv fn like_keys(mut vm: Vm, code: Code, s: SetLike, name: str) -> ObjId needs { Host } fails { Fault } {
-    let (it, next) = like_iterator(mut vm, code, s, name)?
+    let (it, how) = like_iterator(mut vm, code, s, name)?
     let out = hold_obj(mut vm, new_array(mut vm, []))
-    while step_object(mut vm, code, it, next)? is .Some(v) { append_item(mut vm, code, out, v)? }
+    while step(mut vm, code, it, how)? is .Some(v) { append_item(mut vm, code, out, v)? }
     out
 }
 

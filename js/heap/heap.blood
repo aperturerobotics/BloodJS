@@ -111,8 +111,9 @@ pub enum Kind {
     MapIter { at: u32, mode: IterMode }
     SetIter { at: u32, mode: IterMode }
     StringIter { at: u32 }
-    /// `items` holds the source, its `next`, the callback, and any inner iterator.
-    IterHelper { op: HelperOp, count: u32 }
+    /// `items` holds the source, how to step it, the callback, how many values it has taken, and `flatMap`'s inner
+    /// iterator and how to step that. It holds nothing once it is done.
+    IterHelper { op: HelperOp, running: bool, count: u32 }
     /// `items` holds an iterator and its `next`.
     IterWrapper
     /// An async iterator over a plain one: `items` holds the iterator and its `next`.

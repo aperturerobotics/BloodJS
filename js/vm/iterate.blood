@@ -1,11 +1,14 @@
 /// Iteration. An open iterator takes two frame slots: what is iterated, or undefined once it is done,
-/// and how to step it. A number is the next index of an array read directly, `true` a built-in iterator
+/// and how to step it. A number is the next index of an array read directly, [[DIRECTLY]] a built-in iterator
 /// stepped without making result objects, and anything else the iterator's `next`.
 namespace js
 
 /// Where the array iteration methods live, so that checking they are untouched is two reads.
 @derive(Copy)
 priv struct IterGuard { epoch: u32, values: u32, next: u32 }
+
+/// In place of the `next` of an iterator that [[step_builtin]] steps. A program has no such value.
+priv const DIRECTLY: Value = .Hole
 
 priv const NO_GUARD: IterGuard = IterGuard { epoch: 0, values: 0, next: 0 }
 
@@ -68,7 +71,7 @@ priv fn iter_init(mut vm: Vm, code: Code, at: u32, wants: Wants) needs { Host } 
     vm.stack[at] = .Object(it)
     let next = get(mut vm, code, .Object(it), it, K_NEXT)?
     if !is_callable(vm, next) { fail type_error(mut vm, code, "Iterator next must be a function.") }
-    vm.stack[at + 1] = if !delegate && steps_directly(vm, it, next) { .Bool(true) } else { next }
+    vm.stack[at + 1] = if delegate { next } else { stepper(vm, it, next) }
     let _ = pop(mut vm)
 }
 
@@ -91,13 +94,14 @@ priv fn open_iterator(mut vm: Vm, code: Code, v: Value, wants: Wants = .Loop) ->
     o
 }
 
-/// Whether `it` is a built-in iterator whose `next` is still the built-in one.
-priv fn steps_directly(vm: Vm, it: ObjId, next: Value) -> bool {
-    match kind_of(vm.heap, it) {
+/// How to step `it`, whose `next` is `next`: directly when it is a built-in iterator with the built-in one.
+priv fn stepper(vm: Vm, it: ObjId, next: Value) -> Value {
+    let usual = match kind_of(vm.heap, it) {
         .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .RegExpIter | .PairIter { .. } | .IterHelper { .. } => is_same_obj(next, vm.realm.iter_next)
         .Generator(_) => is_same_obj(next, vm.realm.generator_next)
         _ => false
     }
+    if usual { DIRECTLY } else { next }
 }
 
 /// The next value, or nothing when the iterator is done.
@@ -158,16 +162,22 @@ priv fn iter_step(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host
     let v = vm.stack[at]
     let .Object(it) = v else { return .None }
     let next = vm.stack[at + 1]
-    let floor = vm.roots.len()
 
     // An iterator that throws is done, and is not closed. It stays reachable as an operand meanwhile.
     vm.stack[at] = .Undefined
     push(mut vm, v)
-    tick(mut vm, code)?
-    let r: Option<Value> = if next is .Bool(_) { step_builtin(mut vm, code, it)? } else { step_object(mut vm, code, v, next)? }
+    let r = step(mut vm, code, it, next)?
     let _ = pop(mut vm)
-    vm.roots.truncate(floor)
     if r is .Some(_) { vm.stack[at] = v }
+    r
+}
+
+/// The next value of `it`, which something keeps alive and `how` from [[stepper]] steps.
+priv fn step(mut vm: Vm, code: Code, it: ObjId, how: Value) -> Option<Value> needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    tick(mut vm, code)?
+    let r: Option<Value> = if how is .Hole { step_builtin(mut vm, code, it)? } else { step_object(mut vm, code, .Object(it), how)? }
+    vm.roots.truncate(floor)
     r
 }
 
@@ -212,6 +222,14 @@ priv fn step_builtin(mut vm: Vm, code: Code, it: ObjId) -> Option<Value> needs {
 
 priv fn step_array(mut vm: Vm, code: Code, it: ObjId, at: u32, mode: IterMode) -> Option<Value> needs { Host } fails { Fault } {
     let .Object(o) = item(vm.heap, it, 0) else { return .None }
+    let row = vm.heap.objs.index(o)
+    if mode == .Values && at.to_u64() < vm.heap.objs.slots[row].value.items.len() && vm.heap.objs.slots[row].value.kind is .Array {
+        let v = vm.heap.objs.slots[row].value.items[at]
+        if !(v is .Hole) {
+            set_kind(mut vm.heap, it, .ArrayIter { at: at + 1, mode })
+            return .Some(v)
+        }
+    }
 
     // Reading the length may run a program's getter that ends this very iterator.
     let _ = hold_obj(mut vm, o)
@@ -296,7 +314,7 @@ priv fn iter_close(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault
     if how is .Num(_) { return }
     push(mut vm, v)
     let f = get_method(mut vm, code, v, K_RETURN)?
-    let native: Option<Native> = if how is .Bool(_) && f is .Object(x) && kind_of(vm.heap, x) is .Native(n) { .Some(n) } else { .None }
+    let native: Option<Native> = if how is .Hole && f is .Object(x) && kind_of(vm.heap, x) is .Native(n) { .Some(n) } else { .None }
     match kind_of(vm.heap, it) {
         .Generator(_) if native == .Some(.GeneratorReturn) => { let _ = gen_resume(mut vm, code, it, .Return, .Undefined)? }
         .IterHelper { .. } if native == .Some(.HelperReturn) => close_helper(mut vm, code, it)?

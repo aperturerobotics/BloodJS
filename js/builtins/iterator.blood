@@ -277,6 +277,7 @@ priv fn helper_next(mut vm: Vm, code: Code, h: ObjId, op: HelperOp, count: u32) 
             }
             if inner is .Some(_) { return inner }
             set_item(mut vm.heap, h, 4, .Undefined)
+            set_item(mut vm.heap, h, 5, .Undefined)
         }
         vm.roots.truncate(floor)
         let .Some(v) = step(mut vm, code, it, how)? else { return .None }

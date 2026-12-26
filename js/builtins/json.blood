@@ -305,6 +305,9 @@ priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     if x is .Undefined { return .Undefined }
     let done = try write_json(mut vm, code, mut w, x)
     vm.visiting.truncate(floor)
+
+    // However it failed, the program can catch that and ask again.
+    if done is .Err(_) { spend(mut vm.heap, w.out.len() / 16) }
     done?
     made_text(mut vm, code, w.out.finish())?
 }
@@ -347,7 +350,7 @@ priv fn write_json(mut vm: Vm, code: Code, mut w: Writer, v: Value) needs { Host
         .BigInt(_) => fail type_error(mut vm, code, "Do not know how to serialize a BigInt; convert it first, e.g. `String(n)`.")
         .Object(o) => write_object(mut vm, code, mut w, o)?
     }
-    if w.out.len() > MAX_STRING { fail text_refused(mut vm, code, w.out.len()) }
+    if w.out.len() > MAX_STRING { fail too_long(mut vm, code) }
 }
 
 priv fn new_line(mut w: Writer) {

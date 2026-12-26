@@ -300,5 +300,14 @@ test "text that is refused spends what it took" {
         let got = eval("$s $setup for (let i = 0; i < 6; i++) try { $x; return 0 } catch {} return 1", Limits { steps: .Some(5_000_000) })
         if got != "halted HaltKind.Steps" { out.push("$x gave $got\n") }
     }
+
+    // What is only copied costs less.
+    for (setup, x) in [
+        ("const w = s + '\\ud800';", "encodeURIComponent(w)"), ("const w = s + '%';", "decodeURIComponent(w)"), ("", "JSON.stringify([s, 1n])")
+        ("const o = { s }; o.o = o;", "JSON.stringify(o)"), ("", "JSON.stringify([s, { toJSON() { throw 1 } }])")
+    ] {
+        let got = eval("$s $setup for (let i = 0; i < 24; i++) try { $x; return 0 } catch {} return 1", Limits { steps: .Some(5_000_000) })
+        if got != "halted HaltKind.Steps" { out.push("$x gave $got\n") }
+    }
     assert out == ""
 }

@@ -126,13 +126,14 @@ priv fn search_regexp(mut vm: Vm, row: u32, s: StrId, from: u64, sticky: bool) -
     if out_of_time { fail .Halt(.Timeout) }
     let bounds: Option<Vec<u32>> = if found { .Some(m.saves.clone()) } else { .None }
 
-    // The next search takes over the room, unless this one backed up so much that it would hold a lot.
-    if m.log.cap() <= LOG_KEPT { vm.matcher = move m }
+    // The next search takes over the room, unless this one had so many groups or loops, or backed up so much, that it
+    // would hold a lot.
+    if m.log.cap() <= ROOM_KEPT && m.saves.cap() <= ROOM_KEPT && m.counters.cap() <= ROOM_KEPT { vm.matcher = move m }
     bounds
 }
 
-/// The longest log a matcher keeps the room of.
-priv const LOG_KEPT: u64 = 4096
+/// The longest list a matcher keeps the room of.
+priv const ROOM_KEPT: u64 = 4096
 
 /// The unit every match of `r` must start with, if there is one.
 priv fn first_unit(r: Regex) -> Option<u16> {

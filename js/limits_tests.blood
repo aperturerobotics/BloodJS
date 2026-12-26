@@ -335,6 +335,15 @@ test "comparing texts stops for the limits and takes little room" {
     assert eval("const a = '1'.repeat(1 << 22), b = a + '1'; for (let i = 0; i < 20; i++) a.localeCompare(b, 'en', { numeric: true }); return 1", Limits { steps: .Some(5_000_000) }) == "halted HaltKind.Steps"
 }
 
+test "a matcher that needed much room is let go" {
+    let (saves, _) = machine("new RegExp('[b]' + '()'.repeat(5000)).exec('a')")
+    assert saves.matcher.saves.cap() <= ROOM_KEPT
+    let (counters, _) = machine("new RegExp('(?:ab){2,3}'.repeat(5000) + '|a').exec('a')")
+    assert counters.matcher.counters.cap() <= ROOM_KEPT
+    let (small, _) = machine("/(a){2,3}/.exec('aaa')")
+    assert small.matcher.saves.cap() > 0
+}
+
 test "only tailorings there are get letters of their own" {
     let (none, _) = machine("'a'.localeCompare('b', 'en', { collation: 'abc-'.repeat(60) + 'abc' })")
     assert none.tables.own_of is .None && none.tables.own.is_empty()

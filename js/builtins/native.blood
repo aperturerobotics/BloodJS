@@ -88,14 +88,20 @@ pub enum Native {
     FormDataAppend, FormDataConstructor, FormDataDelete, FormDataEntries, FormDataForEach
     FormDataGet, FormDataGetAll, FormDataHas, FormDataKeys, FormDataSet, FormDataValues, FinalizationRegistryRegister, FinalizationRegistryUnregister, WrapResult
     WrapperNext, WrapperReturn
-    UrlConstructor, UrlCanParse, UrlParse, UrlGet, UrlSet, UrlToString, ParamsConstructor, ParamsSize, ParamsAppend, ParamsDelete, ParamsGet, ParamsGetAll, ParamsHas, ParamsSet, ParamsSort, ParamsKeys, ParamsValues, ParamsEntries, ParamsToString, ParamsForEach, HeadersConstructor, HeadersAppend, HeadersDelete, HeadersGet, HeadersGetSetCookie, HeadersHas, HeadersSet, HeadersKeys, HeadersValues, HeadersEntries, HeadersForEach, CryptoRandomUuid, CryptoGetRandomValues, DomExceptionConstructor, DomExceptionName, DomExceptionMessage, DomExceptionCode
-    EventConstructor, EventType, EventBubbles, EventCancelable, EventComposed, EventDefaultPrevented
-    EventTargetProp, EventCurrentTarget, EventPhase, EventIsTrusted, EventTimeStamp, EventCancelBubbleGet, EventCancelBubbleSet
-    EventReturnValueGet, EventReturnValueSet, EventPreventDefault, EventStopPropagation, EventStopImmediatePropagation, EventComposedPath
-    EventTargetConstructor, EventTargetAdd, EventTargetRemove, EventTargetDispatch
-    AbortSignalConstructor, AbortSignalAborted, AbortSignalReason, AbortSignalOnAbortGet, AbortSignalOnAbortSet
-    AbortSignalThrowIfAborted, AbortSignalAbort, AbortSignalAny
-    AbortControllerConstructor, AbortControllerSignal, AbortControllerAbort
+    UrlConstructor, UrlCanParse, UrlParse, UrlGet, UrlSet, UrlToString
+    ParamsConstructor, ParamsSize, ParamsAppend, ParamsDelete, ParamsGet, ParamsGetAll
+    ParamsHas, ParamsSet, ParamsSort, ParamsKeys, ParamsValues, ParamsEntries
+    ParamsToString, ParamsForEach, HeadersConstructor, HeadersAppend, HeadersDelete, HeadersGet
+    HeadersGetSetCookie, HeadersHas, HeadersSet, HeadersKeys, HeadersValues, HeadersEntries
+    HeadersForEach, CryptoRandomUuid, CryptoGetRandomValues, DomExceptionConstructor, DomExceptionName, DomExceptionMessage
+    DomExceptionCode, EventConstructor, EventType, EventBubbles, EventCancelable, EventComposed
+    EventDefaultPrevented, EventTargetProp, EventCurrentTarget, EventPhase, EventIsTrusted, EventTimeStamp
+    EventCancelBubbleGet, EventCancelBubbleSet, EventReturnValueGet, EventReturnValueSet, EventPreventDefault, EventStopPropagation
+    EventStopImmediatePropagation, EventComposedPath, EventTargetConstructor, EventTargetAdd, EventTargetRemove, EventTargetDispatch
+    AbortSignalConstructor, AbortSignalAborted, AbortSignalReason, AbortSignalOnAbortGet, AbortSignalOnAbortSet, AbortSignalThrowIfAborted
+    AbortSignalAbort, AbortSignalAny, AbortControllerConstructor, AbortControllerSignal, AbortControllerAbort, CryptoIllegalConstructor
+    CryptoKeyAlgorithm, CryptoKeyExtractable, CryptoKeyType, CryptoKeyUsages, SubtleDigest, SubtleExportKey
+    SubtleImportKey, SubtleSign, SubtleVerify
     BufferFrom, BufferOf, BufferCopyBytesFrom, BufferAlloc, BufferAllocUnsafe, BufferByteLength, BufferConcat, BufferIsBuffer, BufferIsEncoding, BufferCompareTwo, BufferToString, BufferToJson, BufferSlice, BufferEquals, BufferCompare, BufferIndexOf, BufferLastIndexOf, BufferIncludes, BufferWrite, BufferFill, BufferCopy, BufferRead, BufferPut, BufferSwap16, BufferSwap32, BufferSwap64
 }
 
@@ -631,6 +637,16 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .AbortControllerConstructor => abort_controller_constructor(mut vm, code, a)?
         .AbortControllerSignal => abort_controller_signal(mut vm, code, a)?
         .AbortControllerAbort => abort_controller_abort(mut vm, code, a)?
+        .CryptoIllegalConstructor => crypto_illegal_constructor(mut vm, code, a)?
+        .CryptoKeyAlgorithm => crypto_key_algorithm(mut vm, code, a)?
+        .CryptoKeyExtractable => crypto_key_extractable(mut vm, code, a)?
+        .CryptoKeyType => crypto_key_type(mut vm, code, a)?
+        .CryptoKeyUsages => crypto_key_usages(mut vm, code, a)?
+        .SubtleDigest => subtle_digest(mut vm, code, a)?
+        .SubtleExportKey => subtle_export_key(mut vm, code, a)?
+        .SubtleImportKey => subtle_import_key(mut vm, code, a)?
+        .SubtleSign => subtle_sign(mut vm, code, a)?
+        .SubtleVerify => subtle_verify(mut vm, code, a)?
         .TextDecoderConstructor => text_decoder_constructor(mut vm, code, a)?
         .TextDecoderDecode => text_decoder_decode(mut vm, code, a)?
         .TextDecoderEncoding => text_decoder_encoding(mut vm, code, a)?
@@ -700,5 +716,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor
 }

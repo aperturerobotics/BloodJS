@@ -156,6 +156,8 @@ pub enum Kind {
     Params
     /// The same, in the order of the names.
     Headers
+    SubtleCrypto
+    CryptoKey
     /// Goes through a list of pairs. `items` holds the list, or nothing once it is done.
     PairIter { at: u32, mode: IterMode }
     /// `items` holds the getter and the setter.

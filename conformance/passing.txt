@@ -713,6 +713,7 @@ pass ops_instance_loop
 pass ops_map_keys
 pass ops_nullish_elem
 pass ops_num_proto_read
+pass ops_primitive_access
 pass ops_proto_bigint
 pass ops_rest_obj
 pass ops_set_on_prim

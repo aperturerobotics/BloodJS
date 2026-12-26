@@ -1364,9 +1364,12 @@ priv fn stop_if_spent(mut vm: Vm, code: Code) needs { Host } fails { Fault } { i
 priv fn delete_slow(mut vm: Vm, code: Code, key: Key) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
     if is_nullish(v) { fail type_error(mut vm, code, "Cannot read properties of ${describe(vm, v)} (reading '${key_show(vm.heap, key)}').") }
-    if v is .Object(o) {
-        if !delete(mut vm, code, o, key)? { fail type_error(mut vm, code, "Cannot delete property '${key_show(vm.heap, key)}'.") }
+    let done = match v {
+        .Object(o) => delete(mut vm, code, o, key)?
+        .Str(s) => !str_owns(vm, s, key)
+        _ => true
     }
+    if !done { fail type_error(mut vm, code, "Cannot delete property '${key_show(vm.heap, key)}'.") }
     set_top(mut vm, .Bool(true))
 }
 
@@ -1420,7 +1423,8 @@ priv fn super_set(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     let this = peek(vm, 3)
     if peek(vm, 2) is .Object(home) {
         if proto_of(vm.heap, home) is .Some(p) {
-            if try_set(mut vm, code, p, key, v, this)? != .Done { fail read_only(mut vm, code, key) }
+            let out = try_set(mut vm, code, p, key, v, this)?
+            must_set(mut vm, code, out, this, key)?
         }
     }
     drop_values(mut vm, 3)

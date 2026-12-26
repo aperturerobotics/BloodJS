@@ -302,28 +302,39 @@ priv fn not_extensible(mut vm: Vm, code: Code, key: Key) -> Fault {
 /// `target[key] = v`, failing as strict code does.
 @inline(never)
 priv fn set_value(mut vm: Vm, code: Code, target: Value, key: Key, v: Value) needs { Host } fails { Fault } {
-    let .Object(o) = target else {
-        if is_nullish(target) {
-            let what = if target is .Null { "null" } else { "undefined" }
-            fail type_error(mut vm, code, "Cannot read properties of $what (reading '${key_show(vm.heap, key)}').")
-        }
-        fail type_error(mut vm, code, "Cannot create property '${key_show(vm.heap, key)}' on ${typed_text(mut vm, target)}.")
+    if target is .Object(o) { return set(mut vm, code, o, key, v)? }
+    let .Some(p) = primitive_proto(vm, target) else {
+        let what = if target is .Null { "null" } else { "undefined" }
+        fail type_error(mut vm, code, "Cannot read properties of $what (reading '${key_show(vm.heap, key)}').")
     }
-    set(mut vm, code, o, key, v)?
+    let out = if target is .Str(s) && str_owns(vm, s, key) { SetResult.ReadOnly } else { try_set(mut vm, code, p, key, v, target)? }
+    must_set(mut vm, code, out, target, key)?
+}
+
+/// Whether `key` is the length of `s` or the index of one of its units.
+priv fn str_owns(vm: Vm, s: StrId, key: Key) -> bool {
+    key == K_LENGTH || key_index(key) is .Some(i) && i.to_u64() < str_len(vm.heap, s)
 }
 
 /// `o[key] = v`, failing when it is refused.
 priv fn set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value) needs { Host } fails { Fault } {
-    match try_set(mut vm, code, o, key, v, .Object(o))? {
+    let out = try_set(mut vm, code, o, key, v, .Object(o))?
+    must_set(mut vm, code, out, .Object(o), key)?
+}
+
+/// Fails when `out`, which a write of `key` to `target` gave, is a refusal.
+priv fn must_set(mut vm: Vm, code: Code, out: SetResult, target: Value, key: Key) fails { Fault } {
+    match out {
         .Done => {}
         .ReadOnly => fail read_only(mut vm, code, key)
-        .NoSetter => fail type_error(mut vm, code, "Cannot set property '${key_show(vm.heap, key)}' of ${describe(vm, .Object(o))} which has only a getter.")
+        .NoSetter => fail type_error(mut vm, code, "Cannot set property '${key_show(vm.heap, key)}' of ${describe(vm, target)} which has only a getter.")
         .NotExtensible => fail not_extensible(mut vm, code, key)
+        .Primitive => fail type_error(mut vm, code, "Cannot create property '${key_show(vm.heap, key)}' on ${typed_text(mut vm, target)}.")
         .Refused => fail type_error(mut vm, code, "'set' on proxy: trap returned falsish for property '${key_show(vm.heap, key)}'")
     }
 }
 
-@derive(Copy, Eq) priv enum SetResult { Done, ReadOnly, NoSetter, NotExtensible, Refused }
+@derive(Copy, Eq) priv enum SetResult { Done, ReadOnly, NoSetter, NotExtensible, Primitive, Refused }
 
 /// OrdinarySet: writes `key` found from `o` on to `recv`.
 priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Value) -> SetResult needs { Host } fails { Fault } {
@@ -379,7 +390,7 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
         }
         at = proto_of(vm.heap, at) ?? break
     }
-    let .Object(r) = recv else { return .Refused }
+    let .Object(r) = recv else { return .Primitive }
     if r != o || kind_of(vm.heap, r) is .Proxy { .. } {
         // The property is found on one object and written on another, which may define it differently.
         let floor = vm.roots.len()

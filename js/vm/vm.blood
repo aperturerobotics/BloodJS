@@ -284,11 +284,11 @@ priv fn caught(mut vm: Vm, p: Savepoint, thrown: Value) -> Value {
 // Making values.
 
 @inline
-priv fn new_object(mut vm: Vm) -> ObjId { add_obj(mut vm.heap, .Some(vm.realm.object), .Plain) }
+priv fn new_object(mut vm: Vm) -> ObjId { add_shaped(mut vm.heap, vm.realm.object_shape, .Plain) }
 
 @inline
 priv fn new_array(mut vm: Vm, move items: Vec<Value>) -> ObjId {
-    let a = add_obj(mut vm.heap, .Some(vm.realm.array), .Array)
+    let a = add_shaped(mut vm.heap, vm.realm.array_shape, .Array)
     set_items(mut vm.heap, a, move items)
     a
 }

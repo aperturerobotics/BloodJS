@@ -399,7 +399,19 @@ priv fn add_obj(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> ObjId {
 priv fn add_shaped(mut h: Heap, shape: u32, kind: Kind) -> ObjId {
     charge(mut h, 3)
     grow(mut h, OBJ_BYTES + own_bytes(kind) - 48)
-    h.objs.add(Obj { shape, root: 0, flags: O_EXTENSIBLE, kind, slots: [], items: [] })
+    if h.objs.free.try_pop() is .Some(at) {
+        let gen = (h.objs.slots[at].gen + 1) & GEN_MASK
+        h.objs.slots[at].gen = gen
+        h.objs.slots[at].marked = false
+        h.objs.slots[at].value.shape = shape
+        h.objs.slots[at].value.root = 0
+        h.objs.slots[at].value.flags = O_EXTENSIBLE
+        h.objs.slots[at].value.kind = kind
+        return ObjId.of(at, gen)
+    }
+    let at = h.objs.slots.len().to_u32()
+    h.objs.slots.push(Slot<Obj> { gen: 1, marked: false, value: Obj { shape, root: 0, flags: O_EXTENSIBLE, kind, slots: [], items: [] } })
+    ObjId.of(at, 1)
 }
 
 @inline priv fn kind_of(h: Heap, id: ObjId) -> Kind { h.objs.get(id).kind }

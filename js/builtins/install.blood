@@ -60,6 +60,8 @@ priv struct Realm {
     /// `next` of every built-in iterator but a generator.
     iter_next: Value
     generator_next: Value
+    object_shape: u32
+    array_shape: u32
 }
 
 priv fn blank_realm(o: ObjId) -> Realm {
@@ -71,6 +73,7 @@ priv fn blank_realm(o: ObjId) -> Realm {
         weak_map: o, weak_set: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o
         typed_protos: [o, o, o, o, o, o, o, o, o, o, o, o], buffer: o, url: o, params: o, params_iter: o, headers: o, headers_iter: o, text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined
         array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, iter_next: .Undefined, generator_next: .Undefined
+        object_shape: 0, array_shape: 0
     }
 }
 
@@ -159,6 +162,8 @@ priv fn install(mut vm: Vm) {
     vm.realm.global = proto_object(mut vm, object)
     vm.realm.modules = add_obj(mut vm.heap, .None, .Plain)
     vm.realm.array = add_obj(mut vm.heap, .Some(object), .Array)
+    vm.realm.object_shape = root_shape(mut vm.heap, .Some(object), .Plain)
+    vm.realm.array_shape = root_shape(mut vm.heap, .Some(vm.realm.array), .Array)
     vm.realm.string = add_obj(mut vm.heap, .Some(object), .String(key_str(K_EMPTY)))
     vm.realm.number = add_obj(mut vm.heap, .Some(object), .Number(0.0))
     vm.realm.boolean = add_obj(mut vm.heap, .Some(object), .Boolean(false))

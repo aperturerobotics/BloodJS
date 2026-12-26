@@ -148,7 +148,7 @@ priv fn sweep(mut h: Heap) {
     h.free_shapes.append_copy(h.retired)
     h.retired.clear()
 
-    arena_sweep(mut h.objs)
+    sweep_objs(mut h.objs)
     arena_sweep(mut h.cells)
     arena_sweep(mut h.bigs)
 
@@ -278,4 +278,30 @@ priv fn heap_bytes(h: Heap) -> u64 {
     for s in h.shapes { if s.live { n += shape_bytes(s) } }
     for s in h.symbols { n += 48 + (if s.text is .Some(t) { text_bytes(t) } else { 0 }) }
     n
+}
+
+/// Frees dead objects while keeping small property slot buffers for reuse.
+priv fn sweep_objs(mut a: Arena<ObjId, Obj>) {
+    a.free.clear()
+    let i = a.slots.len()
+    while i > 0 {
+        i -= 1
+        if arena_is_dead(a, i) {
+            a.slots[i].gen = (a.slots[i].gen + 1) & GEN_MASK
+            a.slots[i].value.shape = 0
+            a.slots[i].value.root = 0
+            a.slots[i].value.flags = 0
+            a.slots[i].value.kind = .Plain
+            if a.slots[i].value.slots.cap() <= 8 {
+                a.slots[i].value.slots.clear()
+            } else {
+                a.slots[i].value.slots = []
+            }
+            if a.slots[i].value.items.cap() > 0 {
+                a.slots[i].value.items = []
+            }
+        }
+        if a.slots[i].gen & 1 == 0 { a.free.push(i.to_u32()) }
+        a.slots[i].marked = false
+    }
 }

@@ -138,7 +138,10 @@ priv fn async_from_sync(mut vm: Vm, code: Code, a: Args, method: Key) -> Value n
         let it = item(vm.heap, w, 0)
         let f = if method == K_NEXT { item(vm.heap, w, 1) } else { get_method(mut vm, code, it, method)? }
         if f is .Undefined {
-            if method == K_THROW { fail type_error(mut vm, code, "The delegated iterator does not provide a throw() method.") }
+            if method == K_THROW {
+                close_source(mut vm, code, it)?
+                fail type_error(mut vm, code, "The delegated iterator does not provide a throw() method.")
+            }
             let r = iter_result(mut vm, arg(vm, a, 0), true)
             settle(mut vm, out, .Fulfilled, r)
             return .Object(out)
@@ -199,18 +202,33 @@ priv fn iterator_drop(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
 priv fn iterator_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } { make_helper(mut vm, code, a, .FlatMap, "flatMap")? }
 
 /// Steps a helper. Its items are the source, the source's `next`, the callback, the count so far, and
-/// `flatMap`'s inner iterator with its `next`. A running helper has no items, so it cannot reenter.
+/// `flatMap`'s inner iterator with its `next`. A running helper has [[RUNNING]]
+/// alone, and one that is done has none.
 priv fn step_helper(mut vm: Vm, code: Code, h: ObjId) -> Option<Value> needs { Host } fails { Fault } {
     let .IterHelper { op, count } = kind_of(vm.heap, h) else { return .None }
     let s = take_items(mut vm, h)
     if s.is_empty() { return .None }
+    set_items(mut vm.heap, h, [RUNNING])
+    if s.len() == 1 { fail type_error(mut vm, code, "Iterator helper is already running.") }
     let floor = vm.roots.len()
     for v in s { let _ = hold(mut vm, v) }
+    let r = helper_deeper(mut vm, code, op, count, mut s) catch { e => {
+        set_items(mut vm.heap, h, [])
+        fail e
+    } }
+    vm.roots.truncate(floor)
+    set_items(mut vm.heap, h, if r is .Some(_) { move s } else { [] })
+    r
+}
+
+/// The one item of a helper while it runs.
+priv const RUNNING: Value = .Bool(true)
+
+/// [[helper_next]] one level deeper on the native stack.
+priv fn helper_deeper(mut vm: Vm, code: Code, op: HelperOp, count: u32, mut s: Vec<Value>) -> Option<Value> needs { Host } fails { Fault } {
     descend(mut vm, code)?
     let r = helper_next(mut vm, code, op, count, mut s)?
     vm.depth -= 1
-    vm.roots.truncate(floor)
-    if r is .Some(_) { set_items(mut vm.heap, h, move s) }
     r
 }
 
@@ -235,7 +253,16 @@ priv fn helper_next(mut vm: Vm, code: Code, op: HelperOp, count: u32, mut s: Vec
     let floor = vm.roots.len()
     while true {
         if op == .FlatMap && !(s[4] is .Undefined) {
-            if step_object(mut vm, code, s[4], s[5])? is .Some(v) { return .Some(v) }
+            let here = savepoint(vm)
+            let inner = step_object(mut vm, code, s[4], s[5]) catch {
+                Fault.Throw(e) => {
+                    let _ = caught(mut vm, here, e)
+                    quiet_close(mut vm, code, s[0])?
+                    fail .Throw(e)
+                }
+                Fault.Halt(k) => fail .Halt(k)
+            }
+            if inner is .Some(_) { return inner }
             s[4] = .Undefined
         }
         vm.roots.truncate(floor)
@@ -271,9 +298,7 @@ priv fn helper_next(mut vm: Vm, code: Code, op: HelperOp, count: u32, mut s: Vec
 /// Calls the `return` of iterator `it`, if it has one.
 priv fn close_source(mut vm: Vm, code: Code, it: Value) needs { Host } fails { Fault } {
     let f = get_method(mut vm, code, it, K_RETURN)?
-    if f is .Undefined { return }
-    let r = call(mut vm, code, f, it, [])?
-    if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator return() result must be an object.") }
+    call_return(mut vm, code, it, f)?
 }
 
 priv fn quiet_close(mut vm: Vm, code: Code, it: Value) needs { Host } fails { Fault } {
@@ -288,8 +313,22 @@ priv fn quiet_close(mut vm: Vm, code: Code, it: Value) needs { Host } fails { Fa
 priv fn close_helper(mut vm: Vm, code: Code, h: ObjId) needs { Host } fails { Fault } {
     let s = take_items(mut vm, h)
     if s.is_empty() { return }
+    if s.len() == 1 {
+        set_items(mut vm.heap, h, move s)
+        fail type_error(mut vm, code, "Iterator helper is already running.")
+    }
     for v in s { let _ = hold(mut vm, v) }
-    if !(s[4] is .Undefined) { close_source(mut vm, code, s[4])? }
+    if !(s[4] is .Undefined) {
+        let here = savepoint(vm)
+        try { close_source(mut vm, code, s[4])? } catch {
+            Fault.Throw(e) => {
+                let _ = caught(mut vm, here, e)
+                quiet_close(mut vm, code, s[0])?
+                fail .Throw(e)
+            }
+            Fault.Halt(k) => fail .Halt(k)
+        }
+    }
     close_source(mut vm, code, s[0])?
 }
 

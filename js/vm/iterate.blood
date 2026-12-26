@@ -28,6 +28,13 @@ priv fn refresh_guard(mut vm: Vm) {
     vm.iter_guard = NO_GUARD
     let .Some(i) = shape_find(vm.heap.shapes[vm.heap.objs.get(vm.realm.array).shape], S_ITERATOR) else { return }
     let .Some(j) = shape_find(vm.heap.shapes[vm.heap.objs.get(vm.realm.array_iter).shape], K_NEXT) else { return }
+
+    // A `return` would have to be called, and reading elements directly calls nothing.
+    let at: Option<ObjId> = .Some(vm.realm.array_iter)
+    while at is .Some(p) {
+        if shape_find(vm.heap.shapes[vm.heap.objs.get(p).shape], K_RETURN) is .Some(_) { return }
+        at = proto_of(vm.heap, p)
+    }
     vm.iter_guard = IterGuard { epoch: vm.heap.epoch, values: i, next: j }
 }
 
@@ -287,24 +294,21 @@ priv fn iter_close(mut vm: Vm, code: Code, at: u32) needs { Host } fails { Fault
     vm.stack[at] = .Undefined
     if how is .Num(_) { return }
     push(mut vm, v)
-    if how is .Bool(_) {
-        match kind_of(vm.heap, it) {
-            .Generator(_) => { let _ = gen_resume(mut vm, code, it, .Return, .Undefined)? }
-            .IterHelper { .. } => close_helper(mut vm, code, it)?
-            .MapIter { .. } | .SetIter { .. } => {
-                if item(vm.heap, it, 0) is .Object(o) { iter_closed(mut vm.heap, o) }
-                set_items(mut vm.heap, it, [])
-            }
-            _ => {}
-        }
-    } else {
-        let f = get_method(mut vm, code, v, K_RETURN)?
-        if !(f is .Undefined) {
-            let r = call(mut vm, code, f, v, [])?
-            if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator return() result must be an object.") }
-        }
+    let f = get_method(mut vm, code, v, K_RETURN)?
+    let native: Option<Native> = if how is .Bool(_) && f is .Object(x) && kind_of(vm.heap, x) is .Native(n) { .Some(n) } else { .None }
+    match kind_of(vm.heap, it) {
+        .Generator(_) if native == .Some(.GeneratorReturn) => { let _ = gen_resume(mut vm, code, it, .Return, .Undefined)? }
+        .IterHelper { .. } if native == .Some(.HelperReturn) => close_helper(mut vm, code, it)?
+        _ => call_return(mut vm, code, v, f)?
     }
     let _ = pop(mut vm)
+}
+
+/// Calls `f`, the `return` of iterator `it`, unless it has none.
+priv fn call_return(mut vm: Vm, code: Code, it: Value, f: Value) needs { Host } fails { Fault } {
+    if f is .Undefined { return }
+    let r = call(mut vm, code, f, it, [])?
+    if !(r is .Object(_)) { fail type_error(mut vm, code, "Iterator return() result must be an object.") }
 }
 
 /// Closes the iterator on the way out with an error, which any new one gives way to.
@@ -394,7 +398,7 @@ priv fn delegate_call(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fa
         f = get_method(mut vm, code, it, K_THROW)?
         if f is .Undefined {
             let r = get_method(mut vm, code, it, K_RETURN)?
-            if !(r is .Undefined) { let _ = call(mut vm, code, r, it, [])? }
+            if !(r is .Undefined) { close_delegate(mut vm, code, it, r)? }
             fail type_error(mut vm, code, "The delegated iterator does not provide a throw() method.")
         }
     } else if mode == 2.0 {
@@ -404,6 +408,12 @@ priv fn delegate_call(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fa
     let r = call(mut vm, code, f, it, [x])?
     set_top(mut vm, r)
     false
+}
+
+/// Calls `f`, the `return` of a `yield*`'s iterator `it` that has no `throw`. An async one's result is a promise.
+@cold
+priv fn close_delegate(mut vm: Vm, code: Code, it: Value, f: Value) needs { Host } fails { Fault } {
+    if code.protos[vm.frames[vm.frames.len() - 1].proto].is_async { let _ = call(mut vm, code, f, it, [])? } else { call_return(mut vm, code, it, f)? }
 }
 
 // `for`-`in`.

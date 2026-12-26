@@ -565,12 +565,18 @@ priv fn num_op(op: BinaryOp, x: f64, y: f64) -> f64 {
     }
 }
 
+@inline(always)
 priv fn num_rem(x: f64, y: f64) -> f64 {
     // Mostly both are small and positive, and a short division takes half as long. A zero may be negative.
     if x > 0.0 && y > 0.0 && x <= 4294967295.0 && y <= 4294967295.0 {
         let (i, j) = (x.to_u32(), y.to_u32())
         if i.to_f64() == x && j.to_f64() == y { return (i % j).to_f64() }
     }
+    num_rem_slow(x, y)
+}
+
+@inline(never)
+priv fn num_rem_slow(x: f64, y: f64) -> f64 {
     if x.abs() < 4503599627370496.0 && y.abs() < 4503599627370496.0 && y != 0.0 && x.trunc() == x && y.trunc() == y {
         let r = (x.to_i64() % y.to_i64()).to_f64()
         return if r == 0.0 && (x < 0.0 || (x == 0.0 && x.to_bits() != 0)) { -0.0 } else { r }

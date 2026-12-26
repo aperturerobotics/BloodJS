@@ -951,6 +951,11 @@ priv fn num_result(op: BinaryOp, x: f64, y: f64) -> Value {
         .Add => .Num(x + y)
         .Sub => .Num(x - y)
         .Mul => .Num(x * y)
+        .Div => .Num(x / y)
+        .Mod => .Num(num_rem(x, y))
+        .BitAnd => .Num((to_int32(x) & to_int32(y)).to_f64())
+        .BitOr => .Num((to_int32(x) | to_int32(y)).to_f64())
+        .BitXor => .Num((to_int32(x) ^ to_int32(y)).to_f64())
         .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe | .Eq | .Ne => .Bool(num_test(op, x, y))
         _ => .Num(num_op(op, x, y))
     }

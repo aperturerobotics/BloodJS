@@ -1,0 +1,20 @@
+/// Tests for the limits a case runs under.
+namespace bloodjs
+
+test "a case keeps the timeout the command line gives" {
+    let limits = case_limits("return 1", js.Limits { timeout: .Some(50.0) })
+    assert limits.timeout == .Some(50.0)
+}
+
+test "a case without a timeout stops after the default one" {
+    assert case_limits("return 1", js.Limits {}).timeout == .Some(CASE_TIMEOUT)
+}
+
+test "a case's own limits line wins over the command line" {
+    let limits = case_limits("// limits: steps=9 timeout=70\nreturn 1", js.Limits { steps: .Some(5), timeout: .Some(50.0) })
+    assert limits.timeout == .Some(70.0)
+    assert limits.steps == .Some(9)
+
+    // A line that names no timeout leaves the command line's in place.
+    assert case_limits("// limits: steps=9\nreturn 1", js.Limits { timeout: .Some(50.0) }).timeout == .Some(50.0)
+}

@@ -25,6 +25,9 @@ priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$lin
 /// free below the main thread's stack, so a larger one could run into a mapping.
 priv const STACK: u64 = 125_829_120
 
+/// How many milliseconds a case may take when nothing else says.
+priv const CASE_TIMEOUT: f64 = 20_000.0
+
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let is_case = false
     let inline: Option<str> = .None
@@ -117,9 +120,10 @@ priv fn run_case(source: str, move limits: js.Limits) -> u8 needs { js.Host, std
     0
 }
 
-/// The limits on a case's leading `// limits: steps=N heap=N ...` line, over the runner's own.
+/// The limits on a case's leading `// limits: steps=N heap=N ...` line, over the command line's. A case
+/// that neither gives a timeout stops after 20 seconds.
 priv fn case_limits(source: str, move limits: js.Limits) -> js.Limits {
-    limits.timeout = .Some(20_000.0)
+    if limits.timeout is .None { limits.timeout = .Some(CASE_TIMEOUT) }
     let at: u64 = 0
     while at < source.len() {
         let end = source.find_from("\n", at) ?? source.len()

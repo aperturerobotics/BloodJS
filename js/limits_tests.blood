@@ -359,3 +359,10 @@ test "only tailorings there are get letters of their own" {
     let (some, _) = machine("'a'.localeCompare('b', 'sv', { collation: 'abc' })")
     assert some.tables.own_of is .Some(_)
 }
+
+test "locale lists respect the array limit and skip holes" {
+    assert eval("try { 'a'.localeCompare('b', { length: Infinity }); return 'ok' } catch (e) { return e.name + ':' + e.message }", Limits {}) == "\"RangeError:Invalid array length\""
+    assert eval("try { 'a'.localeCompare('b', { length: 5000000000 }); return 'ok' } catch (e) { return e.name + ':' + e.message }", Limits {}) == "\"RangeError:Invalid array length\""
+    assert eval("'a'.localeCompare('b', [, 'en'])", Limits {}) == "-1"
+    assert eval("try { 'a'.localeCompare('b', [undefined]); return 'ok' } catch (e) { return e.name }", Limits {}) == "\"TypeError\""
+}

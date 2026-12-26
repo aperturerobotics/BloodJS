@@ -96,18 +96,19 @@ priv fn chosen_locale(mut vm: Vm, code: Code, v: Value, by: str = "") -> Locale 
     if v is .Str(_) { return checked_locale(mut vm, code, v, by)? }
     if v is .Object(o) {
         let n = length_of(mut vm, code, o)?
+        if n > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
         let i: u64 = 0
         while i.to_f64() < n {
             tick(mut vm, code)?
             let k = pos_key(mut vm, i)
-            let floor = vm.roots.len()
-            let x = hold(mut vm, get(mut vm, code, v, o, k)?)
-            if !(x is .Str(_) | .Object(_) | .Undefined) { fail type_error(mut vm, code, "Incorrect locale information provided") }
-            if !(x is .Undefined) {
+            if has_prop(mut vm, code, o, k)? {
+                let floor = vm.roots.len()
+                let x = hold(mut vm, get(mut vm, code, v, o, k)?)
+                if !(x is .Str(_) | .Object(_)) { fail type_error(mut vm, code, "Incorrect locale information provided") }
                 let l = checked_locale(mut vm, code, x, by)?
                 if first is .None { first = .Some(l) }
+                vm.roots.truncate(floor)
             }
-            vm.roots.truncate(floor)
             i += 1
         }
     }

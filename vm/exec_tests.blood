@@ -30,3 +30,14 @@ test "VM hot paths for numeric eq/ne, string length and dense SetElem" {
         }
     "#, r#"[20,[1,20,3,40],10,true,1]"#)
 }
+
+test "a stack trace names the line of each frame" {
+    check(r#"function inner() {
+        return new Error('boom').stack;
+    }
+    function outer() {
+        return inner();
+    }
+    const s = outer();
+    return [s.includes('inner (<program>:2:'), s.includes('outer (<program>:5:')]"#, r#"[true,true]"#)
+}

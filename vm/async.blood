@@ -6,7 +6,7 @@ namespace js
 
 priv fn new_promise(mut vm: Vm) -> ObjId {
     let row = vm.heap.promises.add(std.Default.default())
-    add_obj(mut vm.heap, .Some(vm.realm.promise), .Promise(row))
+    add_shaped(mut vm.heap, vm.realm.promise_shape, .Promise(row))
 }
 
 priv fn promise_row(vm: Vm, v: Value) -> Option<u32> {

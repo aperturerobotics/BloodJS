@@ -133,3 +133,13 @@ test "Promise.all holds freshly yielded iterator objects across GC stress ticks"
     let got = eval("let n = 0; const iter = { [Symbol.iterator]() { return { next() { if (n >= 10) return { done: true }; n++; return { done: false, value: { id: n, tag: 'v' + n } }; } }; } }; return Promise.all(iter).then(xs => xs.map(x => x.tag).join(','));", Limits { stress: true })
     assert got == "\"v1,v2,v3,v4,v5,v6,v7,v8,v9,v10\""
 }
+
+test "new promises chain and count towards memory" {
+    check(r#"const p = Promise.resolve(1).then(x => x + 2).then(x => x * 10);
+    return [p instanceof Promise, await p]"#, r#"[true,30]"#)
+
+    assert eval(
+        r#"const a = []; for (let i = 0; i < 10000; i++) a.push(new Promise(r => r(i))); return a.length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

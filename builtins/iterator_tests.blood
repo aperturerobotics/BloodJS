@@ -55,3 +55,24 @@ test "Iterator.prototype.drop, toArray, and reduce stay exact under gc stress an
     let step_to_arr = "const a = new Array(100000).fill(1); return a.values().toArray().length"
     assert eval(step_to_arr, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 }
+
+test "iterator results have plain properties and respect limits" {
+    check(r#"function* gen() { yield 10; yield 20; return 30; }
+    const g = gen();
+    const r1 = g.next();
+    const r2 = g.next();
+    const r3 = g.next();
+    const d = Object.getOwnPropertyDescriptor(r1, 'value');
+    return [r1, r2, r3, Object.keys(r1), d.writable, d.enumerable, d.configurable]"#,
+    r#"[{"value":10,"done":false},{"value":20,"done":false},{"value":30,"done":true},["value","done"],true,true,true]"#)
+
+    assert eval(
+        r#"function* g() { for (let i = 0; i < 100000; i++) yield i; } const it = g(); let s = 0; for (let i = 0; i < 100000; i++) s += it.next().value; return s"#,
+        Limits { steps: .Some(5_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"function* g() { for (let i = 0; i < 50000; i++) yield i; } const it = g(); const a = []; for (let i = 0; i < 10000; i++) a.push(it.next()); return a.length"#,
+        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+    ) == "halted HaltKind.Memory"
+}

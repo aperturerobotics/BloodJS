@@ -67,6 +67,7 @@ priv struct Realm {
     object_shape: u32
     array_shape: u32
     iter_result_shape: u32
+    promise_shape: u32
 }
 
 priv fn blank_realm(o: ObjId) -> Realm {
@@ -78,7 +79,7 @@ priv fn blank_realm(o: ObjId) -> Realm {
         weak_map: o, weak_set: o, weak_ref: o, finalization_registry: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o
         typed_protos: [o, o, o, o, o, o, o, o, o, o, o, o], buffer: o, url: o, params: o, params_iter: o, headers: o, headers_iter: o, text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined
         array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, set_has: .Undefined, set_values: .Undefined, iter_next: .Undefined, generator_next: .Undefined
-        object_shape: 0, array_shape: 0, iter_result_shape: 0
+        object_shape: 0, array_shape: 0, iter_result_shape: 0, promise_shape: 0
     }
 }
 
@@ -196,6 +197,7 @@ priv fn install(mut vm: Vm) {
     install_errors(mut vm)
     install_collections(mut vm)
     install_promise(mut vm)
+    vm.realm.promise_shape = root_shape(mut vm.heap, .Some(vm.realm.promise), .Promise(0))
     install_reflect(mut vm)
     install_json(mut vm)
     install_regexp(mut vm)

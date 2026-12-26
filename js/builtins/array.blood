@@ -719,15 +719,32 @@ priv fn array_at(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails 
     get_index(mut vm, code, o, i.to_u64())?
 }
 
+/// Reads a non-hole dense array item directly, returning None on holes, out-of-range indices, or non-arrays.
+@inline
+priv fn dense_item(vm: Vm, o: ObjId, i: u64) -> Option<Value> {
+    let row = vm.heap.objs.index(o)
+    if vm.heap.objs.slots[row].value.kind is .Array && i < vm.heap.objs.slots[row].value.items.len() {
+        let x = vm.heap.objs.slots[row].value.items[i]
+        if !(x is .Hole) { return .Some(x) }
+    }
+    .None
+}
+
 priv fn array_includes(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let o = this_object(mut vm, code, a, "includes")?
     let n = length_of(mut vm, code, o)?
     let v = arg(vm, a, 0)
+    let limit = n.to_u64()
     let k = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
-    while k < n.to_u64() {
+    while k < limit {
         tick(mut vm, code)?
+        if dense_item(vm, o, k) is .Some(x) {
+            if same_zero(mut vm, x, v) { return .Bool(true) }
+            k += 1
+            continue
+        }
         let i = k
-        if v is .Undefined { k += 1 } else { i = visit(mut vm, o, mut k, n.to_u64(), false) ?? break }
+        if v is .Undefined { k += 1 } else { i = visit(mut vm, o, mut k, limit, false) ?? break }
         let x = get_index(mut vm, code, o, i)?
         if same_zero(mut vm, x, v) { return .Bool(true) }
     }
@@ -738,8 +755,16 @@ priv fn array_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     let o = this_object(mut vm, code, a, "indexOf")?
     let n = length_of(mut vm, code, o)?
     let v = arg(vm, a, 0)
+    let limit = n.to_u64()
     let k = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
-    while visit(mut vm, o, mut k, n.to_u64(), false) is .Some(i) {
+    while k < limit {
+        if dense_item(vm, o, k) is .Some(x) {
+            tick(mut vm, code)?
+            if strict_equal(mut vm, x, v) { return .Num(k.to_f64()) }
+            k += 1
+            continue
+        }
+        let i = visit(mut vm, o, mut k, limit, false) ?? break
         tick(mut vm, code)?
         if !has_index(mut vm, code, o, i)? { continue }
         let x = get_index(mut vm, code, o, i)?
@@ -758,8 +783,17 @@ priv fn array_last_index_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
         from = if x < 0.0 { n + x } else { std.f64.min(x, n - 1.0) }
     }
     if from < 0.0 { return .Num(-1.0) }
+    let limit = n.to_u64()
     let k = (n - 1.0 - from).to_u64()
-    while visit(mut vm, o, mut k, n.to_u64(), true) is .Some(i) {
+    while k < limit {
+        let idx = limit - 1 - k
+        if dense_item(vm, o, idx) is .Some(x) {
+            tick(mut vm, code)?
+            if strict_equal(mut vm, x, v) { return .Num(idx.to_f64()) }
+            k += 1
+            continue
+        }
+        let i = visit(mut vm, o, mut k, limit, true) ?? break
         tick(mut vm, code)?
         if has_index(mut vm, code, o, i)? {
             let x = get_index(mut vm, code, o, i)?

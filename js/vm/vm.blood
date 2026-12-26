@@ -211,8 +211,17 @@ priv fn append(mut v: Vec<Value>, more: [Value]) {
 @inline(always)
 priv fn pop(mut vm: Vm) -> Value {
     let n = vm.stack.len() - 1
-    let v = vm.stack[n]
+    let v = in_parts(vm.stack[n])
     vm.stack.truncate(n)
+    v
+}
+
+/// `v`, a value on the stack, read by its parts. It was most likely written a moment ago, its tag before its
+/// payload, and reading both at once would wait for those writes to reach the cache.
+@inline(always)
+priv fn in_parts(v: Value) -> Value {
+    if v is .Num(x) { return .Num(x) }
+    if v is .Object(o) { return .Object(o) }
     v
 }
 

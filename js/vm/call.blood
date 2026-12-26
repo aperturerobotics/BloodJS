@@ -71,7 +71,7 @@ priv enum Entered {
 }
 
 /// Starts the call of the callee under `argc` arguments.
-@inline
+@inline(always)
 priv fn enter_call(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host } fails { Fault } {
     if vm.stack[vm.stack.len() - argc - 2] is .Object(f) {
         if vm.heap.objs.get(f).kind is .Function(row) {
@@ -176,7 +176,7 @@ priv fn callee_name(vm: Vm, code: Code) -> str {
 priv fn too_deep(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "Maximum call stack size exceeded") }
 
 /// Lays out the frame of a program function over its arguments.
-@inline
+@overflow(wrap)
 priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_target: Value) needs { Host } fails { Fault } {
     tick(mut vm, code)?
     let p = code.protos[proto]
@@ -240,7 +240,18 @@ priv fn enter_native(mut vm: Vm, code: Code, n: Native, argc: u64, target: Value
 }
 
 /// Calls `f` from a built-in and waits for the result.
+@inline(always)
 priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Value needs { Host } fails { Fault } {
+    in_parts(call_through(mut vm, code, f, this, args, .None)?)
+}
+
+/// `new f(...args)` from a built-in.
+priv fn construct(mut vm: Vm, code: Code, f: Value, args: [Value], target: Value) -> Value needs { Host } fails { Fault } {
+    call_through(mut vm, code, f, .Hole, args, .Some(target))?
+}
+
+/// Calls `f`, or constructs it for `target` if given.
+priv fn call_through(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value], target: Option<Value>) -> Value needs { Host } fails { Fault } {
     let at = vm.stack.len()
     vm.stack.push(f)
     vm.stack.push(this)
@@ -248,35 +259,27 @@ priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Va
     let floor = vm.frames.len()
     let depth = vm.depth
     let roots = vm.roots.len()
-    let r = try finish_call(mut vm, code, floor, args.len())
+    let r = try finish_call(mut vm, code, floor, args.len(), target)
     vm.depth = depth
     release(mut vm, roots)
+    if r is .Err(e) {
+        vm.stack.truncate(at)
+        fail e
+    }
+    let v = in_parts(vm.stack[at])
     vm.stack.truncate(at)
-    r?
+    v
 }
 
-priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64) -> Value needs { Host } fails { Fault } {
+/// Leaves the result in the place of the callee.
+priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64, target: Option<Value>) needs { Host } fails { Fault } {
     if vm.stack.len() > MAX_STACK { fail too_deep(mut vm, code) }
     descend(mut vm, code)?
 
     // A built-in called for each of many elements spends no step of its own.
     tick(mut vm, code)?
-    if enter_call(mut vm, code, argc)? == .Frame { run_entry(mut vm, code, floor)? }
-    vm.depth -= 1
-    pop(mut vm)
-}
-
-priv fn finish_new(mut vm: Vm, code: Code, floor: u64, argc: u64, target: Value) -> Value needs { Host } fails { Fault } {
-    if vm.stack.len() > MAX_STACK { fail too_deep(mut vm, code) }
-    descend(mut vm, code)?
-    tick(mut vm, code)?
-    if enter_new(mut vm, code, argc, target)? == .Frame { run_entry(mut vm, code, floor)? }
-    vm.depth -= 1
-    pop(mut vm)
-}
-
-/// Runs the frame just pushed on frame `floor` until it returns, leaving its result on the stack.
-priv fn run_entry(mut vm: Vm, code: Code, floor: u64) needs { Host } fails { Fault } {
+    let entered = if target is .Some(t) { enter_new(mut vm, code, argc, t)? } else { enter_call(mut vm, code, argc)? }
+    if entered == .Value { return }
     vm.frames[floor].entry = true
     let _ = run(mut vm, code, floor, .None)?
 }
@@ -351,22 +354,6 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
 priv fn target_proto(mut vm: Vm, code: Code, target: Value, other: ObjId) -> ObjId needs { Host } fails { Fault } {
     let .Object(t) = target else { return other }
     if get(mut vm, code, target, t, K_PROTOTYPE)? is .Object(p) { p } else { other }
-}
-
-/// `new f(...args)` from a built-in.
-priv fn construct(mut vm: Vm, code: Code, f: Value, args: [Value], target: Value) -> Value needs { Host } fails { Fault } {
-    let at = vm.stack.len()
-    vm.stack.push(f)
-    vm.stack.push(.Hole)
-    append(mut vm.stack, args)
-    let floor = vm.frames.len()
-    let depth = vm.depth
-    let roots = vm.roots.len()
-    let r = try finish_new(mut vm, code, floor, args.len(), target)
-    vm.depth = depth
-    release(mut vm, roots)
-    vm.stack.truncate(at)
-    r?
 }
 
 /// Defines the instance fields of class `f` on `o`, in order.

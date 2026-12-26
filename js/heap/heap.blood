@@ -414,12 +414,12 @@ priv fn item(h: Heap, id: ObjId, i: u64) -> Value {
     if i < o.items.len() { o.items[i] } else { .Undefined }
 }
 
-@inline priv fn set_kind(mut h: Heap, id: ObjId, kind: Kind) {
+@inline(always) priv fn set_kind(mut h: Heap, id: ObjId, kind: Kind) {
     let at = h.objs.index(id)
     h.objs.slots[at].value.kind = kind
 }
 
-@inline priv fn set_item(mut h: Heap, id: ObjId, i: u64, v: Value) {
+@inline(always) priv fn set_item(mut h: Heap, id: ObjId, i: u64, v: Value) {
     let at = h.objs.index(id)
     h.objs.slots[at].value.items[i] = v
 }

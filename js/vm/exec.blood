@@ -108,9 +108,12 @@ priv fn go_round(mut vm: Vm, code: Code, roots: u64) needs { Host } fails { Faul
 priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails { Fault } {
     while true {
         release(mut vm, roots)
-        let f = vm.frames[vm.frames.len() - 1]
-        let ops: [Op] = code.protos[f.proto].ops
-        let base = f.base
+
+        // Copying the frame would wait for the call that has just written it.
+        let top = vm.frames.len() - 1
+        let proto = vm.frames[top].proto
+        let base = vm.frames[top].base
+        let ops: [Op] = code.protos[proto].ops
         let pc = vm.pc
         while true {
             let op = ops[pc]
@@ -142,11 +145,11 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .Rot3 => rotate(mut vm, 3)
                 .Rot4 => rotate(mut vm, 4)
-                .Reset => vm.stack.truncate(base.to_u64() + code.protos[f.proto].slots.to_u64())
+                .Reset => vm.stack.truncate(base.to_u64() + code.protos[proto].slots.to_u64())
 
                 .Get(s) => {
                     if vm.stack[base + s] is .Num(x) { push(mut vm, .Num(x)) } else {
-                        let v = vm.stack[base + s]
+                        let v = in_parts(vm.stack[base + s])
                         push(mut vm, v)
                     }
                 }
@@ -805,7 +808,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     let v = vm.stack[base - 2]
                     push(mut vm, v)
                 }
-                .NewTarget => push(mut vm, f.new_target)
+                .NewTarget => push(mut vm, vm.frames[top].new_target)
                 .Home => {
                     let v = home_of(vm, vm.stack[base - 2])
                     push(mut vm, v)
@@ -869,7 +872,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .Yield(_) | .DelegateYield(_) => {
                     let v = pop(mut vm)
-                    if f.co is .Some(co) { suspend(mut vm, co, .Suspended) }
+                    if vm.frames[top].co is .Some(co) { suspend(mut vm, co, .Suspended) }
                     push(mut vm, v)
                     return .Yield
                 }
@@ -924,12 +927,11 @@ priv fn same_fast(mut vm: Vm, a: Value, b: Value) -> bool {
     strict_equal(mut vm, a, b)
 }
 
-/// Copies the value at `from` on the stack to `to`. A number goes by its halves, as it was most likely written
-/// a moment ago: reading both at once would wait for those writes to reach the cache.
+/// Copies the value at `from` on the stack to `to`.
 @inline(always)
 priv fn move_value(mut vm: Vm, from: u64, to: u64) {
     if vm.stack[from] is .Num(x) { vm.stack[to] = .Num(x) } else {
-        let v = vm.stack[from]
+        let v = in_parts(vm.stack[from])
         vm.stack[to] = v
     }
 }
@@ -1107,10 +1109,10 @@ priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
         vm.heap.objs.slots[row].value.shape = c.to
         touch_proto(mut vm.heap, row)
         charge(mut vm.heap, 1)
-        vm.heap.objs.slots[row].value.slots.push(v)
+        vm.heap.objs.slots[row].value.slots.push(in_parts(v))
         return true
     }
-    vm.heap.objs.slots[row].value.slots[c.slot] = v
+    vm.heap.objs.slots[row].value.slots[c.slot] = in_parts(v)
     true
 }
 

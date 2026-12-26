@@ -21,7 +21,11 @@ priv fn make_sparse(mut vm: Vm, o: ObjId) fails { Fault } {
     let n = vm.heap.objs.slots[row].value.items.len()
 
     // An element takes about three times the room as a property.
-    if n * 48 > vm.limits.memory { fail .Halt(.Memory) }
+    if n * 48 > vm.limits.memory || !has_room(vm, n * 3) { fail .Halt(.Memory) }
+    if vm.limits.steps is .Some(max) {
+        let spent = vm.steps + std.num.max(vm.ration - vm.heap.fuel, 0).to_u64()
+        if spent + n > max { fail .Halt(.Steps) }
+    }
     spend(mut vm.heap, n)
     charge(mut vm.heap, n * 2)
     let flags = elem_flags(vm, o)
@@ -182,13 +186,14 @@ priv fn walked_length(mut vm: Vm, code: Code, o: ObjId) -> u64 needs { Host } fa
 
 priv fn push_far(mut vm: Vm, code: Code, a: Args, o: ObjId, length: u32) -> Value needs { Host } fails { Fault } {
     let n = length.to_u64()
-    if !obj_has(vm.heap, o, O_EXTENSIBLE) { fail type_error(mut vm, code, "Cannot add property $n, object is not extensible.") }
+    if a.count > 0 && !obj_has(vm.heap, o, O_EXTENSIBLE) { fail type_error(mut vm, code, "Cannot add property $n, object is not extensible.") }
     let to = n + a.count.to_u64()
     if to > 4294967295 { fail range_error(mut vm, code, if a.count == 1 { "Length exceeded the maximum array length" } else { "Invalid array length" }) }
     for i in 0..a.count {
         tick(mut vm, code)?
         set(mut vm, code, o, index_key(length + i), arg(vm, a, i))?
     }
+    if !set_length(mut vm, code, o, .Num(to.to_f64()))? { fail read_only(mut vm, code, K_LENGTH) }
     .Num(to.to_f64())
 }
 

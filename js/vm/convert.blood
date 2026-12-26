@@ -641,12 +641,22 @@ priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Valu
             let left = (op == .Shl) != y.is_neg()
             let n = big_small(y.abs())
             if left {
-                if !x.is_zero() && (n > MAX_BIG_BITS || x.bit_len() + n > MAX_BIG_BITS) { fail too_big(mut vm, code) }
-                spend(mut vm.heap, (x.bit_len() + n) / 256)
-                if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
-                if x.is_zero() { move x } else { x.shl(n) }
+                if x.is_zero() {
+                    move x
+                } else {
+                    if n > MAX_BIG_BITS || x.bit_len() + n > MAX_BIG_BITS { fail too_big(mut vm, code) }
+                    spend(mut vm.heap, (x.bit_len() + n) / 256)
+                    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                    x.shl(n)
+                }
             } else {
-                if n > MAX_BIG_BITS { if x.is_neg() { std.bigint.BigInt.one().neg() } else { std.bigint.BigInt.zero() } } else { x.shr(n) }
+                if x.is_zero() || n > MAX_BIG_BITS {
+                    if x.is_neg() { std.bigint.BigInt.one().neg() } else { std.bigint.BigInt.zero() }
+                } else {
+                    spend(mut vm.heap, x.bit_len() / 256)
+                    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                    x.shr(n)
+                }
             }
         }
         _ => fail type_error(mut vm, code, "BigInts have no unsigned right shift, use >> instead.")

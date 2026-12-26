@@ -33,10 +33,42 @@ test "BigInt left shift precheck rejects oversized results and linear ops respec
     assert eval(step_big, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 }
 
-test "sparse array push_far stays exact under gc stress and respects step limits" {
-    let ok = "const a = []; a[10000] = 1; a.push(2, 3); return [a.length, a[10000], a[10001], a[10002], a.pop(), a.length]"
-    assert eval(ok, Limits { stress: true }) == "[10003,1,2,3,3,10002]"
+test "BigInt zero left shift skips output width charge and right shift meters steps" {
+    assert eval("return (0n << 4294967296n) === 0n", Limits { steps: .Some(10_000) }) == "true"
+    let step_shr = "const a = (1n << 200000n) - 1n; let x = a; for (let i = 0; i < 200; i++) x = a >> 1n; return x > 0n"
+    assert eval(step_shr, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}
 
-    let step_push = "const a = []; a[10000] = 1; const chunk = new Array(200).fill(7); for (let i = 0; i < 300; i++) a.push(...chunk); return a.length"
+test "sparse array push_far stays exact under gc stress, inherited setters, and step limits" {
+    let ok = "const a = []; a[2000000] = 1; a.push(2, 3); return [a.length, a[2000000], a[2000001], a[2000002], a.pop(), a.length]"
+    assert eval(ok, Limits { stress: true }) == "[2000003,1,2,3,3,2000002]"
+
+    // Control: setup succeeds under the same step budget, while sparse push_far exhausts it.
+    let setup = "const a = []; a[2000000] = 1; const chunk = new Array(200).fill(7); return a.length"
+    assert eval(setup, Limits { steps: .Some(50_000) }) == "2000001"
+    let step_push = "const a = []; a[2000000] = 1; const chunk = new Array(200).fill(7); for (let i = 0; i < 300; i++) a.push(...chunk); return a.length"
     assert eval(step_push, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    // Inherited setter at next sparse index still updates length without creating an own property.
+    let setter = """
+        let calls = 0;
+        Object.defineProperty(Array.prototype, 2000001, {
+            configurable: true,
+            set() { calls++; },
+        });
+        try {
+            const a = [];
+            a[2000000] = 1;
+            const ret = a.push(99);
+            const own = Object.prototype.hasOwnProperty.call(a, 2000001);
+            return [ret, a.length, calls, own];
+        } finally {
+            delete Array.prototype[2000001];
+        }
+    """
+    assert eval(setter, Limits {}) == "[2000002,2000002,1,false]"
+
+    // Zero-argument push on a non-extensible sparse array with writable length succeeds.
+    let zero_push = "const a = []; a[2000000] = 1; Object.preventExtensions(a); return [a.push(), a.length]"
+    assert eval(zero_push, Limits {}) == "[2000001,2000001]"
 }

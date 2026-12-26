@@ -29,7 +29,8 @@ slot's generation on. A value the machine forgot to hold then traps at its next 
 quietly naming another object.
 
 **A value is 16 bytes and `Copy`.** `Value` is an enum, so a `match` that forgets a kind does not compile.
-A property key is one word: an interned string, a symbol or an array index.
+A property key is one word: an interned string, a symbol or an array index. The first string used as a key becomes
+the interned one for its text, so most keys are never copied.
 
 **Objects share shapes.** A shape maps keys to slots and names the prototype. Adding a property
 follows a transition, so objects built the same way share a shape and an inline cache can check one
@@ -87,7 +88,7 @@ a write far past the end of an array that would not fit makes the array sparse.
 | `js/syntax` | text, numbers, lexer, parser, AST | `syntax`, `strings`, parts of `compiler` |
 | `js/compile` | scopes and captures, bytecode | `compiler`, `bytecode` |
 | `js/regexp` | pattern compiler, backtracking matcher | `regex` |
-| `js/unicode` | character sets, case, normalization, and the tables behind them | `strings`, `regex` |
+| `js/unicode` | character sets, case, normalization, the order of text, and the tables behind them | `strings`, `regex` |
 | `js/heap` | arenas, values, shapes, tables, buffers, collector | `value`, `collector`, `internal/table` |
 | `js/vm` | interpreter, calls, properties, conversion, iteration, coroutines, jobs | `vm`, `exec`, `runtime` |
 | `js/web` | the URL parser, host names, form encoding | `builtins/web` |
@@ -156,6 +157,8 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 - `toLocaleString` knows the number marks and digits of every CLDR locale. Percentages and currencies are
   written for English only and refused elsewhere, and units and compact notation are always refused.
 - Dates have American and British forms. Every other locale and calendar gets the American, Gregorian one.
+- `localeCompare` knows the root order of Latin letters and punctuation and what some 30 languages change in it.
+  Chinese and Japanese characters compare by code point, and Canadian French compares accents from the front.
 - There is no `Intl` object.
 - A host name that has other than ASCII characters or an `xn--` label is refused beyond 1,024 bytes.
 

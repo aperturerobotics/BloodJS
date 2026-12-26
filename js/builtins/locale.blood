@@ -4,8 +4,19 @@ namespace js
 
 // Locales.
 
-/// A language tag read as far as formatting needs it, in the usual case: "en", "Latn" and "GB".
-priv struct Locale { language: str, script: str, area: str, numbers: str }
+/// A language tag read as far as text for people needs it, in the usual case: "en", "Latn" and "GB".
+priv struct Locale {
+    language: str
+    script: str
+    area: str
+    /// The values of the keywords `nu`, `co`, `kn` and `kf`, empty when they are absent.
+    numbers: str
+    collation: str
+    numeric: str
+    first: str
+}
+
+priv fn plain_locale(language: str, area: str) -> Locale { Locale { language: language.clone(), script: "", area: area.clone(), numbers: "", collation: "", numeric: "", first: "" } }
 
 /// Whether `list` has `s`.
 priv fn lists(list: [str], s: str) -> bool {
@@ -33,7 +44,7 @@ priv fn is_subtag(s: str, from: u64, to: u64) -> bool {
 priv fn read_locale(tag: str) -> Option<Locale> {
     let parts = tag.split("-")
     if !is_letters(parts[0]) || parts[0].len() < 2 || parts[0].len() > 3 { return .None }
-    let l = Locale { language: std.text.lower(parts[0]), script: "", area: "", numbers: "" }
+    let l = plain_locale(std.text.lower(parts[0]), "")
     let i: u64 = 1
     if i < parts.len() && parts[i].len() == 4 && is_letters(parts[i]) {
         l.script = "${std.text.upper(parts[i][0..1])}${std.text.lower(parts[i][1..])}"
@@ -60,7 +71,16 @@ priv fn read_locale(tag: str) -> Option<Locale> {
         let from = i
         let private = kind == "x"
         while i < parts.len() && is_subtag(parts[i], if private { 1 } else { 2 }, 8) {
-            if kind == "u" && std.text.lower(parts[i]) == "nu" && i + 1 < parts.len() && is_subtag(parts[i + 1], 3, 8) { l.numbers = std.text.lower(parts[i + 1]) }
+            if kind == "u" && parts[i].len() == 2 {
+                let value = if i + 1 < parts.len() && is_subtag(parts[i + 1], 3, 8) { std.text.lower(parts[i + 1]) } else { "" }
+                match std.text.lower(parts[i]) {
+                    "nu" => { l.numbers = move value }
+                    "co" => { l.collation = move value }
+                    "kn" => { l.numeric = if value.is_empty() { "true" } else { move value } }
+                    "kf" => { l.first = move value }
+                    _ => {}
+                }
+            }
             i += 1
         }
         if i == from { return .None }
@@ -69,11 +89,11 @@ priv fn read_locale(tag: str) -> Option<Locale> {
     .Some(l)
 }
 
-/// The language tags a locales argument lists, checked, with the first one read.
-priv fn chosen_locale(mut vm: Vm, code: Code, v: Value) -> Locale needs { Host } fails { Fault } {
+/// The language tags a locales argument lists, checked, with the first one read. A mistake starts with `by`.
+priv fn chosen_locale(mut vm: Vm, code: Code, v: Value, by: str = "") -> Locale needs { Host } fails { Fault } {
     let first: Option<Locale> = .None
     if v is .Null { fail type_error(mut vm, code, "Cannot convert undefined or null to object.") }
-    if v is .Str(_) { return checked_locale(mut vm, code, v)? }
+    if v is .Str(_) { return checked_locale(mut vm, code, v, by)? }
     if v is .Object(o) {
         let n = length_of(mut vm, code, o)?
         let i: u64 = 0
@@ -84,20 +104,20 @@ priv fn chosen_locale(mut vm: Vm, code: Code, v: Value) -> Locale needs { Host }
             let x = hold(mut vm, get(mut vm, code, v, o, k)?)
             if !(x is .Str(_) | .Object(_) | .Undefined) { fail type_error(mut vm, code, "Incorrect locale information provided") }
             if !(x is .Undefined) {
-                let l = checked_locale(mut vm, code, x)?
+                let l = checked_locale(mut vm, code, x, by)?
                 if first is .None { first = .Some(l) }
             }
             vm.roots.truncate(floor)
             i += 1
         }
     }
-    (move first) ?? Locale { language: "en", script: "", area: "US", numbers: "" }
+    (move first) ?? plain_locale("en", "US")
 }
 
-priv fn checked_locale(mut vm: Vm, code: Code, v: Value) -> Locale needs { Host } fails { Fault } {
+priv fn checked_locale(mut vm: Vm, code: Code, v: Value, by: str) -> Locale needs { Host } fails { Fault } {
     let s = choice_text(mut vm, code, v)?
     if s.len() <= 255 { if read_locale(s) is .Some(l) { return l } }
-    fail range_error(mut vm, code, "invalid language tag: $s")
+    fail range_error(mut vm, code, "${by}invalid language tag: $s")
 }
 
 /// The marks for numbers in locale `l` and numbering system `system`, or the locale's own system when that is empty
@@ -107,7 +127,7 @@ priv fn marks_of(l: Locale, system: str) -> u64 {
     if !system.is_empty() {
         if find_marks(l, "$system/") is .Some(i) { return i }
     }
-    find_marks(l, "") ?? find_marks(Locale { language: "und", script: "", area: "", numbers: "" }, "") ?? 0
+    find_marks(l, "") ?? find_marks(plain_locale("und", ""), "") ?? 0
 }
 
 priv fn find_marks(l: Locale, under: str) -> Option<u64> {

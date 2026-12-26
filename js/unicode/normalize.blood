@@ -49,6 +49,9 @@ pub fn Normalizer.new() -> Normalizer {
     n
 }
 
+/// One without tables, which is enough for ASCII.
+pub fn Normalizer.blank() -> Normalizer { Normalizer { canonical: Map.new(), compatible: Map.new(), classes: Map.new(), pairs: Map.new() } }
+
 pub fn Normalizer.class(n: Normalizer, c: u32) -> u32 { if c < 0x300 { 0 } else { n.classes.get_cloned(c) ?? 0 } }
 
 // Hangul syllables are composed by arithmetic.
@@ -59,7 +62,7 @@ priv const VOWEL: u32 = 0x1161
 priv const TRAIL: u32 = 0x11a7
 
 /// Appends the full decomposition of `c`. Its characters keep their order until [[Normalizer.reorder]].
-priv fn Normalizer.decompose(n: Normalizer, c: u32, compatible: bool, mut out: Vec<u32>) {
+pub fn Normalizer.decompose(n: Normalizer, c: u32, compatible: bool, mut out: Vec<u32>) {
     if c < 0xa0 {
         out.push(c)
         return
@@ -82,7 +85,7 @@ priv fn Normalizer.decompose(n: Normalizer, c: u32, compatible: bool, mut out: V
 }
 
 /// Puts each run of combining characters in the order of their classes.
-priv fn Normalizer.reorder(n: Normalizer, mut s: Vec<u32>) {
+pub fn Normalizer.reorder(n: Normalizer, mut s: Vec<u32>) {
     let i: u64 = 0
     while i < s.len() {
         if n.class(s[i]) == 0 {

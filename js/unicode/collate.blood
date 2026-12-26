@@ -1,0 +1,356 @@
+/// The order texts have for a reader: the root order of the Unicode Collation Algorithm for Latin letters, digits
+/// and punctuation, and the order of code points within any other script. [[LETTER_ORDERS]] has what languages
+/// change in it.
+namespace js
+
+/// Which differences count besides those of letters.
+@derive(Copy, Eq) priv enum Sensitivity { Base, Accent, Case, Variant }
+
+@derive(Copy)
+priv struct Collation {
+    sensitivity: Sensitivity
+    /// Whether a run of digits counts as the number it is.
+    numeric: bool
+    upper_first: bool
+    /// Whether spaces and punctuation are passed over.
+    skip_marks: bool
+    /// Whether ı is the lowercase of I, as in Turkish.
+    dotless: bool
+    /// The first and last characters of a script that comes before Latin, or zeros.
+    ahead: (u32, u32)
+}
+
+priv const PLAIN_COLLATION: Collation = Collation { sensitivity: .Variant, numeric: false, upper_first: false, skip_marks: false, dotless: false, ahead: (0, 0) }
+
+/// A letter with a place of its own: its decomposed lowercase text, its weights, and that of a letter it counts as
+/// followed by, or zero.
+priv struct OwnLetter { text: Vec<u32>, weight: u32, accent: u32, then: u32 }
+
+/// The weights of a character: its letter, or zero for an accent; its accent; and its case and form.
+@derive(Copy) priv struct Weights { letter: u32, accent: u32, form: u32 }
+
+// The weights of letters go up from spaces and punctuation over symbols and digits. Latin letters have room
+// between them for those that a language adds.
+priv const OTHER_MARKS: u32 = 0x100
+priv const W_SYMBOLS: u32 = 0x1_0000
+priv const MONEY_SIGNS: u32 = 0x3_0000
+priv const W_DIGITS: u32 = 0x20_0000
+priv const W_NUMBERS: u32 = 0x20_0100
+priv const LETTERS_AHEAD: u32 = 0x80_0000 + 0x20_0000
+priv const W_LETTERS: u32 = 0x100_0000
+priv const LETTER_ROOM: u32 = 16
+priv const W_OTHERS: u32 = 0x100_1000
+
+/// The accent of a letter without one, and those of a letter that counts as another with a stroke or a ligature.
+priv const PLAIN: u32 = 1
+priv const JOINED: u32 = 12
+priv const OTHER_ACCENTS: u32 = 16
+
+// Forms.
+priv const FORM_COMPATIBLE: u32 = 1
+priv const FORM_UPPER: u32 = 2
+
+/// Set on a character that stands for the one it decomposes to by compatibility only.
+priv const COMPATIBLE_BIT: u32 = 0x8000_0000
+
+/// Common punctuation in order, and symbols.
+priv const MARKS: [u32; 42] = [
+    '_', '-', 0x2013, 0x2014, ',', ';', ':', '!', '¡', '?', '¿', '.', '·', 0x27, '‘', '’', '‚', '‹', '›', '"', '“', '”', '„', '«', '»', '(', ')', '[', ']', '{', '}'
+    '§', '¶', '@', '*', '/', 0x5c, '&', '#', '%', '†', '•'
+]
+priv const SIGNS: [u32; 16] = ['`', '^', '°', '©', '®', '+', '±', '÷', '×', '<', '=', '>', '|', '¦', '~', '¬']
+priv const FIRST_MARK: u32 = 7
+
+/// The most common accents in order.
+priv const ACCENTS: [u32; 14] = [0x301, 0x300, 0x306, 0x302, 0x30c, 0x30a, 0x308, 0x30b, 0x303, 0x307, 0x338, 0x327, 0x328, 0x304]
+
+/// Letters that count as one or two others.
+priv const JOINED_LETTERS: [(u32, u32, u32); 7] = [('æ', 'a', 'e'), ('œ', 'o', 'e'), ('ø', 'o', 0), ('đ', 'd', 0), ('ð', 'd', 0), ('ł', 'l', 0), ('ħ', 'h', 0)]
+
+/// By language, or language and collation, the letters that follow a letter of the Latin alphabet. Those joined
+/// by = are the same letter with an accent or in another form, and what comes after > counts as the two letters before it.
+priv const LETTER_ORDERS: [(str, str); 27] = [
+    ("az", "c:ç e:ə g:ğ h:x:ı k:q o:ö s:ş u:ü z:w"), ("bs", "c:č:ć d:dž:đ l:lj n:nj s:š z:ž"), ("cs", "c:č h:ch r:ř s:š z:ž")
+    ("cy", "c:ch d:dd f:ff g:ng l:ll p:ph r:rh t:th"), ("da", "d=ð th>þ y=ü=ű z:æ=ä:ø=ö=ő=œ:å=aa"), ("de-phonebk", "ae>ä oe>ö ue>ü"), ("eo", "c:ĉ g:ĝ h:ĥ j:ĵ s:ŝ u:ŭ"), ("es", "n:ñ")
+    ("es-trad", "c:ch l:ll n:ñ"), ("et", "s:š:z:ž w:õ:ä:ö:ü"), ("fi", "y=ü z:å:ä=æ:ö=ø"), ("gl", "n:ñ"), ("hr", "c:č:ć d:dž:đ l:lj n:nj s:š z:ž")
+    ("hu", "c:cs d:dz:dzs g:gy l:ly n:ny o:ö=ő s:sz t:ty u:ü=ű z:zs"), ("is", "a:á d:ð e:é i:í o:ó u:ú y:ý z:þ:æ=ä:ö=ø:å"), ("lt", "c:č i=y s:š z:ž")
+    ("lv", "c:č g:ģ i=y k:ķ l:ļ n:ņ r:ŗ s:š z:ž"), ("nb", "d=ð th>þ y=ü=ű z:æ=ä:ø=ö=ő=œ:å=aa"), ("nn", "d=ð th>þ y=ü=ű z:æ=ä:ø=ö=ő=œ:å=aa"), ("no", "d=ð th>þ y=ü=ű z:æ=ä:ø=ö=ő=œ:å=aa")
+    ("pl", "a:ą c:ć e:ę l:ł n:ń o:ó s:ś z:ź:ż"), ("ro", "a:ă:â i:î s:ș=ş t:ț=ţ"), ("sk", "a:ä c:č h:ch o:ô r:ř s:š z:ž"), ("sl", "c:č:ć d:đ s:š z:ž")
+    ("sq", "c:ç d:dh e:ë g:gj l:ll n:nj r:rr s:sh t:th x:xh z:zh"), ("sv", "d=ð th>þ y=ü=ű z:å:ä=æ=ę:ö=ø=ő=œ=ô"), ("tr", "c:ç g:ğ h:ı o:ö s:ş u:ü")
+]
+
+/// The letters with places of their own in tailoring `tag`, such as "es-trad", or else in its language. The usual
+/// tailorings for lists and for searches change nothing here.
+priv fn own_letters(n: Normalizer, language: str, kind: str) -> Vec<OwnLetter> {
+    let out: Vec<OwnLetter> = []
+    let rules = ""
+    for x in LETTER_ORDERS { if x.0 == language || x.0 == "$language-$kind" { rules = x.1.clone() } }
+    if rules.is_empty() { return out }
+    for word in rules.split(" ") {
+        if word.byte(2) == '>' {
+            let two: [u8] = word
+            out.push(OwnLetter { text: decomposed(n, word[3..]), weight: latin(two[0].to_u32()), accent: JOINED, then: latin(two[1].to_u32()) })
+            continue
+        }
+        let base: u32 = 0
+        let place: u32 = 0
+        for letter in word.split(":") {
+            let accent = PLAIN
+            for same in letter.split("=") {
+                let text = decomposed(n, same)
+                if base == 0 { base = latin(text[0]) } else { out.push(OwnLetter { text: move text, weight: base + place, accent, then: 0 }) }
+                accent = if accent == PLAIN { JOINED } else { accent + 1 }
+            }
+            place += 1
+        }
+    }
+    out
+}
+
+priv fn decomposed(n: Normalizer, s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let t = Text.of(s)
+    for i in 0..t.len() { n.decompose(t.scalar(i), false, mut out) }
+    out
+}
+
+/// The script that comes before Latin in `language`, as its first and last characters.
+priv fn script_ahead(language: str) -> (u32, u32) {
+    for x in SCRIPTS_AHEAD { if x.0.contains(" $language ") { return (x.1, x.2) } }
+    (0, 0)
+}
+
+priv const SCRIPTS_AHEAD: [(str, u32, u32); 8] = [
+    (" be bg kk ky mk mn ru sr uk ", 0x400, 0x52f), (" el ", 0x370, 0x3ff), (" he ", 0x590, 0x5ff), (" ar fa ur ", 0x600, 0x6ff), (" hi mr ne ", 0x900, 0x97f)
+    (" hy ", 0x530, 0x58f), (" ka ", 0x10a0, 0x10ff), (" ko ", 0x1100, 0x11ff)
+]
+
+/// The weight of lowercase letter `c` of the Latin alphabet.
+@inline
+priv fn latin(c: u32) -> u32 { W_LETTERS + (c - 'a') * LETTER_ROOM }
+
+/// The weight of an ASCII character that is not a control character, and its form.
+@inline
+priv fn ascii_weights(c: u32) -> Weights {
+    if c >= 'a' && c <= 'z' { return Weights { letter: latin(c), accent: PLAIN, form: 0 } }
+    if c >= 'A' && c <= 'Z' { return Weights { letter: latin(c + 32), accent: PLAIN, form: FORM_UPPER } }
+    if c >= '0' && c <= '9' { return Weights { letter: W_DIGITS + c, accent: PLAIN, form: 0 } }
+    if c <= ' ' { return Weights { letter: if c == ' ' { 6 } else { c - 8 }, accent: PLAIN, form: 0 } }
+    sign_weights(c)
+}
+
+/// The weight of a character that is neither a letter nor a digit nor a space.
+priv fn sign_weights(c: u32) -> Weights {
+    for i in 0..MARKS.len() { if MARKS[i] == c { return Weights { letter: FIRST_MARK + i.to_u32(), accent: PLAIN, form: 0 } } }
+    for i in 0..SIGNS.len() { if SIGNS[i] == c { return Weights { letter: W_SYMBOLS + i.to_u32(), accent: PLAIN, form: 0 } } }
+    if c == '¢' || c == '$' || c == '£' || c == '¥' || c >= 0x20a0 && c < 0x20d0 { return Weights { letter: MONEY_SIGNS + c, accent: PLAIN, form: 0 } }
+    Weights { letter: if is_sign_mark(c) { OTHER_MARKS + c } else { W_SYMBOLS + c }, accent: PLAIN, form: 0 }
+}
+
+/// Whether the order passes over `c`: controls that are not spaces, soft hyphens, and marks for joining and direction.
+priv fn passed_over(c: u32) -> bool {
+    c < 9 || c > 13 && c < 32 || c >= 0x7f && c < 0xa0 && c != 0x85 || c == 0xad || c >= 0x200b && c <= 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c == 0xfeff
+}
+
+/// Whether `c`, which is not ASCII, is punctuation or a symbol, and sorts before digits.
+priv fn is_sign(c: u32) -> bool {
+    c >= 0xa1 && c < 0xc0 || c == 0xd7 || c == 0xf7 || c >= 0x2010 && c < 0x2c00 || c >= 0x2e00 && c < 0x3040 || c >= 0xfe30 && c < 0xfe70 || c >= 0x1f000 && c < 0x1fb00
+}
+
+/// Whether symbol `c` is punctuation.
+priv fn is_sign_mark(c: u32) -> bool {
+    c == 0xa1 || c == 0xa7 || c == 0xab || c == 0xb6 || c == 0xb7 || c == 0xbb || c == 0xbf || c >= 0x2010 && c <= 0x205e && c != 0x2044 && c != 0x2052 || c >= 0x2e00 && c < 0x2e80 || c >= 0x3001 && c <= 0x3003 || c >= 0x3008 && c <= 0x3011 || c >= 0xfe30 && c < 0xfe70
+}
+
+/// Goes through a text one weight at a time.
+priv struct Weigher {
+    /// The next unit of the text to read.
+    at: u64
+    /// Decomposed characters, of which those from `from` on are not weighed yet.
+    ready: Vec<u32>
+    from: u64
+    /// The second letter of what counts as two.
+    second: u32
+    /// How many digits are left of the number whose size was given last.
+    digits: u64
+}
+
+priv fn Weigher.new() -> Weigher { Weigher { at: 0, ready: [], from: 0, second: 0, digits: 0 } }
+
+/// The longest of the letters in [[LETTER_ORDERS]], decomposed.
+priv const LONGEST_LETTER: u64 = 4
+
+priv fn Weigher.next(mut w: Weigher, t: Text, c: Collation, own: [OwnLetter], n: Normalizer) -> Option<Weights> {
+    if w.second != 0 {
+        let letter = w.second
+        w.second = 0
+        return .Some(Weights { letter, accent: PLAIN, form: 0 })
+    }
+    while true {
+        if w.from >= w.ready.len() {
+            if w.at >= t.len() { return .None }
+            let u = t.unit(w.at).to_u32()
+            if u >= '0' && u <= '9' { return .Some(w.digit(t, c)) }
+            if u < 128 && own.is_empty() && !c.dotless && (w.at + 1 == t.len() || t.unit(w.at + 1) < 0x300) {
+                w.at += 1
+                if passed_over(u) { continue }
+                let x = ascii_weights(u)
+                if c.skip_marks && x.letter < W_SYMBOLS { continue }
+                return .Some(x)
+            }
+            w.fill(t, n)
+        } else if w.ready.len() - w.from < LONGEST_LETTER && !own.is_empty() { w.fill(t, n) }
+
+        let first = w.ready[w.from]
+        let x = first & ~COMPATIBLE_BIT
+        let form = if first != x { FORM_COMPATIBLE } else { 0 }
+        if c.dotless && x == 'I' && w.from + 1 < w.ready.len() && w.ready[w.from + 1] == 0x307 {
+            w.from += 2
+            return .Some(Weights { letter: latin('i'), accent: PLAIN, form: FORM_UPPER })
+        }
+        if own_at(w.ready, w.from, own, c.dotless) is .Some(i) {
+            w.from += own[i].text.len()
+            w.second = own[i].then
+            return .Some(Weights { letter: own[i].weight, accent: own[i].accent, form: form + if lower_of(x, c.dotless) == x { 0 } else { FORM_UPPER } })
+        }
+        w.from += 1
+        if passed_over(x) { continue }
+        if n.class(x) != 0 { return .Some(Weights { letter: 0, accent: accent_weight(x), form: 0 }) }
+        if x < 128 || is_sign(x) {
+            let y = if x < 128 { ascii_weights(x) } else { sign_weights(x) }
+            if c.skip_marks && y.letter < W_SYMBOLS { continue }
+            return .Some(Weights { form: y.form + form, ..y })
+        }
+        let low = fold_case(x, true)
+        if low != x { form += FORM_UPPER }
+        for j in JOINED_LETTERS {
+            if j.0 == low {
+                if j.2 != 0 { w.second = latin(j.2) }
+                return .Some(Weights { letter: latin(j.1), accent: JOINED, form })
+            }
+        }
+        if low == 'ß' {
+            w.second = latin('s')
+            return .Some(Weights { letter: latin('s'), accent: PLAIN, form: form + FORM_COMPATIBLE })
+        }
+
+        // Letters whose code points are out of order. и with a breve is й, a letter of its own.
+        if low == 'ı' { return .Some(Weights { letter: latin('i') + LETTER_ROOM / 2, accent: PLAIN, form }) }
+        if low == 'ə' { return .Some(Weights { letter: latin('e') + LETTER_ROOM / 2, accent: PLAIN, form }) }
+        if low == 'и' && w.from < w.ready.len() && w.ready[w.from] == 0x306 {
+            w.from += 1
+            low = 'й'
+        }
+        if low >= c.ahead.0 && low <= c.ahead.1 { return .Some(Weights { letter: LETTERS_AHEAD + low, accent: PLAIN, form }) }
+        if x >= 0x30a1 && x <= 0x30f6 { return .Some(Weights { letter: W_OTHERS + x - 0x60, accent: PLAIN, form: form + FORM_UPPER }) }
+        return .Some(Weights { letter: W_OTHERS + low, accent: PLAIN, form })
+    }
+    .None
+}
+
+/// Weighs the digit at `w.at`. When numbers count, the size of one comes first, so that the longer is the greater.
+priv fn Weigher.digit(mut w: Weigher, t: Text, c: Collation) -> Weights {
+    if c.numeric && w.digits == 0 {
+        while w.at + 1 < t.len() && t.unit(w.at) == '0' && is_digit_at(t, w.at + 1) { w.at += 1 }
+        while is_digit_at(t, w.at + w.digits) { w.digits += 1 }
+        return Weights { letter: W_NUMBERS + std.num.min(w.digits, 0x70_0000).to_u32(), accent: PLAIN, form: 0 }
+    }
+    if w.digits > 0 { w.digits -= 1 }
+    w.at += 1
+    ascii_weights(t.unit(w.at - 1).to_u32())
+}
+
+priv fn is_digit_at(t: Text, i: u64) -> bool { i < t.len() && t.unit(i) >= '0' && t.unit(i) <= '9' }
+
+/// Decomposes more of the text, up to a digit or a character that starts anew. Reads at least one character.
+priv fn Weigher.fill(mut w: Weigher, t: Text, n: Normalizer) {
+    let rest = w.ready.view_of()[w.from..].to_vec()
+    w.ready = move rest
+    w.from = 0
+    while w.at < t.len() && !(is_digit_at(t, w.at)) {
+        let c = t.scalar(w.at)
+        if w.ready.len() >= LONGEST_LETTER * 2 && n.class(c) == 0 { break }
+        w.at += scalar_units(c)
+        let parts: Vec<u32> = []
+        n.decompose(c, false, mut parts)
+        for x in parts {
+            let k = w.ready.len()
+            n.decompose(x, true, mut w.ready)
+            if w.ready[k] != x { for i in k..w.ready.len() { if n.class(w.ready[i]) == 0 { w.ready[i] |= COMPATIBLE_BIT } } }
+        }
+    }
+    n.reorder(mut w.ready)
+}
+
+/// The longest of the letters `own` that the characters from `from` on start with.
+priv fn own_at(ready: [u32], from: u64, own: [OwnLetter], dotless: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let size: u64 = 0
+    for i in 0..own.len() {
+        let text: [u32] = own[i].text
+        if text.len() <= size || from + text.len() > ready.len() { continue }
+        let same = true
+        for k in 0..text.len() { if lower_of(ready[from + k], dotless) != text[k] { same = false } }
+        if same {
+            best = .Some(i)
+            size = text.len()
+        }
+    }
+    best
+}
+
+priv fn lower_of(c: u32, dotless: bool) -> u32 { if dotless && c == 'I' { 'ı' } else { fold_case(c, true) } }
+
+priv fn accent_weight(c: u32) -> u32 {
+    for i in 0..ACCENTS.len() { if ACCENTS[i] == c { return PLAIN + 1 + i.to_u32() } }
+    OTHER_ACCENTS + c
+}
+
+/// [[collate]] for ASCII in the root order, where equal characters weigh the same wherever they are. Gives nothing for
+/// text with a control character that is passed over, unless what comes before it settles the order.
+priv fn collate_ascii(a: [u8], b: [u8]) -> Option<(Ordering, u64)> {
+    let form: Ordering = .Equal
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] == b[i] { continue }
+        let (c, d) = (a[i].to_u32(), b[i].to_u32())
+        if passed_over(c) || passed_over(d) { return .None }
+        let (x, y) = (ascii_weights(c), ascii_weights(d))
+        if x.letter != y.letter { return .Some((x.letter.cmp(y.letter), i)) }
+        if form == .Equal { form = x.form.cmp(y.form) }
+    }
+    for i in n..a.len() { if passed_over(a[i].to_u32()) { return .None } }
+    for i in n..b.len() { if passed_over(b[i].to_u32()) { return .None } }
+    .Some((if a.len() != b.len() { a.len().cmp(b.len()) } else { form }, a.len() + b.len()))
+}
+
+/// Compares `a` and `b`, and gives how many characters it went over. Accents count only where the letters are the
+/// same, and case only where the accents are too.
+priv fn collate(a: Text, b: Text, c: Collation, own: [OwnLetter], n: Normalizer) -> (Ordering, u64) {
+    let work: u64 = 0
+    for level in 0..3u64 {
+        if level == 1 && (c.sensitivity is .Base | .Case) || level == 2 && (c.sensitivity is .Base | .Accent) { continue }
+        let (x, y) = (Weigher.new(), Weigher.new())
+        while true {
+            let p = x.next_at(level, a, c, own, n)
+            let q = y.next_at(level, b, c, own, n)
+            if p != q || p == 0 {
+                work += x.at + y.at
+                if p != q { return (p.cmp(q), work) }
+                break
+            }
+        }
+    }
+    (.Equal, work)
+}
+
+/// The next weight that counts at `level`, plus one, or zero at the end.
+priv fn Weigher.next_at(mut w: Weigher, level: u64, t: Text, c: Collation, own: [OwnLetter], n: Normalizer) -> u32 {
+    while w.next(t, c, own, n) is .Some(x) {
+        if level == 1 { return x.accent + 1 }
+        if x.letter == 0 { continue }
+        if level == 0 { return x.letter + 1 }
+        return (if c.upper_first { x.form ^ FORM_UPPER } else { x.form }) + 1
+    }
+    0
+}

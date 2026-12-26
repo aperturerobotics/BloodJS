@@ -202,34 +202,52 @@ priv fn string_ends_with(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
 priv fn string_locale_compare(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = this_str(mut vm, code, a, "localeCompare")?
     let m = arg_str(mut vm, code, a, 0)?
+    let c = PLAIN_COLLATION
+    let tailoring = ""
+    if a.count > 1 {
+        let l = chosen_locale(mut vm, code, arg(vm, a, 1), "String.localeCompare: ")?
+        c = read_collation(mut vm, code, mut l, arg(vm, a, 2))?
+        tailoring = "${l.language}-${l.collation}"
+        if tailoring != vm.tables.own_name {
+            if vm.tables.normal is .None { vm.tables.normal = .Some(Normalizer.new()) }
+            if vm.tables.normal is .Some(n) { vm.tables.own = own_letters(n, l.language, l.collation) }
+            vm.tables.own_name = tailoring.clone()
+        }
+    }
     flatten(mut vm.heap, m)
-    .Num(match collate(text_of(vm.heap, s), text_of(vm.heap, m)) { .Less => -1.0, .Equal => 0.0, .Greater => 1.0 })
+    let (x, y) = (text_of(vm.heap, s), text_of(vm.heap, m))
+    let own: [OwnLetter] = if tailoring.is_empty() { [] } else { vm.tables.own }
+    let got: (Ordering, u64) = (.Equal, 0)
+    if x is .Ascii(p) && y is .Ascii(q) {
+        let quick = if a.count > 1 { Option<(Ordering, u64)>.None } else { collate_ascii(p, q) }
+        got = quick ?? collate(x, y, c, own, Normalizer.blank())
+    } else {
+        if vm.tables.normal is .None { vm.tables.normal = .Some(Normalizer.new()) }
+        if vm.tables.normal is .Some(n) { got = collate(x, y, c, own, n) }
+    }
+    spend(mut vm.heap, got.1 / 8)
+    .Num(match got.0 { .Less => -1.0, .Equal => 0.0, .Greater => 1.0 })
 }
 
-/// Orders texts as a reader would: by letter first, then by case, lowercase before uppercase.
-priv fn collate(a: Text, b: Text) -> Ordering {
-    let n = std.num.min(a.len(), b.len())
-    for i in 0..n {
-        let o = collate_key(a.unit(i)).cmp(collate_key(b.unit(i)))
-        if o != .Equal { return o }
+/// What a language tag's keywords and the options say about comparing. A collation in the options goes into `l`.
+priv fn read_collation(mut vm: Vm, code: Code, mut l: Locale, v: Value) -> Collation needs { Host } fails { Fault } {
+    let by = "String.localeCompare: "
+    let c = read_choices(mut vm, code, v, ["usage", "localeMatcher", "collation", "numeric", "caseFirst", "sensitivity", "ignorePunctuation"])?
+    let _ = choose(mut vm, code, c[0], "${by}usage", ["sort", "search"])?
+    let _ = choose(mut vm, code, c[1], "${by}localeMatcher", ["lookup", "best fit"])?
+    if !(c[2] is .Undefined) {
+        l.collation = std.text.lower(choice_text(mut vm, code, c[2])?)
+        for p in l.collation.split("-") { if !is_subtag(p, 3, 8) { fail range_error(mut vm, code, "${by}collation is not a well-formed collation value") } }
     }
-    let o = a.len().cmp(b.len())
-    if o != .Equal { return o }
-    for i in 0..n {
-        let o = b.unit(i).cmp(a.unit(i))
-        if o != .Equal { return o }
+    let first = choose(mut vm, code, c[4], "${by}caseFirst", ["upper", "lower", "false"])?
+    Collation {
+        numeric: if c[3] is .Undefined { l.numeric == "true" } else { truthy(vm, c[3]) }
+        upper_first: match first { .Some(i) => i == 0, .None => l.first == "upper" || l.first.is_empty() && l.language == "da" }
+        sensitivity: match choose(mut vm, code, c[5], "${by}sensitivity", ["base", "accent", "case", "variant"])? ?? 3 { 0 => .Base, 1 => .Accent, 2 => .Case, _ => .Variant }
+        skip_marks: if c[6] is .Undefined { l.language == "th" } else { truthy(vm, c[6]) }
+        ahead: script_ahead(l.language)
+        dotless: l.language == "tr" || l.language == "az"
     }
-    .Equal
-}
-
-/// Spaces, then punctuation, digits and letters without regard to case.
-priv fn collate_key(u: u16) -> u32 {
-    let c = u.to_u32()
-    if c >= 'A' && c <= 'Z' { return 0x300 + c + 32 }
-    if c >= 'a' && c <= 'z' { return 0x300 + c }
-    if c >= '0' && c <= '9' { return 0x200 + c }
-    if c < 128 { return c }
-    0x1000 + c
 }
 
 // Slicing.

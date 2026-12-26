@@ -593,6 +593,7 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
         if cap > 0 && has_room(vm, cap) {
             let orow = vm.heap.objs.index(out)
             vm.heap.objs.slots[orow].value.items.reserve(cap)
+            grow(mut vm.heap, cap * 16)
         }
     }
     for i in 0..n {

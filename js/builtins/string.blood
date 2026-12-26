@@ -62,6 +62,10 @@ priv fn string_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault
 priv fn string_value_of(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { string_to_string(mut vm, code, a)? }
 
 priv fn string_from_char_code(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    if a.count == 1 {
+        let u = (to_uint32(arg_num(mut vm, code, a, 0)?) & 0xffff).to_u16()
+        return .Str(unit_str(mut vm.heap, u))
+    }
     let out = TextBuilder.new()
     for i in 0..a.count { out.push_unit((to_uint32(arg_num(mut vm, code, a, i)?) & 0xffff).to_u16()) }
     text_value(mut vm, out.finish())

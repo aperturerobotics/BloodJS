@@ -456,3 +456,8 @@ test "paths with many segments" {
 test "using in a loop" {
     check(r#"let n = 0; for (let i = 0; i < 2000; i++) { using x = { [Symbol.dispose]() { n += i } }, y = null } return n"#, r#"1999000"#)
 }
+
+test "a string made in parts is the same key" {
+    check(r#"const m = new Map(), o = {}; for (let i = 0; i < 300; i++) { const k = 'key' + i, j = ['ke', 'y', i].join(''); m.set(k, i); o[j] = (o[k] ?? 0) + i; if (m.get(j) !== i || !(j in o)) return i; } let n = 0; for (let i = 0; i < 300; i++) { n += m.get('k' + ('ey' + i)) + o['key'.concat(i)]; if (i % 2) { m.delete('key' + i); delete o['key' + i] } } const wide = 'é'.repeat(3); m.set(wide, 1); o[wide] = 2; return [n, m.size, Object.keys(o).length, m.get('éé' + 'é'), o['é' + 'éé'], m.has('key1'), 'key2' in o]"#, r#"[89700,151,151,1,2,false,true]"#)
+    check(r#"const long = 'x'.repeat(40); return [1 + 'a', 'a' + 1, 'a' + -0, 'a' + 1.5, 'a' + NaN, -7 + 'b', 'é' + 1, 1 + 'é', '\u4e2d' + 12, (long + 1).length, (1 + long).length, (long + 1).endsWith('x1'), 'a' + 1e21, 1e-7 + '', '' + 5, ('a' + 1) === 'a1', { a1: 3 }['a' + 1], String.fromCharCode(65), String.fromCharCode(0x4e2d), String.fromCharCode(65537) === '\x01', String.fromCharCode('66'), String.fromCharCode(NaN) === '\0', String.fromCharCode(-1) === '\uffff', String.fromCharCode(0xd83d) + String.fromCharCode(0xde00), String.fromCharCode()]"#, r#"["1a","a1","a0","a1.5","aNaN","-7b","é1","1é","中12",41,41,true,"a1e+21","1e-7","5",true,3,"A","中",true,"B",true,true,"😀",""]"#)
+}

@@ -229,7 +229,14 @@ priv fn enter_native(mut vm: Vm, code: Code, n: Native, argc: u64, target: Value
     let r = call_native(mut vm, code, n, Args { base: base.to_u32(), count: argc.to_u32(), target })?
     vm.roots.truncate(floor)
     vm.stack.truncate(base - 2)
-    vm.stack.push(r)
+
+    // Written by its parts, as the built-in wrote it: reading it whole would wait for those writes.
+    match r {
+        .Num(x) => vm.stack.push(.Num(x))
+        .Str(s) => vm.stack.push(.Str(s))
+        .Object(o) => vm.stack.push(.Object(o))
+        _ => vm.stack.push(r)
+    }
 }
 
 /// Calls `f` from a built-in and waits for the result.

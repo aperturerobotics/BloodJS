@@ -465,6 +465,11 @@ priv fn add_slow(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     let a = vm.stack[n - 2]
     let b = vm.stack[n - 1]
     if a is .Str(_) || b is .Str(_) {
+        if joined_num(vm, a, b) is .Some(t) {
+            vm.stack.truncate(n - 1)
+            vm.stack[n - 2] = .Str(add_str(mut vm.heap, move t))
+            return
+        }
         let s = to_str(mut vm, code, a)?
         let t = to_str(mut vm, code, b)?
         if str_len(vm.heap, s) + str_len(vm.heap, t) > MAX_STRING { fail range_error(mut vm, code, "Invalid string length") }
@@ -475,6 +480,25 @@ priv fn add_slow(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     let r = arith(mut vm, code, .Add, a, b)?
     vm.stack.truncate(n - 1)
     vm.stack[n - 2] = r
+}
+
+/// The text of a short ASCII string and a number put together, which needs no string for the number alone.
+priv fn joined_num(vm: Vm, a: Value, b: Value) -> Option<Text> {
+    if a is .Str(s) {
+        let .Num(x) = b else { return .None }
+        if str_len(vm.heap, s) >= ROPE_MIN { return .None }
+        let .Ascii(t) = text_of(vm.heap, s) else { return .None }
+        let out = t.clone()
+        push_num(mut out, x)
+        return .Some(.Ascii(move out))
+    }
+    let .Num(x) = a else { return .None }
+    let .Str(s) = b else { return .None }
+    if str_len(vm.heap, s) >= ROPE_MIN { return .None }
+    let .Ascii(t) = text_of(vm.heap, s) else { return .None }
+    let out = num_to_str(x)
+    out.push(t)
+    .Some(.Ascii(move out))
 }
 
 /// Any binary operator on the top two operands, which stay in place while they convert.

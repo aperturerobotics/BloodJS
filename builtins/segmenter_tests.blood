@@ -46,12 +46,18 @@ test "Intl.Segmenter grapheme, word, sentence, containing, resolvedOptions, and 
 
 test "Intl.Segmenter joins only emoji over a ZWJ" {
     let r = eval("""
-        // GB11: a+ZWJ+b must NOT join into one grapheme, while emoji ZWJ does
+        // GB9/GB11: a+ZWJ+b is 2 graphemes (a+ZWJ, b); emoji ZWJ and copyright ZWJ join; RI does not
         let seg = new Intl.Segmenter("en", { granularity: "grapheme" });
         let nonEmoji = [...seg.segment("a\\u200Db")].map(x => x.segment);
-        if (nonEmoji.length !== 3) throw new Error("non-emoji ZWJ joined: " + nonEmoji.length);
+        if (nonEmoji.length !== 2 || nonEmoji[0] !== "a\\u200D" || nonEmoji[1] !== "b") {
+            throw new Error("non-emoji ZWJ: " + JSON.stringify(nonEmoji));
+        }
         let emojiZwj = [...seg.segment("\\u{1F469}\\u200D\\u{1F52C}")].map(x => x.segment);
         if (emojiZwj.length !== 1) throw new Error("emoji ZWJ split: " + emojiZwj.length);
+        let copyZwj = [...seg.segment("\\u00A9\\u200D\\u00AE")].map(x => x.segment);
+        if (copyZwj.length !== 1) throw new Error("copyright ZWJ split: " + copyZwj.length);
+        let riZwj = [...seg.segment("\\u{1F1FA}\\u200D\\u{1F1F8}")].map(x => x.segment);
+        if (riZwj.length !== 2) throw new Error("RI ZWJ joined: " + riZwj.length);
 
         return "ok";
     """, Limits { stress: true })

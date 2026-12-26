@@ -218,14 +218,25 @@ priv fn message_port_post_message(mut vm: Vm, code: Code, a: Args) -> Value need
     let _ = hold_obj(mut vm, port)
     let xfer_arg = arg(vm, a, 1)
     if !(xfer_arg is .Undefined) {
-        let xfer_list: Value = if xfer_arg is .Object(xo) && !(kind_of(vm.heap, xo) is .Array) {
-            let tv = get(mut vm, code, xfer_arg, xo, name(mut vm.heap, "transfer"))?
-            if tv is .Undefined { .Undefined } else { tv }
+        let xfer_list: Value = if xfer_arg is .Object(xo) {
+            let _ = hold_obj(mut vm, xo)
+            if kind_of(vm.heap, xo) is .Array {
+                xfer_arg
+            } else {
+                let it_m = get(mut vm, code, xfer_arg, xo, S_ITERATOR)?
+                if !is_nullish(it_m) {
+                    xfer_arg
+                } else {
+                    let tv = get(mut vm, code, xfer_arg, xo, name(mut vm.heap, "transfer"))?
+                    if tv is .Undefined { .Undefined } else { hold(mut vm, tv) }
+                }
+            }
         } else { xfer_arg }
         if !(xfer_list is .Undefined) {
             let at = iter_operands(mut vm, code, xfer_list)?
             let seen_ids: Set<u64> = Set.new()
             while iter_next(mut vm, code, at)? is .Some(raw) {
+                let _ = hold(mut vm, raw)
                 tick(mut vm, code)?
                 let .Object(to) = raw else {
                     iter_close_quiet(mut vm, code, at)?

@@ -85,6 +85,28 @@ test "MessagePort isolates its listeners and checks transfer lists" {
         try { ch.port1.postMessage("x", [ch.port1]); } catch (e) { selfXfer = e instanceof TypeError; }
         if (!badXfer || !dupXfer || !selfXfer) throw new Error("xfer: " + badXfer + "," + dupXfer + "," + selfXfer);
 
+        // Non-array iterable transfer list (Set / custom iterable) is validated and closed on error
+        let closedIter = false;
+        let badIterErr = false;
+        let badIter = {
+            [Symbol.iterator]() {
+                return {
+                    i: 0,
+                    next() {
+                        if (this.i++ === 0) return { value: {}, done: false };
+                        return { done: true };
+                    },
+                    return() { closedIter = true; return { done: true }; }
+                };
+            }
+        };
+        try { ch.port1.postMessage("x", badIter); } catch (e) { badIterErr = e instanceof TypeError; }
+        if (!badIterErr || !closedIter) throw new Error("iter xfer: " + badIterErr + "," + closedIter);
+        ch.port1.postMessage("x", new Set([ab]));
+        let badSetErr = false;
+        try { ch.port1.postMessage("x", new Set([{}])); } catch (e) { badSetErr = e instanceof TypeError; }
+        if (!badSetErr) throw new Error("set xfer");
+
         return "ok";
     """, Limits { stress: true })
     assert r == "\"ok\""

@@ -131,6 +131,9 @@ test "a built-in that catches a throw goes back to where it was" {
     check_levels(r#"Promise.race(bad)"#)
     check_levels(r#"Promise.resolve(1).then(() => bad)"#)
     check_levels(r#"Promise.resolve(1).then(new Proxy(() => 1, { apply() { throw 1 } }))"#)
+}
+
+test "Promise.try, a generator or an iterator that catches a throw goes back to where it was" {
     check_levels(r#"Promise.try(() => bad)"#)
     check_levels(r#"Promise.try(new Proxy(() => 1, { apply: bad }))"#)
     check_levels(r#"g().next()"#)

@@ -3,7 +3,7 @@ namespace js
 
 /// A JavaScript value, 16 bytes and `Copy`. `Hole` and `Cell` never reach a program: a hole is an
 /// uninitialized binding or a missing array element, and a cell is a captured variable in its slot.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub enum Value {
     Undefined
     Null
@@ -19,7 +19,7 @@ pub enum Value {
 
 /// A property key: an interned string, a symbol, or an array index. One word, so keys compare in one
 /// instruction: the kind is in the top two bits, then a name's generation, then its slot or number.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct Key { priv bits: u64 }
 
 priv const KEY_SYMBOL: u64 = 1u64 << 62
@@ -40,11 +40,13 @@ priv const KEY_GONE: Key = Key { bits: 3u64 << 62 }
 
 /// A string's content. Concatenation makes a `Rope` and copies nothing until something reads the
 /// text, so building a string piece by piece is linear.
+@derive(bind.Pack)
 priv enum StrBody {
     Flat(Text)
     Rope { left: StrId, right: StrId, len: u32 }
 }
 
+@derive(bind.Pack)
 priv struct Str {
     body: StrBody
     /// The interned string with this text, once it has been looked up; an interned one names itself.
@@ -57,8 +59,10 @@ impl std.Default for Str {
 
 /// Interned strings by content: an open-addressed table, at most half full. An entry has the hash of the
 /// text in its high half and the string's slot plus one in its low half, so that moving it reads no text.
+@derive(bind.Pack)
 priv struct Atoms { table: Vec<u64>, count: u64 }
 
+@derive(bind.Pack)
 priv struct Symbol {
     /// The description, absent for `Symbol()`.
     text: Option<Text>

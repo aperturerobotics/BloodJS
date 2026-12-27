@@ -9,6 +9,7 @@ priv layer CountingBytes: Host {
         for i in 0..n { out.push((i & 0xff).to_u8()) }
         .Some(out)
     }
+    fn call(_name: str, _args: str) -> Reply { .Nothing }
 }
 
 test "crypto.randomUUID format and URLSearchParams scans respect gc stress and step limits" {

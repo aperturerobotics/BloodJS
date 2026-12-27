@@ -421,7 +421,7 @@ priv fn heap_bytes(h: Heap) -> u64 {
         if h.strs.slots[i].gen & 1 == 0 { continue }
         n += STR_BYTES + (if h.strs.slots[i].value.body is .Flat(t) { text_bytes(t) } else { 0 })
     }
-    for i in 0..h.bigs.slots.len() { if h.bigs.slots[i].gen & 1 == 1 { n += big_bytes(h.bigs.slots[i].value) } }
+    for i in 0..h.bigs.slots.len() { if h.bigs.slots[i].gen & 1 == 1 { n += big_bytes(h.bigs.slots[i].value.n) } }
     for s in h.shapes { if s.live { n += shape_bytes(s) } }
     for s in h.symbols { if s.live { n += 48 + (if s.text is .Some(t) { text_bytes(t) } else { 0 }) } }
     n += (h.pending_finalizers.len() - h.pending_finalizer_head) * PENDING_FINALIZER_BYTES

@@ -1,0 +1,66 @@
+/// Calls of the functions an embedder defines. What crosses is JSON text both ways, never a live object, so
+/// neither side can change what the other holds.
+namespace js
+
+priv fn host_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let name = ""
+    if vm.stack[a.base - 2] is .Object(f) {
+        if item(vm.heap, f, 0) is .Str(s) { name = flat_text(mut vm, s).to_utf8() }
+    }
+    let args = args_json(mut vm, code, a)?
+    spend(mut vm.heap, args.len() / 16)
+    let reply = Host.call(name, args)
+
+    // The host may have taken any time over it.
+    refuel(mut vm, code)?
+    match reply {
+        .Nothing => .Undefined
+        .Json(text) => {
+            if text.len() > MAX_STRING { fail text_refused(mut vm, code, text.len()) }
+            spend(mut vm.heap, text.len() / 16)
+            let r = Reader { text: Text.of(text), at: 0 }
+            let (v, _) = parse_json(mut vm, code, mut r, false)?
+            v
+        }
+        .Throw { name: kind, message } => fail host_error(mut vm, code, kind, message)
+    }
+}
+
+/// The arguments of a call as a JSON array. One that JSON leaves out crosses as `null`, as in an array.
+priv fn args_json(mut vm: Vm, code: Code, a: Args) -> str needs { Host } fails { Fault } {
+    let out = TextBuilder.new()
+    let inside: Vec<ObjId> = []
+    out.push_str("[")
+    for i in 0..a.count {
+        tick(mut vm, code)?
+        if i > 0 { out.push_str(",") }
+        let floor = vm.roots.len()
+        let v = arg(vm, a, i)
+        let x = crossing(mut vm, code, v, index_key(i), .Argument)?
+        cross_with(mut vm, code, mut out, x, .Argument, mut inside)?
+        vm.roots.truncate(floor)
+    }
+    out.push_str("]")
+    out.finish().to_utf8()
+}
+
+/// The error a host function throws: a built-in one when `name` is its name, else an `Error` called `name`.
+priv fn host_error(mut vm: Vm, code: Code, name: str, message: str) -> Fault {
+    let kind: ErrorKind = match name {
+        "TypeError" => .TypeError
+        "RangeError" => .RangeError
+        "ReferenceError" => .ReferenceError
+        "SyntaxError" => .SyntaxError
+        "EvalError" => .EvalError
+        "URIError" => .URIError
+        _ => .Error
+    }
+    let f = throw_error(mut vm, code, kind, message)
+    if kind == .Error && name != "" && name != "Error" {
+        if f is .Throw(.Object(e)) {
+            let n = str_value(mut vm.heap, name)
+            add_missing(mut vm.heap, e, K_NAME, n, F_HIDDEN)
+        }
+    }
+    f
+}

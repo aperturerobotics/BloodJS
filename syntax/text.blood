@@ -5,6 +5,7 @@ namespace js
 
 /// Text in the narrowest form that holds it. `Wide` always has a unit past 0x7f, so equal texts
 /// have equal forms and `len` and `unit` are O(1) for both.
+@derive(bind.Pack)
 pub enum Text {
     Ascii(str)
     Wide(Vec<u16>)

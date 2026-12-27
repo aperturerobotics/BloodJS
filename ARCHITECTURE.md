@@ -11,15 +11,16 @@ package went, what differs on purpose and what comes next.
     Ending ◀─ crossing to JSON ◀───────────── Vm: stack, frames, heap, job queue ◀────────┘
 
 A program is the body of an async function. It may `await` and `return` at its top level, and a
-program that ends in an expression statement returns that value. `js.run_source(source, limits)` is
-the whole API. It answers with an `Ending`: returned JSON, a thrown value, a rejected source with its
-line and column, or the limit that stopped the run.
+program that ends in an expression statement returns that value. `js.run_source(source, limits)` runs one
+program in a machine of its own. `js.Session` keeps a machine and runs source after source in it. Both
+answer with an `Ending`: returned JSON, a thrown value, a rejected source with its line and column, or the
+limit that stopped the run.
 
 ## Decisions
 
 **The package has no capabilities.** `package.blood` declares `caps: []`, so the Blood compiler
 refuses any file, socket, clock or random source in the engine. A program sees the outside only
-through the `js.Host` service: `log`, `now_ms`, `random` and `random_bytes`. The embedder provides a layer for it, and
+through the `js.Host` service: `log`, `now_ms`, `random`, `random_bytes` and `call`. The embedder provides a layer for it, and
 functions that can reach the host say so with `needs { Host }`.
 
 **Heap values are ids, not references.** An `ObjId` or `StrId` is a slot and a generation. Blood frees
@@ -82,6 +83,30 @@ limit by about that much before the collector looks. `final_check` looks once mo
 An array that takes many elements at once asks `has_room` or `take_room` first, before it allocates them, and
 a write far past the end of an array that would not fit makes the array sparse.
 
+**A session links each turn into one `Code`.** A turn is compiled against the lengths of the session's
+tables, so its instructions name entries by their final numbers and nothing is patched afterwards. A
+top-level `var` or function is a property of the global object. A `let`, `const`, class or import lives in a
+cell that `Publish` offers, and `vm/scope.blood` puts it in the session's scope only if the turn ends well.
+Later turns find names when they run, the scope before the global object. Publishing clears the inline
+caches, because a binding may now hide a global that a cache answers for. Once code has doubled since the
+last search, `drop_dead_units` frees the turns that left no function behind. A freed turn that has a live
+one after it keeps empty entries, because instructions name entries by number.
+
+**A host function is a name.** `Session.define` makes a built-in, `HostCall`, that holds its name and passes
+it to `Host.call` with its arguments as JSON. The heap holds no pointer to the host, so the engine still
+has no capabilities, and a restored session needs nothing bound again. The machine checks the clock when
+the call returns.
+
+**A snapshot is a write of the arenas.** Between turns nothing runs, ids are numbers and waiting functions
+keep their frames on the heap, so `snapshot.blood` packs each table as it is and follows no reference. A
+built-in is written as its number, so the bytes mean something only to the build that wrote them. The
+header holds a digest of a new machine's heap, which changes with the built-ins, and of
+`SNAPSHOT_FORMAT`. **Raise `SNAPSHOT_FORMAT` when an instruction changes its place or meaning, or when the
+packed fields change**, because the digest does not see that. A second digest finds damage. Neither finds
+tampering, so an embedder must restore only bytes it kept safe. In a release build on one busy server, a
+new session took 90 KB, 2.4 ms to save and 1.6 ms to restore. One holding 200,000 small objects took
+8.3 MB, 69 ms and 56 ms.
+
 ## Modules
 
 | BloodJS | What it does | IsoJS packages |
@@ -94,11 +119,14 @@ a write far past the end of an array that would not fit makes the array sparse.
 | `vm` | interpreter, calls, properties, conversion, iteration, coroutines, jobs | `vm`, `exec`, `runtime` |
 | `web` | the URL parser, host names, form encoding | `builtins/web` |
 | `builtins` | the standard library | `builtins/*` |
-| `engine.blood` | public API, results as JSON | `core`, `engine`, `isojs.go` |
+| `engine.blood` | `run_source`, results as JSON | `core`, `engine`, `isojs.go` |
+| `session.blood`, `vm/scope.blood` | turns and the names they share | `sessions` |
+| `snapshot.blood` | a session as bytes | `snapshot` |
+| `builtins/host.blood` | calls of the embedder's functions | `hostfunc` |
 | `cmd/bloodjs` | the command | `cmd/isojs` |
 | `conformance` | IsoJS's recorded cases, as a ratchet | `conformance` |
 
-IsoJS's `sessions`, `snapshot`, `hostfunc`, `foundation` and `std` have no counterpart yet. Its `gpu`,
+IsoJS's `foundation` and `std` have no counterpart yet. Its `gpu`,
 `mobile`, `mobilegpu` and `live` packages are outside this rewrite.
 
 `perl tools/unicode.pl > unicode/tables.blood` writes the Unicode tables from the data that comes with
@@ -146,6 +174,10 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 ## Known gaps
 
+- A host function replies before the program goes on. It cannot return a promise, wait
+  durably or belong to a namespace, as IsoJS's can.
+- An embedder cannot supply modules.
+- A snapshot is taken between turns, never inside one.
 - No `export`, private members, static blocks or TypeScript. An `import` finds only what the host already
   provides: a global by its module name, or `url`, `util` and `buffer`.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
@@ -165,9 +197,9 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 1. **Core** (done): syntax, bytecode, machine, collector, objects, built-ins, promises, the ratchet.
 2. **ECMAScript parity**: private members and static blocks. IsoJS refuses both, and 128 of its cases record
    that, so adding them lowers the count of cases that agree.
-3. **Embedding**: host functions, sessions that keep bindings, modules a host supplies.
-4. **Resumption**: snapshots. Ids, dense arenas and heap frames already make machine state plain
-   data, so a snapshot is a write of the arenas and not a graph walk.
+3. **Embedding**: sessions and host functions (done), then host functions that return promises and modules a
+   host supplies.
+4. **Resumption** (done): snapshots of a session between turns.
 5. **Web and Node library**: the rest of `Intl`, and names of months and zones beyond English.
 6. **Speed**: measured against IsoJS's `conformance/bench` programs. A release build with `--lto=full` spends
    9 to 24% fewer cycles on them than one without.

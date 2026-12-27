@@ -1,7 +1,7 @@
 /// The built-in functions by number, which is all a function object holds of one.
 namespace js
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.arena.Ordinal, std.Variants)
 pub enum Native {
     AggregateErrorConstructor, AsyncDisposableStackAdopt, AsyncDisposableStackConstructor, AsyncDisposableStackDefer
     AsyncDisposableStackDisposeAsync, AsyncDisposableStackDisposed, AsyncDisposableStackMove, AsyncDisposableStackUse
@@ -42,7 +42,7 @@ pub enum Native {
     EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString
     FinallyDone, FromAsyncStep, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, FunctionHasInstance
     FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
-    HelperReturn, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
+    HelperReturn, HostCall, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
     IteratorConcat, IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
     IteratorSome, IteratorTake, IteratorToArray, JsonIsRawJson, JsonParse, JsonRawJson, JsonStringify, MapClearAll
     MapConstructor, MapDelete, MapEntries, MapForEach, MapGet, MapGetOrInsert, MapGetOrInsertComputed, MapGroupBy, MapHas, MapKeys, MapSet
@@ -361,6 +361,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .GlobalIsFinite => global_is_finite(mut vm, code, a)?
         .GlobalIsNaN => global_is_nan(mut vm, code, a)?
         .HelperReturn => helper_return(mut vm, code, a)?
+        .HostCall => host_call(mut vm, code, a)?
         .IteratorConstructor => iterator_constructor(mut vm, code, a)?
         .IteratorDispose => iterator_dispose(mut vm, code, a)?
         .IteratorDrop => iterator_drop(mut vm, code, a)?

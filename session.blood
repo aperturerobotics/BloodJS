@@ -1,0 +1,118 @@
+/// Sessions: one machine that runs source after source, each with limits of its own.
+namespace js
+
+/// A machine that keeps its globals, its top-level bindings and its heap from one [[Session.eval]] to the
+/// next. It frees everything it holds when its owner drops it.
+pub struct Session { priv vm: Vm, priv code: Code }
+
+pub fn Session.new() -> Session {
+    let vm = Vm.new(Limits {})
+    set_base(mut vm)
+    Session { vm: move vm, code: blank_code() }
+}
+
+/// Runs `source` as the session's next turn: the body of an async function, as for [[run_source]], whose
+/// top-level declarations later turns share. A turn ends once its result has settled and its job queue is empty.
+///
+/// The limits are this turn's. `steps` and `timeout` start again, while `memory`, `objects` and `strings` cover all
+/// the session holds. A turn that throws keeps what it changed, but its `let`, `const` and class bindings go. So do
+/// those of a turn a limit stops, with every job it had queued, and the session can go on.
+pub fn Session.eval(mut s: Session, source: str, move limits: Limits) -> Ending needs { Host } {
+    let stack = limits.stack
+    start_turn(mut s.vm, mut s.code, move limits)
+    let module = match try compile_turn(source, stack, bases(s.vm, s.code)) {
+        .Ok(m) => m
+        .Err(e) => return rejected(source, e)
+    }
+    add_unit(mut s.vm, mut s.code, move module, source)
+    let ending = run_turn(mut s.vm, s.code)
+    rest(mut s.vm)
+    ending
+}
+
+/// Makes `name` a global function that takes `length` arguments, as its `length` says, and whose calls go to
+/// [[Host.call]]. It replaces a global or binding of that name.
+pub fn Session.define(mut s: Session, name: str, length: u8) {
+    let key = name_of_global(mut s.vm, name)
+    let _ = s.vm.scope.remove(key.bits)
+    let g = s.vm.realm.global
+    if shape_find(s.vm.heap.shapes[s.vm.heap.objs.get(g).shape], key) is .Some(at) { remove_prop(mut s.vm.heap, g, at) }
+    let f = native_fn(mut s.vm, name, length, .HostCall, [])
+    add_prop(mut s.vm.heap, g, key, .Object(f), F_HIDDEN)
+}
+
+priv fn name_of_global(mut vm: Vm, s: str) -> Key { name(mut vm.heap, s) }
+
+/// Ends the session and frees all it holds, as dropping it does.
+pub fn Session.close(move _s: Session) {}
+
+/// Gives the machine, which is at rest, the limits of its next turn.
+priv fn start_turn(mut vm: Vm, mut code: Code, move limits: Limits) {
+    vm.max_depth = levels_in(limits.stack)
+    vm.limits = move limits
+    vm.deadline = .None
+    vm.steps = 0
+    vm.ration = 0
+    vm.heap.fuel = 0
+    vm.over = false
+    if vm.code_bytes > vm.code_mark { drop_dead_units(mut vm, mut code) }
+
+    // The last turn may have ended under a larger limit.
+    if vm.live + vm.heap.debt * 16 > vm.base + vm.limits.memory { collect(mut vm, code) } else { pace(mut vm, vm.live) }
+}
+
+priv fn run_turn(mut vm: Vm, code: Code) -> Ending needs { Host } {
+    let here = savepoint(vm)
+    let has_thrown = false
+    let ending: Ending = .Returned("")
+    try { ending = .Returned(turn_json(mut vm, code)?) } catch {
+        Fault.Halt(k) => return .Halted(k)
+        Fault.Throw(v) => {
+            has_thrown = true
+            ending = threw(mut vm, code, caught(mut vm, here, v))
+        }
+    }
+
+    // A queued callback that throws ends neither the queue nor a turn that has already thrown.
+    while true {
+        try {
+            finish_jobs(mut vm, code)?
+            break
+        } catch {
+            Fault.Halt(k) => return .Halted(k)
+            Fault.Throw(v) => {
+                let e = caught(mut vm, here, v)
+                if !has_thrown {
+                    has_thrown = true
+                    ending = threw(mut vm, code, e)
+                }
+            }
+        }
+    }
+    ending
+}
+
+priv fn turn_json(mut vm: Vm, code: Code) -> str needs { Host } fails { Fault } {
+    let v = hold(mut vm, run_program(mut vm, code)?)
+    publish_staged(mut vm)
+    result_json(mut vm, code, v)?
+}
+
+priv fn finish_jobs(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    run_jobs(mut vm, code, .None)?
+    final_check(mut vm, code)?
+}
+
+/// Leaves the machine with nothing running and nothing held, however its turn ended.
+priv fn rest(mut vm: Vm) {
+    unwind_to(mut vm, 0)
+    vm.stack.clear()
+    vm.tries.clear()
+    vm.roots.clear()
+    vm.visiting.clear()
+    vm.jobs.clear()
+    vm.staged.clear()
+    vm.depth = 0
+    vm.pc = 0
+    clear_kept_objects(mut vm)
+}

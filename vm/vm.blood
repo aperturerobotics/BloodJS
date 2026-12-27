@@ -22,6 +22,20 @@ pub service Host default Host.Null {
     fn random() -> f64
     /// `n` bytes nobody can guess, or nothing when the host has none.
     fn random_bytes(n: u64) -> Option<Vec<u8>>
+    /// Answers a program's call of the function [[Session.define]] made as `name`. `args` is what it was
+    /// called with, as a JSON array.
+    fn call(name: str, args: str) -> Reply
+}
+
+/// What a host function comes to.
+@derive(Eq, Show)
+pub enum Reply {
+    /// It returns undefined.
+    Nothing
+    /// It returns the value of this JSON text.
+    Json(str)
+    /// It throws an error, which the program can catch. `name` is the error's, such as `TypeError`.
+    Throw { name: str, message: str }
 }
 
 pub layer Host.Null: Host {
@@ -29,6 +43,7 @@ pub layer Host.Null: Host {
     fn now_ms() -> f64 { 0.0 }
     fn random() -> f64 { 0.5 }
     fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(name: str, _args: str) -> Reply { .Throw { name: "Error", message: "This host has no function '$name'." } }
 }
 
 /// What a run may use. An absent limit is no limit.
@@ -52,18 +67,33 @@ pub struct Limits {
     pub function_constructors: bool = false
 }
 
-/// A linked program.
+/// A source linked into the code, and where its entries start in each table. They end where the next one's start.
+@derive(bind.Pack)
+priv struct Unit {
+    source: str
+    protos: u64
+    names: u64
+    consts: u64
+    templates: u64
+    ics: u64
+    /// About how many bytes it takes.
+    bytes: u64
+}
+
+/// The linked program, or every turn of a session so far.
+@derive(bind.Pack)
 priv struct Code {
+    units: Vec<Unit>
     protos: Vec<Proto>
     names: Vec<Key>
     consts: Vec<Value>
     templates: Vec<TemplateSite>
+    /// The proto of the latest unit's body.
     entry: u32
-    source: str
 }
 
 /// A call in progress. Its callee and `this` sit just below `base` on the stack.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv struct Frame {
     proto: u32
     pc: u32
@@ -79,7 +109,7 @@ priv struct Frame {
 }
 
 /// An active `try`: where a throw goes, and the operands it keeps.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv struct Handler { at: u32, height: u32 }
 
 /// What an inline cache remembers about the last object its instruction saw.
@@ -108,7 +138,7 @@ priv enum Job {
     Run(Value)
 }
 
-/// A JavaScript machine: one heap, one set of globals, one program.
+/// A JavaScript machine: one heap, one set of globals, and one program or the turns of one session.
 pub struct Vm {
     priv heap: Heap
     priv stack: Vec<Value>
@@ -153,6 +183,14 @@ pub struct Vm {
     priv base: u64
     /// Whether the last collection left more than the memory limit.
     priv over: bool
+    /// What a session's turns share by name besides the global object: see `vm/scope.blood`.
+    priv scope: Map<u64, Binding>
+    /// What the running turn adds to `scope` if it ends well.
+    priv staged: Vec<Binding>
+    /// About how many bytes the code of a session's turns takes, and how many bring on a search for turns
+    /// whose code nothing can run any more.
+    priv code_bytes: u64
+    priv code_mark: u64
 }
 
 /// The most frames at once.
@@ -165,39 +203,81 @@ priv const CALL_STACK: u64 = 40_960
 priv const STACK_RESERVE: u64 = 1_048_576
 priv const RATION: i64 = 4096
 
+/// How many levels of built-ins fit in `stack` bytes.
+priv fn levels_in(stack: u64) -> u32 {
+    let levels = std.num.min(std.num.max(stack, STACK_RESERVE + CALL_STACK) - STACK_RESERVE, MAX_DEPTH * CALL_STACK) / CALL_STACK
+    levels.to_u32()
+}
+
 pub fn Vm.new(move limits: Limits) -> Vm {
     let heap = Heap.new()
     let blank = add_obj(mut heap, .None, .Plain)
-    let levels = std.num.min(std.num.max(limits.stack, STACK_RESERVE + CALL_STACK) - STACK_RESERVE, MAX_DEPTH * CALL_STACK) / CALL_STACK
-    let vm = Vm {
-        max_depth: levels.to_u32()
-        heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
-        realm: blank_realm(blank), templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
-        console: ConsoleState { groups: 0, counts: [], timers: [] }
-    }
+    let vm = bare_vm(move heap, blank_realm(blank), move limits)
     install(mut vm)
     vm
 }
 
-/// Loads `module`'s constants into the heap.
-priv fn link(mut vm: Vm, move module: Module, source: str) -> Code {
-    let names: Vec<Key> = []
-    for n in module.names { names.push(name(mut vm.heap, n)) }
-    let consts: Vec<Value> = []
-    for c in module.consts {
-        let v: Value = match c {
-            .Text(t) => .Str(intern(mut vm.heap, t))
-            .BigInt(b) => .BigInt(vm.heap.bigs.add(b.clone()))
-        }
-        consts.push(v)
+/// A machine at rest over `heap`.
+priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
+    Vm {
+        max_depth: levels_in(limits.stack)
+        heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
+        realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
+        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
+        console: ConsoleState { groups: 0, counts: [], timers: [] }
+        scope: Map.new(), staged: [], code_bytes: 0, code_mark: CODE_SLACK
     }
-    vm.ics = Vec.filled(module.ics.to_u64(), NO_IC)
-    vm.templates = Vec.filled(module.templates.len(), .None)
+}
+
+priv fn blank_code() -> Code { Code { units: [], protos: [], names: [], consts: [], templates: [], entry: 0 } }
+
+/// Links `module` as the one program of a new machine.
+priv fn link(mut vm: Vm, move module: Module, source: str) -> Code {
+    let code = blank_code()
+    add_unit(mut vm, mut code, move module, source)
+    vm.code_bytes = 0
+    set_base(mut vm)
+    move code
+}
+
+/// Leaves what the heap holds now out of what the program is charged for.
+priv fn set_base(mut vm: Vm) {
     vm.base = heap_bytes(vm.heap)
     vm.heap.debt = 0
     pace(mut vm, vm.base)
-    Code { protos: move module.protos, names: move names, consts: move consts, templates: move module.templates, entry: module.entry, source: source.clone() }
+}
+
+/// Where the next unit's entries will start.
+priv fn bases(vm: Vm, code: Code) -> Bases {
+    Bases { protos: code.protos.len().to_u32(), names: code.names.len().to_u32(), consts: code.consts.len().to_u32(), templates: code.templates.len().to_u32(), ics: vm.ics.len().to_u32() }
+}
+
+/// Adds `module`, which was compiled for the [[bases]] of now, to the code, and its constants to the heap.
+priv fn add_unit(mut vm: Vm, mut code: Code, move module: Module, source: str) {
+    let bytes = module_bytes(module) + source.len()
+    let at = code.units.len().to_u32()
+    code.units.push(Unit {
+        source: source.clone(), protos: code.protos.len(), names: code.names.len(), consts: code.consts.len()
+        templates: code.templates.len(), ics: vm.ics.len(), bytes
+    })
+    for n in module.names { code.names.push(name(mut vm.heap, n)) }
+    for c in module.consts {
+        let v: Value = match c {
+            .Text(t) => .Str(intern(mut vm.heap, t))
+            .BigInt(b) => .BigInt(vm.heap.bigs.add(Big { n: b.clone() }))
+        }
+        code.consts.push(v)
+    }
+    for _ in 0..module.ics { vm.ics.push(NO_IC) }
+    for _ in 0..module.templates.len() { vm.templates.push(.None) }
+    code.entry = module.entry
+    for p in move module.protos {
+        p.unit = at
+        code.protos.push(move p)
+    }
+    for t in move module.templates { code.templates.push(move t) }
+    vm.code_bytes += bytes
+    grow(mut vm.heap, bytes)
 }
 
 // The stack.
@@ -422,12 +502,13 @@ priv fn trace(mut vm: Vm, code: Code) -> str {
     let out = ""
     let shown: u64 = 0
     let i = vm.frames.len()
-    let lines = LineIndex.new(code.source)
+    let lines = LineIndex.new(0, code.units[0].source)
     while i > 0 && shown < TRACE_MAX {
         i -= 1
         let f = vm.frames[i]
         let p = code.protos[f.proto]
         if p.implicit { continue }
+        if p.unit != lines.unit { lines = LineIndex.new(p.unit, code.units[p.unit].source) }
         let pc = if i + 1 == vm.frames.len() { vm.pc } else { f.pc }
         let callee = vm.stack[f.base - 2]
         out.push(trace_line(mut vm, code, lines, p, pc, callee, "at"))
@@ -442,6 +523,8 @@ priv fn trace(mut vm: Vm, code: Code) -> str {
             if vm.heap.coroutines.rows[row].frame is .Some(f) {
                 let pc = vm.heap.coroutines.rows[row].pc
                 let callee = vm.heap.coroutines.rows[row].stack[0]
+                let unit = code.protos[f.proto].unit
+                if unit != lines.unit { lines = LineIndex.new(unit, code.units[unit].source) }
                 out.push(trace_line(mut vm, code, lines, code.protos[f.proto], pc, callee, "at async"))
             }
         }
@@ -452,7 +535,7 @@ priv fn trace(mut vm: Vm, code: Code) -> str {
 
 /// The line of a stack for a call of `callee`, whose code is `p` and next instruction `pc`.
 priv fn trace_line(mut vm: Vm, code: Code, lines: LineIndex, p: Proto, pc: u32, callee: Value, at: str) -> str {
-    let (line, col) = lines.find(code.source, pos_at(p, pc))
+    let (line, col) = lines.find(code.units[p.unit].source, pos_at(p, pc))
     if p.kind == .Program { return "\n    $at <program>:$line:$col" }
     let n = call_name(mut vm, code, p, callee)
     "\n    $at $n (<program>:$line:$col)"
@@ -495,10 +578,10 @@ priv fn pos_at(p: Proto, pc: u32) -> u32 {
     if lo == 0 { p.pos } else { p.lines[lo - 1].pos }
 }
 
-/// Where each line starts, so one stack scans the source once.
-priv struct LineIndex { starts: Vec<u32> }
+/// Where each line of a unit starts, so the frames of one unit in a stack scan its source once.
+priv struct LineIndex { unit: u32, starts: Vec<u32> }
 
-priv fn LineIndex.new(src: str) -> LineIndex {
+priv fn LineIndex.new(unit: u32, src: str) -> LineIndex {
     let starts: Vec<u32> = [0]
     let b: [u8] = src
     let at: u64 = 0
@@ -508,7 +591,7 @@ priv fn LineIndex.new(src: str) -> LineIndex {
         starts.push(nl.to_u32() + 1)
         at = nl + 1
     }
-    LineIndex { starts: move starts }
+    LineIndex { unit, starts: move starts }
 }
 
 priv fn LineIndex.find(l: LineIndex, src: str, pos: u32) -> (u64, u64) {
@@ -640,6 +723,8 @@ priv fn collect(mut vm: Vm, code: Code) {
         if vm.jobs.get(i) is .Some(j) { mark_job(mut vm.heap, mut m, j) }
     }
     mark_all(mut vm.heap, mut m, vm.kept_objects)
+    vm.scope.for_each { (_k: u64, b: Binding) -> () => mark_binding(mut vm.heap, mut m, b) }
+    for b in vm.staged { mark_binding(mut vm.heap, mut m, b) }
     for i in vm.heap.pending_finalizer_head..vm.heap.pending_finalizers.len() {
         if !vm.heap.pending_finalizers[i].live { continue }
         mark_obj(mut vm.heap, mut m, vm.heap.pending_finalizers[i].registry)
@@ -659,6 +744,7 @@ priv fn collect(mut vm: Vm, code: Code) {
 /// About how many bytes the machine holds beside the heap.
 priv fn vm_bytes(vm: Vm) -> u64 {
     let n = (vm.stack.len() + vm.roots.len() + vm.kept_objects.len()) * 16 + vm.frames.len() * 64 + vm.tries.len() * 8 + vm.jobs.len() * JOB_BYTES
+    n += vm.code_bytes + (vm.scope.len() + vm.staged.len()) * BINDING_BYTES
     for x in vm.console.counts { n += 40 + x.0.len() }
     for x in vm.console.timers { n += 40 + x.0.len() }
     n

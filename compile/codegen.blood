@@ -51,8 +51,15 @@ priv struct Body {
     pos: u32
 }
 
+/// Where a module's entries start in the tables of the code it joins, which its instructions name them by.
+@derive(Copy)
+priv struct Bases { protos: u32, names: u32, consts: u32, templates: u32, ics: u32 }
+
+priv const NO_BASES: Bases = Bases { protos: 0, names: 0, consts: 0, templates: 0, ics: 0 }
+
 priv struct Gen {
     out: Module
+    from: Bases
     body: Body
     name_index: Map<str, u32>
     text_index: Map<str, u32>
@@ -62,13 +69,19 @@ priv struct Gen {
 priv const SOURCE_STACK: u64 = 8192
 
 /// Compiles `src` as a program body, an async function of its own, within `stack` bytes of native stack.
-pub fn compile(src: str, stack: u64) -> Module fails { SyntaxError } {
+pub fn compile(src: str, stack: u64) -> Module fails { SyntaxError } { compile_as(src, stack, false, NO_BASES)? }
+
+/// Compiles `src` as a turn of a session, to join code whose tables end at `from`. What it declares at its top
+/// outlives it: see [[SymKind]] and `vm/scope.blood`.
+priv fn compile_turn(src: str, stack: u64, from: Bases) -> Module fails { SyntaxError } { compile_as(src, stack, true, from)? }
+
+priv fn compile_as(src: str, stack: u64, is_turn: bool, from: Bases) -> Module fails { SyntaxError } {
     let nesting = std.num.min(stack / SOURCE_STACK, MAX_NESTING.to_u64()).to_u32()
     let ast = parse(src, nesting)?
-    let res = resolve(ast, nesting)?
+    let res = resolve(ast, nesting, is_turn)?
     let g = Gen {
         out: Module { protos: [], names: [], consts: [], templates: [], ics: 0, entry: 0 }
-        body: new_body(ast.program, 0), name_index: Map.new(), text_index: Map.new()
+        from, body: new_body(ast.program, 0), name_index: Map.new(), text_index: Map.new()
     }
     let entry = gen_func(mut g, ast, res, ast.program, .None)
     g.out.entry = entry
@@ -300,7 +313,7 @@ priv fn new_slot(mut g: Gen) -> u32 {
 /// The program's entry for name `s`.
 priv fn name_entry(mut g: Gen, s: str) -> u32 {
     if g.name_index.get_view_str(s) is .Some(at) { return at.to_owned() }
-    let at = g.out.names.len().to_u32()
+    let at = g.from.names + g.out.names.len().to_u32()
     g.out.names.push(s.clone())
     g.name_index.insert(s.clone(), at)
     at
@@ -311,10 +324,19 @@ priv fn name_of(mut g: Gen, ast: Ast, n: NameId) -> u32 { name_entry(mut g, ast.
 priv fn text_const(mut g: Gen, t: Text) -> u32 {
     if t is .Ascii(s) {
         if g.text_index.get_view_str(s) is .Some(at) { return at.to_owned() }
-        g.text_index.insert(s.clone(), g.out.consts.len().to_u32())
+        g.text_index.insert(s.clone(), g.from.consts + g.out.consts.len().to_u32())
     }
-    g.out.consts.push(.Text(t.clone()))
-    (g.out.consts.len() - 1).to_u32()
+    add_const(mut g, .Text(t.clone()))
+}
+
+priv fn add_const(mut g: Gen, move c: Const) -> u32 {
+    g.out.consts.push(move c)
+    g.from.consts + (g.out.consts.len() - 1).to_u32()
+}
+
+priv fn add_proto(mut g: Gen, move p: Proto) -> u32 {
+    g.out.protos.push(move p)
+    g.from.protos + (g.out.protos.len() - 1).to_u32()
 }
 
 priv fn push_name(mut g: Gen, ast: Ast, n: NameId) {
@@ -324,7 +346,7 @@ priv fn push_name(mut g: Gen, ast: Ast, n: NameId) {
 
 priv fn new_ic(mut g: Gen) -> u32 {
     g.out.ics += 1
-    g.out.ics - 1
+    g.from.ics + g.out.ics - 1
 }
 
 // Bindings.
@@ -407,7 +429,12 @@ priv fn init_functions(mut g: Gen, ast: Ast, res: Resolution, scope: ScopeId) {
         let .Some(name) = ast.func(f).name else { continue }
         let .Some(sym) = scope_sym(res, scope, name) else { continue }
         gen_closure(mut g, ast, res, f, .None)
-        init_sym(mut g, res, sym)
+        if res.syms[sym.at].global {
+            let n = name_of(mut g, ast, name)
+            emit(mut g, .DeclareFunction(n))
+        } else {
+            init_sym(mut g, res, sym)
+        }
     }
 }
 
@@ -427,7 +454,7 @@ priv fn gen_closure(mut g: Gen, ast: Ast, res: Resolution, f: FuncId, hint: Opti
 
     // Fill in which of this frame's slots hold the cells the function captures.
     let slots = [g.body.slots.get_cloned(sym.at) ?? 0 for sym in res.funcs[f.at].captures]
-    g.out.protos[p].captures = move slots
+    g.out.protos[p - g.from.protos].captures = move slots
     g.body.pos = pos
     emit(mut g, .Closure(p))
 }
@@ -438,8 +465,8 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
     let info = res.funcs[id.at]
     let outer = std.mem.replace(mut g.body, new_body(id, f.pos))
     let name = match f.name { .Some(n) => name_of(mut g, ast, n), .None => hint ?? name_entry(mut g, "") }
-    if f.kind == .Getter { name = name_entry(mut g, "get ${g.out.names[name]}") }
-    if f.kind == .Setter { name = name_entry(mut g, "set ${g.out.names[name]}") }
+    if f.kind == .Getter { name = name_entry(mut g, "get ${g.out.names[name - g.from.names]}") }
+    if f.kind == .Setter { name = name_entry(mut g, "set ${g.out.names[name - g.from.names]}") }
 
     // Lay the frame out: arguments, then captured cells, then the function's own bindings.
     let params: u32 = 0
@@ -467,6 +494,13 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
     let index: u32 = 0
     for sym in scope.syms {
         let b = res.syms[sym.at]
+        if b.global {
+            if b.kind == .Var {
+                let n = name_of(mut g, ast, b.name)
+                emit(mut g, .DeclareVar(n))
+            }
+            continue
+        }
         let slot: u32 = 0
         if info.simple_params && index < bound {
             // Simple parameters are the scope's first bindings, in order.
@@ -492,6 +526,10 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
         }
         if is_lexical(b.kind) && (b.checked || b.captured) { emit(mut g, .Clear(slot)) }
         if b.captured { emit(mut g, .Box(slot)) }
+        if res.is_turn && f.kind == .Program {
+            let n = name_of(mut g, ast, b.name)
+            emit(mut g, .Publish { slot, name: n, fixed: b.kind is .Const | .Import })
+        }
     }
 
     if !info.simple_params {
@@ -540,11 +578,10 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
     }
 
     let b = std.mem.replace(mut g.body, move outer)
-    g.out.protos.push(Proto {
-        name, kind: f.kind, is_async: f.is_async, is_generator: f.is_generator, params, length, slots: b.most
+    add_proto(mut g, Proto {
+        unit: 0, name, kind: f.kind, is_async: f.is_async, is_generator: f.is_generator, params, length, slots: b.most
         ops: move b.ops, captures: [], rest, arguments, lines: move b.lines, callees: move b.callees, implicit: false, pos: f.pos, end: f.end
     })
-    (g.out.protos.len() - 1).to_u32()
 }
 
 /// Runs the program's imports, in order.
@@ -583,12 +620,11 @@ priv fn implicit_ctor(mut g: Gen, name: u32, derived: bool, pos: u32, end: u32) 
     } else {
         [.Undefined, .Return]
     }
-    g.out.protos.push(Proto {
-        name, kind: if derived { .DerivedConstructor } else { .Constructor }, is_async: false, is_generator: false
+    add_proto(mut g, Proto {
+        unit: 0, name, kind: if derived { .DerivedConstructor } else { .Constructor }, is_async: false, is_generator: false
         params: 0, length: 0, slots: if derived { 1 } else { 0 }, ops: move ops, captures: []
         rest: if derived { .Some(0) } else { .None }, arguments: .None, lines: [Line { at: 0, pos }], callees: [], implicit: true, pos, end
     })
-    (g.out.protos.len() - 1).to_u32()
 }
 
 /// Returns the top of the stack from the function, once nothing is left to unwind.
@@ -1324,8 +1360,7 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
             emit(mut g, .Const(c))
         }
         .BigInt(t) => {
-            g.out.consts.push(.BigInt(parse_bigint(ast.text(t).to_utf8())))
-            let c = (g.out.consts.len() - 1).to_u32()
+            let c = add_const(mut g, .BigInt(parse_bigint(ast.text(t).to_utf8())))
             emit(mut g, .Const(c))
         }
         .Null => { emit(mut g, .Null) }
@@ -1360,7 +1395,7 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
                 site.raw.push(text_const(mut g, ast.text(q.raw)))
             }
             g.out.templates.push(move site)
-            let at = (g.out.templates.len() - 1).to_u32()
+            let at = g.from.templates + (g.out.templates.len() - 1).to_u32()
             emit(mut g, .Template(at))
             for x in parts { gen_expr(mut g, ast, res, x) }
             g.body.pos = pos

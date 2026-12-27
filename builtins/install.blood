@@ -2,6 +2,7 @@
 namespace js
 
 /// The objects the engine itself refers to, whatever the program does to the globals that name them.
+@derive(bind.Pack)
 priv struct Realm {
     global: ObjId
     object: ObjId
@@ -13,7 +14,7 @@ priv struct Realm {
     symbol: ObjId
     bigint: ObjId
     /// Prototypes, by [[error_index]].
-    errors: [ObjId; 9]
+    errors: Vec<ObjId>
     iterator: ObjId
     async_iterator: ObjId
     array_iter: ObjId
@@ -45,7 +46,7 @@ priv struct Realm {
     data_view: ObjId
     /// `%TypedArray%.prototype`, and the prototypes under it in the order of [[ELEMS]].
     typed: ObjId
-    typed_protos: [ObjId; 12]
+    typed_protos: Vec<ObjId>
     buffer: ObjId
     url: ObjId
     params: ObjId

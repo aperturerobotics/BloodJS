@@ -3,7 +3,7 @@ namespace js
 
 /// One step of a match. `back` instructions, inside a lookbehind, read the unit before the position
 /// and move left.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv enum Inst {
     /// Character `c`, folded already when `fold` is set.
     Char { c: u32, back: bool, fold: bool }
@@ -55,6 +55,7 @@ priv struct Tester {
     not: bool
 }
 
+@derive(bind.Pack)
 priv struct Regex {
     insts: Vec<Inst>
     sets: Vec<Tester>

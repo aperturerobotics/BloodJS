@@ -1,0 +1,164 @@
+/// What the turns of a session share by name.
+///
+/// A `var` or function a turn declares at its top is a property of the global object. A `let`, `const`,
+/// class or import is a [[Binding]]: the turn keeps it in a cell of its own, as it would for a closure, and
+/// offers the cell to later turns if it ends well. A later turn finds the cell by name when it runs, so
+/// declaring the name again gives new readers the new cell and leaves the closures that hold the old one
+/// alone. A binding hides a global of its name.
+namespace js
+
+@derive(Copy, bind.Pack)
+priv struct Binding {
+    key: Key
+    cell: CellId
+    /// Whether no turn may assign it.
+    fixed: bool
+}
+
+priv const BINDING_BYTES: u64 = 64
+
+priv fn mark_binding(mut h: Heap, mut m: Marker, b: Binding) {
+    mark_key(mut h, mut m, b.key)
+    mark_cell(mut h, mut m, b.cell)
+}
+
+@inline
+priv fn find_binding(vm: Vm, key: Key) -> Option<Binding> {
+    if vm.scope.len() == 0 { return .None }
+    if vm.scope.get_view(key.bits) is .Some(b) { .Some(Binding { key: b.key, cell: b.cell, fixed: b.fixed }) } else { .None }
+}
+
+/// The value of the binding named `key`, if there is one.
+@inline
+priv fn bound_value(vm: Vm, key: Key) -> Option<Value> {
+    let b = find_binding(vm, key) ?? return .None
+    let v: Value = vm.heap.cells.slots[vm.heap.cells.index(b.cell)].value
+    .Some(v)
+}
+
+/// Gives later turns what the one that just ended declared. A binding it returned before reaching has no
+/// value, and does not replace an earlier one.
+priv fn publish_staged(mut vm: Vm) {
+    if vm.staged.is_empty() { return }
+    for b in std.mem.take(mut vm.staged) {
+        if !(vm.heap.cells.get(b.cell) is .Hole) { vm.scope.insert(b.key.bits, b) }
+    }
+
+    // A cache may still answer for a global that a binding now hides.
+    forget_caches(mut vm)
+}
+
+priv fn forget_caches(mut vm: Vm) { for c in mut vm.ics { c = NO_IC } }
+
+/// Pushes what `typeof` says of the variable `name`.
+priv fn typeof_global(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fault } {
+    let key = code.names[name]
+    let g = vm.realm.global
+    let v = bound_value(vm, key) ?? get(mut vm, code, .Object(g), g, key)?
+    push(mut vm, word(type_name(vm, v)))
+}
+
+/// Assigns the top of the stack to the variable `name`, which must exist, and pops it.
+priv fn set_global(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fault } {
+    let key = code.names[name]
+    if find_binding(vm, key) is .Some(b) {
+        if b.fixed { fail assigned_const(mut vm, code, name) }
+        let v = pop(mut vm)
+        set_cell(mut vm, b.cell, v)
+        return
+    }
+    let g = vm.realm.global
+    if !has_prop(mut vm, code, g, key)? { fail undefined_name(mut vm, code, name) }
+    let v = peek(vm, 0)
+    set(mut vm, code, g, key, v)?
+    let _ = pop(mut vm)
+}
+
+@cold
+priv fn assigned_const(mut vm: Vm, code: Code, name: u32) -> Fault {
+    type_error(mut vm, code, "Cannot assign to constant '${key_show(vm.heap, code.names[name])}'.")
+}
+
+/// Declares a turn's `var`, which keeps the value of a global that is there.
+priv fn declare_var(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fault } {
+    let key = code.names[name]
+    let _ = vm.scope.remove(key.bits)
+    let g = vm.realm.global
+    if own(mut vm, code, g, key) is .Missing { define_field(mut vm, code, g, key, .Undefined)? }
+}
+
+/// Makes the function on top of the stack the global `name`, and pops it.
+priv fn declare_function(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fault } {
+    let key = code.names[name]
+    let _ = vm.scope.remove(key.bits)
+    let g = vm.realm.global
+    let f = peek(vm, 0)
+    if own(mut vm, code, g, key) is .Missing { define_field(mut vm, code, g, key, f)? } else { set(mut vm, code, g, key, f)? }
+    let _ = pop(mut vm)
+}
+
+// Code.
+
+/// How far the code of a session's turns may grow before the first search for turns nothing can run.
+priv const CODE_SLACK: u64 = 1 << 16
+/// What a function takes before its instructions.
+priv const PROTO_BYTES: u64 = 256
+
+/// About how many bytes `module` takes once it is linked.
+priv fn module_bytes(m: Module) -> u64 {
+    let n = m.names.len() * 8 + m.consts.len() * 16 + m.ics.to_u64() * 32
+    for p in m.protos {
+        n += PROTO_BYTES + p.ops.len() * 24 + p.lines.len() * 8 + p.captures.len() * 4
+        for c in p.callees { n += 32 + c.name.len() }
+    }
+    for t in m.templates { n += 64 + (t.cooked.len() + t.raw.len()) * 8 }
+    n
+}
+
+/// Collects, then drops the code of every turn that left no function behind. The last ones go whole. One with
+/// a live turn after it leaves empty entries, because instructions name entries by number.
+priv fn drop_dead_units(mut vm: Vm, mut code: Code) {
+    collect(mut vm, code)
+    let live: Vec<bool> = Vec.filled(code.units.len(), false)
+
+    // A suspended function keeps its function object, so these are all that can run.
+    for i in 0..vm.heap.objs.slots.len() {
+        if vm.heap.objs.slots[i].gen & 1 == 0 { continue }
+        if vm.heap.objs.slots[i].value.kind is .Function(row) { live[code.protos[vm.heap.closures.rows[row].proto].unit] = true }
+    }
+    while code.units.len() > 0 && !live[code.units.len() - 1] {
+        let .Some(u) = code.units.try_pop() else { break }
+        code.protos.truncate(u.protos)
+        code.names.truncate(u.names)
+        code.consts.truncate(u.consts)
+        code.templates.truncate(u.templates)
+        vm.templates.truncate(u.templates)
+        vm.ics.truncate(u.ics)
+        vm.code_bytes -= u.bytes
+    }
+    for at in 0..code.units.len() {
+        if !live[at] { empty_unit(mut vm, mut code, at) }
+    }
+    vm.code_mark = vm.code_bytes * 2 + CODE_SLACK
+}
+
+/// Drops what unit `at`, which has another after it, holds in its entries.
+priv fn empty_unit(mut vm: Vm, mut code: Code, at: u64) {
+    let (from, to) = (code.units[at].protos, code.units[at + 1].protos)
+    for i in from..to {
+        code.protos[i].ops = []
+        code.protos[i].lines = []
+        code.protos[i].callees = []
+        code.protos[i].captures = []
+    }
+    for i in code.units[at].names..code.units[at + 1].names { code.names[i] = K_EMPTY }
+    for i in code.units[at].consts..code.units[at + 1].consts { code.consts[i] = .Undefined }
+    for i in code.units[at].templates..code.units[at + 1].templates {
+        code.templates[i] = TemplateSite { cooked: [], raw: [] }
+        vm.templates[i] = .None
+    }
+    code.units[at].source = ""
+    let left = (to - from) * PROTO_BYTES + (code.units[at + 1].names - code.units[at].names) * 8 + (code.units[at + 1].consts - code.units[at].consts) * 16 + (code.units[at + 1].ics - code.units[at].ics) * 32
+    vm.code_bytes -= code.units[at].bytes - left
+    code.units[at].bytes = left
+}

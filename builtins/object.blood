@@ -467,7 +467,7 @@ priv fn function_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fau
     match kind_of(vm.heap, o) {
         .Function(row) => {
             let p = code.protos[vm.heap.closures.rows[row].proto]
-            text_value(mut vm, Text.of(code.source[p.pos.to_u64()..p.end.to_u64()].clone()))
+            text_value(mut vm, Text.of(code.units[p.unit].source[p.pos.to_u64()..p.end.to_u64()].clone()))
         }
         .Native(_) => {
             let n = if item(vm.heap, o, 0) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }

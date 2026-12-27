@@ -2,7 +2,7 @@
 namespace js
 
 /// The type of a view's elements.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum Elem { Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float16, Float32, Float64, BigInt64, BigUint64 }
 
 /// Every element type, with its name and size in bytes.
@@ -29,6 +29,7 @@ priv fn elem_name(e: Elem) -> str {
 @inline priv fn is_big_elem(e: Elem) -> bool { e is .BigInt64 | .BigUint64 }
 
 /// The bytes of an ArrayBuffer, which may be resizable or detached.
+@derive(bind.Pack)
 priv struct ByteData { bytes: Vec<u8>, max_len: Option<u64>, detached: bool }
 
 impl std.Default for ByteData {
@@ -81,7 +82,7 @@ priv fn detach_buffer(mut h: Heap, row: u32) {
 
 /// `len` elements from byte `from` of buffer row `row` (or length-tracking when `len == AUTO_LEN`).
 /// The view's object keeps the buffer's object, which owns the row, in its first item.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv struct View { elem: Elem, row: u32, from: u64, len: u64 }
 
 impl std.Default for View {

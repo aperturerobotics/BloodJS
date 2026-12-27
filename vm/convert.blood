@@ -10,7 +10,7 @@ priv fn truthy(vm: Vm, v: Value) -> bool {
         .Undefined | .Null | .Hole => false
         .Num(n) => n != 0.0 && !n.is_nan()
         .Str(s) => str_len(vm.heap, s) != 0
-        .BigInt(b) => !vm.heap.bigs.get(b).is_zero()
+        .BigInt(b) => !big_of(vm.heap, b).is_zero()
         .Symbol(_) | .Object(_) | .Cell(_) => true
     }
 }
@@ -270,7 +270,7 @@ priv fn strict_equal(mut vm: Vm, a: Value, b: Value) -> bool {
         .Bool(x) => b is .Bool(y) && x == y
         .Object(x) => b is .Object(y) && x == y
         .Symbol(x) => b is .Symbol(y) && x == y
-        .BigInt(x) => if b is .BigInt(y) { vm.heap.bigs.get(x) == vm.heap.bigs.get(y) } else { false }
+        .BigInt(x) => if b is .BigInt(y) { big_of(vm.heap, x) == big_of(vm.heap, y) } else { false }
     }
 }
 
@@ -309,8 +309,8 @@ priv fn loose_equal(mut vm: Vm, code: Code, a: Value, b: Value) -> bool needs { 
         (_, .Bool(y)) => loose_equal(mut vm, code, a, .Num(if y { 1.0 } else { 0.0 }))?
         (.Num(x), .Str(_)) => x == to_number(mut vm, code, b)?
         (.Str(_), .Num(y)) => to_number(mut vm, code, a)? == y
-        (.BigInt(x), .Num(y)) => big_cmp_num(vm.heap.bigs.get(x), y) is .Some(o) && o == .Equal
-        (.Num(x), .BigInt(y)) => big_cmp_num(vm.heap.bigs.get(y), x) is .Some(o) && o == .Equal
+        (.BigInt(x), .Num(y)) => big_cmp_num(big_of(vm.heap, x), y) is .Some(o) && o == .Equal
+        (.Num(x), .BigInt(y)) => big_cmp_num(big_of(vm.heap, y), x) is .Some(o) && o == .Equal
         (.BigInt(x), .Str(s)) => {
             let t = taken_text(mut vm, s)
             big_cmp_text(mut vm, x, t) is .Some(o) && o == .Equal
@@ -375,7 +375,7 @@ priv fn big_cmp_text(mut vm: Vm, x: BigId, t: Text) -> Option<Ordering> {
     match read_big(mut vm, t) {
         .NotOne => .None
         .Huge { neg } => .Some(if neg { .Greater } else { .Less })
-        .Int(b) => .Some(vm.heap.bigs.get(x).cmp(b))
+        .Int(b) => .Some(big_of(vm.heap, x).cmp(b))
     }
 }
 
@@ -444,9 +444,9 @@ priv fn compare(mut vm: Vm, code: Code, a0: Value, b0: Value) -> Option<Ordering
     let q = to_numeric(mut vm, code, b)?
     match (p, q) {
         (.Num(x), .Num(y)) => if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None }
-        (.BigInt(x), .BigInt(y)) => .Some(vm.heap.bigs.get(x).cmp(vm.heap.bigs.get(y)))
-        (.BigInt(x), .Num(y)) => big_cmp_num(vm.heap.bigs.get(x), y)
-        (.Num(x), .BigInt(y)) => match big_cmp_num(vm.heap.bigs.get(y), x) {
+        (.BigInt(x), .BigInt(y)) => .Some(big_of(vm.heap, x).cmp(big_of(vm.heap, y)))
+        (.BigInt(x), .Num(y)) => big_cmp_num(big_of(vm.heap, x), y)
+        (.Num(x), .BigInt(y)) => match big_cmp_num(big_of(vm.heap, y), x) {
             .Some(o) => .Some(flip(o))
             .None => .None
         }
@@ -606,8 +606,8 @@ priv fn num_pow(x: f64, y: f64) -> f64 {
 priv const MAX_BIG_BITS: u64 = (1 << 20) - 64
 
 priv fn big_op(mut vm: Vm, code: Code, op: BinaryOp, p: BigId, q: BigId) -> Value needs { Host } fails { Fault } {
-    let x = vm.heap.bigs.get(p).to_owned()
-    let y = vm.heap.bigs.get(q).to_owned()
+    let x = big_of(vm.heap, p).to_owned()
+    let y = big_of(vm.heap, q).to_owned()
     let zero = y.is_zero()
     if op is .Mul | .Div | .Mod {
         spend_big(mut vm, x.bit_len() / 64, y.bit_len() / 64)
@@ -686,7 +686,7 @@ priv fn big_value(mut vm: Vm, code: Code, move b: std.bigint.BigInt) -> Value fa
 priv fn add_big(mut vm: Vm, move b: std.bigint.BigInt) -> Value {
     charge(mut vm.heap, 1 + b.bit_len() / 64)
     grow(mut vm.heap, big_bytes(b))
-    .BigInt(vm.heap.bigs.add(move b))
+    .BigInt(vm.heap.bigs.add(Big { n: move b }))
 }
 
 /// Spends steps for work on every pair of words of two bigints, of `n` and `m` words.
@@ -695,14 +695,14 @@ priv fn spend_big(mut vm: Vm, n: u64, m: u64) { spend(mut vm.heap, n * m / 256) 
 /// Spends steps for writing out `b`, which takes several times as long as reading it.
 @inline
 priv fn spend_digits(mut h: Heap, b: BigId) {
-    let n = h.bigs.get(b).bit_len() / 64
+    let n = big_of(h, b).bit_len() / 64
     spend(mut h, n * n / 64)
 }
 
 /// The decimal digits of `b`.
 priv fn big_text(mut vm: Vm, b: BigId) -> str {
     spend_digits(mut vm.heap, b)
-    vm.heap.bigs.get(b).to_str()
+    big_of(vm.heap, b).to_str()
 }
 
 /// The value of `b >= 0`, or the largest u32 when it is past that.
@@ -720,7 +720,7 @@ priv fn step_slow(mut vm: Vm, code: Code, by: i64) needs { Host } fails { Fault 
     let x = to_numeric(mut vm, code, v)?
     let r: Value = match x {
         .BigInt(b) => {
-            let n = vm.heap.bigs.get(b).add(std.bigint.BigInt.from_i64(by))
+            let n = big_of(vm.heap, b).add(std.bigint.BigInt.from_i64(by))
             big_value(mut vm, code, move n)?
         }
         .Num(n) => .Num(n + by.to_f64())

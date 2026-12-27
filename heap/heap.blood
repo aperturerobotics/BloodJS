@@ -5,7 +5,7 @@
 /// many keys, or one that has lost or reconfigured a key, gets a shape of its own instead.
 namespace js
 
-@derive(Copy, Eq) priv struct Flags { bits: u8 }
+@derive(Copy, Eq, bind.Pack) priv struct Flags { bits: u8 }
 priv const WRITABLE: u8 = 1
 priv const ENUMERABLE: u8 = 2
 priv const CONFIGURABLE: u8 = 4
@@ -19,9 +19,10 @@ priv const F_NONE: Flags = Flags { bits: 0 }
 
 @inline priv fn has(f: Flags, bit: u8) -> bool { f.bits & bit != 0 }
 
-@derive(Copy) priv struct ShapeProp { key: Key, flags: Flags }
-@derive(Copy) priv struct Transition { key: Key, flags: Flags, to: u32 }
+@derive(Copy, bind.Pack) priv struct ShapeProp { key: Key, flags: Flags }
+@derive(Copy, bind.Pack) priv struct Transition { key: Key, flags: Flags, to: u32 }
 
+@derive(bind.Pack)
 priv struct Shape {
     proto: Option<ObjId>
     props: Vec<ShapeProp>
@@ -47,7 +48,7 @@ impl std.Default for Shape {
 
 /// How an object finds a name, beyond its slots. An inline cache knows only the shape, so objects that
 /// differ in this never share one, whatever prototype a program gives them.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 priv enum Reads {
     /// In its slots alone.
     Plain
@@ -73,12 +74,12 @@ priv const SCAN_MAX: u64 = 8
 /// The longest key list objects share.
 priv const SHARED_MAX: u64 = 64
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum IterMode { Keys, Values, Entries }
 
 /// What an object is beyond its properties. A payload too big to copy lives in a [[Pool]] row the
 /// object owns, or in its `items`.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub enum Kind {
     Plain
     /// Elements are in `items`.
@@ -193,7 +194,7 @@ pub enum Kind {
     Proxy { callable: bool, constructs: bool }
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum HelperOp { Map, Filter, Take, Drop, FlatMap, Concat }
 
 priv const O_EXTENSIBLE: u8 = 1
@@ -208,6 +209,7 @@ priv const O_FROZEN: u8 = 16
 /// An array whose `length` is read-only.
 priv const O_FIXED_LENGTH: u8 = 32
 
+@derive(bind.Pack)
 pub struct Obj {
     priv shape: u32
     /// The first of the empty shapes of objects whose prototype this is, or zero.
@@ -225,6 +227,7 @@ impl std.Default for Obj {
 }
 
 /// A function's code and the variables it captured.
+@derive(bind.Pack)
 priv struct Closure {
     proto: u32
     cells: Vec<CellId>
@@ -236,12 +239,24 @@ impl std.Default for Closure {
     fn default() -> Self { Closure { proto: 0, cells: [], home: .None } }
 }
 
+/// A bigint, in a type of this package's own so that [[bind.Pack]] can be written for it.
+priv struct Big { n: std.bigint.BigInt }
+
+impl std.Default for Big { fn default() -> Self { Big { n: std.bigint.BigInt.zero() } } }
+
+@inline
+priv fn big_of(h: Heap, id: BigId) -> view std.bigint.BigInt from { h } {
+    let at = h.bigs.index(id)
+    h.bigs.slots[at].value.n
+}
+
 /// Everything a program has allocated.
+@derive(bind.Pack)
 pub struct Heap {
     priv objs: Arena<ObjId, Obj>
     priv strs: Arena<StrId, Str>
     priv cells: Arena<CellId, Value>
-    priv bigs: Arena<BigId, std.bigint.BigInt>
+    priv bigs: Arena<BigId, Big>
     priv closures: Pool<Closure>
     priv maps: Pool<MapData>
     priv promises: Pool<PromiseData>

@@ -212,17 +212,12 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                         global_slow(mut vm, code, name, ic)?
                     }
                 }
-                .TypeofGlobal(name) => {
-                    let g = vm.realm.global
-                    let v = get(mut vm, code, .Object(g), g, code.names[name])?
-                    push(mut vm, word(type_name(vm, v)))
-                }
-                .SetGlobal(name) => {
-                    let g = vm.realm.global
-                    if !has_prop(mut vm, code, g, code.names[name])? { fail undefined_name(mut vm, code, name) }
-                    let v = peek(vm, 0)
-                    set(mut vm, code, g, code.names[name], v)?
-                    let _ = pop(mut vm)
+                .TypeofGlobal(name) => typeof_global(mut vm, code, name)?
+                .SetGlobal(name) => set_global(mut vm, code, name)?
+                .DeclareVar(name) => declare_var(mut vm, code, name)?
+                .DeclareFunction(name) => declare_function(mut vm, code, name)?
+                .Publish { slot, name, fixed } => {
+                    if vm.stack[base + slot] is .Cell(cell) { vm.staged.push(Binding { key: code.names[name], cell, fixed }) }
                 }
 
                 .Add => {
@@ -586,7 +581,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     let v = pop(mut vm)
                     fail .Throw(v)
                 }
-                .ThrowConst(name) => fail type_error(mut vm, code, "Cannot assign to constant '${key_show(vm.heap, code.names[name])}'.")
+                .ThrowConst(name) => fail assigned_const(mut vm, code, name)
                 .RequireHole => {
                     if !(pop(mut vm) is .Hole) { fail throw_error(mut vm, code, .ReferenceError, "Super constructor may only be called once") }
                 }
@@ -1104,7 +1099,7 @@ priv fn negate(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
     let r: Value = match to_numeric(mut vm, code, v)? {
         .BigInt(b) => {
-            let n = vm.heap.bigs.get(b).neg()
+            let n = big_of(vm.heap, b).neg()
             big_value(mut vm, code, move n)?
         }
         .Num(n) => .Num(-n)
@@ -1117,7 +1112,7 @@ priv fn bit_not_slow(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
     let r: Value = match to_numeric(mut vm, code, v)? {
         .BigInt(b) => {
-            let n = vm.heap.bigs.get(b).bit_not()
+            let n = big_of(vm.heap, b).bit_not()
             big_value(mut vm, code, move n)?
         }
         .Num(n) => .Num((~to_int32(n)).to_f64())
@@ -1260,6 +1255,10 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
 priv fn global_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } fails { Fault } {
     let g = vm.realm.global
     let key = code.names[name]
+    if bound_value(vm, key) is .Some(v) {
+        set_top(mut vm, v)
+        return
+    }
     if !has_prop(mut vm, code, g, key)? { fail undefined_name(mut vm, code, name) }
     let v = cached_get(mut vm, code, .Object(g), g, key, ic)?
     set_top(mut vm, v)

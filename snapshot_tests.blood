@@ -1,0 +1,98 @@
+namespace js
+
+/// Runs `set` in a session, saves it, and checks that `read` gives `want` in the session itself and in one
+/// restored from the bytes, collecting at every chance in both.
+priv fn keeps(set: str, read: str, want: str) {
+    let s = Session.new()
+    assert !(turn(mut s, set, Limits {}).starts_with("threw"))
+    let bytes = s.save()
+    let .Some(back) = (try Session.restore(bytes)).ok() else { assert false; return }
+
+    // What was read back is written the same way.
+    assert back.save() == bytes
+    assert turn(mut s, read, Limits { stress: true }) == want
+    assert turn(mut back, read, Limits { stress: true }) == want
+}
+
+test "a snapshot keeps values" {
+    keeps("let a = -0, b = 0 / 0, c = 1 / 0, d = 2n ** 90n, e = -(2n ** 63n), t = 'h\u{e9}' + 'x'.repeat(40)", "[Object.is(a, -0), Object.is(b, NaN), c > 1e308, String(d), String(e), t]", r#"[true,true,true,"1237940039285380274899124224","-9223372036854775808","héxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]"#)
+    keeps("const k = Symbol('size'), f = Symbol.for('shared'), o = { [k]: 1, size: 2 }", "[o[k], Object.keys(o), k.description, Symbol.for('shared') === f, Symbol.keyFor(f), Symbol('size') === k]", r#"[1,["size"],"size",true,"shared",false]"#)
+    keeps("const o = { n: 1 }; o.self = o; const list = [o, , o]; delete list[1]; const far = []; far[4e6] = 1; const big = {}; for (let i = 0; i < 100; i++) big['k' + i] = i; delete big.k5", "[o.self === o, list[2] === o, 1 in list, far.length, far[4e6], big.k99, 'k5' in big, Object.keys(big).length]", "[true,true,false,4000001,1,99,false,99]")
+    keeps("const frozen = Object.freeze({ a: 1 }); const g = { get x() { return this.y * 2 }, y: 4 }", "let r; try { frozen.a = 2 } catch (e) { r = e.name } [r, frozen.a, g.x]", r#"["TypeError",1,8]"#)
+}
+
+test "a snapshot keeps collections and buffers" {
+    keeps("const o = {}; const m = new Map([[2n ** 80n, 'a'], [o, 'b'], ['k', 'c'], [NaN, 'd']]); const s = new Set([1, 'x']); const w = new WeakMap([[o, 5]]); const it = m.keys(); it.next(); 0", "[m.get(2n ** 80n), m.get(o), m.get('k'), m.get(NaN), m.size, s.has('x'), w.get(o), it.next().value === o]", r#"["a","b","c","d",4,true,5,true]"#)
+    keeps("const buf = new ArrayBuffer(8, { maxByteLength: 16 }); const u = new Uint8Array(buf); u[1] = 7; const d = new DataView(buf, 1); const b = Buffer.from('hi')", "u[2] = 9; [d.getUint8(0), d.getUint8(1), b.toString(), buf.resizable, new Float64Array([1.5])[0]]", r#"[7,9,"hi",true,1.5]"#)
+    keeps("const re = /(?<y>\\d+)-[a-c\u{e9}]/giu; re.lastIndex = 2; const when = new Date(86400000); const url = new URL('https://a.example/p?q=1')", "const m = re.exec('  12-B 3-\u{e9}'); [m.groups.y, re.lastIndex, re.exec('  12-B 3-\u{e9}')[0], when.toISOString(), url.searchParams.get('q')]", r#"["12",6,"3-é","1970-01-02T00:00:00.000Z","1"]"#)
+    keeps("const p = new Proxy({ a: 1 }, { get: (t, k) => k + '!' }); const kept = {}; const ref = new WeakRef(kept); let gone = 0; const reg = new FinalizationRegistry(n => { gone += n }); reg.register({}, 3)", "await null; [p.zz, ref.deref() === kept]", r#"["zz!",true]"#)
+}
+
+test "a snapshot keeps functions and what they share" {
+    keeps("let d = 0; const c = { t: 'kept' }; var v = 1; const f = () => { d++; v++ }; const g = () => [d, v]; f()", "f(); d = 10; [g(), c.t, f.toString()]", r#"[[10,3],"kept","() => { d++; v++ }"]"#)
+    keeps("class A { static n = 1; x = 2; get y() { return this.x + super.toString().length } } class B extends A { constructor() { super(); this.z = 3 } } const b = new B()", "[b.y, new B().z, b instanceof A, B.n, B.name]", r#"[17,3,true,1,"B"]"#)
+    keeps("const tag = s => s; const site = () => tag`a`; const first = site(); const map = Array.prototype.map; const bound = Math.max.bind(null, 5); String.prototype.twice = function () { return this + this }", "[site() === first, map === [].map, bound(3), 'ab'.twice(), Array.isArray([])]", r#"[true,true,5,"abab",true]"#)
+    keeps("import { URL as U } from 'url'; const e = new RangeError('far'); let err; try { null.x } catch (x) { err = x }", "[U === URL, e instanceof RangeError, e.message, err.name]", r#"[true,true,"far","TypeError"]"#)
+}
+
+test "a snapshot keeps functions that wait" {
+    keeps("function* g(n) { try { while (true) n += yield n } finally { log.push('end') } } const log = []; const it = g(1); it.next(); it.next(2)", "[it.next(4).value, it.return(9), log]", r#"[7,{"value":9,"done":true},["end"]]"#)
+    keeps("let go, bad; const got = []; const p = new Promise((a, b) => { go = a; bad = b }); (async () => { try { got.push(await p) } catch (e) { got.push(e) } got.push('after') })(); 0", "go(5); bad(6); await p; await null; got", r#"[5,"after"]"#)
+    keeps("const out = []; async function* ag() { yield 1; yield await new Promise(r => { open = r }) } let open; const a = ag(); a.next().then(r => out.push(r.value)); a.next().then(r => out.push(r.value)); a.next().then(r => out.push(r.done)); 0", "open(2); for (let i = 0; i < 9; i++) await null; out", "[1,2,true]")
+}
+
+/// A host whose functions give their arguments back.
+priv layer EchoHost: Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(_name: str, args: str) -> Reply { .Json(args.clone()) }
+}
+
+test "a restored session goes on by itself" {
+    let s = Session.new()
+    s.define("echo", 1)
+    provide { EchoHost } {
+        assert ending_text(s.eval("let n = 1; const o = { list: [1] }; const real = echo", Limits {})) == "null"
+        let bytes = s.save()
+        let back = Session.restore(bytes)?
+        assert ending_text(back.eval("n = 5; o.list.push(2); [n, o.list, real(n)]", Limits {})) == "[5,[1,2],[5]]"
+        assert ending_text(s.eval("[n, o.list, echo(n)]", Limits {})) == "[1,[1],[1]]"
+
+        // Bindings, redeclaring, collecting and saving again all work in the copy.
+        assert ending_text(back.eval("let n = 7; var junk = []; for (let i = 0; i < 50000; i++) junk = [junk.length, { i }]; n", Limits {})) == "7"
+        let again = Session.restore(back.save())?
+        assert ending_text(again.eval("[n, junk[1].i, o.list]", Limits { steps: .Some(1000), stress: true })) == "[7,49999,[1,2]]"
+    }
+}
+
+test "a session a limit stopped can be saved" {
+    let s = Session.new()
+    assert turn(mut s, "var it = (function* () { yield 1; while (true) {} })(); it.next(); it.next()", Limits { steps: .Some(5000) }) == "halted HaltKind.Steps"
+    let back = Session.restore(s.save())?
+    assert turn(mut back, "it.next()", Limits {}) == r#"{"done":true}"#
+}
+
+test "bytes that are not this build's snapshot are refused" {
+    let s = Session.new()
+    let _ = turn(mut s, "var x = [1, 'two', { three: 3 }]", Limits {})
+    let good = s.save()
+    assert refusal([]) == .Some(.NotSnapshot)
+    assert refusal(good.view_of()[..71]) == .Some(.NotSnapshot)
+    for (at, want) in [(0u64, SnapshotError.NotSnapshot), (8, .OtherBuild), (39, .OtherBuild), (40, .Damaged), (72, .Damaged), (good.len() - 1, .Damaged)] {
+        let bad = good.clone()
+        bad[at] = bad[at] ^ 1
+        assert refusal(bad) == .Some(want)
+    }
+    assert refusal(good.view_of()[..good.len() - 1]) == .Some(.Damaged)
+    let long = good.clone()
+    long.push(0)
+    assert refusal(long) == .Some(.Damaged)
+    assert refusal(good) == .None
+
+    // Bytes with the right digest that end early or go on too long are refused as well.
+    for n in [0u64, 1, 100, good.len() - SNAPSHOT_HEADER - 1] { assert refusal(sealed(good.view_of()[SNAPSHOT_HEADER..SNAPSHOT_HEADER + n].to_vec())) == .Some(.Damaged) }
+}
+
+priv fn refusal(bytes: [u8]) -> Option<SnapshotError> { (try Session.restore(bytes)).err() }

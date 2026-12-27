@@ -257,6 +257,7 @@ priv fn clone_error(mut vm: Vm, code: Code, o: ObjId) -> ObjId needs { Host } fa
 // The console.
 
 /// What `count`, `group` and `time` remember between calls.
+@derive(bind.Pack)
 priv struct ConsoleState {
     /// How many groups are open.
     groups: u64

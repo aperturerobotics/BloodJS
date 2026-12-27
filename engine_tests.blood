@@ -386,6 +386,7 @@ priv layer Host.Recorder(lines: view std.sync.Channel<str>): Host {
     fn now_ms() -> f64 { 0.0 }
     fn random() -> f64 { 0.5 }
     fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(_name: str, _args: str) -> Reply { .Nothing }
 }
 
 /// Whether the program logs one entry, which is `want`.

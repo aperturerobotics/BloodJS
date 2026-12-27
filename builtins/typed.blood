@@ -159,7 +159,7 @@ priv fn elem_value(mut vm: Vm, e: Elem, bits: u64) -> Value {
 priv fn to_elem(mut vm: Vm, code: Code, e: Elem, v: Value) -> u64 needs { Host } fails { Fault } {
     if is_big_elem(e) {
         let .BigInt(b) = to_big(mut vm, code, v)? else { return 0 }
-        return vm.heap.bigs.get(b).to_u64_wrapping()
+        return big_of(vm.heap, b).to_u64_wrapping()
     }
     num_to_bits(e, if v is .Num(n) { n } else { to_number(mut vm, code, v)? })
 }

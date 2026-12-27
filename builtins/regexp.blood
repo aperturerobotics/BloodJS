@@ -2,6 +2,7 @@
 namespace js
 
 /// What a `RegExp` object holds beyond its `lastIndex` property.
+@derive(bind.Pack)
 priv struct RegExpData { source: Text, flags: str, program: Regex }
 
 impl std.Default for RegExpData {

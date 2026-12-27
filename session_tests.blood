@@ -1,0 +1,205 @@
+namespace js
+
+/// Runs `turns`, each a source and what it must give, in one session, once as they are and once collecting at
+/// every chance.
+priv fn turns(list: [(str, str)]) {
+    for stress in [false, true] {
+        let s = Session.new()
+        for t in list { assert turn(mut s, t.0, Limits { steps: .Some(1_000_000), stress }) == t.1 }
+    }
+}
+
+priv fn turn(mut s: Session, source: str, move limits: Limits) -> str {
+    provide { Host.Null } { ending_text(s.eval(source, move limits)) }
+}
+
+priv fn ending_text(e: Ending) -> str {
+    match e {
+        .Returned(json) => json.clone()
+        .Threw { text, .. } => "threw ${text.split("\n")[0]}"
+        .Rejected { line, column, message } => "$line:$column $message"
+        .Halted(k) => "halted $k"
+    }
+}
+
+test "turns share what they declare" {
+    turns([("let x = 10; const o = { n: 1 }", "null"), ("x * 4 + 2", "42"), ("x++; o.n += x; o", r#"{"n":12}"#), ("x", "11")])
+    turns([("let d = 0; const f = () => { d++ }", "null"), ("f()", "null"), ("d", "1"), ("f(); f(); d", "3"), ("[d] = [9]; f(); d", "10")])
+    turns([("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2) }", "null"), ("fib(10)", "55")])
+    turns([("class C { static make() { return new C().v } v = 1 }", "null"), ("class D extends C {} D.make()", "1"), ("C = class { v = 2 }; new C().v", "2")])
+    turns([("let { a, b: [c] } = { a: 1, b: [2] }; const s = () => { a = c; c = 7 }", "null"), ("s()", "null"), ("a + c", "9")])
+    turns([("let n = 0; const later = async () => { await null; n++ }", "null"), ("await later()", "null"), ("n", "1")])
+    turns([("import { TextEncoder as T } from 'util'", "null"), ("new T().encode('ab').length", "2"), ("T = 1", "threw TypeError: Cannot assign to constant 'T'.")])
+}
+
+test "a name declared again is a new binding" {
+    turns([("let x = 1; const g = () => x", "null"), ("let x = 2", "null"), ("[g(), x]", "[1,2]"), ("const x = 3", "null"), ("x = 4", "threw TypeError: Cannot assign to constant 'x'."), ("let x = 5; x = 6; x", "6")])
+    turns([("let x = 1", "null"), ("let x = 2; let x = 3", "1:16 Identifier 'x' has already been declared"), ("x", "1")])
+    turns([("var x = 1; const g = () => x", "null"), ("var x", "null"), ("x", "1"), ("var x = 2; for (var x = 3; x < 6; x++) {}", "null"), ("g()", "6")])
+    turns([("function h() { return 1 } function g() { return h() }", "null"), ("function h() { return 2 }", "null"), ("g()", "2")])
+    turns([("var x = 1", "null"), ("let x = 2", "null"), ("x", "2"), ("var x = 3", "null"), ("x = 4; [x, globalThis.x]", "[4,4]")])
+    turns([("let Map = 1; const f = () => { Map++ }", "null"), ("f()", "null"), ("Map", "2")])
+
+    // A read that found the global before must find the binding that hides it now.
+    turns([("var p = 1; const read = () => p; const at = () => q; globalThis.q = 1", "1"), ("[at(), at()]", "[1,1]"), ("let q = 5", "null"), ("[at(), globalThis.q]", "[5,1]")])
+}
+
+test "names are found when they are read" {
+    turns([("const g = () => late; typeof late", r#""undefined""#), ("g()", "threw ReferenceError: late is not defined"), ("let late = 3", "null"), ("late = 4; [g(), typeof late]", r#"[4,"number"]"#)])
+    turns([("const g = () => z; let got; try { g() } catch (e) { got = e.name } let z = 1; got", r#""ReferenceError""#), ("g()", "1")])
+    turns([("nope = 1", "threw ReferenceError: nope is not defined"), ("typeof nope", r#""undefined""#)])
+    turns([("{ let inner = 1 } if (true) { var hoisted = 5 }", "null"), ("[typeof inner, hoisted]", r#"["undefined",5]"#)])
+}
+
+test "vars are global properties and other bindings are not" {
+    turns([("var v = 1; const f = () => { v++ }; function h() { return v }", "null"), ("f(); [v, globalThis.v, h === globalThis.h]", "[2,2,true]"), ("globalThis.v = 7; h()", "7"), ("let l = 1; class K {}", "null"), ("['l' in globalThis, 'K' in globalThis, 'v' in globalThis]", "[false,false,true]")])
+    turns([("Object.defineProperty(globalThis, 'ro', { value: 1 }); 0", "0"), ("try { ro = 2 } catch (e) { e.name }; ro", "1"), ("var NaN; NaN", "null")])
+}
+
+test "a turn that fails keeps its changes but not its bindings" {
+    turns([("let k = 1; var v = 1", "null"), ("v = 2; let k = 2, j = 3; throw new Error('x')", "threw Error: x"), ("[k, v, typeof j]", r#"[1,2,"undefined"]"#)])
+    turns([("return 1; let never = 2", "1"), ("typeof never", r#""undefined""#), ("(", "1:2 Unexpected end of input"), ("1", "1")])
+}
+
+test "a turn ends when its jobs have run" {
+    turns([("let n = 0; Promise.resolve().then(() => n++).then(() => n++); n", "0"), ("n", "2")])
+    turns([("let m = 0; Promise.resolve().then(() => m++); throw 1", "threw 1"), ("typeof m", r#""undefined""#)])
+    turns([("let log = []; queueMicrotask(() => { throw new Error('q') }); queueMicrotask(() => log.push(1)); 0", "threw Error: q"), ("log", "[1]")])
+
+    // A turn that waits for good fails, and goes on in a later one without replacing what came between.
+    turns([("let go, ran = false; const p = new Promise(r => { go = r }); 0", "0"), ("let x = 1; await p; ran = true; 0", "threw Error: This promise never settles: nothing is left to run that could settle it."), ("let x = 2; go()", "null"), ("[x, ran]", "[2,true]")])
+    turns([("function* g() { let i = 0; while (true) yield i++ } const it = g(); it.next().value", "0"), ("it.next().value + it.next().value", "3")])
+}
+
+test "each turn has limits of its own" {
+    let s = Session.new()
+    for _ in 0..5 { assert turn(mut s, "var n = (globalThis.n ?? 0) + 1; for (let i = 0; i < 500; i++) {} n > 0", Limits { steps: .Some(2000) }) == "true" }
+    assert turn(mut s, "n = 'before'; let lost = 1; Promise.resolve().then(() => { n = 'job' }); while (true) {}", Limits { steps: .Some(2000) }) == "halted HaltKind.Steps"
+    assert turn(mut s, "[n, typeof lost]", Limits {}) == r#"["before","undefined"]"#
+
+    // A generator and a sort callback that a limit stops part way leave the session whole.
+    assert turn(mut s, "function* g() { yield 1; while (true) {} } var it = g(); it.next(); [3, 1, 2].sort(() => it.next())", Limits { steps: .Some(3000) }) == "halted HaltKind.Steps"
+    assert turn(mut s, "[it.next().done, [3, 1, 2].sort(), JSON.stringify({ a: [1] })]", Limits {}) == r#"[true,[1,2,3],"{\"a\":[1]}"]"#
+    assert turn(mut s, "async function spin() { while (true) await null } spin(); 1", Limits { steps: .Some(3000) }) == "halted HaltKind.Steps"
+    assert turn(mut s, "'still here'", Limits {}) == r#""still here""#
+}
+
+test "a session's memory counts what earlier turns left" {
+    let s = Session.new()
+    let small: u64 = 4_000_000
+    assert turn(mut s, "var big = []; for (let i = 0; i < 100000; i++) big.push({ i }); big.length", Limits {}) == "100000"
+    assert turn(mut s, "for (let i = 0; i < 9999; i++) {} 1", Limits { memory: small }) == "halted HaltKind.Memory"
+    assert turn(mut s, "big = null", Limits {}) == "null"
+    assert turn(mut s, "for (let i = 0; i < 9999; i++) {} 1", Limits { memory: small }) == "1"
+}
+
+test "code nothing can run any more is dropped" {
+    let s = Session.new()
+    assert turn(mut s, "const keep = () => new Error('here').stack.split('\\n')[1].trim() + keep.toString()", Limits {}) == "null"
+    let want = turn(mut s, "keep()", Limits {})
+    for i in 0..400 {
+        assert turn(mut s, "let f$i = x => ({ x, text: 'something of its own $i', n: 123456789n }); f$i($i).x", Limits {}) == "$i"
+        assert turn(mut s, "f$i = null; `$${'t'}` + (tag => tag`a$i`)(s => s.raw[0])", Limits {}) == "\"ta$i\""
+    }
+    assert turn(mut s, "keep()", Limits {}) == want
+    assert s.vm.code_bytes < 4 * CODE_SLACK
+    s.close()
+}
+
+/// A host that answers `add`, `echo`, `fail`, `bad` and `note`, and keeps each call.
+priv layer ToolsHost(calls: view std.sync.Channel<str>): Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(name: str, args: str) -> Reply {
+        let _ = calls.try_send("$name$args")
+        match name {
+            "echo" => .Json(args.clone())
+            "fail" => .Throw { name: "RangeError", message: "too far" }
+            "odd" => .Throw { name: "ToolError", message: "no" }
+            "bad" => .Json("{")
+            _ => .Nothing
+        }
+    }
+}
+
+priv fn with_tools(list: [(str, str)]) -> Vec<str> {
+    let calls: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    for stress in [false, true] {
+        let s = Session.new()
+        for t in ["echo", "fail", "odd", "bad", "note"] { s.define(t, 1) }
+        provide { ToolsHost(calls) } {
+            for t in list { assert ending_text(s.eval(t.0, Limits { steps: .Some(1_000_000), stress })) == t.1 }
+        }
+    }
+    std.sync.Channel.into_vec(move calls)
+}
+
+test "a program calls the host's functions" {
+    let calls = with_tools([
+        ("note({ a: [1, 'x'], u: undefined }, undefined, null)", "null"), ("typeof note(1)", r#""undefined""#)
+        ("echo('h\u{e9}', [new Date(0), new Set([1])], { toJSON: () => 5 })", r#"["hé",["1970-01-01T00:00:00.000Z",[1]],5]"#)
+        ("const o = { n: 1 }; const [back] = echo(o); back.n = 2; [o.n, back !== o]", "[1,true]")
+        ("await Promise.all([1, 2].map(async x => echo(await x)[0]))", "[1,2]")
+    ])
+    assert calls[0] == r#"note[{"a":[1,"x"]},null,null]"#
+    assert calls.len() == 12
+}
+
+test "host failures are errors a program can catch" {
+    let _ = with_tools([
+        ("try { fail() } catch (e) { [e instanceof RangeError, e.message] }", "null")
+        ("let r; try { fail() } catch (e) { r = [e instanceof RangeError, e.message] } r", r#"[true,"too far"]"#)
+        ("try { odd() } catch (e) { r = [e instanceof Error, e.name, e.message] } r", r#"[true,"ToolError","no"]"#)
+        ("try { bad() } catch (e) { r = e.name } r", r#""SyntaxError""#), ("odd()", "threw ToolError: no")
+    ])
+}
+
+test "only data crosses to a host function" {
+    let calls = with_tools([
+        ("let r; const c = {}; c.c = c; for (const v of [c, 1n, Promise.resolve(1), [Promise.resolve(1)]]) try { note(v) } catch (e) { r = (r ?? '') + e.name + ' ' } r", r#""InvalidDataValue InvalidDataValue InvalidDataValue InvalidDataValue ""#)
+        ("echo(() => 1, Symbol('s'))", "[null,{}]"), ("note.name + note.length + note", r#""note1function note() { [native code] }""#), ("try { new note() } catch (e) { r = e.name } r", r#""TypeError""#)
+    ])
+    assert calls.len() == 2
+}
+
+test "defining a function replaces what had its name" {
+    let s = Session.new()
+    let calls: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    provide { ToolsHost(calls) } {
+        assert ending_text(s.eval("let echo = 1; Object.defineProperty(globalThis, 'note', { value: 1 }); var fail = 1; [echo, note]", Limits {})) == "[1,1]"
+        for t in ["echo", "note", "fail"] { s.define(t, 0) }
+        assert ending_text(s.eval("[echo(2), typeof note, typeof fail, 'echo' in globalThis]", Limits {})) == r#"[[2],"function","function",true]"#
+
+        // A program may put its own in place.
+        assert ending_text(s.eval("const real = echo; echo = (...a) => real('wrapped', ...a); echo(1)", Limits {})) == r#"["wrapped",1]"#
+    }
+    drop_calls(move calls)
+    assert turn(mut s, "note()", Limits {}) == "threw Error: This host has no function 'note'."
+}
+
+priv fn drop_calls(move calls: std.sync.Channel<str>) { let _ = std.sync.Channel.into_vec(move calls) }
+
+test "a host call counts against the time a turn has" {
+    let s = Session.new()
+    s.define("slow", 0)
+    let clock: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    provide { SlowHost(clock) } {
+        assert s.eval("slow(); 'late'", Limits { timeout: .Some(50.0) }) == .Halted(.Timeout)
+        assert s.eval("'next'", Limits { timeout: .Some(50.0) }) == .Returned(r#""next""#)
+    }
+    drop_calls(move clock)
+}
+
+/// A host whose clock moves a second at each call.
+priv layer SlowHost(clock: view std.sync.Channel<str>): Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { clock.len().to_f64() * 1000.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(_name: str, _args: str) -> Reply {
+        let _ = clock.try_send("tick")
+        .Nothing
+    }
+}

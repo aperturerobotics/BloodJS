@@ -19,7 +19,7 @@ namespace js
 @derive(Copy, Eq, Show)
 pub enum UnaryOp { Neg, Plus, Not, BitNot, Typeof, Void, Delete }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum BinaryOp { Add, Sub, Mul, Div, Mod, Pow, BitAnd, BitOr, BitXor, Shl, Shr, UShr, Eq, Ne, StrictEq, StrictNe, Lt, Le, Gt, Ge, In, InstanceOf }
 
 @derive(Copy, Eq, Show)
@@ -53,7 +53,7 @@ pub struct Quasi { pub cooked: Option<TextId>, pub raw: TextId }
 ///       finally { while (more(list)) { try { call(list) } catch (e) { fail(list, e) } } end(list) } }
 ///
 /// so leaving it in any way, waiting and suspending work as they do everywhere else.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum UseOp {
     /// `-> list`
     New
@@ -161,7 +161,7 @@ pub enum Stmt {
 }
 
 /// What a function is, which decides its `this`, `super`, `new` and `prototype`.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum FuncKind { Program, Normal, Arrow, Method, Getter, Setter, Constructor, DerivedConstructor, FieldInit }
 
 pub struct Func {

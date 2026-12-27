@@ -696,11 +696,11 @@ priv fn buffer_put(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
 /// The bits of BigInt `v`, which must fit 64.
 priv fn big_bits(mut vm: Vm, code: Code, v: Value, signed: bool) -> u64 fails { Fault } {
     let .BigInt(b) = v else { fail bad_type(mut vm, code, "The \"value\" argument must be of type bigint. Received ${received(mut vm, code, v)}") }
-    let bits = vm.heap.bigs.get(b).to_u64_wrapping()
+    let bits = big_of(vm.heap, b).to_u64_wrapping()
     let back = if signed { std.bigint.BigInt.from_i64(bits.to_i64()) } else { std.bigint.BigInt.from_u64(bits) }
-    if back == vm.heap.bigs.get(b) { return bits }
+    if back == big_of(vm.heap, b) { return bits }
     let s = big_text(mut vm, b)
-    let long = big_past_word(vm.heap.bigs.get(b))
+    let long = big_past_word(big_of(vm.heap, b))
     fail out_of_range(mut vm, code, "value", if signed { ">= -(2n ** 63n) and < 2n ** 63n" } else { ">= 0n and < 2n ** 64n" }, "${if long { group_digits(s) } else { s }}n")
 }
 

@@ -2,10 +2,11 @@
 namespace js
 
 /// What makes two values the same key: the kind and the bits that decide it.
-@derive(Copy, Eq) priv struct Ident { kind: u8, bits: u64 }
+@derive(Copy, Eq, bind.Pack) priv struct Ident { kind: u8, bits: u64 }
 
-@derive(Copy) priv struct Entry { id: Ident, key: Value, value: Value, live: bool }
+@derive(Copy, bind.Pack) priv struct Entry { id: Ident, key: Value, value: Value, live: bool }
 
+@derive(bind.Pack)
 priv struct MapData {
     entries: Vec<Entry>
     /// Positions in `entries` plus one, by hash.
@@ -31,7 +32,7 @@ priv fn ident(mut h: Heap, v: Value) -> Ident {
         .Symbol(s) => Ident { kind: 5, bits: s.at.to_u64() }
         .BigInt(b) => {
             spend_digits(mut h, b)
-            let t = Text.of(h.bigs.get(b).to_str())
+            let t = Text.of(big_of(h, b).to_str())
             Ident { kind: 6, bits: name_key(intern(mut h, t)).bits }
         }
         .Object(o) => Ident { kind: 7, bits: o.gen.to_u64() << 32 | o.slot.to_u64() }
@@ -128,10 +129,10 @@ priv fn map_clear(mut m: MapData) {
     if !m.entries.is_empty() { map_grow(mut m) }
 }
 
-@derive(Copy, Eq) priv enum Settled { Pending, Fulfilled, Rejected }
+@derive(Copy, Eq, bind.Pack) priv enum Settled { Pending, Fulfilled, Rejected }
 
 /// What a promise does when it settles.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv enum Reaction {
     /// `then(ok, err)`, whose own promise is `to`.
     Then { ok: Value, err: Value, to: ObjId }
@@ -139,6 +140,7 @@ priv enum Reaction {
     Await(ObjId)
 }
 
+@derive(bind.Pack)
 priv struct PromiseData {
     state: Settled
     value: Value
@@ -151,13 +153,13 @@ impl std.Default for PromiseData {
     fn default() -> Self { PromiseData { state: .Pending, value: .Undefined, reactions: [], handled: false } }
 }
 
-@derive(Copy, Eq) priv enum Phase { Start, Suspended, Running, Done }
+@derive(Copy, Eq, bind.Pack) priv enum Phase { Start, Suspended, Running, Done }
 
 /// How a suspended function goes on: with a value, a throw, or a return.
-@derive(Copy, Eq) priv enum Resume { Next, Throw, Return }
+@derive(Copy, Eq, bind.Pack) priv enum Resume { Next, Throw, Return }
 
 /// A call of an async generator's `next`, `throw` or `return` that waits its turn.
-@derive(Copy) priv struct Request { how: Resume, value: Value, to: ObjId }
+@derive(Copy, bind.Pack) priv struct Request { how: Resume, value: Value, to: ObjId }
 
 /// A function whose frame has left the stack.
 priv struct Coroutine {
@@ -184,16 +186,17 @@ priv fn request_at(h: Heap, row: u32, i: u64) -> Option<Request> {
 }
 
 /// A `WeakRef`'s weakly held target, cleared by the collector when swept.
-@derive(Copy) priv struct WeakRefData { target: Option<Value> }
+@derive(Copy, bind.Pack) priv struct WeakRefData { target: Option<Value> }
 
 impl std.Default for WeakRefData {
     fn default() -> Self { WeakRefData { target: .None } }
 }
 
 /// One registration in a `FinalizationRegistry`.
-@derive(Copy) priv struct RegistryCell { target: Value, held: Value, token: Option<Value>, live: bool }
+@derive(Copy, bind.Pack) priv struct RegistryCell { target: Value, held: Value, token: Option<Value>, live: bool }
 
 /// A `FinalizationRegistry`'s cleanup callback and registrations.
+@derive(bind.Pack)
 priv struct RegistryData { cleanup: Value, cells: Vec<RegistryCell> }
 
 impl std.Default for RegistryData {
@@ -201,5 +204,5 @@ impl std.Default for RegistryData {
 }
 
 /// A queued cleanup invocation produced when a registered target is swept.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv struct PendingFinalizer { registry: ObjId, held: Value, token: Option<Value>, live: bool }

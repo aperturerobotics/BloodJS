@@ -542,7 +542,7 @@ priv fn big_int_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs
     let l = chosen_locale(mut vm, code, arg(vm, a, 0))?
     let f = number_form(mut vm, code, l, arg(vm, a, 1))?
     spend_digits(mut vm.heap, b)
-    let x = vm.heap.bigs.get(b).abs()
-    let s = write_number(l, f, vm.heap.bigs.get(b).is_neg(), Places { digits: move x, exp: 0 }, .None)
+    let x = big_of(vm.heap, b).abs()
+    let s = write_number(l, f, big_of(vm.heap, b).is_neg(), Places { digits: move x, exp: 0 }, .None)
     str_value(mut vm.heap, s)
 }

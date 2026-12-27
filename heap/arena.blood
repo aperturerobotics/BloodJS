@@ -11,13 +11,13 @@ pub trait HeapId {
     fn gen(id: Self) -> u32
 }
 
-@derive(Copy, Eq) pub struct ObjId { priv slot: u32, priv gen: u32 }
-@derive(Copy, Eq) pub struct StrId { priv slot: u32, priv gen: u32 }
+@derive(Copy, Eq, bind.Pack) pub struct ObjId { priv slot: u32, priv gen: u32 }
+@derive(Copy, Eq, bind.Pack) pub struct StrId { priv slot: u32, priv gen: u32 }
 /// A captured variable.
-@derive(Copy, Eq) pub struct CellId { priv slot: u32, priv gen: u32 }
-@derive(Copy, Eq) pub struct BigId { priv slot: u32, priv gen: u32 }
+@derive(Copy, Eq, bind.Pack) pub struct CellId { priv slot: u32, priv gen: u32 }
+@derive(Copy, Eq, bind.Pack) pub struct BigId { priv slot: u32, priv gen: u32 }
 /// Symbols are few and live as long as the machine.
-@derive(Copy, Eq) pub struct SymbolId { priv at: u32 }
+@derive(Copy, Eq, bind.Pack) pub struct SymbolId { priv at: u32 }
 
 impl HeapId for ObjId {
     @inline fn of(at: u32, gen: u32) -> Self { ObjId { slot: at, gen } }
@@ -43,7 +43,7 @@ impl HeapId for BigId {
 /// Generations are odd while a slot is in use. They fit 30 bits so that a property key can hold one.
 priv const GEN_MASK: u32 = 0x3fff_ffff
 
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv struct Slot<T> {
     gen: u32
     marked: bool
@@ -121,6 +121,7 @@ priv fn arena_sweep<I, T: std.Default>(mut a: Arena<I, T>) {
 }
 
 /// Rows each owned by one heap object, which frees its row when it is swept.
+@derive(bind.Pack)
 pub struct Pool<T> { priv rows: Vec<T>, priv free: Vec<u32> }
 
 pub fn Pool.new<T>() -> Pool<T> { Pool<T> { rows: [], free: [] } }

@@ -48,7 +48,7 @@ priv fn number_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Hos
     if a.count > 0 {
         n = match to_numeric(mut vm, code, arg(vm, a, 0))? {
             .Num(x) => x
-            .BigInt(b) => vm.heap.bigs.get(b).to_f64()
+            .BigInt(b) => big_of(vm.heap, b).to_f64()
             _ => std.f64.NAN
         }
     }
@@ -251,7 +251,7 @@ priv fn big_int_to_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
     let r = radix(mut vm, code, a)?
     let s = if r == 10 { big_text(mut vm, b) } else {
         spend_digits(mut vm.heap, b)
-        vm.heap.bigs.get(b).to_str_radix(r.to_u32())
+        big_of(vm.heap, b).to_str_radix(r.to_u32())
     }
     str_value(mut vm.heap, s)
 }
@@ -260,7 +260,7 @@ priv fn big_int_wrap(mut vm: Vm, code: Code, a: Args, signed: bool) -> Value nee
     let bits = arg_int(mut vm, code, a, 0)?
     if bits < 0.0 || bits > MAX_SAFE_INTEGER { fail range_error(mut vm, code, "Invalid value: not (convertible to) a safe integer.") }
     let .BigInt(id) = to_big(mut vm, code, arg(vm, a, 1))? else { return .Undefined }
-    let x = vm.heap.bigs.get(id).clone()
+    let x = big_of(vm.heap, id).clone()
     if bits == 0.0 { return add_big(mut vm, std.bigint.BigInt.zero()) }
     if bits > x.bit_len().to_f64() + 1.0 && (signed || !x.is_neg()) { return .BigInt(id) }
     if bits > MAX_BIG_BITS.to_f64() { fail too_big(mut vm, code) }

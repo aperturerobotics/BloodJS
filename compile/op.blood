@@ -4,19 +4,19 @@
 namespace js
 
 /// Which half of a property `DefMethod` defines.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum MethodKind { Method, Get, Set }
 
 /// The error constructor a compiled-in failure uses.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum ErrorKind { Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError, AggregateError }
 
 /// Which form of import an `Import` is for.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum ImportKind { Default, Namespace, Named, Bare, Dynamic }
 
 /// One instruction. Each comment gives its effect on the operands, `before -> after`.
-@derive(Copy, Show)
+@derive(Copy, Show, bind.Pack)
 pub enum Op {
     /// `-> undefined`
     Undefined
@@ -71,6 +71,12 @@ pub enum Op {
     TypeofGlobal(u32)
     /// `v ->`, or a ReferenceError when there is no such global.
     SetGlobal(u32)
+    /// Makes sure a turn's `var` is a property of the global object.
+    DeclareVar(u32)
+    /// `function ->`, making it the global `name`.
+    DeclareFunction(u32)
+    /// Offers the slot's cell to later turns as `name`, which they cannot assign when it is `fixed`.
+    Publish { slot: u32, name: u32, fixed: bool }
 
     /// `a b -> a + b`
     Add
@@ -310,7 +316,10 @@ pub enum Op {
 priv const THIS_SLOT: u32 = 0xffff_ffff
 
 /// A compiled function.
+@derive(bind.Pack)
 pub struct Proto {
+    /// The [[Unit]] it was compiled in, which linking fills in.
+    pub unit: u32
     pub name: u32
     pub kind: FuncKind
     pub is_async: bool
@@ -338,15 +347,17 @@ pub struct Proto {
     pub end: u32
 }
 
+@derive(bind.Pack)
 pub struct Callee { pub at: u32, pub name: str }
 
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub struct Line { pub at: u32, pub pos: u32 }
 
 /// A constant that needs the heap.
 pub enum Const { Text(Text), BigInt(std.bigint.BigInt) }
 
 /// A tagged template's strings, as constants.
+@derive(bind.Pack)
 pub struct TemplateSite { pub cooked: Vec<Option<u32>>, pub raw: Vec<u32> }
 
 /// What compiling a source gives. Its instructions name entries in these tables.

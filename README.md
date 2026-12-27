@@ -11,16 +11,18 @@
 --------
 
 > **BloodJS is a [Blood] rewrite of [Psychoscript] (Rust, TypeScript) and [IsoJS] (Go).** It
-> preserves their confinement model in pure Blood and follows ECMAScript across its compiler, VM,
-> and standard library. See [ARCHITECTURE.md](ARCHITECTURE.md) for the package map and design notes.
+> preserves their confinement model, sessions, host functions, and snapshots in pure Blood, and
+> follows ECMAScript across its compiler, VM, and standard library. See
+> [ARCHITECTURE.md](ARCHITECTURE.md) for the package map and design notes.
 
 **BloodJS** is a confined JavaScript runtime written in Blood. It compiles modern strict-mode
 JavaScript to bytecode and runs it inside a self-contained virtual machine with no ambient access to
 the filesystem, network, process environment, or timers.
 
 A script reaches the outside world only through the `js.Host` layer you provide for console output,
-time, and random numbers. The engine package declares `caps: []`, so the Blood compiler rejects any
-engine code that tries to access a file, socket, clock, or random source.
+time, random numbers, and the host functions you define. The engine package declares `caps: []`, so
+the Blood compiler rejects any engine code that tries to access a file, socket, clock, or random
+source.
 
 Use BloodJS to run untrusted code from a model, a user, or a plugin and receive its result as JSON.
 
@@ -31,8 +33,11 @@ Features:
 - **Capability checked.** The Blood compiler enforces the engine package's empty `caps: []` list.
 - **Bounded.** You can cap execution steps, live memory, objects, strings, array length, wall time,
   and native stack depth.
-- **Typed endings.** `js.run_source` returns a `js.Ending`: JSON text, a thrown value, a syntax
-  rejection with line and column, or the limit that halted the VM.
+- **Typed endings.** `js.run_source` and `Session.eval` return a `js.Ending`: JSON text, a thrown
+  value, a syntax rejection with line and column, or the limit that halted the VM.
+- **Sessions.** Run script after script in one isolate that keeps its variables, functions, and heap.
+- **Host functions.** Define named JS functions that route calls into your Blood `js.Host` layer.
+- **Snapshots.** Save a session as bytes and restore it later across runs.
 - **Broad standard library.** Built-ins cover ECMAScript, `Intl`, URLs, `Blob`, events, Web Crypto
   digests and HMAC, streams, and Node's `Buffer`.
 - **Pure Blood engine.** The engine package has no C code and no external dependencies.
@@ -122,9 +127,72 @@ BloodJS compiles each script as the body of an async function, so scripts can us
 `return` at the top level. A script that ends with an expression statement returns that expression's
 value.
 
+### Sessions
+
+`js.run_source` starts a new machine each time. A `js.Session` keeps one, so each `eval` sees what the
+earlier ones declared:
+
+```blood
+let s = js.Session.new()
+provide { js.Host.Null } {
+    let _ = s.eval("let total = 1; const add = n => { total += n }", js.Limits { steps: .Some(100_000) })
+    let _ = s.eval("add(41); total", js.Limits { steps: .Some(100_000) }) // .Returned("42")
+}
+s.close()
+```
+
+- Each `eval` takes its own limits. `steps` and `timeout` start again, while `memory`, `objects` and
+  `strings` cover everything the session holds.
+- `eval` returns once the program's result has settled and no promise callback is left to run.
+- A program may declare a name again. Later programs see the new binding, and functions made earlier keep
+  the one they had.
+- When a program throws, the session keeps the changes it made but not its new `let`, `const` and class
+  bindings. A limit also drops the callbacks still waiting. The session can go on after either.
+
+### Host functions
+
+`Session.define(name, length)` makes a global function. When a program calls it, the engine calls
+`js.Host.call` in your layer with the name and the arguments as a JSON array:
+
+```blood
+layer Tools: js.Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(name: str, args: str) -> js.Reply {
+        match name {
+            "echo" => .Json(args.clone())
+            _ => .Throw { name: "TypeError", message: "There is no tool '$name'." }
+        }
+    }
+}
+```
+
+After `s.define("echo", 1)`, evaluating `echo("hi")` under `Tools` returns `["hi"]`. Reply with
+`.Nothing` for `undefined`, `.Json` for a value, or `.Throw` for an error the program can catch. Only
+copies cross in either direction, and an argument that is a promise, a BigInt or a cycle throws. The call
+blocks the program until your layer replies. Its time counts toward `timeout`, but the engine cannot
+interrupt it, so bound slow work in the layer.
+
+### Snapshots
+
+```blood
+let bytes = s.save()
+let again = js.Session.restore(bytes)?
+```
+
+A snapshot holds the session's variables, functions, heap, and any generator or async function that is
+waiting. It does not hold your layer: a restored session calls whichever `js.Host` it runs under, and its
+host functions need no second `define`.
+
+`restore` fails with `NotSnapshot`, `OtherBuild` or `Damaged`. Snapshots do not carry over to an engine
+with different built-ins or bytecode. **Restore only snapshots your own program saved and kept safe.** The
+checksum finds damage, not tampering.
+
 ## Limits
 
-Configure `js.Limits` for each run:
+Configure `js.Limits` for each run or `Session.eval`:
 
 | Field | Bounds | Default |
 | --- | --- | --- |
@@ -142,9 +210,9 @@ Set `steps` or `timeout` for any script you do not trust. The VM checks `timeout
 ## Status
 
 BloodJS is in active development, and its public API may still change. The compiler, bytecode VM,
-garbage collector, standard library, and `bloodjs` CLI work today. Planned work includes host
-functions, persistent sessions, isolate snapshots, private class members, class static blocks, and
-broader `Intl` coverage.
+garbage collector, standard library, persistent sessions, host functions, isolate snapshots, and
+`bloodjs` CLI work today. Planned work includes async Promise-returning host functions, pluggable
+host ES modules, private class members, class static blocks, and broader `Intl` coverage.
 
 ## Architecture
 
@@ -152,7 +220,9 @@ The engine is a single Blood package at the repository root, organized by direct
 
 | Path | Contents |
 | --- | --- |
-| `engine.blood` | public API (`js.run_source` and `js.Ending`) |
+| `engine.blood` | `js.run_source` and `js.Ending` |
+| `session.blood` | `js.Session`: `eval`, `define`, and `close` |
+| `snapshot.blood` | `Session.save` and `Session.restore` |
 | `syntax/` | lexer, parser, AST, text, and numbers |
 | `compile/` | scope resolution and bytecode generation |
 | `vm/` | interpreter, `js.Limits`, calls, properties, coroutines, and jobs |
@@ -174,12 +244,15 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for design details and known gaps.
   communicates outside the VM.
 - **No dynamic code.** The engine disables `eval` and `with`, refuses to compile strings passed to
   `Function`, and runs every script in strict mode.
-- **Fresh VM per run.** Scripts can modify built-in prototypes, unlike in IsoJS. Because
-  `js.run_source` creates a fresh VM on each call, mutations stay within that run.
+- **Separate isolates.** Scripts can modify built-in prototypes, unlike in IsoJS. Each `run_source`
+  call and each `Session` owns its own VM, so mutations stay inside that isolate. Scripts within one
+  session share state, so give each untrusted party its own session.
+- **Named host functions only.** A script can call only the host functions you `define`, and your
+  `js.Host` layer decides what each one does. Treat all arguments as untrusted input.
 - **Bounded execution.** The VM checks resource limits as it runs, and built-ins charge their work
   against the same limits.
-- **JSON result boundary.** BloodJS serializes the return value to JSON text before returning it to
-  the host, rather than exposing live heap objects.
+- **Copied JSON boundary.** Results, host-function arguments, and host replies cross as JSON text,
+  never as live heap objects.
 
 BloodJS runs inside your process. Add an operating system sandbox if you need a second isolation
 boundary.

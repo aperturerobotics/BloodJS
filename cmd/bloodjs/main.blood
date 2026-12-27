@@ -16,6 +16,9 @@ priv layer HostStd: js.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random
         for b in bytes { x = x << 8 | b.to_u64() }
         (x >> 3).to_f64() / 9_007_199_254_740_992.0
     }
+
+    // The command defines no functions.
+    fn call(_name: str, _args: str) -> js.Reply { .Nothing }
 }
 
 /// Writes a line to stdout. A reader that has gone away is not the program's failure.

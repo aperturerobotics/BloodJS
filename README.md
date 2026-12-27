@@ -53,9 +53,10 @@ blood build bloodjs.main --release --lto=full -o bloodjs
 ./bloodjs program.js
 ```
 
-`bloodjs FILE` prints what the program logs and then the value it returns. It exits with 1 when the
-program throws, is rejected, or stops at a limit. **It sets no step or time limit**, so an endless loop
-runs until you stop it. Embed the engine to set your own limits.
+`bloodjs FILE` prints what the program logs and then the value it returns. `bloodjs --eval CODE` runs
+code from the command line. Both exit with 1 when the program throws, is rejected, or stops at a limit.
+**There is no step or time limit unless you set one**, so an endless loop runs until you stop it. Set
+limits with `--steps COUNT`, `--memory BYTES` and `--timeout MILLISECONDS`.
 
 ### Embedding
 
@@ -166,11 +167,11 @@ generator functions, classes, `using`, and top-level `await` and `return`. Its b
   `RegExp`, `Promise`, `Proxy`, `Reflect`, `Atomics`, `Iterator` helpers, typed arrays, resizable
   `ArrayBuffer`, `DisposableStack`, and strong and weak collections
 - **Internationalization**: `Intl.Locale`, `Intl.PluralRules`, `Intl.ListFormat`,
-  `Intl.RelativeTimeFormat`, `Intl.DisplayNames`, and `Intl.getCanonicalLocales`
+  `Intl.RelativeTimeFormat`, `Intl.DisplayNames`, `Intl.Segmenter`, and `Intl.getCanonicalLocales`
 - **Web and Node**: `URL`, `URLSearchParams`, `URLPattern`, `Headers`, `Request`, `Response`, `Blob`,
   `File`, `FormData`, `EventTarget`, `AbortController`, `performance`, `crypto`, `TextEncoder`,
   `TextDecoder`, `ReadableStream`, `WritableStream`, `TransformStream`, `BroadcastChannel`,
-  `structuredClone`, `console`, and `Buffer`
+  `MessageChannel`, `structuredClone`, `console`, and `Buffer`
 
 BloodJS does not support `export`, private class members, class static blocks, or TypeScript.
 `import` finds only names the engine already provides, such as `url` and `buffer`.

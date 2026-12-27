@@ -1,4 +1,4 @@
-/// BloodJS: the engine and its command line.
+/// BloodJS: the engine, its command line, and its examples.
 Workspace {
-    members: [".", "cmd/bloodjs"]
+    members: [".", "cmd/bloodjs", "examples/hello"]
 }

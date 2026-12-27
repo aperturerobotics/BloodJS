@@ -1,0 +1,8 @@
+/// Runs untrusted JavaScript inside a bounded BloodJS isolate.
+Package {
+    name: "hello"
+    version: "0.1.0"
+    entry: "hello.main"
+    deps: [Dep { name: "js" }]
+    caps: [.Stdio]
+}

@@ -1,0 +1,30 @@
+/// hello evaluates JavaScript inside a bounded BloodJS isolate with zero ambient capabilities.
+namespace hello
+
+/// show writes one line to standard output.
+priv fn show(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") ?? ()
+}
+
+/// main runs a bounded script under js.Host.Null and prints the JSON result.
+pub fn main() {
+    provide { std.sys.Host } {
+        // card:start
+        let limits = js.Limits {
+            steps: .Some(10_000),
+            memory: 4 * 1024 * 1024,
+        }
+        let code = "return [1, 2, 3].map(x => x * 2)"
+
+        // Run untrusted JS with zero ambient capabilities.
+        provide { js.Host.Null } {
+            match js.run_source(code, move limits) {
+                .Returned(json) => show(json)
+                .Halted(limit) => show("stopped: $limit")
+                .Threw { text, .. } => show(text)
+                .Rejected { message, .. } => show(message)
+            }
+        }
+        // card:end
+    }
+}

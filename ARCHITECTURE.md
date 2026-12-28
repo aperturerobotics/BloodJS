@@ -14,14 +14,15 @@ A program is the body of an async function. It may `await` and `return` at its t
 program that ends in an expression statement returns that value. `js.run_source(source, limits)` runs one
 program in a machine of its own. `js.Session` keeps a machine and runs source after source in it. Both
 answer with an `Ending`: returned JSON, a thrown value, a rejected source with its line and column, or the
-limit that stopped the run.
+limit that stopped the run. A session also answers `Waiting` when it needs a reply from the host to go on.
 
 ## Decisions
 
 **The package has no capabilities.** `package.blood` declares `caps: []`, so the Blood compiler
 refuses any file, socket, clock or random source in the engine. A program sees the outside only
-through the `js.Host` service: `log`, `now_ms`, `random`, `random_bytes` and `call`. The embedder provides a layer for it, and
-functions that can reach the host say so with `needs { Host }`.
+through the `js.Host` service: `log`, `now_ms`, `random`, `random_bytes` and `call`, and operations for
+async calls, requests, timers and modules that refuse unless the layer has its own. The embedder provides a
+layer for it, and functions that can reach the host say so with `needs { Host }`.
 
 **Heap values are ids, not references.** An `ObjId` or `StrId` is a slot and a generation. Blood frees
 memory by ownership, and a JavaScript heap has cycles, so an arena owns every object and the
@@ -97,12 +98,31 @@ it to `Host.call` with its arguments as JSON. The heap holds no pointer to the h
 has no capabilities, and a restored session needs nothing bound again. The machine checks the clock when
 the call returns.
 
-**A snapshot is a write of the arenas.** Between turns nothing runs, ids are numbers and waiting functions
-keep their frames on the heap, so `snapshot.blood` packs each table as it is and follows no reference. A
+**The engine never waits for the outside.** A call the host answers later is an entry in `vm.pending`: an id,
+and the promise or timer callback the answer goes to. When no job is left and the turn's promise is still
+pending, `wait_for` throws a hole, a value no program can throw, and `drive` ends the call to `eval` with
+`Waiting`. Every suspended function already has its frame on the heap, so nothing else needs saving.
+`Session.resume` delivers the answers and calls `advance_turn`, which goes on from `vm.turn`. A promise inside a
+result can wait as well. Its JSON is then written again from the start, so a `toJSON` or getter may run twice.
+Timers and `fetch` use the same table, so the embedder's event loop owns all scheduling.
+
+**A module's exports are cells.** Linking makes a cell for each exported binding, and an importer's slot holds the
+exporter's cell, so a binding is live without a lookup. `load_from` follows links depth first and compiles what
+is new, and `check_links` makes sure that each finds what it names in the others, all before anything runs. If
+one fails, all that came with it go and none has run. When a limit stops a turn, the modules not yet over are
+forgotten and their bodies ended, so importing one again starts it anew. Each body first makes its
+functions, then waits for one job at least and for the promises of the bodies before it, so modules in a
+cycle find each other's functions. Bodies loaded together run one after another, where ECMAScript lets independent ones that `await` overlap. A
+namespace is an object whose accessors read the cells. Compiling adds to `Code`, which running code borrows, so
+`import()` only notes its request in `vm.imports`, and `advance_turn` serves it when no code runs.
+
+**A snapshot is a write of the arenas.** Between calls nothing runs, even when a turn waits, ids are
+numbers and waiting functions keep their frames on the heap, so `snapshot.blood` packs each table as it is and follows no reference. A
 built-in is written as its number, so the bytes mean something only to the build that wrote them. The
 header holds a digest of a new machine's heap, which changes with the built-ins, and of
 `SNAPSHOT_FORMAT`. **Raise `SNAPSHOT_FORMAT` when an instruction changes its place or meaning, or when the
-packed fields change**, because the digest does not see that. A second digest finds damage. Neither finds
+packed fields change**, because the digest does not see that. Maps are written by key, so equal sessions
+give equal bytes however they grew. A second digest finds damage. Neither finds
 tampering, so an embedder must restore only bytes it kept safe. In a release build on one busy server, a
 new session took 90 KB, 2.4 ms to save and 1.6 ms to restore. One holding 200,000 small objects took
 8.3 MB, 69 ms and 56 ms.
@@ -122,7 +142,8 @@ new session took 90 KB, 2.4 ms to save and 1.6 ms to restore. One holding 200,00
 | `engine.blood` | `run_source`, results as JSON | `core`, `engine`, `isojs.go` |
 | `session.blood`, `vm/scope.blood` | turns and the names they share | `sessions` |
 | `snapshot.blood` | a session as bytes | `snapshot` |
-| `builtins/host.blood` | calls of the embedder's functions | `hostfunc` |
+| `vm/modules.blood` | built-in modules, and loading and linking the host's | `compiler`, `vm` |
+| `builtins/host.blood` | calls of the embedder's functions, timers, `fetch` | `hostfunc`, parts of `std` |
 | `cmd/bloodjs` | the command | `cmd/isojs` |
 | `conformance` | IsoJS's recorded cases, as a ratchet | `conformance` |
 
@@ -174,12 +195,15 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 ## Known gaps
 
-- A host function replies before the program goes on. It cannot return a promise, wait
-  durably or belong to a namespace, as IsoJS's can.
-- An embedder cannot supply modules.
-- A snapshot is taken between turns, never inside one.
-- No `export`, private members, static blocks or TypeScript. An `import` finds only what the host already
-  provides: a global by its module name, or `url`, `util` and `buffer`.
+- A typed array in a host function's arguments crosses as an object of its elements. Replies can hold bytes.
+- A host function cannot stream a body or belong to a lazy namespace, as IsoJS's can.
+- `fetch` ignores `signal`, and reads and writes whole bodies.
+- There is no `setInterval`.
+- `Object.getOwnPropertyDescriptor` shows a host module's exports as accessors. A module that declares
+  `using` at its top cannot export its own bindings.
+- A snapshot is taken between turns or while one waits for the host, never while code runs.
+- No private members, static blocks or TypeScript. Without a module from the host, an `import`
+  finds a global by its module name, or `url`, `util` and `buffer`.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - `shift`, `splice`, `sort` and the other methods that move elements in place refuse an array longer than
   `Limits.array`, or one with an element that is an accessor or has attributes of its own.
@@ -197,9 +221,9 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 1. **Core** (done): syntax, bytecode, machine, collector, objects, built-ins, promises, the ratchet.
 2. **ECMAScript parity**: private members and static blocks. IsoJS refuses both, and 128 of its cases record
    that, so adding them lowers the count of cases that agree.
-3. **Embedding**: sessions and host functions (done), then host functions that return promises and modules a
-   host supplies.
-4. **Resumption** (done): snapshots of a session between turns.
+3. **Embedding** (done): sessions, host functions that answer now or later, timers, `fetch`, and modules a host
+   supplies.
+4. **Resumption** (done): snapshots of a session between turns, or while one waits.
 5. **Web and Node library**: the rest of `Intl`, and names of months and zones beyond English.
 6. **Speed**: measured against IsoJS's `conformance/bench` programs. A release build with `--lto=full` spends
    9 to 24% fewer cycles on them than one without.

@@ -13,7 +13,7 @@ pub enum ErrorKind { Error, TypeError, RangeError, ReferenceError, SyntaxError, 
 
 /// Which form of import an `Import` is for.
 @derive(Copy, Eq, Show, bind.Pack)
-pub enum ImportKind { Default, Namespace, Named, Bare, Dynamic }
+pub enum ImportKind { Default, Namespace, Named, Bare }
 
 /// One instruction. Each comment gives its effect on the operands, `before -> after`.
 @derive(Copy, Show, bind.Pack)
@@ -161,8 +161,17 @@ pub enum Op {
     JumpIfSame(u32)
     JumpUnlessSame(u32)
 
-    /// `specifier -> value`, or `specifier name -> value` when it is `.Named`.
-    Import(ImportKind)
+    /// `-> value`, or `name -> value` when it is `.Named`, from the module of the unit's `link`. A name of a
+    /// module the host gave is the cell its value is in.
+    Import { kind: ImportKind, link: u32 }
+    /// `v ->` into an import's slot, which shares the cell when `v` is one.
+    BindImport(u32)
+    /// Puts the module's exported cell `at` in the slot.
+    ExportCell { slot: u32, at: u32 }
+    /// `-> promise`, the next one the body must wait for before it runs, or jumps when there is none left.
+    NextWait(u32)
+    /// `specifier -> promise` of the module's namespace.
+    ImportCall
     /// `-> import.meta`
     ImportMeta
     /// See [[UseOp]].
@@ -360,8 +369,30 @@ pub enum Const { Text(Text), BigInt(std.bigint.BigInt) }
 @derive(bind.Pack)
 pub struct TemplateSite { pub cooked: Vec<Option<u32>>, pub raw: Vec<u32> }
 
+/// A name a module exports, and where importing it leads.
+pub struct Export { pub name: str, pub from: ExportFrom }
+
+@derive(Copy, bind.Pack)
+pub enum ExportFrom {
+    /// The module's own cell of that number.
+    Cell(u32)
+    /// The entry of `foreign` at that place.
+    Other(u32)
+    /// The namespace of the module of that link.
+    Namespace(u32)
+}
+
 /// What compiling a source gives. Its instructions name entries in these tables.
 pub struct Module {
+    /// The modules it names in import and export declarations, in order.
+    pub links: Vec<str>
+    pub exports: Vec<Export>
+    /// What it names of other modules, in imports and in what it passes on: the link, and the name there.
+    pub foreign: Vec<(u32, str)>
+    /// The links whose every export it passes on.
+    pub stars: Vec<u32>
+    /// How many of its own bindings it exports, each in a cell that linking makes.
+    pub cells: u32
     pub protos: Vec<Proto>
     pub names: Vec<str>
     pub consts: Vec<Const>

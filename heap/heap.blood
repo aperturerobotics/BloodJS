@@ -514,6 +514,16 @@ priv fn set_items(mut h: Heap, id: ObjId, move items: Vec<Value>) {
     h.objs.slots[at].value.items = move items
 }
 
+priv fn last_item(h: Heap, id: ObjId) -> Option<Value> {
+    let n = h.objs.get(id).items.len()
+    if n == 0 { .None } else { .Some(item(h, id, n - 1)) }
+}
+
+priv fn drop_item(mut h: Heap, id: ObjId) {
+    let at = h.objs.index(id)
+    let _ = h.objs.slots[at].value.items.try_pop()
+}
+
 /// Points `id` at another prototype.
 priv fn set_proto(mut h: Heap, id: ObjId, proto: Option<ObjId>) {
     let at = h.objs.index(id)

@@ -50,10 +50,17 @@ priv struct Parser {
     stmt_pos: Vec<u32>
     funcs: Vec<Func>
     classes: Vec<Class>
+    /// Whether the source is a module, which may export and cannot return.
+    is_module: bool
+    exports: Vec<ExportName>
+    stars: Vec<TextId>
 }
 
 /// Parses `src`, nested at most `nesting` deep, as a program body. A program that ends in an expression statement returns its value.
-pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
+pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } { parse_as(src, nesting, false)? }
+
+/// As [[parse]], or for a module, whose last expression is not a result.
+priv fn parse_as(src: str, nesting: u32, is_module: bool) -> Ast fails { SyntaxError } {
     let expr_cap = std.num.min(src.len() / 8, 4096)
     let stmt_cap = std.num.min(src.len() / 24, 1024)
     let p = Parser {
@@ -62,14 +69,15 @@ pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
         last_end: 0, ctx: Context { is_async: true, top: true }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
         exprs: Vec.with_capacity(expr_cap), expr_pos: Vec.with_capacity(expr_cap)
         stmts: Vec.with_capacity(stmt_cap), stmt_pos: Vec.with_capacity(stmt_cap)
-        funcs: [], classes: []
+        funcs: [], classes: [], is_module, exports: [], stars: []
     }
     let body = parse_program(mut p) catch { e =>
         // `await(x)` waits even so, which is the likelier mistake.
         fail if p.named_await is .Some(at) && at < e.pos { error_at(at, "The keyword 'await' is reserved") } else { e }
     }
     let result: Option<ExprId> = .None
-    if body.len() > 0 && p.stmts[body[body.len() - 1].at] is .Expr(e) {
+    check_exports(p)?
+    if !is_module && body.len() > 0 && p.stmts[body[body.len() - 1].at] is .Expr(e) {
         body.truncate(body.len() - 1)
         if p.uses is .None { result = .Some(e) } else { body.push(add_stmt(mut p, p.expr_pos[e.at], .Return(.Some(e)))) }
     }
@@ -81,6 +89,7 @@ pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } {
     Ast {
         exprs: move p.exprs, expr_pos: move p.expr_pos, stmts: move p.stmts, stmt_pos: move p.stmt_pos
         funcs: move p.funcs, classes: move p.classes, names: move p.lx.names.list, texts: move p.lx.texts, program
+        exports: move p.exports, stars: move p.stars
     }
 }
 
@@ -260,6 +269,7 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
         }
         .Break | .Continue => parse_jump(mut p, pos)?
         .Return => {
+            if p.is_module && p.ctx.top { fail error_at(pos, "Illegal return statement: a module exports its results") }
             advance(mut p)?
             let value: Option<ExprId> = if p.tok.kind == .Semi || p.tok.kind == .RBrace || p.tok.kind == .Eof || p.tok.nl { .None } else { .Some(parse_expr(mut p)?) }
             semicolon(mut p)?
@@ -284,7 +294,7 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
             let next = peek_token(mut p)?
             if next.kind == .LParen || next.kind == .Dot { parse_expr_statement(mut p, pos)? } else { parse_import(mut p, pos)? }
         }
-        .Export => fail error_at(pos, "Exports aren't available. Return the result instead.")
+        .Export => parse_export(mut p, pos)?
         .Ident => {
             if at_word(p, N_LET) {
                 if !declares { fail error_at(pos, "Lexical declaration cannot appear in a single-statement context") }
@@ -353,6 +363,13 @@ priv fn parse_import(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
         if !at_text(p, "from") { fail unexpected(p) }
         advance(mut p)?
     }
+    let from = module_source(mut p)?
+    semicolon(mut p)?
+    add_stmt(mut p, pos, .Import { from, bindings: move bindings })
+}
+
+/// Reads the name of a module and the attributes after it, which nothing uses.
+priv fn module_source(mut p: Parser) -> TextId fails { SyntaxError } {
     let from = string_token(mut p, "a module name")?
     if eat(mut p, .With)? {
         expect(mut p, .LBrace, "{")?
@@ -364,8 +381,159 @@ priv fn parse_import(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
         }
         advance(mut p)?
     }
+    from
+}
+
+priv fn name_text(mut p: Parser, n: NameId) -> TextId {
+    p.lx.texts.push(Text.of(p.lx.names.list[n.at]))
+    TextId { at: (p.lx.texts.len() - 1).to_u32() }
+}
+
+priv fn add_export(mut p: Parser, pos: u32, name: TextId, what: ExportWhat) { p.exports.push(ExportName { name, what, pos }) }
+
+/// Reads an export declaration from its keyword. What it declares is a statement like any other, and what it
+/// passes on from another module an import that binds nothing.
+priv fn parse_export(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
+    if !p.is_module { fail error_at(pos, "Exports aren't available. Return the result instead.") }
+    if p.depth > 1 { fail error_at(pos, "An export declaration may only appear at the top level of a module.") }
+    advance(mut p)?
+    let at = p.tok.start
+    if eat(mut p, .Default)? { return parse_export_default(mut p, at)? }
+    if eat(mut p, .Star)? {
+        let name: Option<TextId> = if at_text(p, "as") {
+            advance(mut p)?
+            .Some(export_name(mut p)?)
+        } else {
+            .None
+        }
+        if !at_text(p, "from") { fail unexpected(p) }
+        advance(mut p)?
+        let from = module_source(mut p)?
+        if name is .Some(n) { add_export(mut p, at, n, .Namespace(from)) } else { p.stars.push(from) }
+        semicolon(mut p)?
+        return add_stmt(mut p, pos, .Import { from, bindings: [] })
+    }
+    if p.tok.kind == .LBrace { return parse_export_list(mut p, pos)? }
+    let next = peek_token(mut p)?
+    let declares = p.tok.kind is .Var | .Const | .Function | .Class || at_word(p, N_LET) || at_word(p, N_ASYNC) && next.kind == .Function && !next.nl
+    if !declares { fail unexpected(p) }
+    let s = parse_statement_inner(mut p, true)?
+    let names: Vec<NameId> = []
+    match p.stmts[s.at] {
+        .Decl { list, .. } => {
+            for d in list { pattern_names(p.exprs, d.target, mut names) }
+        }
+        .Func(f) => { if p.funcs[f.at].name is .Some(n) { names.push(n) } }
+        .Class(c) => { if p.classes[c.at].name is .Some(n) { names.push(n) } }
+        _ => {}
+    }
+    for n in names {
+        let t = name_text(mut p, n)
+        add_export(mut p, at, t, .Local(n))
+    }
+    s
+}
+
+/// Reads `{ a, b as c }` and what may follow it.
+priv fn parse_export_list(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
+    advance(mut p)?
+    let first = p.exports.len()
+    let firsts: Vec<(Token, TextId)> = []
+    while p.tok.kind != .RBrace {
+        let tok = p.tok
+        let name = export_name(mut p)?
+        let shown = name
+        if at_text(p, "as") {
+            advance(mut p)?
+            shown = export_name(mut p)?
+        }
+        firsts.push((tok, name))
+        add_export(mut p, tok.start, shown, .Local(tok.name))
+        if p.tok.kind != .RBrace { expect(mut p, .Comma, ",")? }
+    }
+    advance(mut p)?
+    if at_text(p, "from") {
+        advance(mut p)?
+        let from = module_source(mut p)?
+        for i in 0..firsts.len() { p.exports[first + i].what = .From { from, name: firsts[i].1 } }
+        semicolon(mut p)?
+        return add_stmt(mut p, pos, .Import { from, bindings: [] })
+    }
+
+    // Without a module to take them from, they name bindings, which no keyword or string can.
+    for f in firsts {
+        if f.0.kind != .Ident {
+            p.tok = f.0
+            fail unexpected(p)
+        }
+        check_name(p, f.0.name, f.0.start)?
+    }
     semicolon(mut p)?
-    add_stmt(mut p, pos, .Import { from, bindings: move bindings })
+    add_stmt(mut p, pos, .Empty)
+}
+
+priv fn export_name(mut p: Parser) -> TextId fails { SyntaxError } {
+    if p.tok.kind == .Str { return string_token(mut p, "a name")? }
+    let n = property_name(mut p)?
+    name_text(mut p, n)
+}
+
+/// Reads what follows `export default`. What has no name of its own is bound as `default`, which no program
+/// can write as a name.
+priv fn parse_export_default(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
+    let unnamed = intern_name(mut p.lx.names, "default")
+    let shown = name_text(mut p, unnamed)
+    let start = p.tok.start
+    if p.tok.kind == .Class {
+        let c = parse_class(mut p, false)?
+        let name = p.classes[c.at].name ?? unnamed
+        p.classes[c.at].name = .Some(name)
+        add_export(mut p, pos, shown, .Local(name))
+        return add_stmt(mut p, start, .Class(c))
+    }
+    let next = peek_token(mut p)?
+    let is_async = at_word(p, N_ASYNC) && next.kind == .Function && !next.nl
+    if p.tok.kind == .Function || is_async {
+        if is_async { advance(mut p)? }
+        let f = parse_function(mut p, is_async, false)?
+        let name = p.funcs[f.at].name ?? unnamed
+        p.funcs[f.at].name = .Some(name)
+        p.funcs[f.at].binds_name = false
+        add_export(mut p, pos, shown, .Local(name))
+        return add_stmt(mut p, start, .Func(f))
+    }
+    let value = parse_assign(mut p)?
+    semicolon(mut p)?
+    let target = add_expr(mut p, start, .Ident(unnamed))
+    add_export(mut p, pos, shown, .Local(unnamed))
+    add_stmt(mut p, start, .Decl { kind: .Const, list: [Declarator { target, init: .Some(value) }] })
+}
+
+/// The names pattern `e` binds.
+priv fn pattern_names(exprs: Vec<Expr>, e: ExprId, mut out: Vec<NameId>) {
+    match exprs[e.at] {
+        .Ident(name) => out.push(name)
+        .Assign { target, .. } => pattern_names(exprs, target, mut out)
+        .Spread(inner) => pattern_names(exprs, inner, mut out)
+        .Array(list) => {
+            for x in list { pattern_names(exprs, x, mut out) }
+        }
+        .Object(props) => {
+            for x in props { pattern_names(exprs, x.value, mut out) }
+        }
+        _ => {}
+    }
+}
+
+/// Refuses a name exported twice, and exports of what `using` puts in a block of its own.
+priv fn check_exports(p: Parser) fails { SyntaxError } {
+    let seen: Map<str, bool> = Map.new()
+    for e in p.exports {
+        let name = p.lx.texts[e.name.at].to_utf8()
+        if seen.get_view_str(name) is .Some(_) { fail error_at(e.pos, "Duplicate export of '$name'") }
+        seen.insert(name, true)
+        if p.uses is .Some(_) && e.what is .Local(_) { fail error_at(e.pos, "A module that declares `using` at its top cannot export its own bindings; declare it in a block") }
+    }
 }
 
 /// Reads `a`, `a as b` or `"a" as b` in an import's braces.
@@ -377,8 +545,7 @@ priv fn parse_import_name(mut p: Parser) -> ImportBinding fails { SyntaxError } 
         if !at_text(p, "as") { fail unexpected(p) }
     } else {
         let n = property_name(mut p)?
-        p.lx.texts.push(Text.of(p.lx.names.list[n.at]))
-        name = TextId { at: (p.lx.texts.len() - 1).to_u32() }
+        name = name_text(mut p, n)
     }
     if at_text(p, "as") {
         advance(mut p)?

@@ -1,5 +1,11 @@
-/// Modules. Nothing is loaded from a file or a package: a module is a global, by its Node module name,
-/// or a few globals together, and importing any other name throws.
+/// Modules. Those the host gives are source, which [[Host.resolve]] names and [[Host.load]] reads. The machine
+/// has some of its own: a global by its Node module name, or a few globals together. Importing any other
+/// name throws.
+///
+/// Loading a module compiles it and every one it imports, checks that each finds what it names in the others, then
+/// starts them, each after those it imports. A body first makes its functions, then waits for the bodies before
+/// it, so modules in a cycle can call each other's functions. An exported binding is a cell that the exporter and
+/// all importers share.
 namespace js
 
 /// Node's own modules, which a program may expect. Naming them all keeps the reason a missing one gives
@@ -86,42 +92,476 @@ priv fn module_namespace(mut vm: Vm, code: Code, specifier: str) -> ObjId needs 
     ns
 }
 
-/// Runs `.Import(kind)` on its operands and gives what it binds.
-priv fn import_module(mut vm: Vm, code: Code, kind: ImportKind) -> Value needs { Host } fails { Fault } {
+/// Runs `.Import` in the unit that is running, and gives what it binds: a cell, or a value that never changes.
+@inline(never)
+priv fn import_module(mut vm: Vm, code: Code, kind: ImportKind, at: u32) -> Value needs { Host } fails { Fault } {
     let floor = vm.roots.len()
-    let named: Option<Key> = .None
-    if kind == .Named { named = .Some(hold_key(mut vm, to_key(mut vm, code, pop(mut vm))?)) }
+    let named = K_DEFAULT
+    if kind == .Named { named = hold_key(mut vm, to_key(mut vm, code, pop(mut vm))?) }
+    let unit = running_unit(vm, code)
+    let link = if code.units[unit].module is .Some(m) { vm.modules[m].links[at].clone() } else { code.units[unit].links[at].clone() }
+    let out: Value = match kind {
+        .Bare => {
+            if link.to is .None { let _ = load_module(mut vm, code, link.spec)? }
+            .Undefined
+        }
+        .Namespace => .Object(link_namespace(mut vm, code, link)?)
+        .Default if link.to is .None => {
+            let m = load_module(mut vm, code, link.spec)?
+            item(vm.heap, m, 0)
+        }
+        .Default | .Named => find_export(mut vm, code, link, named)? ?? {
+            fail no_export(mut vm, code, link.spec, named)
+        }
+    }
+    vm.roots.truncate(floor)
+    out
+}
+
+priv fn running_unit(vm: Vm, code: Code) -> u32 { code.protos[vm.frames[vm.frames.len() - 1].proto].unit }
+
+/// Runs `.ImportCall`, which puts a promise in place of the specifier on top of the stack. What the host has loads later,
+/// once no code runs.
+@inline(never)
+priv fn import_call(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
     let v = hold(mut vm, pop(mut vm))
-    if kind == .Dynamic {
-        let p = hold_obj(mut vm, new_promise(mut vm))
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let here = savepoint(vm)
+    try {
+        let specifier = to_text(mut vm, code, v)?.to_utf8()
+        if Host.resolve(specifier, code.units[running_unit(vm, code)].name) is .Some(name) {
+            grow(mut vm.heap, PENDING_BYTES + name.len())
+            vm.imports.push(Importing { promise: p, name })
+        } else {
+            let ns = module_namespace(mut vm, code, specifier)?
+            resolve_promise(mut vm, code, p, .Object(ns))?
+        }
+    } catch {
+        Fault.Throw(e) => reject_promise(mut vm, p, caught(mut vm, here, e))
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    vm.roots.truncate(floor)
+    push(mut vm, .Object(p))
+}
+
+// What follows runs once for each import or export, so it stays out of the interpreter's loop.
+
+/// Binds the value on top of the stack, or the cell if it is one, to the import whose cell is in `at`.
+@inline(never)
+priv fn bind_import(mut vm: Vm, at: u32) {
+    let v = pop(mut vm)
+    if v is .Cell(_) { vm.stack[at] = v } else if vm.stack[at] is .Cell(c) { set_cell(mut vm, c, v) }
+}
+
+/// Puts exported cell `n` of the module that is running in `at`.
+@inline(never)
+priv fn export_cell(mut vm: Vm, code: Code, at: u32, n: u32) {
+    if code.units[running_unit(vm, code)].module is .Some(m) { vm.stack[at] = .Cell(vm.modules[m].cells[n]) }
+}
+
+/// Pushes the next promise the body whose frame starts at `base` waits for; whether there is one.
+@inline(never)
+priv fn next_wait(mut vm: Vm, base: u32) -> bool {
+    let .Object(f) = vm.stack[base - 2] else { return false }
+    let v = last_item(vm.heap, f) ?? return false
+    drop_item(mut vm.heap, f)
+    push(mut vm, v)
+    true
+}
+
+// Modules the host gives.
+
+/// A module that a unit names, and which one it is when it is the host's.
+@derive(bind.Pack)
+priv struct Link { spec: str, to: Option<u32> }
+
+/// What a unit names of the module of `link`: the export `key`.
+@derive(Copy, bind.Pack)
+priv struct Foreign { link: u32, key: Key }
+
+@derive(Copy, bind.Pack)
+priv struct ModuleExport { key: Key, from: ExportFrom }
+
+@derive(bind.Pack)
+priv struct ModuleRec {
+    /// Its full name, empty once [[forget_unfinished]] has given up on it.
+    name: str
+    /// Where its body is. Both are good only until it has started.
+    unit: u32
+    entry: u32
+    links: Vec<Link>
+    /// In the order of their keys' bits.
+    exports: Vec<ModuleExport>
+    foreign: Vec<Foreign>
+    stars: Vec<u32>
+    /// Its exported bindings.
+    cells: Vec<CellId>
+    /// Its namespace, once something has asked for that.
+    scope: Option<ObjId>
+    /// The promise of its body, once that has started, unless it was given up on.
+    done: Option<ObjId>
+}
+
+priv const MODULE_BYTES: u64 = 256
+
+/// An `import()` of the module with full name `name`.
+@derive(bind.Pack)
+priv struct Importing { promise: ObjId, name: str }
+
+priv fn mark_module(mut h: Heap, mut m: Marker, x: ModuleRec) {
+    for e in x.exports { mark_key(mut h, mut m, e.key) }
+    for f in x.foreign { mark_key(mut h, mut m, f.key) }
+    for c in x.cells { mark_cell(mut h, mut m, c) }
+    mark_maybe(mut h, mut m, x.scope)
+    mark_maybe(mut h, mut m, x.done)
+}
+
+/// Loads and starts what the program just linked imports, and gives what its body must wait for.
+priv fn load_program(mut vm: Vm, mut code: Code) -> Vec<Value> needs { Host } fails { Fault } {
+    let unit = (code.units.len() - 1).to_u32()
+    if code.units[unit].links.is_empty() { return [] }
+    let order: Vec<u32> = []
+    let last = load_from(mut vm, mut code, Visit { unit, module: .None, next: 0 }, mut order)?
+    code.units[unit].foreign = []
+    waits_for(mut vm, code.units[unit].links, last)
+}
+
+/// Serves the `import()` calls made since the last time.
+priv fn load_imports(mut vm: Vm, mut code: Code) needs { Host } fails { Fault } {
+    let at: u64 = 0
+    while at < vm.imports.len() {
+        let floor = vm.roots.len()
+        let p = vm.imports[at].promise
+        let name = vm.imports[at].name.clone()
         let here = savepoint(vm)
         try {
-            let ns = module_namespace(mut vm, code, to_text(mut vm, code, v)?.to_utf8())?
-            resolve_promise(mut vm, code, p, .Object(ns))?
+            let ready = load_dynamic(mut vm, mut code, name)?
+            resolve_promise(mut vm, code, p, .Object(ready))?
         } catch {
             Fault.Throw(e) => reject_promise(mut vm, p, caught(mut vm, here, e))
             Fault.Halt(k) => fail .Halt(k)
         }
         vm.roots.truncate(floor)
-        return .Object(p)
+        at += 1
     }
-    let specifier = to_text(mut vm, code, v)?.to_utf8()
-    let out: Value = .Undefined
-    if named is .Some(k) {
-        let ns = module_namespace(mut vm, code, specifier)?
-        let .Some(x) = find_data(vm, ns, k) else {
-            fail throw_error(mut vm, code, .SyntaxError, "\"$specifier\" has no export named \"${key_show(vm.heap, k)}\".")
+    vm.imports.clear()
+}
+
+/// Loads the module `name` unless it has been, and gives a promise of its namespace.
+priv fn load_dynamic(mut vm: Vm, mut code: Code, name: str) -> ObjId needs { Host } fails { Fault } {
+    let m = vm.module_index.get_cloned(name) ?? {
+        let first = vm.modules.len()
+        let made = add_module(mut vm, mut code, name)?
+        let order: Vec<u32> = []
+        try { let _ = load_from(mut vm, mut code, Visit { unit: vm.modules[made].unit, module: .Some(made), next: 0 }, mut order)? } catch {
+            f => {
+                drop_modules(mut vm, first)
+                fail f
+            }
         }
-        out = x
-    } else if kind == .Namespace {
-        out = .Object(module_namespace(mut vm, code, specifier)?)
-    } else {
-        let m = load_module(mut vm, code, specifier)?
-        out = item(vm.heap, m, 0)
+        made
     }
-    vm.roots.truncate(floor)
+    let ns = hold_obj(mut vm, host_namespace(mut vm, code, m)?)
+    let ready = hold_obj(mut vm, native_fn(mut vm, "", 0, .ModuleValue, [.Object(ns)]))
+    let .Some(done) = vm.modules[m].done else { return new_promise(mut vm) }
+    let p = then(mut vm, done, .Object(ready), .Undefined)
+    hold_obj(mut vm, p)
+}
+
+/// A unit whose links are being followed.
+@derive(Copy)
+priv struct Visit { unit: u32, module: Option<u32>, next: u64 }
+
+/// Loads what the unit of `first` imports, directly or not, that has not been, then starts each module after those
+/// it imports. Gives the promise of the last one. When any fails to load, or names what another does not have, all go
+/// and none has run.
+priv fn load_from(mut vm: Vm, mut code: Code, first: Visit, mut order: Vec<u32>) -> Option<ObjId> needs { Host } fails { Fault } {
+    let had = vm.modules.len()
+    try {
+        find_modules(mut vm, mut code, first, mut order)?
+        for m in order {
+            check_links(mut vm, code, vm.modules[m].links.clone(), vm.modules[m].foreign.clone())?
+        }
+
+        // With no new module to start, the program's own body finds what is missing, where it says so.
+        if first.module is .None && order.len() > 0 {
+            check_links(mut vm, code, code.units[first.unit].links.clone(), code.units[first.unit].foreign.clone())?
+        }
+        start_modules(mut vm, code, order)?
+    } catch {
+        f => {
+            drop_modules(mut vm, had)
+            fail f
+        }
+    }
+}
+
+/// Follows links depth first, adding each module to `order` once all it links to are there.
+priv fn find_modules(mut vm: Vm, mut code: Code, first: Visit, mut order: Vec<u32>) needs { Host } fails { Fault } {
+    let path: Vec<Visit> = [first]
+    while path.len() > 0 {
+        tick(mut vm, code)?
+        let top = path.len() - 1
+        let v = path[top]
+        let count = if v.module is .Some(m) { vm.modules[m].links.len() } else { code.units[v.unit].links.len() }
+        if v.next == count {
+            if v.module is .Some(m) { order.push(m) }
+            path.truncate(top)
+            continue
+        }
+        path[top].next += 1
+        let spec = if v.module is .Some(m) { vm.modules[m].links[v.next].spec.clone() } else { code.units[v.unit].links[v.next].spec.clone() }
+        let .Some(name) = Host.resolve(spec, code.units[v.unit].name) else { continue }
+        let to = vm.module_index.get_cloned(name) ?? {
+            let made = add_module(mut vm, mut code, name)?
+            path.push(Visit { unit: vm.modules[made].unit, module: .Some(made), next: 0 })
+            made
+        }
+        if v.module is .Some(m) { vm.modules[m].links[v.next].to = .Some(to) } else { code.units[v.unit].links[v.next].to = .Some(to) }
+    }
+}
+
+/// Compiles the module `name` and adds it to the machine.
+priv fn add_module(mut vm: Vm, mut code: Code, full: str) -> u32 needs { Host } fails { Fault } {
+    let .Some(source) = Host.load(full) else { fail throw_error(mut vm, code, .Error, "Cannot import \"$full\": the host has no source for it.") }
+    if source.len() > MAX_STRING { fail too_long(mut vm, code) }
+    spend(mut vm.heap, source.len() / 16)
+    let module = match try compile_module(source, vm.limits.stack, bases(vm, code)) {
+        .Ok(m) => m
+        .Err(e) => {
+            let (line, column) = line_col(source, e.pos)
+            fail throw_error(mut vm, code, .SyntaxError, "$full:$line:$column: ${e.message}")
+        }
+    }
+    let exports: Vec<ModuleExport> = []
+    for e in module.exports { exports.push(ModuleExport { key: name(mut vm.heap, e.name), from: e.from }) }
+    exports.sort_by { (a: ModuleExport, b: ModuleExport) -> Ordering => a.key.bits.cmp(b.key.bits) }
+    let cells: Vec<CellId> = []
+    charge(mut vm.heap, module.cells.to_u64())
+    for _ in 0..module.cells { cells.push(vm.heap.cells.add(.Hole)) }
+    let stars = module.stars.clone()
+    let at = vm.modules.len().to_u32()
+    let unit = code.units.len().to_u32()
+    let entry = code.entry
+    add_unit(mut vm, mut code, move module, full, source)
+    let links = std.mem.take(mut code.units[unit].links)
+    let foreign = std.mem.take(mut code.units[unit].foreign)
+    code.units[unit].module = .Some(at)
+    vm.modules.push(ModuleRec { name: full.clone(), unit, entry: code.entry, links: move links, exports: move exports, foreign: move foreign, stars: move stars, cells: move cells, scope: .None, done: .None })
+    vm.module_index.insert(full.clone(), at)
+    code.entry = entry
+    at
+}
+
+/// Throws unless each of `links` leads to a module and each name of `foreign` to one of its exports.
+priv fn check_links(mut vm: Vm, code: Code, links: [Link], foreign: [Foreign]) needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    for l in links {
+        if l.to is .None { let _ = load_module(mut vm, code, l.spec)? }
+        vm.roots.truncate(floor)
+    }
+    for x in foreign {
+        let l = links[x.link]
+
+        // One of the machine's own always has a default.
+        if l.to is .None && x.key == K_DEFAULT { continue }
+        if find_export(mut vm, code, l, x.key)? is .None { fail no_export(mut vm, code, l.spec, x.key) }
+        vm.roots.truncate(floor)
+    }
+}
+
+priv fn no_export(mut vm: Vm, code: Code, spec: str, key: Key) -> Fault {
+    throw_error(mut vm, code, .SyntaxError, "\"$spec\" has no export named \"${key_show(vm.heap, key)}\".")
+}
+
+/// Starts the bodies of `order`, each to run once the one before is over and those it imports ended well.
+priv fn start_modules(mut vm: Vm, code: Code, order: [u32]) -> Option<ObjId> needs { Host } fails { Fault } {
+    let last: Option<ObjId> = .None
+    for m in order {
+        let waits = waits_for(mut vm, vm.modules[m].links.clone(), last)
+        let p = start_body(mut vm, code, vm.modules[m].entry, move waits)?
+        vm.modules[m].done = .Some(p)
+        last = .Some(p)
+    }
+    last
+}
+
+/// What a body with these `links` waits for, the last one first: `last`, however it ends, then each module it
+/// imports. One that has not started is in a cycle with it, and cannot come first.
+priv fn waits_for(mut vm: Vm, links: [Link], last: Option<ObjId>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    if last is .Some(p) {
+        let quiet = hold_obj(mut vm, native_fn(mut vm, "", 0, .ModuleValue, []))
+        let over = then(mut vm, p, .Object(quiet), .Object(quiet))
+        out.push(hold(mut vm, .Object(over)))
+    }
+    for l in links {
+        if l.to is .Some(m) && vm.modules[m].done is .Some(p) { out.push(.Object(p)) }
+    }
+    out.reverse()
     out
 }
+
+/// Forgets the modules from `first` on.
+priv fn drop_modules(mut vm: Vm, first: u64) {
+    for i in first..vm.modules.len() { let _ = vm.module_index.remove(vm.modules[i].name) }
+    vm.modules.truncate(first)
+}
+
+/// Forgets the modules a limit may have stopped part way, so that importing one again loads it anew. The body of
+/// one that waits goes no further, as it would do again what the new one does.
+priv fn forget_unfinished(mut vm: Vm) {
+    // The slots of their promises, which are all live.
+    let stopped: Set<u64> = Set.new()
+    for i in 0..vm.modules.len() {
+        let over = if vm.modules[i].done is .Some(p) && promise_row(vm, .Object(p)) is .Some(row) { vm.heap.promises.rows[row].state != .Pending } else { false }
+        if over { continue }
+        let _ = vm.module_index.remove(vm.modules[i].name)
+        vm.modules[i].name = ""
+        if vm.modules[i].done is .Some(p) { let _ = stopped.insert(vm.heap.objs.index(p).to_u64()) }
+        vm.modules[i].done = .None
+    }
+    if stopped.is_empty() { return }
+    for i in 0..vm.heap.coroutines.rows.len() {
+        if vm.heap.coroutines.rows[i].promise is .Some(p) && stopped.contains(vm.heap.objs.index(p).to_u64()) { end_coroutine(mut vm.heap.coroutines.rows[i]) }
+    }
+}
+
+/// What importing `key` through `first` leads to: a cell, or a value that never changes. None when nothing exports
+/// it, or modules passed on with `export *` export different ones.
+priv fn find_export(mut vm: Vm, code: Code, first: Link, key: Key) -> Option<Value> needs { Host } fails { Fault } {
+    let found: Option<Value> = .None
+    let seen: Map<(u32, u64), bool> = Map.new()
+    let todo: Vec<(Link, Key)> = [(first.clone(), key)]
+    while todo.try_pop() is .Some((link, k)) {
+        tick(mut vm, code)?
+        let here: Option<Value> = .None
+        if link.to is .Some(m) {
+            if seen.contains((m, k.bits)) { continue }
+            seen.insert((m, k.bits), true)
+            let from = export_of(vm.modules[m], k)
+            if from is .None {
+                if k != K_DEFAULT {
+                    for s in vm.modules[m].stars { todo.push((vm.modules[m].links[s].clone(), k)) }
+                }
+                continue
+            }
+            match from {
+                .Some(.Cell(at)) => here = .Some(.Cell(vm.modules[m].cells[at]))
+                .Some(.Other(at)) => {
+                    let x = vm.modules[m].foreign[at]
+                    todo.push((vm.modules[m].links[x.link].clone(), x.key))
+                    continue
+                }
+                .Some(.Namespace(at)) => here = .Some(.Object(link_namespace(mut vm, code, vm.modules[m].links[at].clone())?))
+                .None => {}
+            }
+        } else {
+            here = find_data(vm, module_namespace(mut vm, code, link.spec)?, k)
+        }
+        let .Some(v) = here else { continue }
+        let first_one = found ?? v
+        if !same_export(mut vm, first_one, v) { return .None }
+        found = .Some(hold(mut vm, v))
+    }
+    found
+}
+
+priv fn same_export(mut vm: Vm, a: Value, b: Value) -> bool {
+    if a is .Cell(x) { return b is .Cell(y) && x == y }
+    !(b is .Cell(_)) && strict_equal(mut vm, a, b)
+}
+
+priv fn export_of(m: ModuleRec, k: Key) -> Option<ExportFrom> {
+    let low: u64 = 0
+    let high = m.exports.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if m.exports[mid].key.bits < k.bits { low = mid + 1 } else { high = mid }
+    }
+    if low < m.exports.len() && m.exports[low].key == k { .Some(m.exports[low].from) } else { .None }
+}
+
+priv fn link_namespace(mut vm: Vm, code: Code, link: Link) -> ObjId needs { Host } fails { Fault } {
+    if link.to is .Some(m) { host_namespace(mut vm, code, m)? } else { module_namespace(mut vm, code, link.spec)? }
+}
+
+/// The namespace of host module `m`, whose properties read the cells.
+priv fn host_namespace(mut vm: Vm, code: Code, m: u32) -> ObjId needs { Host } fails { Fault } {
+    if vm.modules[m].scope is .Some(o) { return o }
+    descend(mut vm, code)?
+    let floor = vm.roots.len()
+    let ns = hold_obj(mut vm, add_obj(mut vm.heap, .None, .Plain))
+
+    // A module may pass on its own namespace, so it is there before it is filled.
+    vm.modules[m].scope = .Some(ns)
+    fill_namespace(mut vm, code, m, ns) catch {
+        f => {
+            vm.modules[m].scope = .None
+            fail f
+        }
+    }
+    ascend(mut vm, floor, ns)
+}
+
+priv fn fill_namespace(mut vm: Vm, code: Code, m: u32, ns: ObjId) needs { Host } fails { Fault } {
+    let names: Vec<(Text, Key)> = []
+    for k in export_keys(mut vm, code, m)? { names.push((text_of(vm.heap, key_str(k)).to_owned(), k)) }
+    names.sort_by { (a: (Text, Key), b: (Text, Key)) -> Ordering => a.0.cmp(b.0) }
+    for n in names {
+        let k = n.1
+        let .Some(v) = find_export(mut vm, code, Link { spec: "", to: .Some(m) }, k)? else { continue }
+        charge(mut vm.heap, 1)
+        if v is .Cell(_) {
+            let f = native_fn(mut vm, key_show(vm.heap, k), 0, .ModuleValue, [v])
+            let pair = accessor_pair(mut vm, .Object(f), .Undefined)
+            add_prop(mut vm.heap, ns, k, pair, Flags { bits: ENUMERABLE | ACCESSOR })
+        } else {
+            add_prop(mut vm.heap, ns, k, v, Flags { bits: ENUMERABLE })
+        }
+    }
+    tag(mut vm, ns, "Module")
+    let row = vm.heap.objs.index(ns)
+    vm.heap.objs.slots[row].value.flags &= ~O_EXTENSIBLE
+}
+
+/// Every name importing host module `m` could find.
+priv fn export_keys(mut vm: Vm, code: Code, m: u32) -> Vec<Key> needs { Host } fails { Fault } {
+    let out: Vec<Key> = []
+    let had: Set<u64> = Set.new()
+    let seen: Set<u32> = Set.new()
+    let todo: Vec<u32> = [m]
+    while todo.try_pop() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for i in 0..vm.modules[at].exports.len() {
+            tick(mut vm, code)?
+            let k = vm.modules[at].exports[i].key
+            if (at == m || k != K_DEFAULT) && had.insert(k.bits) { out.push(k) }
+        }
+        for i in 0..vm.modules[at].stars.len() {
+            let link = vm.modules[at].links[vm.modules[at].stars[i]].clone()
+            if link.to is .Some(x) {
+                todo.push(x)
+                continue
+            }
+            let ns = module_namespace(mut vm, code, link.spec)?
+            for k in enumerable_keys(mut vm, code, ns)? { if k != K_DEFAULT && !is_symbol(k) && had.insert(k.bits) { out.push(k) } }
+        }
+    }
+    out
+}
+
+/// Gives the value it closed over, or what is in it when that is an exported binding's cell.
+priv fn module_value(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let v = captured(vm, a, 0)
+    let .Cell(c) = v else { return v }
+    let x: Value = vm.heap.cells.slots[vm.heap.cells.index(c)].value
+    if x is .Hole { fail throw_error(mut vm, code, .ReferenceError, "Cannot access '${key_text(mut vm, captured_name(vm, a))}' before initialization.") }
+    x
+}
+
+priv fn captured_name(vm: Vm, a: Args) -> Value { if vm.stack[a.base - 2] is .Object(f) { item(vm.heap, f, 0) } else { .Undefined } }
 
 /// `import.meta`, an object of the program's own that starts empty.
 priv fn import_meta(mut vm: Vm) -> Value {

@@ -4,3 +4,208 @@ test "dynamic import builds frozen module namespace and caches identity" {
     let ok = "return Promise.all([import('node:url'), import('url')]).then(([a, b]) => [a === b, Object.prototype.toString.call(a), Object.isExtensible(a), typeof a.URL, typeof a.URLSearchParams])"
     assert eval(ok, Limits { stress: true }) == "[true,\"[object Module]\",false,\"function\",\"function\"]"
 }
+
+/// A host with the modules `sources`, each by its full name. A name that starts with `./` is the rest of it, and
+/// `missing` resolves to a module that has no source.
+priv layer ModuleHost(sources: view Vec<(str, str)>): Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(_name: str, _args: str) -> Reply { .Nothing }
+    fn start(_id: u64, _name: str, _args: str) -> Reply { .Later }
+    fn resolve(specifier: str, _from: str) -> Option<str> {
+        let full = if specifier.starts_with("./") { specifier[2..].clone() } else { specifier.clone() }
+        if full == "missing" { return .Some(full) }
+        if source_named(sources, full) is .Some(_) { .Some(full) } else { .None }
+    }
+    fn load(name: str) -> Option<str> { source_named(sources, name) }
+}
+
+priv fn source_named(sources: Vec<(str, str)>, name: str) -> Option<str> {
+    for s in sources { if s.0 == name { return .Some(s.1.clone()) } }
+    .None
+}
+
+/// Checks what `source` gives with `list` as its modules: alone, in a session, and collecting at every chance.
+priv fn imports(list: [(str, str)], source: str, want: str) needs { std.test.Asserts } {
+    let sources: Vec<(str, str)> = [(s.0.clone(), s.1.clone()) for s in list]
+    provide { ModuleHost(sources) } {
+        for stress in [false, true] {
+            let alone = ending_text(run_source(source, Limits { steps: .Some(1_000_000), stress }))
+            std.test.assert_eq("$source gave $alone", alone, want)
+            let s = Session.new()
+            let got = ending_text(s.eval(source, Limits { steps: .Some(1_000_000), stress }))
+            std.test.assert_eq("$source gave $got", got, want)
+        }
+    }
+}
+
+test "a program imports what a module exports" {
+    let shapes = "export const a = 1; export let b = 2, { c, d: [e] } = { c: 3, d: [4] }; export function f() { return 5 } export class G { v = 6 } export async function h() { return 7 } export var i = 8"
+    imports([("m", shapes)], "import { a, b, c, e, f, G, h, i } from 'm'; [a, b, c, e, f(), new G().v, await h(), i]", "[1,2,3,4,5,6,7,8]")
+    imports([("m", "const x = 1, y = 2; export { x, y as z, x as default, y as 'odd name' }")], "import one, { x, z, 'odd name' as odd } from 'm'; [one, x, z, odd]", "[1,1,2,2]")
+    imports([("m", "export default 2 * 3")], "import n from './m'; n", "6")
+    imports([("m", "export default (a) => a + 1")], "import f from 'm'; [f(1), f.name]", r#"[2,"default"]"#)
+    imports([("m", "export default function () { return 1 }")], "import f from 'm'; [f(), f.name]", r#"[1,"default"]"#)
+    imports([("m", "export default async function named() { return named.name }")], "import f from 'm'; await f()", r#""named""#)
+    imports([("m", "export default class { v = 1 }")], "import C from 'm'; [new C().v, C.name]", r#"[1,"default"]"#)
+    imports([("m", "export {}; globalThis.ran = (globalThis.ran ?? 0) + 1")], "import 'm'; import {} from 'm'; ran", "1")
+}
+
+test "an import is the exporter's own binding" {
+    let counter = "export let n = 0; export const up = () => { n++ }; export function early() { return typeof late } let late = 1"
+    imports([("m", counter.clone())], "import { n, up } from 'm'; import * as ns from 'm'; const was = n; up(); up(); [was, n, ns.n]", "[0,2,2]")
+    imports([("m", counter)], "import { n } from 'm'; let r; try { n = 1 } catch (e) { r = e.name + ': ' + e.message } r", r#""TypeError: Cannot assign to constant 'n'.""#)
+    imports([("m", "export let n = 1; n = 5; export { n as again }")], "import { n, again } from 'm'; const f = () => n + again; f()", "10")
+}
+
+test "a namespace has every export in order" {
+    imports([("m", "export const b = 2; export let a = 1; export default 3; export const up = () => { a = 9 }")]
+        "import * as ns from 'm'; ns.up(); const why = f => { try { f(); return 'none' } catch (e) { return e.name } }; [Object.keys(ns), ns.a, ns.default, Object.prototype.toString.call(ns), why(() => { ns.a = 1 }), why(() => { ns.z = 1 }), 'z' in ns, Object.getPrototypeOf(ns)]"
+        r#"[["a","b","default","up"],9,3,"[object Module]","TypeError","TypeError",false,null]"#)
+    imports([("m", "import * as me from 'm'; export const v = 1; export { me }; export const same = () => me.me === me && me.v")], "import { same } from 'm'; same()", "1")
+}
+
+test "a module passes on what others export" {
+    let list = [("a", "export let n = 1; export const up = () => { n++ }; export default 'a'"), ("b", "export * from 'a'; export { n as m, default as was } from './a'; export * as whole from 'a'; export const own = 2")]
+    imports(list, "import * as b from 'b'; import { n, m, was, whole, own, up } from 'b'; up(); [Object.keys(b), n, m, was, whole.n, own]", r#"[["m","n","own","up","was","whole"],2,2,"a",2,2]"#)
+    imports([("a", "export const n = 1"), ("b", "import { n } from 'a'; import * as all from 'a'; export { n, all }")], "import { n, all } from 'b'; [n, all.n]", "[1,1]")
+
+    // Two modules that export one name leave it out, unless the module has its own or both mean one binding.
+    let two = [("a", "export const n = 1, x = 1"), ("b", "export const n = 2, y = 2"), ("c", "export * from 'a'; export * from 'b'"), ("d", "export * from 'a'; export * from 'b'; export const n = 3"), ("e", "export * from 'a'; export * from 'f'"), ("f", "export * from 'a'; export * from 'e'")]
+    imports(two, "import * as c from 'c'; import { n } from 'd'; import { x } from 'e'; [Object.keys(c), n, x]", r#"[["x","y"],3,1]"#)
+    imports(two, "import { n } from 'c'; n", "threw SyntaxError: \"c\" has no export named \"n\".")
+    imports([("a", "export * from 'url'; export { Buffer as B } from 'buffer'")], "import { URL as U, B } from 'a'; [U === URL, B === Buffer]", "[true,true]")
+}
+
+test "modules run once, each after those it imports" {
+    let list = [("log", "export const log = []"), ("a", "import { log } from 'log'; import 'c'; log.push('a')"), ("b", "import { log } from 'log'; import 'c'; log.push('b')"), ("c", "import { log } from 'log'; log.push('c1'); await null; await null; log.push('c2')")]
+    imports(list, "import 'a'; import 'b'; import { log } from 'log'; log", r#"["c1","c2","a","b"]"#)
+
+    // Functions of modules in a cycle are there before either runs, and other bindings are not.
+    let cycle = [("a", "import { odd } from 'b'; export function even(n) { return n === 0 || odd(n - 1) } export const x = 'x'"), ("b", "import { even, x } from 'a'; export function odd(n) { return n !== 0 && even(n - 1) } let r = [even(4)]; try { x } catch (e) { r.push(e.message) } export { r }")]
+    imports(cycle, "import { even } from 'a'; import { r } from 'b'; [even(7), r]", r#"[false,[true,"Cannot access 'x' before initialization."]]"#)
+}
+
+test "a module that fails fails what imports it" {
+    imports([("m", "throw new Error('no')")], "import 'm'; 1", "threw Error: no")
+    imports([("m", "throw new Error('no')"), ("n", "import 'm'; globalThis.ran = 1")], "const r = []; for (const x of ['n', 'm', 'n']) await import(x).catch(e => r.push(e.message)); [r, typeof ran]", r#"[["no","no","no"],"undefined"]"#)
+    imports([("m", "export const a = 1;\nexport const = 2")], "import { a } from 'm'; a", "threw SyntaxError: m:2:14: Unexpected token '='")
+    imports([("m", "export const a = 1")], "import { b } from 'm'; b", "threw SyntaxError: \"m\" has no export named \"b\".")
+    imports([("m", "import { nope } from 'n'; export { nope }"), ("n", "")], "let r; try { await import('m') } catch (e) { r = e.name } r", r#""SyntaxError""#)
+    imports([], "import 'missing'", "threw Error: Cannot import \"missing\": the host has no source for it.")
+    imports([], "import 'other'", "threw Error: Cannot import \"other\": packages can't be installed here.")
+    imports([("m", "import 'other'")], "import 'm'", "threw Error: Cannot import \"other\": packages can't be installed here.")
+
+    // One sibling's failure does not keep another from running when something else imports it.
+    imports([("bad", "throw 1"), ("good", "export const v = 1"), ("both", "import 'bad'; import 'good'")], "let r = []; await import('both').catch(e => r.push(e)); r.push((await import('good')).v); r", "[1,1]")
+    imports([("m", "export const where = () => new Error('x').stack.split('\\n').slice(1).map(l => l.trim()); export const top = where()")], "import { top } from 'm'; top[1]", r#""at m:1:109""#)
+}
+
+test "no module runs when one names what another does not have" {
+    let list = [
+        ("b", "globalThis.ran = (globalThis.ran ?? 0) + 1; export const v = 1"), ("named", "import { v } from 'b'; import { nope } from 'b'; globalThis.ran = 'named'"), ("deep", "import 'b'; import 'named'")
+        ("default", "import nope from 'b'"), ("passed", "export { nope } from 'b'"), ("other", "import 'b'; import 'other-thing'"), ("part", "import 'b'; import { nope } from 'url'")
+        ("round", "import 'b'; export { x } from 'trip'"), ("trip", "export { x } from 'round'")
+    ]
+    let sources: Vec<(str, str)> = [(s.0.clone(), s.1.clone()) for s in list]
+    let nope = "\"b\" has no export named \"nope\"."
+    for (source, why) in [
+        ("import 'named'", "SyntaxError: $nope"), ("import 'deep'", "SyntaxError: $nope"), ("import 'default'", "SyntaxError: \"b\" has no export named \"default\"."), ("import 'passed'", "SyntaxError: $nope")
+        ("import 'other'", "Error: Cannot import \"other-thing\": packages can't be installed here."), ("import 'part'", "SyntaxError: \"url\" has no export named \"nope\".")
+        ("import 'round'", "SyntaxError: \"round\" has no export named \"x\"."), ("import { nope } from 'b'", "SyntaxError: $nope"), ("import 'b'; import 'other-thing'", "Error: Cannot import \"other-thing\": packages can't be installed here.")
+        ("await import('named')", "SyntaxError: $nope"), ("await import('deep')", "SyntaxError: $nope")
+    ] {
+        for stress in [false, true] {
+            provide { ModuleHost(sources) } {
+                let s = Session.new()
+                for _ in 0..2 {
+                    let got = ending_text(s.eval(source, Limits { stress }))
+                    std.test.assert_eq("$source gave $got", got, "threw $why")
+                }
+                assert ending_text(s.eval("typeof ran", Limits { stress })) == r#""undefined""#
+
+                // What was let go loads as if for the first time, and runs once.
+                assert ending_text(s.eval("import { v } from 'b'; [v, ran]", Limits { stress })) == "[1,1]"
+                let _ = s.eval(source, Limits { stress })
+                assert ending_text(s.eval("import * as b from 'b'; [b.v, ran]", Limits { stress })) == "[1,1]"
+            }
+        }
+    }
+    imports(list, "const r = []; for (const x of ['named', 'deep']) await import(x).catch(e => r.push(e.name)); r.push(typeof ran, (await import('b')).v, ran); r", r#"["SyntaxError","SyntaxError","undefined",1,1]"#)
+}
+
+test "import() gives a namespace" {
+    let list = [("m", "export const v = 1; globalThis.runs = (globalThis.runs ?? 0) + 1"), ("lazy", "export const get = async () => (await import('m')).v")]
+    imports(list, "const [a, b] = await Promise.all([import('m'), import('./m')]); [a === b, a.v, runs]", "[true,1,1]")
+    imports(list, "import { get } from 'lazy'; [typeof runs, await get(), runs]", r#"["undefined",1,1]"#)
+    imports(list, "const { URL: U } = await import('url'); U === URL", "true")
+    imports(list, "import * as m from 'm'; return { later: import('m').then(n => n === m) }", r#"{"later":true}"#)
+}
+
+test "what only a module may do" {
+    imports([("m", "return 1")], "import 'm'", "threw SyntaxError: m:1:1: Illegal return statement: a module exports its results")
+    imports([("m", "export { x }")], "import 'm'", "threw SyntaxError: m:1:10: Export 'x' is not defined in the module")
+    imports([("m", "export const x = 1; export { x }")], "import 'm'", "threw SyntaxError: m:1:30: Duplicate export of 'x'")
+    imports([("m", "{ export const x = 1 }")], "import 'm'", "threw SyntaxError: m:1:3: An export declaration may only appear at the top level of a module.")
+    imports([("m", "export { if }")], "import 'm'", "threw SyntaxError: m:1:10: Unexpected keyword 'if'")
+    imports([("m", "using x = null; export const y = 1")], "import 'm'", "threw SyntaxError: m:1:24: A module that declares `using` at its top cannot export its own bindings; declare it in a block")
+    imports([], "export const x = 1", "1:1 Exports aren't available. Return the result instead.")
+    imports([("m", "var v = 1; let l = 2; this === undefined"), ], "import 'm'; [typeof v, typeof l]", r#"["undefined","undefined"]"#)
+}
+
+test "turns share modules and what they import" {
+    let sources: Vec<(str, str)> = [("m", "export let n = 0; export const up = () => ++n"), ("bad", "import 'm'; export const v = ("), ("slow", "while (true) {}")]
+    let s = Session.new()
+    provide { ModuleHost(sources) } {
+        for t in [
+            ("import { n, up } from 'm'; up()", "1"), ("up(); n", "2"), ("import * as m from 'm'; m.n", "2"), ("n = 1", "threw TypeError: Cannot assign to constant 'n'.")
+            ("import { v } from 'bad'", "threw SyntaxError: bad:1:31: Unexpected end of input"), ("import { v } from 'bad'", "threw SyntaxError: bad:1:31: Unexpected end of input"), ("typeof v", r#""undefined""#)
+        ] { let got = ending_text(s.eval(t.0, Limits {})); std.test.assert_eq(" gave $got", got, t.1) }
+
+        // A module a limit stops is loaded anew the next time.
+        for _ in 0..2 { assert ending_text(s.eval("import 'slow'", Limits { steps: .Some(5000) })) == "halted HaltKind.Steps" }
+        assert ending_text(s.eval("up()", Limits {})) == "3"
+
+        // Its code goes once it has run, and what it exports stays.
+        for i in 0..300 { assert ending_text(s.eval("let f$i = () => $i; f$i = null; up() > 0", Limits {})) == "true" }
+        let back = Session.restore(s.save())?
+        assert back.save() == s.save()
+        assert ending_text(back.eval("import { up as again } from 'm'; [again(), up(), n]", Limits { stress: true })) == "[304,305,305]"
+        assert ending_text(s.eval("n", Limits {})) == "303"
+    }
+}
+
+test "a module that was given up on goes no further" {
+    let sources: Vec<(str, str)> = [
+        ("m", "globalThis.log = [...(globalThis.log ?? []), 'start']; await globalThis.read(); log.push('end'); export const v = 1"), ("over", "import 'm'; log.push('over')")
+        ("done", "export const twice = async () => { await globalThis.read(); return 2 }")
+    ]
+    provide { ModuleHost(sources) } {
+        let s = Session.new()
+        s.define_async("read", 0)
+        assert s.eval("import { twice } from 'done'; var two; twice().then(v => { two = v }); 0", Limits {}) == .Returned("0")
+        assert s.eval("import 'over'", Limits {}) == .Waiting
+        assert s.eval("while (true) {}", Limits { steps: .Some(5000) }) == .Halted(.Steps)
+
+        // The first body has its answer now, but only the second goes on. A function of one that was over still does.
+        assert s.eval("import 'over'", Limits {}) == .Waiting
+        assert s.pending() == [1, 2, 3]
+        assert s.resume([(1, .Nothing), (2, .Nothing)], Limits { stress: true }) == .Waiting
+        assert ending_text(s.eval("[log, two]", Limits {})) == r#"[["start","start"],2]"#
+        assert s.resume([(3, .Nothing)], Limits { stress: true }) == .Returned("null")
+        assert ending_text(s.eval("import { v } from 'm'; [log, v]", Limits {})) == r#"[["start","start","end","over"],1]"#
+    }
+}
+
+test "modules count against the limits" {
+    let big = "export const list = []; for (let i = 0; i < 1e6; i++) list.push({ i })"
+    let sources: Vec<(str, str)> = [("big", big), ("wide", "export const x = '${"x".repeat(3_000_000)}'")]
+    provide { ModuleHost(sources) } {
+        assert run_source("import 'big'", Limits { memory: 4_000_000 }) == .Halted(.Memory)
+        assert run_source("import 'big'", Limits { steps: .Some(10_000) }) == .Halted(.Steps)
+        assert run_source("import { x } from 'wide'; x.length", Limits { memory: 1_000_000 }) == .Halted(.Memory)
+        assert run_source("for (;;) import('wide' + Math.random())", Limits { steps: .Some(100_000) }) == .Halted(.Steps)
+    }
+}

@@ -25,6 +25,44 @@ pub service Host default Host.Null {
     /// Answers a program's call of the function [[Session.define]] made as `name`. `args` is what it was
     /// called with, as a JSON array.
     fn call(name: str, args: str) -> Reply
+    /// Starts a call of the function [[Session.define_async]] made as `name`. After `.Later` the program waits
+    /// until [[Session.resume]] is given the reply to call `id`.
+    fn start(_id: u64, name: str, _args: str) -> Reply { no_function(name) }
+    /// Starts a request the program made with `fetch`, which [[Session.define_fetch]] gives it, as [[Host.start]]
+    /// starts a call. The reply is a `.Response`.
+    fn fetch(_id: u64, _request: HttpRequest) -> Reply { .Throw { name: "TypeError", message: "This host has no network." } }
+    /// Sets a timer for `setTimeout`, which [[Session.define_timers]] gives a program, and says whether it could.
+    /// The timer goes off when [[Session.resume]] is given a reply to `id`, whatever the reply is.
+    fn set_timer(_id: u64, _ms: f64) -> bool { false }
+    /// The program no longer wants timer `id`.
+    fn clear_timer(_id: u64) {}
+    /// The full name of the module that `specifier` names in module `from`, which is empty for a program. The
+    /// machine loads each name once. Without a name it looks among its own modules.
+    fn resolve(_specifier: str, _from: str) -> Option<str> { .None }
+    /// The source of the module with full name `name`.
+    fn load(_name: str) -> Option<str> { .None }
+}
+
+priv fn no_function(name: str) -> Reply { .Throw { name: "Error", message: "This host has no function '$name'." } }
+
+/// A request a program makes. A header's name is in lowercase, and the body empty when there is none.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// What a host answers one with.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u32 = 200
+    pub status_text: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    /// Where the response came from in the end.
+    pub url: str = ""
 }
 
 /// What a host function comes to.
@@ -34,8 +72,15 @@ pub enum Reply {
     Nothing
     /// It returns the value of this JSON text.
     Json(str)
+    /// It returns a `Uint8Array` of these bytes.
+    Bytes(Vec<u8>)
+    /// It returns a `Response`.
+    Response(HttpResponse)
     /// It throws an error, which the program can catch. `name` is the error's, such as `TypeError`.
     Throw { name: str, message: str }
+    /// There is no answer yet: [[Session.resume]] will be given it. Only what gives the program a promise may
+    /// say so.
+    Later
 }
 
 pub layer Host.Null: Host {
@@ -43,7 +88,7 @@ pub layer Host.Null: Host {
     fn now_ms() -> f64 { 0.0 }
     fn random() -> f64 { 0.5 }
     fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
-    fn call(name: str, _args: str) -> Reply { .Throw { name: "Error", message: "This host has no function '$name'." } }
+    fn call(name: str, _args: str) -> Reply { no_function(name) }
 }
 
 /// What a run may use. An absent limit is no limit.
@@ -70,7 +115,14 @@ pub struct Limits {
 /// A source linked into the code, and where its entries start in each table. They end where the next one's start.
 @derive(bind.Pack)
 priv struct Unit {
+    /// The full name of a module, empty for a program.
+    name: str
     source: str
+    /// What a program imports. A module's are in its [[ModuleRec]].
+    links: Vec<Link>
+    /// The names it imports, until they are checked. A module's are in its [[ModuleRec]].
+    foreign: Vec<Foreign>
+    module: Option<u32>
     protos: u64
     names: u64
     consts: u64
@@ -187,11 +239,45 @@ pub struct Vm {
     priv scope: Map<u64, Binding>
     /// What the running turn adds to `scope` if it ends well.
     priv staged: Vec<Binding>
+    /// How far the turn is.
+    priv turn: Turn
+    /// The modules the host gave, and where each is by its full name.
+    priv modules: Vec<ModuleRec>
+    priv module_index: Map<str, u32>
+    /// The `import()` calls to serve once no code runs, as loading adds to the code.
+    priv imports: Vec<Importing>
+    /// The calls the host has not answered yet, by id, and the last id given.
+    priv pending: Map<u64, Waiter>
+    priv last_call: u64
     /// About how many bytes the code of a session's turns takes, and how many bring on a search for turns
     /// whose code nothing can run any more.
     priv code_bytes: u64
     priv code_mark: u64
 }
+
+/// How far the machine is with its program.
+@derive(Copy, bind.Pack)
+priv enum Turn {
+    /// It has none, or the last one is over.
+    Over
+    /// Its imports are still to be loaded.
+    Start
+    /// Its body runs, or waits. This is its promise.
+    Body(ObjId)
+    /// It returned this value, which has not crossed to the host yet.
+    Result(Value)
+}
+
+/// What the host's reply to a call goes to.
+@derive(Copy, bind.Pack)
+priv enum Waiter {
+    Promise(ObjId)
+    /// The function a timer calls.
+    Timer(ObjId)
+}
+
+/// About how many bytes a pending call takes.
+priv const PENDING_BYTES: u64 = 64
 
 /// The most frames at once.
 priv const MAX_FRAMES: u64 = 10_001
@@ -226,6 +312,7 @@ priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
         threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
         scope: Map.new(), staged: [], code_bytes: 0, code_mark: CODE_SLACK
+        turn: .Over, modules: [], module_index: Map.new(), imports: [], pending: Map.new(), last_call: 0
     }
 }
 
@@ -234,7 +321,7 @@ priv fn blank_code() -> Code { Code { units: [], protos: [], names: [], consts: 
 /// Links `module` as the one program of a new machine.
 priv fn link(mut vm: Vm, move module: Module, source: str) -> Code {
     let code = blank_code()
-    add_unit(mut vm, mut code, move module, source)
+    add_unit(mut vm, mut code, move module, "", source)
     vm.code_bytes = 0
     set_base(mut vm)
     move code
@@ -253,11 +340,13 @@ priv fn bases(vm: Vm, code: Code) -> Bases {
 }
 
 /// Adds `module`, which was compiled for the [[bases]] of now, to the code, and its constants to the heap.
-priv fn add_unit(mut vm: Vm, mut code: Code, move module: Module, source: str) {
+priv fn add_unit(mut vm: Vm, mut code: Code, move module: Module, unit_name: str, source: str) {
     let bytes = module_bytes(module) + source.len()
     let at = code.units.len().to_u32()
+    let links: Vec<Link> = [Link { spec: s.clone(), to: .None } for s in module.links]
+    let foreign: Vec<Foreign> = [Foreign { link: x.0, key: name(mut vm.heap, x.1) } for x in module.foreign]
     code.units.push(Unit {
-        source: source.clone(), protos: code.protos.len(), names: code.names.len(), consts: code.consts.len()
+        name: unit_name.clone(), links: move links, foreign: move foreign, module: .None, source: source.clone(), protos: code.protos.len(), names: code.names.len(), consts: code.consts.len()
         templates: code.templates.len(), ics: vm.ics.len(), bytes
     })
     for n in module.names { code.names.push(name(mut vm.heap, n)) }
@@ -295,9 +384,14 @@ priv fn append(mut v: Vec<Value>, more: [Value]) {
 priv fn pop(mut vm: Vm) -> Value {
     let n = vm.stack.len() - 1
     let v = in_parts(vm.stack[n])
-    vm.stack.truncate(n)
+    cut_stack(mut vm, n)
     v
 }
+
+/// Leaves the lowest `n` values on the stack. The compiler may keep `Vec.truncate` a call, which the interpreter's
+/// loop would make for most instructions.
+@inline(always)
+priv fn cut_stack(mut vm: Vm, n: u64) { vm.stack.items.truncate(n) }
 
 /// `v`, a value on the stack, read by its parts. It was most likely written a moment ago, its tag before its
 /// payload, and reading both at once would wait for those writes to reach the cache.
@@ -343,7 +437,7 @@ priv fn hold_key(mut vm: Vm, k: Key) -> Key {
 }
 
 /// Lets go of what has been held since `vm.roots` had `floor` values.
-@inline
+@inline(always)
 priv fn release(mut vm: Vm, floor: u64) {
     if vm.roots.len() > floor { vm.roots.truncate(floor) }
 }
@@ -536,9 +630,10 @@ priv fn trace(mut vm: Vm, code: Code) -> str {
 /// The line of a stack for a call of `callee`, whose code is `p` and next instruction `pc`.
 priv fn trace_line(mut vm: Vm, code: Code, lines: LineIndex, p: Proto, pc: u32, callee: Value, at: str) -> str {
     let (line, col) = lines.find(code.units[p.unit].source, pos_at(p, pc))
-    if p.kind == .Program { return "\n    $at <program>:$line:$col" }
+    let file = if code.units[p.unit].name == "" { "<program>" } else { code.units[p.unit].name.clone() }
+    if p.kind == .Program { return "\n    $at $file:$line:$col" }
     let n = call_name(mut vm, code, p, callee)
-    "\n    $at $n (<program>:$line:$col)"
+    "\n    $at $n ($file:$line:$col)"
 }
 
 /// The most characters of a function's name a stack shows.
@@ -713,6 +808,7 @@ priv fn collect(mut vm: Vm, code: Code) {
     mark_all(mut vm.heap, mut m, vm.roots)
     mark_all(mut vm.heap, mut m, code.consts)
     for k in code.names { mark_key(mut vm.heap, mut m, k) }
+    for u in code.units { for x in u.foreign { mark_key(mut vm.heap, mut m, x.key) } }
     for f in vm.frames {
         mark(mut vm.heap, mut m, f.new_target)
         mark_maybe(mut vm.heap, mut m, f.co)
@@ -725,6 +821,16 @@ priv fn collect(mut vm: Vm, code: Code) {
     mark_all(mut vm.heap, mut m, vm.kept_objects)
     vm.scope.for_each { (_k: u64, b: Binding) -> () => mark_binding(mut vm.heap, mut m, b) }
     for b in vm.staged { mark_binding(mut vm.heap, mut m, b) }
+    match vm.turn {
+        .Body(p) => mark_obj(mut vm.heap, mut m, p)
+        .Result(v) => mark(mut vm.heap, mut m, v)
+        .Over | .Start => {}
+    }
+    for x in vm.modules { mark_module(mut vm.heap, mut m, x) }
+    for x in vm.imports { mark_obj(mut vm.heap, mut m, x.promise) }
+    vm.pending.for_each { (_id: u64, w: Waiter) -> () =>
+        match w { .Promise(o) | .Timer(o) => mark_obj(mut vm.heap, mut m, o) }
+    }
     for i in vm.heap.pending_finalizer_head..vm.heap.pending_finalizers.len() {
         if !vm.heap.pending_finalizers[i].live { continue }
         mark_obj(mut vm.heap, mut m, vm.heap.pending_finalizers[i].registry)
@@ -744,7 +850,8 @@ priv fn collect(mut vm: Vm, code: Code) {
 /// About how many bytes the machine holds beside the heap.
 priv fn vm_bytes(vm: Vm) -> u64 {
     let n = (vm.stack.len() + vm.roots.len() + vm.kept_objects.len()) * 16 + vm.frames.len() * 64 + vm.tries.len() * 8 + vm.jobs.len() * JOB_BYTES
-    n += vm.code_bytes + (vm.scope.len() + vm.staged.len()) * BINDING_BYTES
+    n += vm.code_bytes + (vm.scope.len() + vm.staged.len()) * BINDING_BYTES + vm.pending.len() * PENDING_BYTES + vm.imports.len() * PENDING_BYTES
+    for x in vm.modules { n += MODULE_BYTES + x.name.len() + x.exports.len() * 32 + x.foreign.len() * 16 + x.cells.len() * 8 + x.links.len() * 40 }
     for x in vm.console.counts { n += 40 + x.0.len() }
     for x in vm.console.timers { n += 40 + x.0.len() }
     n

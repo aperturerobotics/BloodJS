@@ -135,9 +135,23 @@ pub enum ImportWhat { Default, Namespace, Named(TextId) }
 @derive(Copy)
 pub struct ImportBinding { pub name: ExprId, pub what: ImportWhat }
 
+/// A name a module gives to those that import it.
+@derive(Copy)
+pub struct ExportName { pub name: TextId, pub what: ExportWhat, pub pos: u32 }
+
+@derive(Copy)
+pub enum ExportWhat {
+    /// A binding at the module's top.
+    Local(NameId)
+    /// What another module exports as `name`.
+    From { from: TextId, name: TextId }
+    /// Another module's namespace.
+    Namespace(TextId)
+}
+
 pub enum Stmt {
     Empty
-    /// Run before the rest of the program.
+    /// Run before the rest of the program. An `export` from another module is one that binds nothing.
     Import { from: TextId, bindings: Vec<ImportBinding> }
     Expr(ExprId)
     Decl { kind: DeclKind, list: Vec<Declarator> }
@@ -211,6 +225,9 @@ pub struct Ast {
     pub names: Vec<str>
     pub texts: Vec<Text>
     pub program: FuncId
+    /// What a module exports by name, and the modules whose every export it passes on.
+    pub exports: Vec<ExportName>
+    pub stars: Vec<TextId>
 }
 
 /// A name's numeric form, for building tables keyed by it.

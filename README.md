@@ -34,9 +34,13 @@ Features:
 - **Bounded.** You can cap execution steps, live memory, objects, strings, array length, wall time,
   and native stack depth.
 - **Typed endings.** `js.run_source` and `Session.eval` return a `js.Ending`: JSON text, a thrown
-  value, a syntax rejection with line and column, or the limit that halted the VM.
+  value, a syntax rejection with line and column, or the limit that halted the VM. A session can also
+  answer that it is waiting for your host.
 - **Sessions.** Run script after script in one isolate that keeps its variables, functions, and heap.
-- **Host functions.** Define named JS functions that route calls into your Blood `js.Host` layer.
+- **Host functions.** Define named JS functions that route calls into your Blood `js.Host` layer, and
+  answer at once or later through a promise.
+- **ES modules.** Supply module source from your host, with live bindings, cycles, and `import()`.
+- **Timers and `fetch`.** Turn them on for a session and back them with your own event loop.
 - **Snapshots.** Save a session as bytes and restore it later across runs.
 - **Broad standard library.** Built-ins cover ECMAScript, `Intl`, URLs, `Blob`, events, Web Crypto
   digests and HMAC, streams, and Node's `Buffer`.
@@ -107,6 +111,7 @@ pub fn main() {
                 .Halted(limit) => show("stopped: $limit")
                 .Threw { text, .. } => show(text)
                 .Rejected { message, .. } => show(message)
+                .Waiting => show("waiting for the host")
             }
         }
     }
@@ -175,6 +180,72 @@ copies cross in either direction, and an argument that is a promise, a BigInt or
 blocks the program until your layer replies. Its time counts toward `timeout`, but the engine cannot
 interrupt it, so bound slow work in the layer.
 
+### Async host functions
+
+`Session.define_async(name, length)` makes a function that returns a promise. The engine calls
+`js.Host.start` with an id. Reply at once, or start the work and reply `.Later`:
+
+```blood
+layer Files: js.Host {
+    // log, now_ms, random, random_bytes and call as above
+    fn start(id: u64, name: str, args: str) -> js.Reply {
+        // Hand (id, name, args) to your event loop here.
+        .Later
+    }
+}
+```
+
+The engine never blocks on that work. When the program can go no further, `eval` returns `.Waiting`. Pass
+the answers to `Session.resume` as they come, in any order:
+
+```blood
+s.define_async("readFile", 1)
+provide { Files } {
+    let first = s.eval("const text = await readFile('notes.txt'); text.length", js.Limits {}) // .Waiting
+    let last = s.resume([(1, .Json("\"hello\""))], js.Limits {}) // .Returned("5")
+}
+```
+
+- A reply may also be `.Bytes`, which the program gets as a `Uint8Array`. `.Throw` rejects the promise.
+- `Session.pending()` lists the ids still unanswered. Some may outlive the program that started them:
+  answer those with `resume` too, and it returns `null` once their callbacks have run.
+- Each `resume` takes its own limits. The time between calls does not count toward `timeout`. A limit may
+  stop it before it takes every reply: give those whose ids are still pending again.
+- Calling `eval` while a program waits gives up on that program's result and bindings. What it started
+  still goes on.
+
+### Timers and fetch
+
+Both are off by default. `Session.define_timers()` adds `setTimeout` and `clearTimeout`, and
+`Session.define_fetch()` adds `fetch`. Your layer backs them, and refuses unless you write these:
+
+| `js.Host` operation | What to do |
+| --- | --- |
+| `set_timer(id, ms) -> bool` | Set a timer and return `true`. When it is due, call `resume` with `(id, .Nothing)`. |
+| `clear_timer(id)` | Cancel it. |
+| `fetch(id, request) -> Reply` | Send the `js.HttpRequest` and reply `.Later`. Answer with `.Response(js.HttpResponse)`. |
+
+The program chooses the URL, so check it against what you allow before you connect, and again after each
+redirect.
+
+### Modules
+
+Your layer supplies the source of ES modules:
+
+```blood
+fn resolve(specifier: str, _from: str) -> Option<str> { if specifier == "fs" { .Some("fs") } else { .None } }
+fn load(_name: str) -> Option<str> { .Some("export const readFile = path => globalThis.readFile(path)") }
+```
+
+`resolve` turns a specifier into the module's full name. `from` is the name of the importing module, or
+empty for a program. `load` returns the source for a full name, and the engine loads each name once per
+session. When `resolve` returns `.None`, the engine looks among its built-in modules, such as `url`. This
+works for `js.run_source` too.
+
+Modules support every form of `export` and `import`, including `export * from`, cycles, and top-level
+`await`. If one is missing, or lacks an export that another names, none of the modules loaded with it run.
+Only a module may export: a program returns its result.
+
 ### Snapshots
 
 ```blood
@@ -182,9 +253,10 @@ let bytes = s.save()
 let again = js.Session.restore(bytes)?
 ```
 
-A snapshot holds the session's variables, functions, heap, and any generator or async function that is
-waiting. It does not hold your layer: a restored session calls whichever `js.Host` it runs under, and its
-host functions need no second `define`.
+A snapshot holds the session's variables, functions, heap, loaded modules, and any generator or async
+function that is waiting, even one waiting for your host. In that case `pending()` on the restored
+session lists the ids to answer. A snapshot does not hold your layer: a restored session calls whichever
+`js.Host` it runs under, and its host functions need no second `define`.
 
 `restore` fails with `NotSnapshot`, `OtherBuild` or `Damaged`. Snapshots do not carry over to an engine
 with different built-ins or bytecode. **Restore only snapshots your own program saved and kept safe.** The
@@ -192,7 +264,7 @@ checksum finds damage, not tampering.
 
 ## Limits
 
-Configure `js.Limits` for each run or `Session.eval`:
+Configure `js.Limits` for each run, `Session.eval`, or `Session.resume`:
 
 | Field | Bounds | Default |
 | --- | --- | --- |
@@ -210,9 +282,9 @@ Set `steps` or `timeout` for any script you do not trust. The VM checks `timeout
 ## Status
 
 BloodJS is in active development, and its public API may still change. The compiler, bytecode VM,
-garbage collector, standard library, persistent sessions, host functions, isolate snapshots, and
-`bloodjs` CLI work today. Planned work includes async Promise-returning host functions, pluggable
-host ES modules, private class members, class static blocks, and broader `Intl` coverage.
+garbage collector, standard library, persistent sessions, sync and async host functions, host-supplied
+ES modules, timer and `fetch` hooks, isolate snapshots, and `bloodjs` CLI work today. Planned work
+includes private class members, class static blocks, and broader `Intl` coverage.
 
 ## Architecture
 
@@ -221,7 +293,7 @@ The engine is a single Blood package at the repository root, organized by direct
 | Path | Contents |
 | --- | --- |
 | `engine.blood` | `js.run_source` and `js.Ending` |
-| `session.blood` | `js.Session`: `eval`, `define`, and `close` |
+| `session.blood` | `js.Session`: `eval`, `resume`, `close`, and the `define` family |
 | `snapshot.blood` | `Session.save` and `Session.restore` |
 | `syntax/` | lexer, parser, AST, text, and numbers |
 | `compile/` | scope resolution and bytecode generation |
@@ -240,19 +312,20 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for design details and known gaps.
 
 ## Security model
 
-- **No ambient I/O.** Scripts have no `fetch`, `fs`, `process`, or timers. Only the `js.Host` layer
-  communicates outside the VM.
+- **No ambient I/O.** Scripts have no `fs` or `process`, and no `fetch` or timers unless you define
+  them. Only the `js.Host` layer communicates outside the VM.
 - **No dynamic code.** The engine disables `eval` and `with`, refuses to compile strings passed to
   `Function`, and runs every script in strict mode.
 - **Separate isolates.** Scripts can modify built-in prototypes, unlike in IsoJS. Each `run_source`
   call and each `Session` owns its own VM, so mutations stay inside that isolate. Scripts within one
   session share state, so give each untrusted party its own session.
-- **Named host functions only.** A script can call only the host functions you `define`, and your
-  `js.Host` layer decides what each one does. Treat all arguments as untrusted input.
+- **Named host functions only.** A script can call only the host functions you define, and your
+  `js.Host` layer decides what each one does. Treat arguments, module specifiers, and `fetch` requests as
+  untrusted input.
 - **Bounded execution.** The VM checks resource limits as it runs, and built-ins charge their work
   against the same limits.
-- **Copied JSON boundary.** Results, host-function arguments, and host replies cross as JSON text,
-  never as live heap objects.
+- **Copied boundary.** Results, host-function arguments, and host replies cross as JSON text or copied
+  bytes, never as live heap objects.
 
 BloodJS runs inside your process. Add an operating system sandbox if you need a second isolation
 boundary.
@@ -273,9 +346,8 @@ Built-ins include:
   `TextEncoder`, `TextDecoder`, `ReadableStream`, `WritableStream`, `TransformStream`,
   `BroadcastChannel`, `MessageChannel`, `structuredClone`, `console`, and `Buffer`.
 
-BloodJS does not support `export`, private class members, class static blocks, or TypeScript. The
-engine resolves `import` statements only against built-in modules such as `url`, `util`, and
-`buffer`.
+BloodJS does not support private class members, class static blocks, or TypeScript. An `import` finds
+the modules your host supplies and built-in ones such as `url`, `util`, and `buffer`.
 
 ## Development
 

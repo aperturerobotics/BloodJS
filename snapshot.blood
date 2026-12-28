@@ -11,7 +11,7 @@ namespace js
 
 /// Raise this when an instruction changes its place or its meaning, or when what is packed here does. The
 /// digest shows a change in the built-ins by itself.
-priv const SNAPSHOT_FORMAT: u64 = 1
+priv const SNAPSHOT_FORMAT: u64 = 2
 
 priv const SNAPSHOT_MAGIC: [u8; 8] = [66, 76, 79, 79, 68, 74, 83, 0]
 /// The magic, the digest of the build and the digest of what follows.
@@ -29,8 +29,9 @@ pub enum SnapshotError {
 }
 
 /// The session as bytes, for [[Session.restore]]. It holds everything the turns left: globals, bindings,
-/// functions with what they captured, and functions and generators that wait. Limits belong to a turn, so it
-/// has none.
+/// functions with what they captured, functions and generators that wait, and the modules it loaded. Limits belong
+/// to a turn, so it has none. A session that waits for the host waits in the copy too, for the same ids: ask
+/// [[Session.pending]] which, as the host's side of a call is not here.
 ///
 /// This collects first. The session goes on unchanged.
 pub fn Session.save(mut s: Session) -> Vec<u8> {
@@ -90,7 +91,20 @@ priv fn pack_machine(vm: Vm, code: Code, mut out: Vec<u8>) {
     write_part(vm.templates, mut out)
     write_part(vm.ics.len(), mut out)
     write_part(vm.scope.len(), mut out)
-    vm.scope.for_each { (_k: u64, b: Binding) -> () => write_part(b, mut out) }
+    // A map's order depends on how it grew, so the bindings go by key, or a restored session would save other bytes.
+    let bindings: Vec<Binding> = []
+    vm.scope.for_each { (_k: u64, b: Binding) -> () => bindings.push(b) }
+    bindings.sort_by { (a: Binding, b: Binding) -> Ordering => a.key.bits.cmp(b.key.bits) }
+    for b in bindings { write_part(b, mut out) }
+    write_part(vm.staged, mut out)
+    write_part(vm.turn, mut out)
+    write_part(vm.modules, mut out)
+    write_part(vm.last_call, mut out)
+    write_part(vm.pending.len(), mut out)
+    for id in sorted_ids(vm.pending) {
+        write_part(id, mut out)
+        if vm.pending.get_cloned(id) is .Some(w) { write_part(w, mut out) }
+    }
     write_part(vm.console, mut out)
     write_part(vm.base, mut out)
     write_part(vm.code_bytes, mut out)
@@ -113,6 +127,17 @@ priv fn unpack_machine(bytes: [u8]) -> Session fails { std.Malformed, bind.TooLa
     for _ in 0..bindings {
         let b: Binding = read_part(bytes, mut r)?
         vm.scope.insert(b.key.bits, b)
+    }
+    vm.staged = read_part(bytes, mut r)?
+    vm.turn = read_part(bytes, mut r)?
+    vm.modules = read_part(bytes, mut r)?
+    for i in 0..vm.modules.len() { if vm.modules[i].name != "" { vm.module_index.insert(vm.modules[i].name.clone(), i.to_u32()) } }
+    vm.last_call = read_part(bytes, mut r)?
+    let calls: u64 = read_part(bytes, mut r)?
+    for _ in 0..calls {
+        let id: u64 = read_part(bytes, mut r)?
+        let w: Waiter = read_part(bytes, mut r)?
+        vm.pending.insert(id, w)
     }
     vm.console = read_part(bytes, mut r)?
     vm.base = read_part(bytes, mut r)?

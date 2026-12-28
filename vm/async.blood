@@ -267,11 +267,16 @@ priv fn frame_bytes(vm: Vm, f: Frame) -> u64 { (vm.stack.len() + 2 - f.base.to_u
 /// Marks `co` finished and gives the promise it settles.
 priv fn finish_coroutine(mut vm: Vm, co: ObjId) -> ObjId {
     let row = co_row(vm, co)
-    vm.heap.coroutines.rows[row].phase = .Done
-    vm.heap.coroutines.rows[row].frame = .None
-    vm.heap.coroutines.rows[row].stack = []
-    vm.heap.coroutines.rows[row].tries = []
+    end_coroutine(mut vm.heap.coroutines.rows[row])
     vm.heap.coroutines.rows[row].promise ?? co
+}
+
+/// Lets go of what `c` would go on with, so that resuming it does nothing.
+priv fn end_coroutine(mut c: Coroutine) {
+    c.phase = .Done
+    c.frame = .None
+    c.stack = []
+    c.tries = []
 }
 
 /// Puts `co` back on the stack and runs it until it suspends or ends, leaving a value on top.
@@ -505,19 +510,30 @@ priv fn async_gen_fail(mut vm: Vm, g: ObjId, e: Value) {
 
 // Running a program.
 
-/// Runs the linked program to the end of its body, giving what it returned.
+/// Runs the linked program, which imports nothing from the host, to the end of its body, giving what it returned.
 priv fn run_program(mut vm: Vm, code: Code) -> Value needs { Host } fails { Fault } {
-    if vm.limits.timeout is .Some(ms) { vm.deadline = .Some(Host.now_ms() + ms) }
-    let row = vm.heap.closures.add(Closure { proto: code.entry, cells: [], home: .None })
-    let f = add_obj(mut vm.heap, .Some(vm.realm.function), .Function(row))
-    let p = call(mut vm, code, .Object(f), .Undefined, [])?
-    let _ = hold(mut vm, p)
-    let v = hold(mut vm, wait_for(mut vm, code, p)?)
+    let p = start_body(mut vm, code, code.entry, [])?
+    let v = hold(mut vm, wait_for(mut vm, code, .Object(p))?)
     final_check(mut vm, code)?
     v
 }
 
-/// Runs jobs until promise `p` settles, giving its value.
+/// Starts the program or module body `proto`, which first waits for each promise of `waits`, the last one first.
+/// Gives its promise, which is held.
+priv fn start_body(mut vm: Vm, code: Code, proto: u32, move waits: Vec<Value>) -> ObjId needs { Host } fails { Fault } {
+    let row = vm.heap.closures.add(Closure { proto, cells: [], home: .None })
+    let f = add_obj(mut vm.heap, .Some(vm.realm.function), .Function(row))
+    set_items(mut vm.heap, f, move waits)
+    let p = hold(mut vm, call(mut vm, code, .Object(f), .Undefined, [])?)
+    if p is .Object(o) { o } else { hold_obj(mut vm, new_promise(mut vm)) }
+}
+
+/// Whether the machine has nothing to run until something outside it is done: the host's reply to a call, or
+/// loading what `import()` asked for.
+priv fn is_waiting(vm: Vm) -> bool { vm.pending.len() > 0 || !vm.imports.is_empty() }
+
+/// Runs jobs until promise `p` settles, giving its value. It throws a hole, which no program can, when that takes
+/// something outside the machine, so its caller must be one that can start over: see [[drive]].
 priv fn wait_for(mut vm: Vm, code: Code, p: Value) -> Value needs { Host } fails { Fault } {
     let .Object(o) = p else { return p }
     run_jobs(mut vm, code, .Some(o))?
@@ -527,6 +543,7 @@ priv fn wait_for(mut vm: Vm, code: Code, p: Value) -> Value needs { Host } fails
     match vm.heap.promises.rows[row].state {
         .Fulfilled => v
         .Rejected => fail .Throw(v)
+        .Pending if is_waiting(vm) => fail .Throw(.Hole)
         .Pending => fail throw_error(mut vm, code, .Error, "This promise never settles: nothing is left to run that could settle it.")
     }
 }

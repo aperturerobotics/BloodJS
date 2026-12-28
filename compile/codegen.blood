@@ -63,29 +63,66 @@ priv struct Gen {
     body: Body
     name_index: Map<str, u32>
     text_index: Map<str, u32>
+    link_index: Map<str, u32>
+    /// Where the bindings a module imports come from, by [[SymId]].
+    imported: Map<u32, ExportFrom>
 }
 
 /// More native stack than one level of nested source takes in the parser or the compiler.
 priv const SOURCE_STACK: u64 = 8192
 
 /// Compiles `src` as a program body, an async function of its own, within `stack` bytes of native stack.
-pub fn compile(src: str, stack: u64) -> Module fails { SyntaxError } { compile_as(src, stack, false, NO_BASES)? }
+pub fn compile(src: str, stack: u64) -> Module fails { SyntaxError } { compile_as(src, stack, .Program, NO_BASES)? }
 
 /// Compiles `src` as a turn of a session, to join code whose tables end at `from`. What it declares at its top
 /// outlives it: see [[SymKind]] and `vm/scope.blood`.
-priv fn compile_turn(src: str, stack: u64, from: Bases) -> Module fails { SyntaxError } { compile_as(src, stack, true, from)? }
+priv fn compile_turn(src: str, stack: u64, from: Bases) -> Module fails { SyntaxError } { compile_as(src, stack, .Turn, from)? }
 
-priv fn compile_as(src: str, stack: u64, is_turn: bool, from: Bases) -> Module fails { SyntaxError } {
+/// Compiles `src` as a module, to join code whose tables end at `from`.
+priv fn compile_module(src: str, stack: u64, from: Bases) -> Module fails { SyntaxError } { compile_as(src, stack, .Module, from)? }
+
+priv fn compile_as(src: str, stack: u64, kind: SourceKind, from: Bases) -> Module fails { SyntaxError } {
     let nesting = std.num.min(stack / SOURCE_STACK, MAX_NESTING.to_u64()).to_u32()
-    let ast = parse(src, nesting)?
-    let res = resolve(ast, nesting, is_turn)?
+    let ast = parse_as(src, nesting, kind == .Module)?
+    let res = resolve(ast, nesting, kind)?
     let g = Gen {
-        out: Module { protos: [], names: [], consts: [], templates: [], ics: 0, entry: 0 }
-        from, body: new_body(ast.program, 0), name_index: Map.new(), text_index: Map.new()
+        out: Module { links: [], exports: [], foreign: [], stars: [], cells: res.cells.len().to_u32(), protos: [], names: [], consts: [], templates: [], ics: 0, entry: 0 }
+        from, body: new_body(ast.program, 0), name_index: Map.new(), text_index: Map.new(), link_index: Map.new(), imported: Map.new()
     }
     let entry = gen_func(mut g, ast, res, ast.program, .None)
     g.out.entry = entry
+    for i in 0..ast.exports.len() {
+        let e = ast.exports[i]
+        let source: ExportFrom = match e.what {
+            .Local(_) => {
+                let .Some(sym) = res.exports[i] else { continue }
+                g.imported.get_cloned(sym.at) ?? .Cell(res.cells.get_cloned(sym.at) ?? 0)
+            }
+            .From { from: module, name } => {
+                let link = link_of(mut g, ast, module)
+                foreign_name(mut g, link, ast.text(name).to_utf8())
+            }
+            .Namespace(module) => .Namespace(link_of(mut g, ast, module))
+        }
+        g.out.exports.push(Export { name: ast.text(e.name).to_utf8(), from: source })
+    }
+    for t in ast.stars { g.out.stars.push(link_of(mut g, ast, t)) }
     move g.out
+}
+
+priv fn foreign_name(mut g: Gen, link: u32, move name: str) -> ExportFrom {
+    g.out.foreign.push((link, move name))
+    .Other((g.out.foreign.len() - 1).to_u32())
+}
+
+/// The number of the link to the module `from` names.
+priv fn link_of(mut g: Gen, ast: Ast, from: TextId) -> u32 {
+    let s = ast.text(from).to_utf8()
+    if g.link_index.get_view_str(s) is .Some(at) { return at.to_owned() }
+    let at = g.out.links.len().to_u32()
+    g.out.links.push(s.clone())
+    g.link_index.insert(s, at)
+    at
 }
 
 priv fn new_body(func: FuncId, pos: u32) -> Body {
@@ -281,6 +318,7 @@ priv fn patch_to(mut g: Gen, at: u64, to: u32) {
         .JumpSlotNum { op, when, slot, by, .. } => .JumpSlotNum { op, when, slot, by, to }
         .JumpSlots { op, when, a, b, .. } => .JumpSlots { op, when, a, b, to }
         .JumpIfObject(_) => .JumpIfObject(to)
+        .NextWait(_) => .NextWait(to)
         .PushTry(_) => .PushTry(to)
         .IterNext { slot, .. } => .IterNext { slot, to }
         .IterResult { slot, .. } => .IterResult { slot, to }
@@ -525,11 +563,18 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
             }
         }
         if is_lexical(b.kind) && (b.checked || b.captured) { emit(mut g, .Clear(slot)) }
-        if b.captured { emit(mut g, .Box(slot)) }
-        if res.is_turn && f.kind == .Program {
-            let n = name_of(mut g, ast, b.name)
-            emit(mut g, .Publish { slot, name: n, fixed: b.kind is .Const | .Import })
+        if f.kind == .Program && b.kind != .Import {
+            if res.cells.get_cloned(sym.at) is .Some(at) {
+                emit(mut g, .ExportCell { slot, at })
+                if !is_lexical(b.kind) {
+                    emit(mut g, .Undefined)
+                    emit(mut g, .SetCell(slot))
+                }
+                continue
+            }
         }
+        if b.captured { emit(mut g, .Box(slot)) }
+        if res.kind == .Turn && f.kind == .Program && b.kind != .Import { publish(mut g, ast, b, slot) }
     }
 
     if !info.simple_params {
@@ -547,6 +592,7 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
             }
         }
     }
+    if f.kind == .Program { gen_imports(mut g, ast, res, info.body, f.body) }
     if info.body == info.scope { init_functions(mut g, ast, res, info.scope) } else {
         enter_scope(mut g, ast, res, info.body)
 
@@ -563,7 +609,7 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
         }
     }
     if f.is_generator { emit(mut g, .GeneratorStart) }
-    if f.kind == .Program { gen_imports(mut g, ast, res, info.body, f.body) }
+    if f.kind == .Program { gen_waits(mut g, res) }
     for s in f.body { gen_stmt(mut g, ast, res, s) }
     if f.result is .Some(e) {
         let by_key = f.kind == .FieldInit && hint is .None && is_anonymous(ast, e)
@@ -584,31 +630,62 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
     })
 }
 
-/// Runs the program's imports, in order.
+/// Offers top-level binding `b` of a turn to later ones.
+priv fn publish(mut g: Gen, ast: Ast, b: Sym, slot: u32) {
+    let n = name_of(mut g, ast, b.name)
+    emit(mut g, .Publish { slot, name: n, fixed: b.kind is .Const | .Import })
+}
+
+/// Waits for the modules the program imports to run. A module always waits for one job at least, so that every
+/// module loaded with it has its functions before the first of them runs.
+priv fn gen_waits(mut g: Gen, res: Resolution) {
+    if g.out.links.is_empty() && res.kind != .Module { return }
+    if res.kind == .Module {
+        emit(mut g, .Undefined)
+        emit(mut g, .Await)
+        emit(mut g, .Pop)
+    }
+    let top = here(mut g)
+    let end = jump(mut g, .NextWait(0))
+    emit(mut g, .Await)
+    emit(mut g, .Pop)
+    emit(mut g, .Jump(top))
+    patch(mut g, end)
+}
+
+/// Binds the program's imports, in order. Functions capture the cells, so this comes before they are made.
 priv fn gen_imports(mut g: Gen, ast: Ast, res: Resolution, scope: ScopeId, body: [StmtId]) {
     for id in body {
         let .Import { from, bindings } = ast.stmt(id) else { continue }
         g.body.pos = ast.stmt_pos[id.at]
-        let spec = text_const(mut g, ast.text(from))
+        let link = link_of(mut g, ast, from)
         if bindings.is_empty() {
-            emit(mut g, .Const(spec))
-            emit(mut g, .Import(.Bare))
+            emit(mut g, .Import { kind: .Bare, link })
             emit(mut g, .Pop)
         }
         for b in bindings {
             let .Ident(name) = ast.expr(b.name) else { continue }
             let .Some(sym) = scope_sym(res, scope, name) else { continue }
-            emit(mut g, .Const(spec))
-            match b.what {
-                .Default => emit(mut g, .Import(.Default))
-                .Namespace => emit(mut g, .Import(.Namespace))
+            let source: ExportFrom = match b.what {
+                .Default => {
+                    emit(mut g, .Import { kind: .Default, link })
+                    foreign_name(mut g, link, "default")
+                }
+                .Namespace => {
+                    emit(mut g, .Import { kind: .Namespace, link })
+                    .Namespace(link)
+                }
                 .Named(t) => {
                     let c = text_const(mut g, ast.text(t))
                     emit(mut g, .Const(c))
-                    emit(mut g, .Import(.Named))
+                    emit(mut g, .Import { kind: .Named, link })
+                    foreign_name(mut g, link, ast.text(t).to_utf8())
                 }
             }
-            init_sym(mut g, res, sym)
+            if res.kind == .Module { g.imported.insert(sym.at, source) }
+            let (slot, _) = place(g, res, sym)
+            emit(mut g, .BindImport(slot))
+            if res.kind == .Turn { publish(mut g, ast, res.syms[sym.at], slot) }
         }
     }
 }
@@ -1378,7 +1455,7 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
                 gen_expr(mut g, ast, res, x)
                 emit(mut g, .Pop)
             }
-            emit(mut g, .Import(.Dynamic))
+            emit(mut g, .ImportCall)
         }
         .ImportMeta => { emit(mut g, .ImportMeta) }
         .Use { op, list, arg } => {

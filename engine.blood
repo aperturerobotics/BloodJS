@@ -12,6 +12,8 @@ pub enum Ending {
     Rejected { line: u64, column: u64, message: str }
     /// A limit stopped the run.
     Halted(HaltKind)
+    /// The program waits for replies the host still owes: see [[Session.resume]]. [[run_source]] never gives this.
+    Waiting
 }
 
 /// Runs `source` as the body of an async function in a fresh machine.
@@ -22,22 +24,52 @@ pub fn run_source(source: str, move limits: Limits) -> Ending needs { Host } {
     }
     let vm = Vm.new(move limits)
     let code = link(mut vm, move module, source)
+    vm.turn = .Start
+    set_deadline(mut vm)
     let here = savepoint(vm)
-    let json = run_to_json(mut vm, code) catch {
-        Fault.Halt(k) => return .Halted(k)
-        Fault.Throw(v) => return threw(mut vm, code, caught(mut vm, here, v))
+    loop {
+        try { return .Returned(advance_turn(mut vm, mut code)?) } catch {
+            Fault.Halt(k) => return .Halted(k)
+            Fault.Throw(v) => {
+                if !(v is .Hole) { return threw(mut vm, code, caught(mut vm, here, v)) }
+
+                // Only an `import()` can be in the way, as nothing here starts a call the host answers later.
+                let _ = caught(mut vm, here, .Undefined)
+            }
+        }
     }
-    .Returned(json)
+}
+
+priv fn set_deadline(mut vm: Vm) needs { Host } {
+    vm.deadline = if vm.limits.timeout is .Some(ms) { .Some(Host.now_ms() + ms) } else { .None }
+}
+
+/// Takes the turn as far as it goes and gives its result as JSON. No code may be running, as this is where the
+/// modules a program asked for are added to it. When the turn has to wait it throws a hole, and goes on from
+/// `vm.turn` the next time.
+priv fn advance_turn(mut vm: Vm, mut code: Code) -> str needs { Host } fails { Fault } {
+    load_imports(mut vm, mut code)?
+    if vm.turn is .Start {
+        let waits = load_program(mut vm, mut code)?
+        vm.turn = .Body(start_body(mut vm, code, code.entry, move waits)?)
+    }
+    if vm.turn is .Body(p) {
+        let v = wait_for(mut vm, code, .Object(p))?
+        vm.turn = .Result(v)
+        final_check(mut vm, code)?
+        publish_staged(mut vm)
+    }
+
+    // A promise inside the result may have to wait too. Its text is then put together again from the start.
+    let .Result(v) = vm.turn else { return "null" }
+    let json = result_json(mut vm, code, v)?
+    vm.turn = .Over
+    json
 }
 
 priv fn rejected(source: str, e: SyntaxError) -> Ending {
     let (line, column) = line_col(source, e.pos)
     .Rejected { line, column, message: e.message.clone() }
-}
-
-priv fn run_to_json(mut vm: Vm, code: Code) -> str needs { Host } fails { Fault } {
-    let v = hold(mut vm, run_program(mut vm, code)?)
-    result_json(mut vm, code, v)?
 }
 
 /// What a program returned, `v`, as JSON.

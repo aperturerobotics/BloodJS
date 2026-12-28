@@ -23,6 +23,7 @@ pub fn main() {
                 .Halted(limit) => show("stopped: $limit")
                 .Threw { text, .. } => show(text)
                 .Rejected { message, .. } => show(message)
+                .Waiting => show("waiting for the host")
             }
         }
         // card:end

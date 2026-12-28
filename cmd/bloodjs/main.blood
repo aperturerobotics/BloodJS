@@ -104,6 +104,9 @@ priv fn run(source: str, move limits: js.Limits) -> u8 needs { js.Host, std.sys.
             std.sys.Stdio.eprintln("stopped at a limit: $k")
             1
         }
+
+        // Only a session waits.
+        .Waiting => 1
     }
 }
 
@@ -119,6 +122,7 @@ priv fn run_case(source: str, move limits: js.Limits) -> u8 needs { js.Host, std
             .Strings => "!! StringLimitExceeded"
             .Timeout => "!! timeout"
         })
+        .Waiting => {}
     }
     0
 }

@@ -6,6 +6,7 @@ priv fn install_fetch(mut vm: Vm) {
 
     // Response
     let rp = proto_object(mut vm, object)
+    vm.realm.response = rp
     let rc = constructor(mut vm, "Response", 0, .ResponseConstructor, rp)
     push_item(mut vm.heap, rc, .Object(rp))
     for sm in [("json", 1u8, Native.ResponseJsonStatic), ("redirect", 1u8, Native.ResponseRedirectStatic), ("error", 0u8, Native.ResponseErrorStatic)] {
@@ -30,6 +31,7 @@ priv fn install_fetch(mut vm: Vm) {
 
     // Request
     let qp = proto_object(mut vm, object)
+    vm.realm.request = qp
     let qc = constructor(mut vm, "Request", 1, .RequestConstructor, qp)
     push_item(mut vm.heap, qc, .Object(qp))
     for g in [
@@ -385,8 +387,14 @@ priv fn request_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     if a.target is .Undefined { fail type_error(mut vm, code, "Constructor Request requires 'new'.") }
     need_args(mut vm, code, a, "Request", 1)?
     let usual = if captured(vm, a, 0) is .Object(p) { p } else { vm.realm.object }
+    let proto = target_proto(mut vm, code, a.target, usual)?
+    .Object(make_request(mut vm, code, a, proto)?)
+}
+
+/// A request with prototype `proto` from the arguments of `new Request`.
+priv fn make_request(mut vm: Vm, code: Code, a: Args, proto: ObjId) -> ObjId needs { Host } fails { Fault } {
     let floor = vm.roots.len()
-    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let _ = hold_obj(mut vm, proto)
     let input = arg(vm, a, 0)
     let url_val: Value = .Undefined
     let method_str = "GET"
@@ -463,7 +471,7 @@ priv fn request_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     let out = add_obj(mut vm.heap, .Some(proto), .Request)
     set_items(mut vm.heap, out, [url_val, method_val, .Object(headers), body, .Bool(false)])
     vm.roots.truncate(floor)
-    .Object(out)
+    out
 }
 
 priv fn request_url(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } { item(vm.heap, this_request(mut vm, code, a, "url")?, 0) }

@@ -41,7 +41,7 @@ priv fn unwind_to(mut vm: Vm, floor: u64) {
     while vm.frames.len() > floor {
         let f = vm.frames[vm.frames.len() - 1]
         let _ = vm.frames.try_pop()
-        vm.stack.truncate(f.base.to_u64() - 2)
+        cut_stack(mut vm, f.base.to_u64() - 2)
         vm.tries.truncate(f.tries.to_u64())
         if f.co is .Some(co) { let _ = finish_coroutine(mut vm, co) }
     }
@@ -71,7 +71,7 @@ priv fn catch_throw(mut vm: Vm, code: Code, floor: u64, v: Value) -> Caught {
         let f = vm.frames[n - 1]
         if vm.tries.len() > f.tries.to_u64() {
             let h = vm.tries.try_pop() ?? Handler { at: 0, height: 0 }
-            vm.stack.truncate(f.base.to_u64() + h.height.to_u64())
+            cut_stack(mut vm, f.base.to_u64() + h.height.to_u64())
             push(mut vm, v)
             vm.pc = h.at
             vm.frames[n - 1].pc = h.at
@@ -79,7 +79,7 @@ priv fn catch_throw(mut vm: Vm, code: Code, floor: u64, v: Value) -> Caught {
         }
         let p = code.protos[f.proto]
         let _ = vm.frames.try_pop()
-        vm.stack.truncate(f.base.to_u64() - 2)
+        cut_stack(mut vm, f.base.to_u64() - 2)
         restore_pc(mut vm)
         if p.is_async && !p.is_generator {
             // The call that made it already has the promise once the function has awaited.
@@ -145,7 +145,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .Rot3 => rotate(mut vm, 3)
                 .Rot4 => rotate(mut vm, 4)
-                .Reset => vm.stack.truncate(base.to_u64() + code.protos[proto].slots.to_u64())
+                .Reset => cut_stack(mut vm, base.to_u64() + code.protos[proto].slots.to_u64())
 
                 .Get(s) => {
                     if vm.stack[base + s] is .Num(x) { push(mut vm, .Num(x)) } else {
@@ -161,7 +161,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .Set(s) => {
                     let n = vm.stack.len() - 1
                     move_value(mut vm, n, (base + s).to_u64())
-                    vm.stack.truncate(n)
+                    cut_stack(mut vm, n)
                 }
                 .SetChecked { slot, name } => {
                     if vm.stack[base + slot] is .Hole { fail uninitialized(mut vm, code, name) }
@@ -410,12 +410,12 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     let n = vm.stack.len() - 1
                     if vm.stack[n] is .Num(x) {
                         vm.stack[base + slot] = num_result(by, x, y)
-                        vm.stack.truncate(n)
+                        cut_stack(mut vm, n)
                     } else {
                         operate(mut vm, code, by, .Num(y))?
                         let top_at = vm.stack.len() - 1
                         move_value(mut vm, top_at, (base + slot).to_u64())
-                        vm.stack.truncate(top_at)
+                        cut_stack(mut vm, top_at)
                     }
                 }
                 .SetAdd(slot) => {
@@ -423,14 +423,14 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     if vm.stack[n - 2] is .Num(x) {
                         if vm.stack[n - 1] is .Num(y) {
                             vm.stack[base + slot] = .Num(x + y)
-                            vm.stack.truncate(n - 2)
+                            cut_stack(mut vm, n - 2)
                             continue
                         }
                     }
                     add_slow(mut vm, code)?
                     let top_at = vm.stack.len() - 1
                     move_value(mut vm, top_at, (base + slot).to_u64())
-                    vm.stack.truncate(top_at)
+                    cut_stack(mut vm, top_at)
                 }
                 .WithSlot { op: by, slot } => {
                     let n = vm.stack.len() - 1
@@ -468,7 +468,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                         let a = vm.stack[n]
                         holds(mut vm, code, by, a, .Num(y))?
                     }
-                    vm.stack.truncate(n)
+                    cut_stack(mut vm, n)
                     if yes == when {
                         if to < pc { go_round(mut vm, code, roots)? }
                         pc = to
@@ -477,7 +477,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .JumpSlot { op: by, when, slot, to } => {
                     let n = vm.stack.len() - 1
                     let yes = compared(mut vm, code, by, n, (base + slot).to_u64())?
-                    vm.stack.truncate(n)
+                    cut_stack(mut vm, n)
                     if yes == when {
                         if to < pc { go_round(mut vm, code, roots)? }
                         pc = to
@@ -598,7 +598,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     let at = vm.stack.len() - n.to_u64()
                     let items = vm.stack.view_of()[at..].to_vec()
                     let a = new_array(mut vm, move items)
-                    vm.stack.truncate(at)
+                    cut_stack(mut vm, at)
                     push(mut vm, .Object(a))
                 }
                 .ArrayPush => {
@@ -908,10 +908,14 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     if for_in_next(mut vm, code, base + slot)? is .Some(v) { push(mut vm, v) } else { pc = to }
                 }
 
-                .Import(kind) => {
-                    let v = import_module(mut vm, code, kind)?
+                .Import { kind, link } => {
+                    let v = import_module(mut vm, code, kind, link)?
                     push(mut vm, v)
                 }
+                .BindImport(slot) => bind_import(mut vm, base + slot)
+                .ExportCell { slot, at } => export_cell(mut vm, code, base + slot, at)
+                .NextWait(to) => { if !next_wait(mut vm, base) { pc = to } }
+                .ImportCall => import_call(mut vm, code)?
                 .Use(op) => use_step(mut vm, code, op)?
                 .ImportMeta => {
                     let v = import_meta(mut vm)

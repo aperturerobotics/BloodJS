@@ -20,24 +20,24 @@ pub trait HeapId {
 @derive(Copy, Eq, bind.Pack) pub struct SymbolId { priv at: u32 }
 
 impl HeapId for ObjId {
-    @inline fn of(at: u32, gen: u32) -> Self { ObjId { slot: at, gen } }
-    @inline fn at(id: Self) -> u32 { id.slot }
-    @inline fn gen(id: Self) -> u32 { id.gen }
+    @inline(always) fn of(at: u32, gen: u32) -> Self { ObjId { slot: at, gen } }
+    @inline(always) fn at(id: Self) -> u32 { id.slot }
+    @inline(always) fn gen(id: Self) -> u32 { id.gen }
 }
 impl HeapId for StrId {
-    @inline fn of(at: u32, gen: u32) -> Self { StrId { slot: at, gen } }
-    @inline fn at(id: Self) -> u32 { id.slot }
-    @inline fn gen(id: Self) -> u32 { id.gen }
+    @inline(always) fn of(at: u32, gen: u32) -> Self { StrId { slot: at, gen } }
+    @inline(always) fn at(id: Self) -> u32 { id.slot }
+    @inline(always) fn gen(id: Self) -> u32 { id.gen }
 }
 impl HeapId for CellId {
-    @inline fn of(at: u32, gen: u32) -> Self { CellId { slot: at, gen } }
-    @inline fn at(id: Self) -> u32 { id.slot }
-    @inline fn gen(id: Self) -> u32 { id.gen }
+    @inline(always) fn of(at: u32, gen: u32) -> Self { CellId { slot: at, gen } }
+    @inline(always) fn at(id: Self) -> u32 { id.slot }
+    @inline(always) fn gen(id: Self) -> u32 { id.gen }
 }
 impl HeapId for BigId {
-    @inline fn of(at: u32, gen: u32) -> Self { BigId { slot: at, gen } }
-    @inline fn at(id: Self) -> u32 { id.slot }
-    @inline fn gen(id: Self) -> u32 { id.gen }
+    @inline(always) fn of(at: u32, gen: u32) -> Self { BigId { slot: at, gen } }
+    @inline(always) fn at(id: Self) -> u32 { id.slot }
+    @inline(always) fn gen(id: Self) -> u32 { id.gen }
 }
 
 /// Generations are odd while a slot is in use. They fit 30 bits so that a property key can hold one.
@@ -86,7 +86,7 @@ pub fn Arena.index<I: HeapId, T>(a: Arena<I, T>, id: I) -> u32 {
 @cold
 priv fn stale_id() { assert false }
 
-@inline
+@inline(always)
 pub fn Arena.get<I: HeapId, T>(a: Arena<I, T>, id: I) -> view T from { a } {
     let at = a.index(id)
     a.slots[at].value

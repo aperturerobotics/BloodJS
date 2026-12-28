@@ -505,7 +505,7 @@ priv fn bytes_to_num(b: [u8]) -> f64 {
 }
 
 /// ToInt32.
-@inline
+@inline(always)
 pub fn to_int32(x: f64) -> i32 {
     let i = x.to_i32()
     if i.to_f64() == x { return i }

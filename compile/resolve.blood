@@ -11,7 +11,8 @@ priv enum SymKind {
     Var, Let, Const, Class, Param, Catch
     /// A function declared in a function's own scope, which a `var` may share.
     Function
-    /// Bound before the program's first statement runs, and never assigned.
+    /// Bound before the program's first statement runs, and never assigned. It is always in a cell, which may be
+    /// the exporting module's own.
     Import
     /// A named function expression's own name, which cannot be assigned.
     SelfName
@@ -78,8 +79,20 @@ priv struct Resolution {
     funcs: Vec<FuncInfo>
     /// The scope holding each class's own name.
     class_scopes: Vec<ScopeId>
-    /// Whether the program is a turn of a session, whose own bindings later turns share.
-    is_turn: bool
+    kind: SourceKind
+    /// The binding behind each of the module's exports that is one of its own.
+    exports: Vec<Option<SymId>>
+    /// The number of the cell each exported binding is in.
+    cells: Map<u32, u32>
+}
+
+/// What the source is.
+@derive(Copy, Eq)
+priv enum SourceKind {
+    Program
+    /// A turn of a session, whose own bindings later turns share.
+    Turn
+    Module
 }
 
 priv struct Resolver {
@@ -97,19 +110,37 @@ priv fn table_key(s: ScopeId, n: NameId) -> u64 { s.at.to_u64() << 32 | n.at.to_
 
 /// Resolves every name in `ast`, and refuses an expression nested more than `nesting` deep. The parser
 /// builds a chain such as `a.b.c` without nesting its own calls, so only this walk sees its depth.
-priv fn resolve(ast: Ast, nesting: u32, is_turn: bool) -> Resolution fails { SyntaxError } {
+priv fn resolve(ast: Ast, nesting: u32, kind: SourceKind) -> Resolution fails { SyntaxError } {
     let none = ScopeId { at: 0 }
     let r = Resolver {
         out: Resolution {
             syms: [], scopes: [], idents: Vec.filled(ast.exprs.len(), .None), checks: Vec.filled(ast.exprs.len(), false)
             stmt_scopes: Vec.filled(ast.stmts.len(), .None), catch_scopes: Vec.filled(ast.stmts.len(), .None)
             funcs: Vec.from_fn(ast.funcs.len(), { _ => FuncInfo { scope: none, body: none, parent: .None, captures: [], simple_params: true } })
-            class_scopes: Vec.filled(ast.classes.len(), none), is_turn
+            class_scopes: Vec.filled(ast.classes.len(), none), kind, exports: [], cells: Map.new()
         }
         table: Map.new(), scope: none, func: ast.program, depth: 0, max_depth: nesting
     }
     walk_func(mut r, ast, ast.program, .None)?
+    if kind == .Module { find_exports(mut r, ast)? }
     move r.out
+}
+
+/// Finds what a module exports of its own, and gives each binding a cell. An import it passes on has one already.
+priv fn find_exports(mut r: Resolver, ast: Ast) fails { SyntaxError } {
+    let top = r.out.funcs[ast.program.at].scope
+    for e in ast.exports {
+        let found: Option<SymId> = .None
+        if e.what is .Local(name) {
+            let .Some(sym) = find_in(r, top, name) else { fail error_at(e.pos, "Export '${ast.name(name)}' is not defined in the module") }
+            found = .Some(sym)
+            if r.out.syms[sym.at].kind != .Import && r.out.cells.get_cloned(sym.at) is .None {
+                r.out.syms[sym.at].captured = true
+                r.out.cells.insert(sym.at, r.out.cells.len().to_u32())
+            }
+        }
+        r.out.exports.push(found)
+    }
 }
 
 priv fn open_scope(mut r: Resolver, is_top: bool, is_switch: bool, parent: Option<ScopeId>) -> ScopeId {
@@ -123,7 +154,7 @@ priv fn find_in(r: Resolver, s: ScopeId, name: NameId) -> Option<SymId> { r.tabl
 priv fn add_sym(mut r: Resolver, s: ScopeId, name: NameId, kind: SymKind) -> SymId {
     let func = r.out.scopes[s.at].func
     let id = SymId { at: r.out.syms.len().to_u32() }
-    r.out.syms.push(Sym { name, kind, func, captured: false, checked: false, ready: !is_lexical(kind), global: false })
+    r.out.syms.push(Sym { name, kind, func, captured: kind == .Import, checked: false, ready: !is_lexical(kind), global: false })
     r.out.scopes[s.at].syms.push(id)
     r.table.insert(table_key(s, name), id)
     id
@@ -310,7 +341,7 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
     let split = false
     for x in f.params { if has_expression(ast, x) { split = true } }
     if !split { declare_body(mut r, ast, own, f.body)? }
-    if r.out.is_turn && f.kind == .Program { share_turn(mut r, own) }
+    if r.out.kind == .Turn && f.kind == .Program { share_turn(mut r, own) }
 
     // Every return from a derived constructor checks that super() made `this`, mentioned or not. It
     // comes after the parameters, which take the first slots.
@@ -368,6 +399,8 @@ priv fn use_sym(mut r: Resolver, sym: SymId) -> bool {
             f = r.out.funcs[f.at].parent ?? break
         }
     }
+    // A module in a cycle may read an import before the other one has run.
+    if s.kind == .Import { return true }
     if !is_lexical(s.kind) { return false }
     let check = crosses || !s.ready
     if check { r.out.syms[sym.at].checked = true }

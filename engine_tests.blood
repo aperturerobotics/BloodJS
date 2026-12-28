@@ -8,6 +8,7 @@ priv fn eval(source: str, move limits: Limits) -> str {
             .Threw { text, .. } => "threw $text"
             .Rejected { line, column, message } => "$line:$column $message"
             .Halted(k) => "halted $k"
+            .Waiting => "waiting"
         }
     }
 }

@@ -1,19 +1,27 @@
 /// Calls of the functions an embedder defines. What crosses is JSON text both ways, never a live object, so
-/// neither side can change what the other holds.
+/// neither side can change what the other holds. An answer may come later, by the id the call has in
+/// `vm.pending`, which is how the program waits for the outside without keeping a thread.
 namespace js
 
 priv fn host_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let name = ""
-    if vm.stack[a.base - 2] is .Object(f) {
-        if item(vm.heap, f, 0) is .Str(s) { name = flat_text(mut vm, s).to_utf8() }
-    }
+    let name = called_name(mut vm, a)
     let args = args_json(mut vm, code, a)?
     spend(mut vm.heap, args.len() / 16)
     let reply = Host.call(name, args)
 
     // The host may have taken any time over it.
     refuel(mut vm, code)?
-    match reply {
+    reply_value(mut vm, code, move reply)?
+}
+
+/// The name the running built-in was made with.
+priv fn called_name(mut vm: Vm, a: Args) -> str {
+    let .Str(s) = captured_name(vm, a) else { return "" }
+    flat_text(mut vm, s).to_utf8()
+}
+
+priv fn reply_value(mut vm: Vm, code: Code, move reply: Reply) -> Value needs { Host } fails { Fault } {
+    match move reply {
         .Nothing => .Undefined
         .Json(text) => {
             if text.len() > MAX_STRING { fail text_refused(mut vm, code, text.len()) }
@@ -22,8 +30,195 @@ priv fn host_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
             let (v, _) = parse_json(mut vm, code, mut r, false)?
             v
         }
+        .Bytes(bytes) => {
+            spend(mut vm.heap, bytes.len() / 16)
+            bytes_value(mut vm, code, bytes)?
+        }
+        .Response(r) => .Object(host_response(mut vm, code, r)?)
         .Throw { name: kind, message } => fail host_error(mut vm, code, kind, message)
+        .Later => fail type_error(mut vm, code, "The host put off its answer to a call that cannot wait.")
     }
+}
+
+// Answers that come later.
+
+/// The id of a new call. No one waits for its answer before [[add_pending]].
+priv fn next_call(mut vm: Vm) -> u64 {
+    vm.last_call += 1
+    vm.last_call
+}
+
+/// Notes that `w` waits for the host to answer call `id`.
+priv fn add_pending(mut vm: Vm, id: u64, w: Waiter) {
+    grow(mut vm.heap, PENDING_BYTES)
+    vm.pending.insert(id, w)
+}
+
+/// Takes what the host said when it was asked `id`, whose promise is `p`. Only a call it put off is pending, even if
+/// a limit stops the run here.
+priv fn first_reply(mut vm: Vm, code: Code, id: u64, p: ObjId, move reply: Reply) needs { Host } fails { Fault } {
+    let is_later = reply is .Later
+    if is_later { add_pending(mut vm, id, .Promise(p)) }
+
+    // The host may have taken any time over it.
+    refuel(mut vm, code)?
+    if !is_later { settle_reply(mut vm, code, p, move reply)? }
+}
+
+priv fn sorted_ids(pending: Map<u64, Waiter>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    pending.for_each { (id: u64, _w: Waiter) -> () => ids.push(id) }
+    ids.sort()
+    ids
+}
+
+/// Gives what waits for call `id` the host's reply.
+priv fn take_reply(mut vm: Vm, code: Code, id: u64, move reply: Reply) needs { Host } fails { Fault } {
+    if reply is .Later { return }
+    let .Some(w) = vm.pending.remove(id) else { return }
+    match w {
+        .Timer(f) => add_job(mut vm, .Run(.Object(f)))
+        .Promise(p) => settle_reply(mut vm, code, p, move reply)?
+    }
+}
+
+/// Settles `p` as the host's reply says.
+priv fn settle_reply(mut vm: Vm, code: Code, p: ObjId, move reply: Reply) needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, p)
+    let here = savepoint(vm)
+    try {
+        let v = hold(mut vm, reply_value(mut vm, code, move reply)?)
+        resolve_promise(mut vm, code, p, v)?
+    } catch {
+        Fault.Throw(e) => reject_promise(mut vm, p, caught(mut vm, here, e))
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    vm.roots.truncate(floor)
+}
+
+priv fn take_replies(mut vm: Vm, code: Code, move replies: Vec<(u64, Reply)>) needs { Host } fails { Fault } {
+    for r in move replies {
+        let (id, reply) = move r
+        tick(mut vm, code)?
+        take_reply(mut vm, code, id, move reply)?
+    }
+}
+
+/// A call of a function that gives a promise. As in an async function, bad arguments reject it.
+priv fn host_start(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let name = called_name(mut vm, a)
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let here = savepoint(vm)
+    let args = args_json(mut vm, code, a) catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            return .Object(p)
+        }
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    spend(mut vm.heap, args.len() / 16)
+    let id = next_call(mut vm)
+    let reply = Host.start(id, name, args)
+    first_reply(mut vm, code, id, p, move reply)?
+    .Object(p)
+}
+
+// Timers.
+
+/// The longest a timer can take, as in browsers.
+priv const MAX_TIMER: f64 = 2_147_483_647.0
+
+priv fn set_timeout(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let f = arg_fn(mut vm, code, a, 0, "setTimeout")?
+    let ms = to_int(mut vm, code, arg(vm, a, 1))?
+    if !(ms >= 0.0) { ms = 0.0 }
+    let .Object(run) = f else { return .Undefined }
+    if a.count > 2 {
+        run = hold_obj(mut vm, add_obj(mut vm.heap, .Some(vm.realm.function), .Bound))
+        let items: Vec<Value> = [f, .Undefined]
+        items.append_copy(args_from(vm, a, 2))
+        set_items(mut vm.heap, run, move items)
+    }
+    let id = next_call(mut vm)
+    if !Host.set_timer(id, std.f64.min(ms, MAX_TIMER)) { fail throw_error(mut vm, code, .Error, "This host has no timers.") }
+    add_pending(mut vm, id, .Timer(run))
+    .Num(id.to_f64())
+}
+
+priv fn clear_timeout(mut vm: Vm, a: Args) -> Value needs { Host } {
+    let .Num(n) = arg(vm, a, 0) else { return .Undefined }
+    if !(n >= 1.0 && n <= vm.last_call.to_f64()) { return .Undefined }
+    let id = n.to_u64()
+    if id.to_f64() == n && vm.pending.get_cloned(id) is .Some(.Timer(_)) {
+        let _ = vm.pending.remove(id)
+        Host.clear_timer(id)
+    }
+    .Undefined
+}
+
+// Requests.
+
+priv fn fetch(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let p = hold_obj(mut vm, new_promise(mut vm))
+    let here = savepoint(vm)
+    let request = host_request(mut vm, code, a) catch {
+        Fault.Throw(e) => {
+            reject_promise(mut vm, p, caught(mut vm, here, e))
+            return .Object(p)
+        }
+        Fault.Halt(k) => fail .Halt(k)
+    }
+    let id = next_call(mut vm)
+    let reply = Host.fetch(id, request)
+    first_reply(mut vm, code, id, p, move reply)?
+    .Object(p)
+}
+
+/// The request the arguments of `fetch` stand for, which are those of `new Request`.
+priv fn host_request(mut vm: Vm, code: Code, a: Args) -> HttpRequest needs { Host } fails { Fault } {
+    need_args(mut vm, code, a, "fetch", 1)?
+    let proto = vm.realm.request
+    let r = hold_obj(mut vm, make_request(mut vm, code, a, proto)?)
+    let headers: Vec<(str, str)> = []
+    if item(vm.heap, r, 2) is .Object(h) {
+        let i: u64 = 1
+        while part(vm, h, i) is .Some(k) && part(vm, h, i + 1) is .Some(v) {
+            tick(mut vm, code)?
+            headers.push((k, v))
+            i += 2
+        }
+    }
+    let body = consume_fetch_bytes(mut vm, code, r, 3, 4)?
+    spend(mut vm.heap, body.len() / 16)
+    HttpRequest { method: part(vm, r, 1) ?? "GET", url: part(vm, r, 0) ?? "", headers: move headers, body: move body }
+}
+
+/// The `Response` a program gets for the host's.
+priv fn host_response(mut vm: Vm, code: Code, r: HttpResponse) -> ObjId needs { Host } fails { Fault } {
+    if r.status < 200 || r.status > 599 { fail range_error(mut vm, code, "Response status must be between 200 and 599.") }
+    let headers = make_headers_from(mut vm, code, .Undefined)?
+    for x in r.headers {
+        let floor = vm.roots.len()
+        let k = add_str(mut vm.heap, Text.of(x.0))
+        let _ = hold(mut vm, .Str(k))
+        let v = add_str(mut vm.heap, Text.of(x.1))
+        let _ = hold(mut vm, .Str(v))
+        let lower = header_name(mut vm, code, k)?
+        let clean = header_value(mut vm, code, k, v)?
+        add_header(mut vm, code, headers, lower, clean)?
+        vm.roots.truncate(floor)
+    }
+    let body: Value = .Null
+    if !(r.status is 204 | 205 | 304) {
+        let ab = hold_obj(mut vm, new_buffer(mut vm, code, r.body.len().to_f64(), vm.realm.array_buffer)?)
+        if kind_of(vm.heap, ab) is .ArrayBuffer(row) { vm.heap.buffers.rows[row].bytes = r.body.clone() }
+        spend(mut vm.heap, r.body.len() / 16)
+        body = .Object(ab)
+    }
+    let status_text = hold(mut vm, str_value(mut vm.heap, r.status_text))
+    let proto = vm.realm.response
+    make_response_obj(mut vm, proto, r.status.to_f64(), status_text, headers, "basic", r.url, false, body)
 }
 
 /// The arguments of a call as a JSON array. One that JSON leaves out crosses as `null`, as in an array.

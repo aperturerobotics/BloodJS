@@ -19,6 +19,7 @@ priv fn ending_text(e: Ending) -> str {
         .Threw { text, .. } => "threw ${text.split("\n")[0]}"
         .Rejected { line, column, message } => "$line:$column $message"
         .Halted(k) => "halted $k"
+        .Waiting => "waiting"
     }
 }
 
@@ -201,5 +202,17 @@ priv layer SlowHost(clock: view std.sync.Channel<str>): Host {
     fn call(_name: str, _args: str) -> Reply {
         let _ = clock.try_send("tick")
         .Nothing
+    }
+    fn start(_id: u64, name: str, _args: str) -> Reply {
+        let _ = clock.try_send("tick")
+        match name {
+            "later" => .Later
+            "deny" => .Throw { name: "Error", message: "no" }
+            _ => .Json("1")
+        }
+    }
+    fn fetch(_id: u64, _r: HttpRequest) -> Reply {
+        let _ = clock.try_send("tick")
+        .Response(HttpResponse {})
     }
 }

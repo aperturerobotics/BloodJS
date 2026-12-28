@@ -13,6 +13,8 @@ pub fn Session.new() -> Session {
 
 /// Runs `source` as the session's next turn: the body of an async function, as for [[run_source]], whose
 /// top-level declarations later turns share. A turn ends once its result has settled and its job queue is empty.
+/// It gives `.Waiting` instead when it cannot go on before the host replies to a call, and [[Session.resume]]
+/// takes it further. Running other source first gives up on its result and its bindings, but not on what it started.
 ///
 /// The limits are this turn's. `steps` and `timeout` start again, while `memory`, `objects` and `strings` cover all
 /// the session holds. A turn that throws keeps what it changed, but its `let`, `const` and class bindings go. So do
@@ -20,37 +22,64 @@ pub fn Session.new() -> Session {
 pub fn Session.eval(mut s: Session, source: str, move limits: Limits) -> Ending needs { Host } {
     let stack = limits.stack
     start_turn(mut s.vm, mut s.code, move limits)
+    s.vm.turn = .Over
+    s.vm.staged.clear()
     let module = match try compile_turn(source, stack, bases(s.vm, s.code)) {
         .Ok(m) => m
         .Err(e) => return rejected(source, e)
     }
-    add_unit(mut s.vm, mut s.code, move module, source)
-    let ending = run_turn(mut s.vm, s.code)
-    rest(mut s.vm)
-    ending
+    add_unit(mut s.vm, mut s.code, move module, "", source)
+    s.vm.turn = .Start
+    run_turn(mut s.vm, mut s.code, [])
 }
+
+/// Gives the session the host's `replies`, each with the id of its call, and runs what waited for them under
+/// `limits`, which are like those of a turn. Ends as the turn that gave `.Waiting` does, or returns `null` when there
+/// is none, as when a timer goes off after its turn is over.
+///
+/// A reply to a call that is not pending does nothing, and nor does `.Later`. A limit may stop the session before it
+/// takes every reply. The ids of those it did not are still pending, so give them again.
+pub fn Session.resume(mut s: Session, move replies: Vec<(u64, Reply)>, move limits: Limits) -> Ending needs { Host } {
+    start_turn(mut s.vm, mut s.code, move limits)
+    run_turn(mut s.vm, mut s.code, move replies)
+}
+
+/// The ids of the calls, requests and timers the host has not replied to, in the order they started.
+pub fn Session.pending(s: Session) -> Vec<u64> { sorted_ids(s.vm.pending) }
 
 /// Makes `name` a global function that takes `length` arguments, as its `length` says, and whose calls go to
 /// [[Host.call]]. It replaces a global or binding of that name.
-pub fn Session.define(mut s: Session, name: str, length: u8) {
-    let key = name_of_global(mut s.vm, name)
-    let _ = s.vm.scope.remove(key.bits)
-    let g = s.vm.realm.global
-    if shape_find(s.vm.heap.shapes[s.vm.heap.objs.get(g).shape], key) is .Some(at) { remove_prop(mut s.vm.heap, g, at) }
-    let f = native_fn(mut s.vm, name, length, .HostCall, [])
-    add_prop(mut s.vm.heap, g, key, .Object(f), F_HIDDEN)
+pub fn Session.define(mut s: Session, name: str, length: u8) { define_global(mut s.vm, name, length, .HostCall) }
+
+/// As [[Session.define]], for a function that gives a promise. Its calls go to [[Host.start]].
+pub fn Session.define_async(mut s: Session, name: str, length: u8) { define_global(mut s.vm, name, length, .HostStart) }
+
+/// Gives the session `setTimeout` and `clearTimeout`, which go to [[Host.set_timer]] and [[Host.clear_timer]].
+pub fn Session.define_timers(mut s: Session) {
+    define_global(mut s.vm, "setTimeout", 1, .SetTimeout)
+    define_global(mut s.vm, "clearTimeout", 1, .ClearTimeout)
 }
 
-priv fn name_of_global(mut vm: Vm, s: str) -> Key { name(mut vm.heap, s) }
+/// Gives the session `fetch`, which goes to [[Host.fetch]].
+pub fn Session.define_fetch(mut s: Session) { define_global(mut s.vm, "fetch", 1, .Fetch) }
+
+priv fn define_global(mut vm: Vm, global_name: str, length: u8, n: Native) {
+    let key = name(mut vm.heap, global_name)
+    let _ = vm.scope.remove(key.bits)
+    let g = vm.realm.global
+    if shape_find(vm.heap.shapes[vm.heap.objs.get(g).shape], key) is .Some(at) { remove_prop(mut vm.heap, g, at) }
+    let f = native_fn(mut vm, global_name, length, n, [])
+    add_prop(mut vm.heap, g, key, .Object(f), F_HIDDEN)
+}
 
 /// Ends the session and frees all it holds, as dropping it does.
 pub fn Session.close(move _s: Session) {}
 
 /// Gives the machine, which is at rest, the limits of its next turn.
-priv fn start_turn(mut vm: Vm, mut code: Code, move limits: Limits) {
+priv fn start_turn(mut vm: Vm, mut code: Code, move limits: Limits) needs { Host } {
     vm.max_depth = levels_in(limits.stack)
     vm.limits = move limits
-    vm.deadline = .None
+    set_deadline(mut vm)
     vm.steps = 0
     vm.ration = 0
     vm.heap.fuel = 0
@@ -61,57 +90,66 @@ priv fn start_turn(mut vm: Vm, mut code: Code, move limits: Limits) {
     if vm.live + vm.heap.debt * 16 > vm.base + vm.limits.memory { collect(mut vm, code) } else { pace(mut vm, vm.live) }
 }
 
-priv fn run_turn(mut vm: Vm, code: Code) -> Ending needs { Host } {
+/// Runs the turn, once `replies` are in, until it ends or waits, and leaves the machine at rest.
+priv fn run_turn(mut vm: Vm, mut code: Code, move replies: Vec<(u64, Reply)>) -> Ending needs { Host } {
+    let ending = drive(mut vm, mut code, move replies)
+    if ending is .Halted(_) { forget_unfinished(mut vm) }
+    rest(mut vm, ending is .Waiting)
+    ending
+}
+
+priv fn drive(mut vm: Vm, mut code: Code, move replies: Vec<(u64, Reply)>) -> Ending needs { Host } {
     let here = savepoint(vm)
-    let has_thrown = false
-    let ending: Ending = .Returned("")
-    try { ending = .Returned(turn_json(mut vm, code)?) } catch {
+    let ending: Option<Ending> = .None
+    try { take_replies(mut vm, code, move replies)? } catch {
         Fault.Halt(k) => return .Halted(k)
-        Fault.Throw(v) => {
-            has_thrown = true
-            ending = threw(mut vm, code, caught(mut vm, here, v))
-        }
+        Fault.Throw(v) => return threw(mut vm, code, caught(mut vm, here, v))
     }
 
     // A queued callback that throws ends neither the queue nor a turn that has already thrown.
     while true {
         try {
-            finish_jobs(mut vm, code)?
+            if ending is .None { ending = .Some(.Returned(advance_turn(mut vm, mut code)?)) }
+            finish_jobs(mut vm, mut code)?
             break
         } catch {
             Fault.Halt(k) => return .Halted(k)
             Fault.Throw(v) => {
                 let e = caught(mut vm, here, v)
-                if !has_thrown {
-                    has_thrown = true
-                    ending = threw(mut vm, code, e)
+                if e is .Hole {
+                    if vm.imports.is_empty() { return .Waiting }
+                    continue
                 }
+                if !(ending is .Some(.Threw { .. })) { ending = .Some(threw(mut vm, code, e)) }
             }
         }
     }
-    ending
+    ending ?? .Returned("null")
 }
 
-priv fn turn_json(mut vm: Vm, code: Code) -> str needs { Host } fails { Fault } {
-    let v = hold(mut vm, run_program(mut vm, code)?)
-    publish_staged(mut vm)
-    result_json(mut vm, code, v)?
-}
-
-priv fn finish_jobs(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
-    run_jobs(mut vm, code, .None)?
+priv fn finish_jobs(mut vm: Vm, mut code: Code) needs { Host } fails { Fault } {
+    while true {
+        run_jobs(mut vm, code, .None)?
+        if vm.imports.is_empty() { break }
+        load_imports(mut vm, mut code)?
+    }
     final_check(mut vm, code)?
 }
 
-/// Leaves the machine with nothing running and nothing held, however its turn ended.
-priv fn rest(mut vm: Vm) {
+/// Leaves the machine with nothing running and nothing held, however its turn ended. One that waits keeps the
+/// turn and the bindings it has yet to share.
+priv fn rest(mut vm: Vm, waits: bool) {
     unwind_to(mut vm, 0)
     vm.stack.clear()
     vm.tries.clear()
     vm.roots.clear()
     vm.visiting.clear()
     vm.jobs.clear()
-    vm.staged.clear()
+    vm.imports.clear()
+    if !waits {
+        vm.staged.clear()
+        vm.turn = .Over
+    }
     vm.depth = 0
     vm.pc = 0
     clear_kept_objects(mut vm)

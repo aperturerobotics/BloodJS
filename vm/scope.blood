@@ -106,7 +106,7 @@ priv const PROTO_BYTES: u64 = 256
 
 /// About how many bytes `module` takes once it is linked.
 priv fn module_bytes(m: Module) -> u64 {
-    let n = m.names.len() * 8 + m.consts.len() * 16 + m.ics.to_u64() * 32
+    let n = m.links.len() * 40 + m.names.len() * 8 + m.consts.len() * 16 + m.ics.to_u64() * 32
     for p in m.protos {
         n += PROTO_BYTES + p.ops.len() * 24 + p.lines.len() * 8 + p.captures.len() * 4
         for c in p.callees { n += 32 + c.name.len() }
@@ -158,6 +158,8 @@ priv fn empty_unit(mut vm: Vm, mut code: Code, at: u64) {
         vm.templates[i] = .None
     }
     code.units[at].source = ""
+    code.units[at].links = []
+    code.units[at].foreign = []
     let left = (to - from) * PROTO_BYTES + (code.units[at + 1].names - code.units[at].names) * 8 + (code.units[at + 1].consts - code.units[at].consts) * 16 + (code.units[at + 1].ics - code.units[at].ics) * 32
     vm.code_bytes -= code.units[at].bytes - left
     code.units[at].bytes = left

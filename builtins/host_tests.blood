@@ -1,0 +1,237 @@
+namespace js
+
+/// A host that puts off its answers, and keeps what it was asked. A function `now` answers at once with its
+/// arguments, and `deny` refuses.
+priv layer LaterHost(asked: view std.sync.Channel<str>): Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(_name: str, _args: str) -> Reply { .Later }
+    fn start(id: u64, name: str, args: str) -> Reply {
+        let _ = asked.try_send("$id $name$args")
+        match name {
+            "now" => .Json(args.clone())
+            "deny" => .Throw { name: "RangeError", message: "no" }
+            _ => .Later
+        }
+    }
+    fn fetch(id: u64, r: HttpRequest) -> Reply {
+        let _ = asked.try_send("$id ${r.method} ${r.url} ${r.headers} ${std.text.from_utf8_slice(r.body) ?? "?"}")
+        .Later
+    }
+    fn set_timer(id: u64, ms: f64) -> bool {
+        let _ = asked.try_send("$id timer $ms")
+        true
+    }
+    fn clear_timer(id: u64) { let _ = asked.try_send("$id clear") }
+}
+
+/// A step of a session: source to run, or replies to give it.
+priv enum Step { Run(str), Give(Vec<(u64, Reply)>) }
+
+priv fn io_session() -> Session {
+    let s = Session.new()
+    for f in ["read", "now", "deny"] { s.define_async(f, 1) }
+    s.define("sync", 0)
+    s.define_timers()
+    s.define_fetch()
+    s
+}
+
+/// Takes the steps in one session, checking what each gives and, in the end, what the host was asked. The second
+/// time it collects at every chance, and goes on from a snapshot after every step.
+priv fn steps(list: [(Step, str)], want: [str]) needs { std.test.Asserts } {
+    for hard in [false, true] {
+        let asked: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let s = io_session()
+        provide { LaterHost(asked) } {
+            for t in list {
+                let limits = Limits { steps: .Some(1_000_000), stress: hard }
+                let got = match t.0 {
+                    .Run(source) => s.eval(source, move limits)
+                    .Give(replies) => s.resume(replies.clone(), move limits)
+                }
+                let text = ending_text(got)
+                std.test.assert_eq("gave $text", text, t.1)
+                if hard {
+                    let bytes = s.save()
+                    let .Some(back) = (try Session.restore(bytes)).ok() else { assert false; return }
+                    assert back.save() == bytes
+                    s = move back
+                }
+            }
+        }
+        let all = std.sync.Channel.into_vec(move asked)
+        std.test.assert_eq("asked $all", all, want.to_vec())
+    }
+}
+
+test "a program waits for the host" {
+    steps([
+        (.Run("const text = await read('a.txt', { n: 1 }); const f = () => text; text.length"), "waiting")
+        (.Give([(1, .Json("\"hello\""))]), "5"), (.Run("f()"), r#""hello""#)
+    ], [r#"1 read["a.txt",{"n":1}]"#])
+    steps([
+        (.Run("let r; try { await read(1) } catch (e) { r = [e instanceof TypeError, e.message] } r"), "waiting")
+        (.Give([(1, .Throw { name: "TypeError", message: "gone" })]), r#"[true,"gone"]"#)
+        (.Run("await read(2)"), "waiting"), (.Give([(2, .Throw { name: "IoError", message: "bad" })]), "threw IoError: bad")
+    ], ["1 read[1]", "2 read[2]"])
+    steps([
+        (.Run("const b = await read(); [b instanceof Uint8Array, ...b]"), "waiting"), (.Give([(1, .Bytes([1, 255]))]), "[true,1,255]")
+        (.Run("typeof await read()"), "waiting"), (.Give([(2, .Nothing)]), r#""undefined""#)
+        (.Run("await read()"), "waiting"), (.Give([(3, .Json("{"))]), "threw SyntaxError: JSON.parse received invalid JSON: JSON Parse error: Expected '}'")
+    ], ["1 read[]", "2 read[]", "3 read[]"])
+}
+
+test "calls overlap and settle in any order" {
+    steps([
+        (.Run("const order = []; const one = async x => { const v = await read(x); order.push(x); return v }; const all = await Promise.all([1, 2, 3].map(one)); [all, order]"), "waiting")
+        (.Give([(3, .Json("30")), (1, .Json("10"))]), "waiting"), (.Give([]), "waiting"), (.Give([(2, .Later), (9, .Json("1")), (1, .Json("11"))]), "waiting")
+        (.Give([(2, .Json("20"))]), "[[10,20,30],[3,1,2]]")
+    ], ["1 read[1]", "2 read[2]", "3 read[3]"])
+    steps([(.Run("await Promise.race([read('slow'), read('fast')])"), "waiting"), (.Give([(2, .Json("2"))]), "2"), (.Give([(1, .Json("1"))]), "null")], [r#"1 read["slow"]"#, r#"2 read["fast"]"#])
+}
+
+test "a host may answer at once" {
+    steps([
+        (.Run("const p = now(1, 'x'); [p instanceof Promise, await p, now.length, now.name]"), r#"[true,[1,"x"],1,"now"]"#)
+        (.Run("let r = []; await deny().catch(e => r.push(e.name)); const c = {}; c.c = c; await now(c).catch(e => r.push(e.name)); r"), r#"["RangeError","InvalidDataValue"]"#)
+        (.Run("sync()"), "threw TypeError: The host put off its answer to a call that cannot wait.")
+    ], [r#"1 now[1,"x"]"#, "2 deny[]"])
+}
+
+test "a result may hold promises that wait" {
+    steps([(.Run("const o = { a: read(1), b: [read(2)], c: 3 }; o"), "waiting"), (.Give([(1, .Json("1"))]), "waiting"), (.Give([(2, .Json("{\"d\":2}"))]), r#"{"a":1,"b":[{"d":2}],"c":3}"#), (.Run("o.c"), "3")], ["1 read[1]", "2 read[2]"])
+
+    // Only the turn holds this one.
+    steps([(.Run("({ a: read(1), c: ['kept'] })"), "waiting"), (.Give([(1, .Json("1"))]), r#"{"a":1,"c":["kept"]}"#)], ["1 read[1]"])
+}
+
+test "a turn that waits can be left" {
+    // Its bindings are lost, but what it started goes on.
+    steps([
+        (.Run("var log = []; let mine = 1; log.push(await read(1)); log.push(mine)"), "waiting"), (.Run("typeof mine"), r#""undefined""#)
+        (.Give([(1, .Json("5"))]), "null"), (.Run("log"), "[5,1]")
+    ], ["1 read[1]"])
+
+    // One with nothing left to wait for fails, as before.
+    steps([(.Run("await new Promise(() => {})"), "threw Error: This promise never settles: nothing is left to run that could settle it.")], [])
+}
+
+test "a limit stops a turn that waited" {
+    let asked: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let s = io_session()
+    provide { LaterHost(asked) } {
+        assert s.eval("var n = 0; let lost = 1; await read(); while (true) n++", Limits { steps: .Some(5000) }) == .Waiting
+        assert s.resume([(1, .Nothing)], Limits { steps: .Some(5000) }) == .Halted(.Steps)
+        assert ending_text(s.eval("[n > 0, typeof lost]", Limits {})) == r#"[true,"undefined"]"#
+        assert s.resume([], Limits {}) == .Returned("null")
+
+        // Calls without end meet the memory limit, and a big reply counts too.
+        assert s.eval("while (true) read()", Limits { memory: 2_000_000 }) == .Halted(.Memory)
+        let t = io_session()
+        assert t.eval("const kept = await read(); kept.length", Limits {}) == .Waiting
+        assert t.resume([(1, .Bytes(Vec.filled(9_000_000, 7u8)))], Limits { memory: 1_000_000 }) == .Halted(.Memory)
+    }
+    drop_calls(move asked)
+}
+
+test "only a call the host put off is pending when a limit stops it" {
+    let clock: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    provide { SlowHost(clock) } {
+        for source in ["await now()", "now(); 1", "await deny()", "await fetch('https://a.example/')"] {
+            let s = io_session()
+            assert s.eval(source, Limits { timeout: .Some(50.0) }) == .Halted(.Timeout)
+            std.test.assert_eq("$source left ${s.pending()}", s.pending(), [])
+
+            // Nothing is left to wait for.
+            assert ending_text(s.eval("await new Promise(() => {})", Limits {})).starts_with("threw Error: This promise never settles")
+            assert s.eval("await now()", Limits {}) == .Returned("1")
+        }
+        let s = io_session()
+        s.define_async("later", 0)
+        assert s.eval("var got = 0; later().then(v => { got = v })", Limits { timeout: .Some(50.0) }) == .Halted(.Timeout)
+        assert s.pending() == [1]
+        assert s.resume([(1, .Json("7"))], Limits {}) == .Returned("null")
+        assert s.pending() == []
+    }
+    drop_calls(move clock)
+}
+
+test "a limit that stops a resume leaves the replies it did not take" {
+    let asked: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    provide { LaterHost(asked) } {
+        let s = io_session()
+        assert s.eval("var got = []; for (let i = 0; i < 50; i++) read(i).then(v => got.push(v)); 0", Limits {}) == .Returned("0")
+        let all: Vec<(u64, Reply)> = [(i, .Json("1")) for i in 1..51]
+        assert s.resume(all.clone(), Limits { steps: .Some(20) }) == .Halted(.Steps)
+        let left = s.pending()
+        assert left.len() > 0 && left.len() < 50
+        assert s.resume(move all, Limits {}) == .Returned("null")
+        assert s.pending() == []
+    }
+    drop_calls(move asked)
+}
+
+test "timers go off when the host says" {
+    steps([
+        (.Run("const out = []; const t = setTimeout((...a) => out.push(a), 50, 1, 'x'); const u = setTimeout(() => out.push('never'), 1e99); clearTimeout(u); clearTimeout(u); clearTimeout('?'); clearTimeout(99); [typeof t, out]"), r#"["number",[]]"#)
+        (.Give([(2, .Nothing)]), "null"), (.Run("out"), "[]"), (.Give([(1, .Nothing)]), "null"), (.Run("out"), r#"[[1,"x"]]"#)
+        (.Run("await new Promise(r => setTimeout(r)); 'slept'"), "waiting"), (.Give([(3, .Nothing)]), r#""slept""#)
+        (.Run("setTimeout(() => { throw new Error('late') }, -5); 0"), "0"), (.Give([(4, .Nothing)]), "threw Error: late")
+        (.Run("setTimeout(1)"), "threw TypeError: setTimeout expects a function callback.")
+    ], ["1 timer 50.0", "2 timer 2147483647.0", "2 clear", "3 timer 0.0", "4 timer 0.0"])
+}
+
+test "fetch asks the host" {
+    let reply = HttpResponse { status: 201, status_text: "Made", headers: [("Content-Type", "application/json"), ("X-A", " 1 "), ("x-a", "2")], body: b"{\"ok\":true}".to_vec(), url: "https://a.example/end" }
+    steps([
+        (.Run("const r = await fetch('https://a.example/x?q', { method: 'post', headers: { 'X-Key': 'k' }, body: 'data' }); [r instanceof Response, r.status, r.ok, r.statusText, r.url, r.headers.get('x-a'), await r.json(), r.bodyUsed]"), "waiting")
+        (.Give([(1, .Response(move reply))]), r#"[true,201,true,"Made","https://a.example/end","1, 2",{"ok":true},true]"#)
+        (.Run("const q = new Request('https://b.example/'); const none = await fetch(q); [none.status, await none.text()]"), "waiting"), (.Give([(2, .Response(HttpResponse { status: 204 }))]), r#"[204,""]"#)
+        (.Run("await fetch('nonsense')"), "threw TypeError: Request received an invalid URL.")
+        (.Run("await fetch('https://c.example')"), "waiting"), (.Give([(3, .Response(HttpResponse { headers: [("a b", "")] }))]), "threw TypeError: Invalid header name: 'a b'")
+        (.Run("await fetch('https://c.example')"), "waiting"), (.Give([(4, .Response(HttpResponse { status: 99 }))]), "threw RangeError: Response status must be between 200 and 599.")
+    ], [
+        r#"1 POST https://a.example/x?q [(content-type, text/plain;charset=UTF-8), (x-key, k)] data"#, "2 GET https://b.example/ [] "
+        "3 GET https://c.example/ [] ", "4 GET https://c.example/ [] "
+    ])
+}
+
+test "a host that offers nothing refuses" {
+    let s = Session.new()
+    assert turn(mut s, "[typeof setTimeout, typeof clearTimeout, typeof fetch]", Limits {}) == r#"["undefined","undefined","undefined"]"#
+    let t = io_session()
+    assert turn(mut t, "await read()", Limits {}) == "threw Error: This host has no function 'read'."
+    assert turn(mut t, "setTimeout(() => {}, 1)", Limits {}) == "threw Error: This host has no timers."
+    assert turn(mut t, "await fetch('https://a.example')", Limits {}) == "threw TypeError: This host has no network."
+    assert t.pending() == []
+}
+
+test "a snapshot does not depend on how the session grew" {
+    // The same bindings in a map that was filled the other way round.
+    let s = Session.new()
+    for i in 0..200 { assert turn(mut s, "let v$i = $i", Limits {}) == "null" }
+    for i in 0..150 { assert turn(mut s, "var v$i", Limits {}) == "null" }
+    let bytes = s.save()
+    let back = Session.restore(bytes)?
+    let list: Vec<Binding> = []
+    back.vm.scope.for_each { (_k: u64, b: Binding) -> () => list.push(b) }
+    assert list.len() == 50
+    list.reverse()
+    back.vm.scope = Map.new()
+    for b in list { back.vm.scope.insert(b.key.bits, b) }
+    assert back.save() == bytes
+    let asked: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    provide { LaterHost(asked) } {
+        let t = io_session()
+        assert t.eval("for (let i = 0; i < 100; i++) read(i); 0", Limits {}) == .Returned("0")
+        assert t.resume([(i, .Nothing) for i in 2..90], Limits {}) == .Returned("null")
+        assert t.pending() == [1, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100]
+        let other = (try Session.restore(t.save())).ok()
+        assert other is .Some(_)
+        if other is .Some(o) { assert o.pending() == t.pending() }
+    }
+    drop_calls(move asked)
+}

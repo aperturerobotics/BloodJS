@@ -1,0 +1,188 @@
+/// socket gives a script `fetch`. The host decides where each request may go, and sends it over a socket of its own.
+/// The server is in this program too, on the loopback, so the example needs no network.
+namespace socket
+
+/// SCRIPT is the untrusted program. It makes two requests the host allows, then some it must refuse.
+priv const SCRIPT: str = r#"
+const ask = async (url, init) => {
+    try {
+        const r = await fetch(url, init)
+        return `${r.status} ${await r.text()}`
+    } catch (e) { return `${e.name}: ${e.message}` }
+}
+const requests = [
+    ['http://api.example/hello?name=js'],
+    ['http://api.example/echo', { method: 'POST', body: 'a body' }],
+    ['http://api.example/moved'],
+    ['http://other.example/'],
+    ['http://api.example:8080/'],
+    ['http://api.example@other.example/'],
+    ['http://169.254.169.254/latest/meta-data'],
+    ['https://api.example/'],
+    ['http://api.example/', { method: 'GET / HTTP/1.1\r\nX-Smuggled: 1' }],
+]
+const answers = await Promise.all(requests.map(r => ask(...r)))
+requests.map(([url, init], i) => `${JSON.stringify(init?.method ?? 'GET')} ${url} -> ${answers[i]}`)
+"#
+
+/// ORIGIN is the only origin the script may reach. Comparing whole origins leaves no room for a name that only
+/// starts the same, another port, or a name before an `@`.
+priv const ORIGIN: str = "http://api.example"
+
+/// MAX_RESPONSE is the most bytes of one response the host will hold.
+priv const MAX_RESPONSE: u64 = 65_536
+
+/// Job is a request the policy let through, by the id of the script's call.
+priv struct Job { id: u64, message: str }
+
+/// refusal says why the policy turns a request down, if it does.
+priv fn refusal(r: js.HttpRequest) -> Option<str> {
+    let url = std.url.parse(r.url) ?? return .Some("The host cannot read this URL.")
+    if url.origin() != ORIGIN { return .Some("The host does not allow ${url.origin()}.") }
+
+    // The engine passes on any method, and a line break in one would let the script write its own request.
+    if r.method != "GET" && r.method != "POST" { return .Some("The host allows only GET and POST.") }
+    .None
+}
+
+/// message_of writes a request as HTTP/1.1. The headers are the host's own, so the script cannot change where the
+/// message ends or whom it is for.
+priv fn message_of(r: js.HttpRequest) -> str fails { std.Malformed } {
+    let url = std.url.parse(r.url)?
+    let query = if url.query is .Some(q) { "?$q" } else { "" }
+    let body = std.text.from_utf8_slice(r.body)?
+    "${r.method} ${url.path}$query HTTP/1.1\r\nHost: ${url.host}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Web checks each request and puts what it allows in `jobs`. The script waits until the host resumes it.
+priv layer Web(jobs: view std.sync.Channel<Job>): js.Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(name: str, _args: str) -> js.Reply { .Throw { name: "TypeError", message: "There is no function '$name'." } }
+    fn fetch(id: u64, request: js.HttpRequest) -> js.Reply {
+        if refusal(request) is .Some(why) { return denied(why) }
+        let message = message_of(request) ?? return denied("The host sends only text.")
+        if jobs.try_send(Job { id, message }).is_err() { return denied("The host is busy.") }
+        .Later
+    }
+}
+
+/// denied is a `fetch` that fails.
+priv fn denied(why: str) -> js.Reply { .Throw { name: "TypeError", message: why.clone() } }
+
+/// BadResponse means that what the server sent is not a response the host can pass on.
+@derive(Copy)
+priv struct BadResponse {}
+
+/// answer sends one job to `api` and gives the script's side of it. It gives up after two seconds.
+priv fn answer(api: std.sys.SocketAddr, job: Job) -> js.Reply needs { std.sys.Net, std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.seconds(2)) { .Response(response_of(exchange(api, job.message)?)?) }
+    } catch {
+        std.tasks.Timeout => denied("The server took too long.")
+        std.sys.IoError { .. } => denied("The connection failed.")
+        BadResponse => denied("The server sent no valid response.")
+    }
+}
+
+/// exchange sends `message` over a new connection and gives all that comes back.
+priv fn exchange(api: std.sys.SocketAddr, message: str) -> str needs { std.sys.Net } fails { std.sys.IoError, BadResponse } {
+    let fd = std.sys.Net.connect(api, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, message)?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, MAX_RESPONSE + 1 - got.len())? > 0 {}
+    if got.len() > MAX_RESPONSE { fail BadResponse {} }
+    got.to_str() ?? { fail BadResponse {} }
+}
+
+/// response_of reads a response that ends with its connection. A redirect goes to the script as it is, so
+/// following one takes another `fetch`, which the policy checks again.
+priv fn response_of(text: str) -> js.HttpResponse fails { BadResponse } {
+    let end = text.find("\r\n\r\n") ?? { fail BadResponse {} }
+    if !text.starts_with("HTTP/1.1 ") { fail BadResponse {} }
+    let status = std.num.parse_u64(text.split(" ")[1]) ?? { fail BadResponse {} }
+    if status > 599 { fail BadResponse {} }
+    js.HttpResponse { status: status.to_u32(), body: std.bytes.of_str(text[end + 4..]) }
+}
+
+/// serve is the server the example talks to. It answers one connection at a time until it is cancelled.
+priv fn serve(listener: std.os.Fd) needs { std.sys.Net } {
+    while (try std.sys.Net.accept(listener)) is .Ok(fd) {
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        while !is_whole(got.to_str() ?? "") && (std.sys.Net.recv(fd, mut got) ?? 0) > 0 {}
+
+        // A client that has gone away is not the server's failure.
+        let request = got.to_str() ?? ""
+        if is_whole(request) { std.sys.Net.send(fd, page(request)) ?? () }
+    }
+}
+
+/// is_whole reports whether `request` has all of the body its header promises.
+priv fn is_whole(request: str) -> bool {
+    let end = request.find("\r\n\r\n") ?? return false
+    for line in request.split("\r\n") {
+        if line.starts_with("Content-Length: ") { return request.len() - end - 4 >= (std.num.parse_u64(line[16..]) ?? 0) }
+    }
+    true
+}
+
+/// page gives the server's response to `request`.
+priv fn page(request: str) -> str {
+    let body = request[(request.find("\r\n\r\n") ?? 0) + 4..]
+    let (status, text) = match request.split(" ").get_cloned(1) ?? "" {
+        "/hello?name=js" => ("200 OK", "hello, js")
+        "/echo" => ("200 OK", "you sent: $body")
+        "/moved" => ("302 Found\r\nLocation: http://other.example/", "moved elsewhere")
+        _ => ("404 Not Found", "nothing here")
+    }
+    "HTTP/1.1 $status\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text"
+}
+
+/// limits is what the script may use each time it runs. The time the host spends on sockets is not in it.
+priv fn limits() -> js.Limits { js.Limits { steps: .Some(100_000), memory: 4 * 1024 * 1024 } }
+
+/// run is the event loop: it runs the script until it waits, does what it asked for, and resumes it.
+priv fn run(api: std.sys.SocketAddr) -> js.Ending needs { std.sys.Net, std.tasks.Tasks } {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(16)
+    defer std.sync.Channel.release(move jobs)
+    let s = js.Session.new()
+    s.define_fetch()
+    provide { Web(jobs) } {
+        let ending = s.eval(SCRIPT, limits())
+        while ending is .Waiting {
+            let replies: Vec<(u64, js.Reply)> = []
+            while jobs.try_recv() is .Ok(job) { replies.push((job.id, answer(api, job))) }
+            if replies.is_empty() { break }
+            ending = s.resume(move replies, limits())
+        }
+        ending
+    }
+}
+
+/// main starts the server, runs the script against it and prints what each request came to.
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    // The policy's one origin leads here, whatever its name would resolve to.
+    let api = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    provide { std.tasks.PoolTasks } {
+        let ending = scope {
+            let server = fork { serve(listener) }
+            let ending = run(api)
+            std.tasks.Task.cancel(move server)
+            ending
+        }
+        let .Returned(json) = ending else {
+            std.sys.Stdio.eprintln("socket: $ending")
+            return 1
+        }
+        let lines: Vec<str> = std.json.decode(json) ?? []
+        for line in lines { std.sys.Stdio.write_out("$line\n") ?? () }
+        0
+    }
+}

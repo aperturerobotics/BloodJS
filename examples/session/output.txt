@@ -1,0 +1,9 @@
+first: const cart = new Map(); const add = (name, price) => cart.set(name, price).size -> null
+first: add('tea', 4) -> 1
+first: function* ids() { let n = 100; while (true) yield n++ } const id = ids(); id.next().value -> 100
+second: add('cake', 6); [...cart.keys()] -> ["tea","cake"]
+second: id.next().value -> 101
+first: [...cart.keys()] -> ["tea"]
+second: let total = 0; for (const p of cart.values()) total += p; await approve(total) ? 'paid ' + total : 'cancelled' -> waiting for the host
+third: the host approves -> "paid 10"
+third: total -> 10

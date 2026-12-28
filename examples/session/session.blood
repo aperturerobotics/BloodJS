@@ -1,0 +1,66 @@
+/// session runs a script in turns that share state, saves it as bytes, and goes on from them in new sessions.
+namespace session
+
+/// Approvals is a host that answers `approve` later, when a person has decided.
+priv layer Approvals: js.Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(name: str, _args: str) -> js.Reply { .Throw { name: "TypeError", message: "There is no function '$name'." } }
+    fn start(_id: u64, _name: str, _args: str) -> js.Reply { .Later }
+}
+
+/// limits is what each turn may use. Steps start again every turn, and memory covers all that the session holds.
+priv fn limits() -> js.Limits { js.Limits { steps: .Some(100_000), memory: 4 * 1024 * 1024 } }
+
+/// show prints how a turn of the session `who` ended.
+priv fn show(who: str, what: str, ending: js.Ending) needs { std.sys.Stdio } {
+    let result = match ending {
+        .Returned(json) => json.clone()
+        .Threw { text, .. } => text.clone()
+        .Rejected { line, column, message } => "$line:$column $message"
+        .Halted(limit) => "stopped: $limit"
+        .Waiting => "waiting for the host"
+    }
+    std.sys.Stdio.write_out("$who: $what -> $result\n") ?? ()
+}
+
+/// turn runs `source` as the next turn of `s` and prints it with what it gave.
+priv fn turn(mut s: js.Session, who: str, source: str) needs { js.Host, std.sys.Stdio } { show(who, source, s.eval(source, limits())) }
+
+/// main fills a cart over a few turns, then copies the session twice: once at rest and once while it waits.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Approvals } {
+        let first = js.Session.new()
+        first.define_async("approve", 1)
+        turn(mut first, "first", "const cart = new Map(); const add = (name, price) => cart.set(name, price).size")
+        turn(mut first, "first", "add('tea', 4)")
+        turn(mut first, "first", "function* ids() { let n = 100; while (true) yield n++ } const id = ids(); id.next().value")
+
+        // A snapshot holds the bindings, the closures and the generator where it stopped.
+        let bytes = first.save()
+        let second = js.Session.restore(bytes) ?? return failed()
+        turn(mut second, "second", "add('cake', 6); [...cart.keys()]")
+        turn(mut second, "second", "id.next().value")
+
+        // The two share nothing.
+        turn(mut first, "first", "[...cart.keys()]")
+
+        // This turn cannot end before the host answers, and it can be saved as it waits.
+        turn(mut second, "second", "let total = 0; for (const p of cart.values()) total += p; await approve(total) ? 'paid ' + total : 'cancelled'")
+        let waiting = second.save()
+        second.close()
+        let third = js.Session.restore(waiting) ?? return failed()
+        let replies: Vec<(u64, js.Reply)> = [(id, .Json("true")) for id in third.pending()]
+        show("third", "the host approves", third.resume(move replies, limits()))
+        turn(mut third, "third", "total")
+    }
+    0
+}
+
+/// failed reports a snapshot that would not load, and gives the exit status.
+priv fn failed() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("session: cannot restore the snapshot")
+    1
+}

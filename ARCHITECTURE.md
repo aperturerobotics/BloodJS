@@ -145,6 +145,7 @@ new session took 90 KB, 2.4 ms to save and 1.6 ms to restore. One holding 200,00
 | `vm/modules.blood` | built-in modules, and loading and linking the host's | `compiler`, `vm` |
 | `builtins/host.blood` | calls of the embedder's functions, timers, `fetch` | `hostfunc`, parts of `std` |
 | `cmd/bloodjs` | the command | `cmd/isojs` |
+| `examples` | embedders: one script, a session with snapshots, a confined folder, `fetch` over sockets | |
 | `conformance` | IsoJS's recorded cases, as a ratchet | `conformance` |
 
 IsoJS's `foundation` and `std` have no counterpart yet. Its `gpu`,
@@ -156,7 +157,8 @@ Perl. They are at Unicode 17.0.0.
 ## Tests
 
 `blood test` runs the unit tests and the engine tests, which are JavaScript programs with their
-expected results.
+expected results. `examples/check.sh` runs each example and compares its output with the `output.txt` beside it.
+CI runs both, with `blood check` and `blood lint`.
 
 `conformance/run.sh BLOODJS CASES_DIR` runs IsoJS's own recorded cases. `conformance/passing.txt` lists
 the cases that agree, and the default mode fails if one stops agreeing. Each case lands in one group:
@@ -197,7 +199,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 - A typed array in a host function's arguments crosses as an object of its elements. Replies can hold bytes.
 - A host function cannot stream a body or belong to a lazy namespace, as IsoJS's can.
-- `fetch` ignores `signal`, and reads and writes whole bodies.
+- `fetch` ignores `signal`, reads and writes whole bodies, and gives the host any method text unchecked.
 - There is no `setInterval`.
 - `Object.getOwnPropertyDescriptor` shows a host module's exports as accessors. A module that declares
   `using` at its top cannot export its own bindings.

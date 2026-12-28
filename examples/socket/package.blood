@@ -1,0 +1,8 @@
+/// Gives a confined script `fetch` over the host's own sockets, to the origins the host allows.
+Package {
+    name: "socket"
+    version: "0.1.0"
+    entry: "socket.main"
+    deps: [Dep { name: "js" }]
+    caps: [.Net, .Scheduler, .Stdio]
+}

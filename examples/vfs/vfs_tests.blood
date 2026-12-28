@@ -1,0 +1,31 @@
+/// Tests for the check that keeps a script in its folder.
+namespace vfs
+
+test "a path stays in the folder however it is written" {
+    provide { std.sys.MemFs } {
+        fill()?
+        for path in ["notes/today.txt", "/notes/today.txt", "/./notes//today.txt", "/out/../notes/today.txt"] {
+            assert confine(path)? == "$ROOT/notes/today.txt"
+        }
+        assert confine("/")? == ROOT
+        assert confine("")? == ROOT
+        assert confine("/new/file.txt")? == "$ROOT/new/file.txt"
+    }
+}
+
+test "a path that leads out is refused" {
+    provide { std.sys.MemFs } {
+        fill()?
+
+        // A folder whose name only starts the same is outside too, and so is a link to a file not made yet.
+        std.sys.Fs.make_dir_all("$ROOT-other")?
+        std.sys.Fs.symlink("$ROOT-other", "$ROOT/near")?
+        std.sys.Fs.symlink("/srv/later.txt", "$ROOT/dangling")?
+        for path in ["..", "../secret.txt", "/notes/../../secret.txt", "//srv/secret.txt", "notes\\..\\..\\secret.txt", "/link", "/link/secret.txt", "/link/new/file.txt", "/near", "/near/x", "/dangling"] {
+            let got = try confine(path)
+            std.test.assert_eq("$path gave $got", got.is_err(), true)
+        }
+        let _ = serve("vfsWrite", "[\"/dangling\",\"x\"]") ?? ""
+        assert !std.sys.Fs.exists("/srv/later.txt")?
+    }
+}

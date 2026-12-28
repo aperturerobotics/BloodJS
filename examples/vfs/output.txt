@@ -1,0 +1,9 @@
+read /out/summary.txt -> SHIP THE EXAMPLES
+list / -> link notes out
+read /notes/../notes/today.txt -> ship the examples
+read ../secret.txt -> AccessError: ../secret.txt is outside the workspace
+read /notes/../../secret.txt -> AccessError: /notes/../../secret.txt is outside the workspace
+read /link/secret.txt -> AccessError: /link/secret.txt is outside the workspace
+write /link/new.txt -> AccessError: /link/new.txt is outside the workspace
+read /missing.txt -> AccessError: /missing.txt cannot be read
+read 42 -> TypeError: vfsRead takes strings

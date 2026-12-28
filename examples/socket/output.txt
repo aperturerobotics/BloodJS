@@ -1,0 +1,9 @@
+"GET" http://api.example/hello?name=js -> 200 hello, js
+"POST" http://api.example/echo -> 200 you sent: a body
+"GET" http://api.example/moved -> 302 moved elsewhere
+"GET" http://other.example/ -> TypeError: The host does not allow http://other.example.
+"GET" http://api.example:8080/ -> TypeError: The host does not allow http://api.example:8080.
+"GET" http://api.example@other.example/ -> TypeError: The host does not allow http://other.example.
+"GET" http://169.254.169.254/latest/meta-data -> TypeError: The host does not allow http://169.254.169.254.
+"GET" https://api.example/ -> TypeError: The host does not allow https://api.example.
+"GET / HTTP/1.1\r\nX-Smuggled: 1" http://api.example/ -> TypeError: The host allows only GET and POST.

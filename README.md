@@ -72,8 +72,19 @@ default**, so an infinite loop runs until you stop it. Pass `--steps COUNT`, `--
 
 ### Embedding
 
-The engine lives in the `js` package. The workspace includes a working example in `examples/hello/`
-whose `package.blood` depends on `js`:
+The engine lives in the `js` package. Each example is a small package that depends on it, and all of
+them run offline:
+
+| Example | Shows |
+| --- | --- |
+| [`examples/hello`](examples/hello/hello.blood) | one bounded script with no outside access |
+| [`examples/session`](examples/session/session.blood) | turns that share state, and snapshots of a session at rest and while it waits |
+| [`examples/vfs`](examples/vfs/vfs.blood) | a `vfs` module confined to one folder, which refuses `..` and links that lead out |
+| [`examples/socket`](examples/socket/socket.blood) | `fetch` over the host's own sockets to one allowed origin, and the event loop behind it |
+
+Run one with `blood run vfs.main`. `examples/check.sh` runs them all and checks what they print.
+
+The `package.blood` of `examples/hello` depends on `js`:
 
 ```blood
 Package {
@@ -118,11 +129,7 @@ pub fn main() {
 }
 ```
 
-Run the example from the repository root:
-
-```sh
-blood run hello.main
-```
+Run it from the repository root with `blood run hello.main`.
 
 `js.Host.Null` discards console output, returns `0.0` for the clock, returns `0.5` for
 `Math.random()`, and provides no cryptographic random bytes. See `cmd/bloodjs/main.blood` for a host
@@ -226,7 +233,8 @@ Both are off by default. `Session.define_timers()` adds `setTimeout` and `clearT
 | `fetch(id, request) -> Reply` | Send the `js.HttpRequest` and reply `.Later`. Answer with `.Response(js.HttpResponse)`. |
 
 The program chooses the URL, so check it against what you allow before you connect, and again after each
-redirect.
+redirect. It chooses the method too, and the engine does not check that, so accept only methods you know.
+`examples/socket` does both.
 
 ### Modules
 
@@ -304,7 +312,7 @@ The engine is a single Blood package at the repository root, organized by direct
 | `unicode/` | character sets, case, normalization, and collation |
 | `web/` | URL parsing and host names |
 | `cmd/bloodjs/` | command-line runner package |
-| `examples/hello/` | minimal embedding example |
+| `examples/` | embedding examples, and `check.sh`, which runs them |
 | `conformance/` | runner for IsoJS's recorded conformance cases |
 | `tools/` | generator for the Unicode tables |
 

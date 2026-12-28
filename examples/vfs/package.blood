@@ -1,0 +1,8 @@
+/// Gives a confined script a filesystem with one folder in it.
+Package {
+    name: "vfs"
+    version: "0.1.0"
+    entry: "vfs.main"
+    deps: [Dep { name: "js" }]
+    caps: [.Fs, .Stdio]
+}

@@ -1,0 +1,8 @@
+/// Keeps a script's state between turns, and saves and restores it.
+Package {
+    name: "session"
+    version: "0.1.0"
+    entry: "session.main"
+    deps: [Dep { name: "js" }]
+    caps: [.Stdio]
+}

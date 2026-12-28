@@ -1,0 +1,649 @@
+/// Dates and times written for people: `Intl.DateTimeFormat` and the `toLocaleString` methods of dates. Options for single
+/// fields become a skeleton such as `yMMMd`, and unicode/tr35 says how to find the pattern of the locale nearest to it.
+namespace js
+
+priv const DATE_CHOICES: [str; 20] = [
+    "localeMatcher", "calendar", "numberingSystem", "hour12", "hourCycle", "timeZone", "weekday", "era", "year", "month", "day", "dayPeriod"
+    "hour", "minute", "second", "fractionalSecondDigits", "timeZoneName", "formatMatcher", "dateStyle", "timeStyle"
+]
+priv const HOUR_CYCLES: [str; 4] = ["h11", "h12", "h23", "h24"]
+priv const CYCLE_LETTERS: [str; 4] = ["K", "h", "H", "k"]
+priv const DATE_WIDTHS: [str; 3] = ["narrow", "short", "long"]
+priv const DATE_DIGITS: [str; 2] = ["2-digit", "numeric"]
+priv const DATE_STYLES: [str; 4] = ["full", "long", "medium", "short"]
+priv const ZONE_CHOICES: [str; 6] = ["short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"]
+
+/// Which fields a caller wants: `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` fill in different ones when no
+/// option asks for any, and `Intl.DateTimeFormat` takes any and fills in the date.
+@derive(Copy, Eq) priv enum DateKind { Both, Day, Time, Any }
+
+/// How to write a date.
+@derive(bind.Pack)
+priv struct DateForm {
+    tag: str
+    /// The row of [[LOCALE_TEXTS]].
+    row: u64
+    calendar: str
+    system: str
+    zone: Zone
+    pattern: str
+    /// The hour cycle asked for or usual, as in [[HOUR_CYCLES]].
+    cycle: u64
+    day_style: Option<u64>
+    time_style: Option<u64>
+}
+
+/// Reads the options of `Intl.DateTimeFormat`.
+priv fn date_form(mut vm: Vm, code: Code, l: Locale, v: Value, kind: DateKind) -> DateForm needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let c = read_choices(mut vm, code, v, DATE_CHOICES)?
+    let (base, row) = texts_of(l)
+    let _ = choose(mut vm, code, c[0], "localeMatcher", ["lookup", "best fit"])?
+    let calendar = l.calendar.clone()
+    if !(c[1] is .Undefined) { calendar = keyword_text(mut vm, code, c[1])? ?? fail range_error(mut vm, code, "calendar is not a well-formed calendar value") }
+    let system = l.numbers.clone()
+    if !(c[2] is .Undefined) {
+        let s = keyword_text(mut vm, code, c[2])? ?? fail range_error(mut vm, code, "numberingSystem is not a well-formed numbering system value")
+        if knows_system(s) { system = s }
+    }
+    if !knows_system(system) { system = NUMBER_MARKS[marks_of(l, "")].system.clone() }
+    if calendar == "gregorian" { calendar = "gregory" }
+    let local = if l.language == "th" { "buddhist" } else if l.language == "fa" { "persian" } else { "gregory" }
+    if calendar != "gregory" && calendar != local { calendar = move local }
+
+    let cycle = usual_cycle(l)
+    let ext: str = l.cycle
+    if !(c[3] is .Undefined) {
+        cycle = if !truthy(vm, c[3]) { 2 } else if cycle < 2 { cycle } else if l.area == "JP" || l.language == "ja" { 0 } else { 1 }
+        let _ = choose(mut vm, code, c[4], "hourCycle", HOUR_CYCLES)?
+    } else if choose(mut vm, code, c[4], "hourCycle", HOUR_CYCLES)? is .Some(i) { cycle = i } else {
+        for i in 0..4u64 { if HOUR_CYCLES[i] == ext { cycle = i } }
+    }
+    let zone = utc_zone()
+    if !(c[5] is .Undefined) {
+        let s = choice_text(mut vm, code, c[5])?
+        zone = read_zone(s) ?? fail range_error(mut vm, code, "invalid time zone: $s")
+    }
+
+    let hour = if c[3] is .Undefined { HOUR_CYCLES[cycle].clone() } else { "" }
+    let tag = resolved_tag(base, [("ca", l.calendar.clone(), calendar.clone()), ("hc", l.cycle.clone(), move hour), ("nu", l.numbers.clone(), system.clone())])
+    let f = DateForm { tag, row, calendar, system, zone, pattern: "", cycle, day_style: .None, time_style: .None }
+    let skeleton = ""
+    let has_day = false
+    let has_time = false
+    let widths: [str; 3] = ["5", "3", "4"]
+    if choose(mut vm, code, c[6], "weekday", DATE_WIDTHS)? is .Some(i) {
+        push_field(mut skeleton, 'E', widths[i])
+        has_day = true
+    }
+    if choose(mut vm, code, c[7], "era", DATE_WIDTHS)? is .Some(i) { push_field(mut skeleton, 'G', widths[i]) }
+    if choose(mut vm, code, c[8], "year", DATE_DIGITS)? is .Some(i) {
+        push_field(mut skeleton, 'y', if i == 0 { "2" } else { "1" })
+        has_day = true
+    }
+    if choose(mut vm, code, c[9], "month", ["2-digit", "numeric", "narrow", "short", "long"])? is .Some(i) {
+        push_field(mut skeleton, 'M', if i == 0 { "2" } else if i == 1 { "1" } else { widths[i - 2] })
+        has_day = true
+    }
+    if choose(mut vm, code, c[10], "day", DATE_DIGITS)? is .Some(i) {
+        push_field(mut skeleton, 'd', if i == 0 { "2" } else { "1" })
+        has_day = true
+    }
+    if choose(mut vm, code, c[11], "dayPeriod", DATE_WIDTHS)? is .Some(i) {
+        push_field(mut skeleton, 'B', if i == 1 { "1" } else { widths[i] })
+        has_time = true
+    }
+    let hour = CYCLE_LETTERS[cycle].byte(0)
+    if choose(mut vm, code, c[12], "hour", DATE_DIGITS)? is .Some(i) {
+        push_field(mut skeleton, hour, if i == 0 { "2" } else { "1" })
+        has_time = true
+    }
+    if choose(mut vm, code, c[13], "minute", DATE_DIGITS)? is .Some(i) {
+        push_field(mut skeleton, 'm', if i == 0 { "2" } else { "1" })
+        has_time = true
+    }
+    if choose(mut vm, code, c[14], "second", DATE_DIGITS)? is .Some(i) {
+        push_field(mut skeleton, 's', if i == 0 { "2" } else { "1" })
+        has_time = true
+    }
+    let fraction = choose_count(mut vm, code, c[15], "fractionalSecondDigits", 1, 3)? ?? 0
+    if fraction > 0 { has_time = true }
+    let zone_field = choose(mut vm, code, c[16], "timeZoneName", ZONE_CHOICES)?
+    let _ = choose(mut vm, code, c[17], "formatMatcher", ["basic", "best fit"])?
+    f.day_style = choose(mut vm, code, c[18], "dateStyle", DATE_STYLES)?
+    f.time_style = choose(mut vm, code, c[19], "timeStyle", DATE_STYLES)?
+
+    if f.day_style is .Some(_) || f.time_style is .Some(_) {
+        for i in 6..17u64 {
+            if !(c[i] is .Undefined) { fail type_error(mut vm, code, "dateStyle and timeStyle may not be used with other DateTimeFormat options") }
+        }
+        if kind == .Time && f.day_style is .Some(_) { fail type_error(mut vm, code, "dateStyle is specified while formatting time is requested") }
+        if kind == .Day && f.time_style is .Some(_) { fail type_error(mut vm, code, "timeStyle is specified while formatting date is requested") }
+        vm.roots.truncate(floor)
+        style_pattern(mut vm, mut f)
+        return f
+    }
+    vm.roots.truncate(floor)
+    if !(has_day && kind != .Time) && !(has_time && kind != .Day) {
+        if kind != .Time { skeleton.push("yMd") }
+        if kind == .Both || kind == .Time {
+            push_field(mut skeleton, hour, "1")
+            skeleton.push("ms")
+        }
+    }
+    for _ in 0..fraction { skeleton.push("S") }
+    if zone_field is .Some(i) { skeleton.push(["z", "zzzz", "O", "OOOO", "v", "vvvv"][i]) }
+    spend(mut vm.heap, 200)
+    f.pattern = with_cycle(f.nearest_pattern(skeleton), hour).replace("\u{202f}", " ")
+    f
+}
+
+priv fn push_field(mut out: str, c: u8, width: str) {
+    for _ in 0..(width.byte(0) - '0') { out.push_char(std.text.Char(c.to_u32())) }
+}
+
+/// The hour cycle that people use where `l` is spoken.
+priv fn usual_cycle(l: Locale) -> u64 {
+    if !l.area.is_empty() {
+        if TWELVE_HOURS.contains(" ${l.language}-${l.area} ") { return 1 }
+        return if TWELVE_HOURS.contains(" ${l.area} ") && !TWELVE_HOURS.contains(" !${l.language}-${l.area} ") { 1 } else { 2 }
+    }
+    if TWELVE_LANGUAGES.contains(" ${l.language} ") || l.language == "zh" && l.script == "Hant" { 1 } else { 2 }
+}
+
+/// The languages above whose usual region counts hours up to twelve.
+priv const TWELVE_LANGUAGES: str = " ar bn el en fil hi ko ms ta te ur "
+
+/// Text `key` of the dates of the locale, for its calendar.
+priv fn DateForm.text(f: DateForm, key: str) -> str {
+    if f.calendar != "gregory" {
+        let s = find_text(f.row, .Dates, "~$key")
+        if !s.is_empty() { return s }
+    }
+    find_text(f.row, .Dates, key)
+}
+
+/// Puts the pattern together for `dateStyle` and `timeStyle`.
+priv fn style_pattern(mut vm: Vm, mut f: DateForm) {
+    let time = ""
+    if f.time_style is .Some(i) {
+        time = find_text(f.row, .Dates, "t$i")
+        let hour = CYCLE_LETTERS[f.cycle].byte(0)
+        let has = hour_letter(time)
+        if has != 0 && has != hour {
+            // The style is for another hour cycle, so its fields are looked for in this one.
+            let skeleton = ""
+            for x in pattern_fields(time) {
+                if x.letter == 'a' || x.letter == 'b' || x.letter == 'B' { continue }
+                for _ in 0..x.size { skeleton.push_char(std.text.Char((if x.letter == has { hour } else { x.letter }).to_u32())) }
+            }
+            spend(mut vm.heap, 200)
+            time = with_cycle(f.nearest_pattern(skeleton), hour)
+        }
+    }
+    let out = time.clone()
+    if f.day_style is .Some(i) {
+        let day = f.text("d$i")
+        out = if time.is_empty() { day } else { find_text(f.row, .Dates, "h$i").replace("{1}", day).replace("{0}", time) }
+    }
+    f.pattern = out.replace("\u{202f}", " ")
+}
+
+// Patterns.
+
+/// A field of a pattern: its letter, or zero for literal text, how often the letter stands there, and where it starts.
+@derive(Copy) priv struct PatternField { letter: u8, size: u64, at: u64 }
+
+/// The fields of a pattern, without the literal text.
+priv fn pattern_fields(p: str) -> Vec<PatternField> {
+    let out: Vec<PatternField> = []
+    let b: [u8] = p
+    let i: u64 = 0
+    let quoted = false
+    while i < b.len() {
+        if b[i] == 0x27 { quoted = !quoted }
+        let c = b[i] | 32
+        if quoted || c < 'a' || c > 'z' {
+            i += 1
+            continue
+        }
+        let at = i
+        while i < b.len() && b[i] == b[at] { i += 1 }
+        out.push(PatternField { letter: b[at], size: i - at, at })
+    }
+    out
+}
+
+/// The letter for hours in a pattern, or zero.
+priv fn hour_letter(p: str) -> u8 {
+    for x in pattern_fields(p) { if is_hour(x.letter) { return x.letter } }
+    0
+}
+
+priv fn is_hour(c: u8) -> bool { c == 'h' || c == 'H' || c == 'K' || c == 'k' }
+
+/// The pattern with its hours in the cycle that `hour` stands for.
+priv fn with_cycle(p: str, hour: u8) -> str {
+    let out = ""
+    let from: u64 = 0
+    for x in pattern_fields(p) {
+        if !is_hour(x.letter) { continue }
+        out.push(p[from..x.at])
+        for _ in 0..x.size { out.push_char(std.text.Char(hour.to_u32())) }
+        from = x.at + x.size
+    }
+    out.push(p[from..])
+    out
+}
+
+// Finding a pattern. What follows is how ICU does it, so that the same options give the same text.
+
+priv const F_ERA: u64 = 0
+priv const F_YEAR: u64 = 1
+priv const F_MONTH: u64 = 2
+priv const F_WEEKDAY: u64 = 3
+priv const F_DAY: u64 = 4
+priv const F_PERIOD: u64 = 5
+priv const F_HOUR: u64 = 6
+priv const F_MINUTE: u64 = 7
+priv const F_SECOND: u64 = 8
+priv const F_FRACTION: u64 = 9
+priv const F_ZONE: u64 = 10
+priv const FIELDS: u64 = 11
+priv const DAY_FIELDS: u64 = 31
+
+/// Which fields there are, by the numbers above: the letter of each, how often it is written, and its type. Types are
+/// near each other when one can stand in for the other: numbers are above zero and names below.
+priv struct Skeleton { letters: [u8; 11], sizes: [u64; 11], types: [i64; 11] }
+
+priv const T_NARROW: i64 = -0x101
+priv const T_SHORT: i64 = -0x103
+priv const T_LONG: i64 = -0x104
+priv const T_NUMBER: i64 = 0x100
+priv const T_STEP: i64 = 0x10
+
+priv fn field_type(c: u8, n: u64) -> Option<(u64, i64)> {
+    let name = if n == 5 { T_NARROW } else if n == 4 { T_LONG } else { T_SHORT }
+    let count = T_NUMBER + n.to_i64()
+    let month = if n < 3 { count } else { name }
+    .Some(match c {
+        'G' => (F_ERA, name)
+        'y' => (F_YEAR, count)
+        'M' => (F_MONTH, month)
+        'L' => (F_MONTH, if n < 3 { month + T_STEP } else { month - T_STEP })
+        'E' => (F_WEEKDAY, name)
+        'c' => (F_WEEKDAY, if n < 3 { count + 2 * T_STEP } else { name - 2 * T_STEP })
+        'd' => (F_DAY, count)
+        'a' => (F_PERIOD, name)
+        'b' => (F_PERIOD, name - T_STEP)
+        'B' => (F_PERIOD, name - 3 * T_STEP)
+        'h' => (F_HOUR, count)
+        'K' => (F_HOUR, count + T_STEP)
+        'H' => (F_HOUR, count + 10 * T_STEP)
+        'k' => (F_HOUR, count + 11 * T_STEP)
+        'm' => (F_MINUTE, count)
+        's' => (F_SECOND, count)
+        'S' => (F_FRACTION, count)
+        'z' => (F_ZONE, name)
+        'O' => (F_ZONE, name - T_STEP)
+        'v' => (F_ZONE, name - 2 * T_STEP)
+        _ => return .None
+    })
+}
+
+priv fn skeleton_of(p: str) -> Skeleton {
+    let s = Skeleton { letters: [0; 11], sizes: [0; 11], types: [0; 11] }
+    for x in pattern_fields(p) { if field_type(x.letter, x.size) is .Some(t) { s.put(t.0, x.letter, x.size) } }
+    if s.types[F_MINUTE] != 0 && s.types[F_FRACTION] != 0 && s.types[F_SECOND] == 0 { s.put(F_SECOND, 's', 1) }
+
+    // Hours up to twelve need a part of the day, and others have none.
+    let hour = s.letters[F_HOUR]
+    if hour == 'h' || hour == 'K' { if s.types[F_PERIOD] == 0 { s.put(F_PERIOD, 'a', 1) } } else if hour != 0 {
+        s.letters[F_PERIOD] = 0
+        s.sizes[F_PERIOD] = 0
+        s.types[F_PERIOD] = 0
+    }
+    s
+}
+
+priv fn Skeleton.put(mut s: Skeleton, field: u64, letter: u8, size: u64) {
+    s.letters[field] = letter
+    s.sizes[field] = size
+    s.types[field] = (field_type(letter, size) ?? (0, 0)).1
+}
+
+priv fn Skeleton.mask(s: Skeleton) -> u64 {
+    let out: u64 = 0
+    for i in 0..FIELDS { if s.types[i] != 0 { out |= 1 << i } }
+    out
+}
+
+/// The fields with their least widths, which patterns that say the same share.
+priv fn Skeleton.base(s: Skeleton) -> str {
+    let out = ""
+    for i in 0..FIELDS {
+        if s.types[i] == 0 { continue }
+        let n = s.sizes[i]
+        let least: u64 = if n >= 4 && s.types[i] < 0 || n == 3 && i == F_MONTH { 3 } else { 1 }
+        for _ in 0..least { out.push_char(std.text.Char(s.letters[i].to_u32())) }
+    }
+    out
+}
+
+/// A pattern the locale has, and whether it came with a skeleton of its own.
+priv struct KnownPattern { skeleton: Skeleton, base: str, pattern: str, given: bool }
+
+/// The patterns to choose from, in the order in which equal ones count.
+priv fn DateForm.known_patterns(f: DateForm) -> Vec<KnownPattern> {
+    let out: Vec<KnownPattern> = []
+    for p in ["G", "y", "M", "E", "d", "a", "H", "m", "s", "S", "v"] { add_pattern(mut out, "", p) }
+    for i in 0..4u64 {
+        add_pattern(mut out, "", f.text("d$i"))
+        add_pattern(mut out, "", find_text(f.row, .Dates, "t$i"))
+    }
+    let seen: Set<str> = Set.new()
+    let lines: Vec<(str, str)> = []
+    let mark = if f.calendar == "gregory" { "\nk" } else { "\n~k" }
+    let at = f.row
+    while true {
+        let t: view str = LOCALE_TEXTS[at].dates
+        let i: u64 = 0
+        while (try t.find_from(mark, i)) is .Ok(from) {
+            let start = from + mark.len()
+            let eq = index_in(t, "=", start) ?? t.len()
+            let end = index_in(t, "\n", start) ?? t.len()
+            let key = t[start..eq].clone()
+            if seen.insert(key.clone()) && end > eq + 1 { lines.push((key, t[eq + 1..end].clone())) }
+            i = end
+        }
+        if at == ROOT_TEXT { break }
+        at = text_row(LOCALE_TEXTS[at].under) ?? ROOT_TEXT
+    }
+    sort_pairs(mut lines)
+    for x in lines { add_pattern(mut out, x.0, x.1) }
+    let sorted: Vec<KnownPattern> = []
+    for first in "BEGHKMSadhkmsvyz".chars() {
+        for x in out { if x.base.byte(0).to_u32() == first { sorted.push(KnownPattern { skeleton: x.skeleton, base: x.base.clone(), pattern: x.pattern.clone(), given: x.given }) } }
+    }
+    sorted
+}
+
+/// Adds a pattern under `skeleton`, or under its own fields when that is empty.
+priv fn add_pattern(mut out: Vec<KnownPattern>, skeleton: str, pattern: str) {
+    let given = !skeleton.is_empty()
+    let s = skeleton_of(if given { skeleton } else { pattern })
+    let base = s.base()
+    if base.is_empty() { return }
+    for i in 0..out.len() {
+        if !given && out[i].base == base { return }
+        let same = for k in 0..FIELDS { if out[i].skeleton.types[k] != s.types[k] { break false } } else { true }
+        if same {
+            if given {
+                out[i].pattern = pattern.clone()
+                out[i].given = true
+            }
+            return
+        }
+    }
+    out.push(KnownPattern { skeleton: s, base, pattern: pattern.clone(), given })
+}
+
+/// What the best pattern for some fields lacks and has too many.
+@derive(Copy) priv struct Match { at: u64, missing: u64, extra: u64 }
+
+/// The nearest of `known` to the fields of `want` in `mask`.
+priv fn best_match(known: [KnownPattern], want: Skeleton, mask: u64) -> Match {
+    let best = Match { at: 0, missing: 0, extra: 0 }
+    let least = std.i64.MAX
+    for i in 0..known.len() {
+        let far: i64 = 0
+        let m = Match { at: i, missing: 0, extra: 0 }
+        for k in 0..FIELDS {
+            let mine: i64 = if mask >> k & 1 == 0 { 0 } else { want.types[k] }
+            let other = known[i].skeleton.types[k]
+            if mine == other { continue }
+            if mine == 0 {
+                far += 0x10000
+                m.extra |= 1 << k
+            } else if other == 0 {
+                far += 0x1000
+                m.missing |= 1 << k
+            } else { far += (mine - other).abs() }
+        }
+        if far < least || far == least && best.missing < m.missing {
+            least = far
+            best = m
+            if far == 0 { break }
+        }
+    }
+    best
+}
+
+/// The pattern of the locale for the fields of a skeleton.
+priv fn DateForm.nearest_pattern(f: DateForm, skeleton: str) -> str {
+    let want = skeleton_of(skeleton)
+    if f.exact_pattern(want) is .Some(p) { return p }
+    let known = f.known_patterns()
+    let all = best_match(known, want, want.mask())
+    if all.missing == 0 && all.extra == 0 { return fit_pattern(known[all.at], want, "") }
+    let day = f.join_patterns(known, want, want.mask() & DAY_FIELDS)
+    let time = f.join_patterns(known, want, want.mask() & ~DAY_FIELDS)
+    f.join_day_and_time(want, day, time)
+}
+
+priv fn DateForm.join_day_and_time(f: DateForm, want: Skeleton, day: str, time: str) -> str {
+    if day.is_empty() { return time.clone() }
+    if time.is_empty() { return day.clone() }
+    let month = if want.types[F_MONTH] == 0 { 0 } else { want.sizes[F_MONTH] }
+    let i: u64 = if month == 4 { if want.types[F_WEEKDAY] != 0 { 0 } else { 1 } } else if month == 3 { 2 } else { 3 }
+    find_text(f.row, .Dates, "h$i").replace("{1}", day).replace("{0}", time)
+}
+
+/// The pattern when the locale has one for just these fields, or one for those of the day and one for those of the time.
+priv fn DateForm.exact_pattern(f: DateForm, want: Skeleton) -> Option<str> {
+    let mask = want.mask()
+    let day = mask & DAY_FIELDS
+    if f.calendar != "gregory" || day == 1 << F_WEEKDAY || want.types[F_FRACTION] != 0 || want.types[F_ZONE] != 0 { return .None }
+    let out: [str; 2] = ["", ""]
+    for part in 0..2u64 {
+        let key = "k"
+        for k in (if part == 0 { [F_ERA, F_YEAR, F_MONTH, F_WEEKDAY, F_DAY] } else { [F_PERIOD, F_HOUR, F_MINUTE, F_SECOND, F_ERA] }) {
+            if part == 1 && k == F_ERA { continue }
+            if k == F_PERIOD && want.letters[k] == 'a' { continue }
+            if want.types[k] < 0 && want.sizes[k] > 3 { return .None }
+            let n = if k == F_WEEKDAY && want.types[k] != 0 { 1 } else { want.sizes[k] }
+            for _ in 0..n { key.push_char(std.text.Char(want.letters[k].to_u32())) }
+        }
+        if key.len() == 1 { continue }
+        out[part] = f.text(key)
+        if out[part].is_empty() { return .None }
+        for x in pattern_fields(out[part]) {
+            let t = field_type(x.letter, x.size)
+            if t is .None { return .None }
+        }
+    }
+    .Some(f.join_day_and_time(want, out[0], out[1]))
+}
+
+/// The best pattern for the fields in `mask`, with those it lacks added one pattern after the other.
+priv fn DateForm.join_patterns(f: DateForm, known: [KnownPattern], want: Skeleton, mask: u64) -> str {
+    if mask == 0 { return "" }
+
+    // No pattern has a fraction, which goes to the seconds when they are there.
+    let fraction = mask & (1 << F_FRACTION)
+    if mask >> F_SECOND & 1 == 0 { fraction = 0 }
+    let m = best_match(known, want, mask & ~fraction)
+    let out = fit_pattern(known[m.at], want, "")
+    let missing = m.missing | fraction
+    let last: u64 = 0
+    while missing != 0 && missing != last {
+        last = missing
+        if missing >> F_SECOND & 3 == 2 && mask >> F_SECOND & 3 == 3 {
+            out = fit_pattern(KnownPattern { skeleton: known[m.at].skeleton.clone(), base: "", pattern: out.clone(), given: known[m.at].given }, want, f.point())
+            missing &= ~(1 << F_FRACTION)
+            continue
+        }
+        let both = missing >> F_SECOND & 3 == 3
+        let ask = if both { missing & ~(1 << F_FRACTION) } else { missing }
+        let next = best_match(known, want, ask)
+        let more = fit_pattern(known[next.at], want, "")
+        let found = ask & ~next.missing
+        if found == 0 { break }
+        let top: u64 = 0
+        for k in 0..FIELDS { if found >> k & 1 == 1 { top = k } }
+        let letter: str = ["G", "y", "M", "E", "d", "a", "H", "m", "s", "S", "z"][top]
+        let form = f.text("A$letter")
+        if form.is_empty() { form = "{0} {1}" }
+        out = form.replace("{2}", "'${find_text(f.row, .Dates, "N$letter")}'").replace("{0}", out).replace("{1}", more)
+        missing &= ~found
+    }
+    out
+}
+
+/// The decimal point of the locale.
+priv fn DateForm.point(f: DateForm) -> str {
+    let own = if f.system == "latn" { "" } else { find_text(f.row, .Numbers, "${f.system}/p") }
+    list_item(if own.is_empty() { find_text(f.row, .Numbers, "p") } else { own }, 0)
+}
+
+/// The pattern with its fields as wide as `want` has them, unless the pattern of the locale means to be otherwise. With
+/// `point` its seconds get the fraction that `want` has.
+priv fn fit_pattern(k: KnownPattern, want: Skeleton, point: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let p: view str = k.pattern
+    for x in pattern_fields(p) {
+        out.push(p[from..x.at])
+        from = x.at + x.size
+        let t = field_type(x.letter, x.size) ?? (FIELDS, 0)
+        let field = t.0
+        if field == FIELDS {
+            out.push(p[x.at..from])
+            continue
+        }
+        if !point.is_empty() && field == F_SECOND {
+            out.push(p[x.at..from])
+            out.push(point)
+            for _ in 0..want.sizes[F_FRACTION] { out.push("S") }
+            continue
+        }
+        if want.types[field] == 0 {
+            out.push(p[x.at..from])
+            continue
+        }
+        let asked = want.letters[field]
+        let size = want.sizes[field]
+        if asked == 'E' && size < 3 { size = 3 }
+        let n = size
+        if field == F_MINUTE || field == F_SECOND { n = x.size } else if k.given && asked != 'c' {
+            let own = k.skeleton.sizes[field]
+            if own == size || (t.1 > 0) != (want.types[field] > 0) { n = x.size }
+        }
+        let letter = if field == F_HOUR || field == F_MONTH || field == F_WEEKDAY || field == F_YEAR { x.letter } else { asked }
+        for _ in 0..n { out.push_char(std.text.Char(letter.to_u32())) }
+    }
+    out.push(p[from..])
+    out
+}
+
+// Writing.
+
+/// A day in some calendar.
+@derive(Copy) priv struct CalendarDay { era: u64, year: i64, month: i64, day: i64 }
+
+priv fn calendar_day(calendar: str, c: Civil) -> CalendarDay {
+    if calendar == "buddhist" { return CalendarDay { era: 0, year: c.year + 543, month: c.month, day: c.day } }
+    if calendar == "persian" {
+        let days = days_from_civil(c.year, c.month + 1, c.day) + 2_440_588 - 1_948_320
+        let year = 1 + floor_div(33 * days + 3, 12_053)
+        let at = days - 365 * (year - 1) - floor_div(8 * year + 21, 33)
+        let month = if at < 216 { at / 31 } else { (at - 6) / 30 }
+        return CalendarDay { era: 0, year, month, day: at - (if month < 7 { month * 31 } else { month * 30 + 6 }) + 1 }
+    }
+    if c.year > 0 { CalendarDay { era: 1, year: c.year, month: c.month, day: c.day } } else { CalendarDay { era: 0, year: 1 - c.year, month: c.month, day: c.day } }
+}
+
+/// The time `t`, in milliseconds from 1970, as `f` says.
+priv fn write_date(f: DateForm, t: f64) -> Parts {
+    let c = civil(t + offset_at(f.zone, t).seconds.to_f64() * 1000.0)
+    let d = calendar_day(f.calendar, c)
+    let out = no_parts()
+    let p: view str = f.pattern
+    let fields = pattern_fields(p)
+    let from: u64 = 0
+    for x in fields {
+        add_part(mut out, .Literal, unquoted(p[from..x.at].clone()))
+        from = x.at + x.size
+        let n = x.size
+        let w: str = if n == 5 { "5" } else if n == 4 { "4" } else { "3" }
+        match x.letter {
+            'G' => add_part(mut out, .Era, list_item(f.text("G$w"), d.era))
+            'y' => add_part(mut out, .Year, f.number(if n == 2 { d.year % 100 } else { d.year }, n))
+            'M' | 'L' => add_part(mut out, .Month, if n < 3 { f.number(d.month + 1, n) } else { list_item(f.text("${if x.letter == 'M' { "M" } else { "L" }}$w"), d.month.to_u64()) })
+            'E' | 'c' => add_part(mut out, .Weekday, list_item(find_text(f.row, .Dates, "${if x.letter == 'E' { "E" } else { "c" }}$w"), c.weekday.to_u64()))
+            'd' => add_part(mut out, .Day, f.number(d.day, n))
+            'a' => add_part(mut out, .DayPeriod, list_item(find_text(f.row, .Dates, "a"), if c.hour < 12 { 0 } else { 1 }))
+            'B' => add_part(mut out, .DayPeriod, day_period(f, fields, c, w))
+            'h' => add_part(mut out, .Hour, f.number(if c.hour % 12 == 0 { 12 } else { c.hour % 12 }, n))
+            'K' => add_part(mut out, .Hour, f.number(c.hour % 12, n))
+            'H' => add_part(mut out, .Hour, f.number(c.hour, n))
+            'k' => add_part(mut out, .Hour, f.number(if c.hour == 0 { 24 } else { c.hour }, n))
+            'm' => add_part(mut out, .Minute, f.number(c.minute, n))
+            's' => add_part(mut out, .Second, f.number(c.second, n))
+            'S' => add_part(mut out, .FractionalSecond, local_digits(pad(c.ms, 3)[0..std.num.min(n, 3)].clone(), f.system))
+            'z' => add_part(mut out, .TimeZoneName, zone_name(f.row, f.system, f.zone, t, if n == 4 { .Long } else { .Short }))
+            'O' => add_part(mut out, .TimeZoneName, zone_name(f.row, f.system, f.zone, t, if n == 4 { .LongOffset } else { .ShortOffset }))
+            'v' => add_part(mut out, .TimeZoneName, zone_name(f.row, f.system, f.zone, t, if n == 4 { .LongGeneric } else { .ShortGeneric }))
+            _ => {}
+        }
+    }
+    add_part(mut out, .Literal, unquoted(p[from..].clone()))
+    out
+}
+
+/// `n` with at least `width` digits.
+priv fn DateForm.number(f: DateForm, n: i64, width: u64) -> str { local_digits(pad(n, width), f.system) }
+
+/// The literal text of a pattern without its quotes, of which two stand for one.
+priv fn unquoted(s: str) -> str { if s.contains("'") { s.replace("''", "\u{1}").replace("'", "").replace("\u{1}", "'") } else { s.clone() } }
+
+/// The part of the day in words. Noon and midnight are only so as far as the pattern shows.
+priv fn day_period(f: DateForm, fields: [PatternField], c: Civil, width: str) -> str {
+    let sharp = true
+    for x in fields { if x.letter == 'm' && c.minute != 0 || x.letter == 's' && c.second != 0 { sharp = false } }
+    let names = find_text(f.row, .Dates, "B$width")
+    let rules = find_text(f.row, .Dates, "b")
+    if !rules.is_empty() {
+        for r in rules.split(" ") {
+            let at = r.contains("@")
+            let p = r.split(if at { "@" } else { ":" })
+            let hours = p[1].split("-")
+            let from = read_int(hours[0]) ?? 0
+            let to = if at { from + 1 } else { read_int(hours[1]) ?? 24 }
+            let inside = if from < to { c.hour >= from && c.hour < to } else { c.hour >= from || c.hour < to }
+            if !inside || at && !sharp { continue }
+            let s = list_item(names, read_count(p[0]) ?? 0)
+            if !s.is_empty() { return s }
+        }
+    }
+    list_item(find_text(f.row, .Dates, "a"), if c.hour < 12 { 0 } else { 1 })
+}
+
+// Methods of dates.
+
+priv fn date_to_locale(mut vm: Vm, code: Code, a: Args, name: str, kind: DateKind) -> Value needs { Host } fails { Fault } {
+    let (_, t) = this_date(mut vm, code, a, name)?
+    let l = chosen_locale(mut vm, code, arg(vm, a, 0))?
+    let f = date_form(mut vm, code, l, arg(vm, a, 1), kind)?
+    str_value(mut vm.heap, if t.is_nan() { INVALID_DATE } else { write_date(f, t).text })
+}
+
+priv fn date_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    date_to_locale(mut vm, code, a, "toLocaleString", .Both)?
+}
+priv fn date_to_locale_date_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    date_to_locale(mut vm, code, a, "toLocaleDateString", .Day)?
+}
+priv fn date_to_locale_time_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    date_to_locale(mut vm, code, a, "toLocaleTimeString", .Time)?
+}

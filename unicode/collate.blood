@@ -4,9 +4,9 @@
 namespace js
 
 /// Which differences count besides those of letters.
-@derive(Copy, Eq) priv enum Sensitivity { Base, Accent, Case, Variant }
+@derive(Copy, Eq, bind.Pack) priv enum Sensitivity { Base, Accent, Case, Variant }
 
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv struct Collation {
     sensitivity: Sensitivity
     /// Whether a run of digits counts as the number it is.

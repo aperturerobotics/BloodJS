@@ -34,7 +34,7 @@ test "Intl.getCanonicalLocales, Intl.Locale, Intl.PluralRules, and Intl.ListForm
             nonStrErr, badTagErr
         ];
     """
-    assert eval(basic, Limits { stress: true }) == "[[\"en-US\",\"fr\"],\"en-US\",\"en\",\"US\",\"h23\",true,\"gregory\",\"en-US-u-ca-gregory-hc-h23-kn\",\"en-Latn-US\",\"en\",[\"other\",\"one\",\"other\",\"other\"],[\"one\",\"two\",\"few\",\"other\",\"other\",\"one\",\"two\"],[\"one\",\"two\",\"few\",\"other\"],\"A, B, and C\",\"X or Y\",\"1m 2s\",[\"element:A\",\"literal:, \",\"element:B\",\"literal:, and \",\"element:C\"],\"conjunction\",\"[object Intl]\",\"TypeError\",\"RangeError\"]"
+    assert eval(basic, Limits { stress: true }) == "[[\"en-US\",\"fr\"],\"en-US\",\"en\",\"US\",\"h23\",true,\"gregory\",\"en-US-u-ca-gregory-hc-h23-kn\",\"en-Latn-US\",\"en\",[\"other\",\"one\",\"other\",\"other\"],[\"one\",\"two\",\"few\",\"other\",\"other\",\"one\",\"other\"],[\"one\",\"two\",\"few\",\"other\"],\"A, B, and C\",\"X or Y\",\"1m 2s\",[\"element:A\",\"literal:, \",\"element:B\",\"literal:, and \",\"element:C\"],\"conjunction\",\"[object Intl]\",\"TypeError\",\"RangeError\"]"
 }
 
 test "HMAC importKey length validation, Locale variants/extensions, PluralRules maxFractionDigits rounding, and ListFormat iterator close" {

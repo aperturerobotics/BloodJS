@@ -159,6 +159,17 @@ tampering, so an embedder must restore only bytes it kept safe. In a release bui
 new session took 90 KB, 2.4 ms to save and 1.6 ms to restore. One holding 200,000 small objects took
 8.3 MB, 69 ms and 56 ms.
 
+**A formatter is a row in a pool.** Each `Intl` formatter reads its options once and keeps them, with the patterns
+they lead to, as a `Format` in `heap.formats`. The object holds only the row's number, so the collector frees both
+together, and a snapshot packs them like any other table. `toLocaleString` and `localeCompare` run the same code
+without keeping a row. Making a `DateTimeFormat` compares the fields it is asked for with every pattern of its
+locale, as CLDR prescribes, so it costs about ten times as much as writing a date with it.
+
+**Locales and time zones are tables in the engine.** The engine has no capability to read the host's.
+`builtins/locale_data.blood` holds CLDR's patterns and names as text, and a locale keeps only what its parent has
+otherwise. `builtins/zone_data.blood` holds each zone as its past changes and the rule that goes on after them, so a
+date in any year finds its offset. They add 0.9 MB of source, and new rules for a zone need a new build.
+
 ## Modules
 
 | BloodJS | What it does | IsoJS packages |
@@ -183,9 +194,11 @@ new session took 90 KB, 2.4 ms to save and 1.6 ms to restore. One holding 200,00
 IsoJS's `foundation` and `std` have no counterpart yet. Its `gpu`,
 `mobile`, `mobilegpu` and `live` packages are outside this rewrite.
 
-`perl tools/unicode.pl > unicode/tables.blood` writes the Unicode tables from the data that comes with
-Perl. `tools/emoji.pl` writes `unicode/emoji.blood` from the two emoji sequence files that Unicode publishes.
-Both are at Unicode 17.0.0.
+`perl tools/unicode.pl > unicode/tables.blood` writes the Unicode tables from the data that comes with Perl.
+`tools/emoji.pl` writes `unicode/emoji.blood` from the two emoji sequence files that Unicode publishes. Both are at
+Unicode 17.0.0. `perl tools/locales.pl FOLDER > builtins/locale_data.blood` writes the locale tables from the JSON
+packages of CLDR 48, and `perl tools/zones.pl /usr/share/zoneinfo FOLDER > builtins/zone_data.blood` the time zones
+from compiled tzdata, at 2026f.
 
 ## Tests
 
@@ -226,6 +239,10 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `Array.fromAsync` is an ordinary function to `Object.prototype.toString`.
 - URLs follow WHATWG where the `url` crate differs: a drive letter written `C|` becomes `C:`. `Headers` gives
   `set-cookie` in its place among the names, and arguments convert with the program's `toString`.
+- `Intl` exists. In IsoJS `typeof Intl` is `"undefined"`.
+- `Promise.resolve` and `Promise.try` throw a `TypeError` when `this` is not a constructor. IsoJS ignores
+  `this`.
+- `copyWithin` throws when it has to fill a hole of an array that cannot grow. IsoJS fills it.
 - TypeScript is stripped, not checked. IsoJS also refuses some of what a type checker would, such as an overload
   without an implementation or a second declaration of a `declare`d name, and BloodJS runs those programs. It also
   reads `<T>x`, which IsoJS refuses.
@@ -246,14 +263,60 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
   `util` and `buffer`.
 - `shift`, `splice`, `sort` and the other methods that change an array in place refuse a receiver that is not
   an array.
-- Local time is UTC. A `timeZone` option takes UTC, GMT and fixed offsets, and refuses any other zone.
-- `toLocaleString` knows the number marks and digits of every CLDR locale. Percentages and currencies are
-  written for English only and refused elsewhere, and units and compact notation are always refused.
-- Dates have American and British forms. Every other locale and calendar gets the American, Gregorian one.
+- Local time is UTC, also where no `timeZone` is given. That option takes every IANA zone and fixed offsets.
+- `Intl` has patterns and names for 45 languages and their regions. Any other locale gets its own number marks and
+  digits, and American English for the rest.
+- Outside English, 28 groups of time zones have names and any other zone is written as its offset from GMT, and
+  25 currencies have names and any other is written as its code.
+- Dates are Gregorian, or Buddhist for Thai and Persian for Persian. Any other `calendar` counts as Gregorian.
+- `Intl` has no `DurationFormat`, `formatRange` or `formatRangeToParts`, and `DisplayNames` knows English only.
 - `localeCompare` knows the root order of Latin letters and punctuation and what some 30 languages change in it.
   Chinese and Japanese characters compare by code point, and Canadian French compares accents from the front.
-- `Intl` has only `getCanonicalLocales`, `Locale`, `PluralRules` and `ListFormat`.
 - A host name that has other than ASCII characters or an `xn--` label is refused beyond 1,024 bytes.
+
+## Where `Intl` differs from Node
+
+Node 22 formats with ICU and the same CLDR 48, and served as the reference. ECMA-402 leaves much of the text to
+the implementation, and BloodJS writes these cases otherwise on purpose:
+
+- A `timeZone` stays as given, so `Asia/Kolkata` does not become `Asia/Calcutta`.
+- A plain space stands before AM and PM in `formatToParts` too, where Node has U+202F.
+- A currency's own number of decimals applies only in standard notation, as ECMA-402 says.
+- English in countries such as Germany writes currencies with that country's marks, as CLDR says.
+- `pluralCategories` come in the order zero, one, two, few, many, other.
+- A fraction of a second always shows when asked for. Node drops it beside some other fields.
+
+## Speed
+
+IsoJS's `conformance/bench` programs compare the two engines. A `--lto=full` release build of BloodJS and a plain
+`go build` of IsoJS ran in turn on the same machine, a Ryzen 9 5950X that had other work, with a load near 30 on its
+32 threads. The times are the medians of 21 runs of the whole process. The rates are the medians of 7 processes that
+each repeat the program for one second. IsoJS keeps dead objects unless it runs with `-collect`, so its rate is the
+better one of the two modes.
+
+| Program | BloodJS ms | IsoJS ms | BloodJS runs/s | IsoJS runs/s | Throughput ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `array_push_map_filter` | 22.9 | 34.1 | 61.0 | 61.3 | 1.00 |
+| `array_sort_numbers` | 20.3 | 10.8 | 65.3 | 227.5 | 0.29 |
+| `async_await_loop` | 9.8 | 8.8 | 283.7 | 438.0 | 0.65 |
+| `class_methods` | 22.2 | 24.5 | 55.7 | 57.3 | 0.97 |
+| `closure_calls` | 20.7 | 21.4 | 61.7 | 73.8 | 0.84 |
+| `fib_recursive` | 9.7 | 11.4 | 159.0 | 178.6 | 0.89 |
+| `generator_loop` | 24.3 | 24.4 | 46.2 | 57.9 | 0.80 |
+| `iterator_helpers` | 26.6 | 47.9 | 42.0 | 29.7 | 1.41 |
+| `json_roundtrip` | 15.5 | 20.3 | 106.7 | 131.0 | 0.81 |
+| `loop_arith` | 24.0 | 17.1 | 41.8 | 74.3 | 0.56 |
+| `map_set_ops` | 35.2 | 30.5 | 46.4 | 67.9 | 0.68 |
+| `object_alloc` | 19.0 | 41.7 | 103.2 | 100.7 | 1.02 |
+| `record_reads` | 13.8 | 13.8 | 116.9 | 116.0 | 1.01 |
+| `regex_scan` | 7.3 | 7.2 | 360.0 | 744.0 | 0.48 |
+| `string_build` | 6.2 | 6.7 | 546.9 | 700.0 | 0.78 |
+| an empty program | 2.8 | 4.9 | | | |
+
+On the geometric mean BloodJS finishes a whole program 1.08 times as fast as IsoJS, and starts in about half the
+time. Without that start it would take 1.16 times as long. Once warm it reaches 0.77 of IsoJS's throughput. It leads
+where a program goes through iterators, and trails most in sorting numbers, scanning with a pattern and bare
+arithmetic. Other work on the machine moves a single row by a tenth or more, so read small differences as ties.
 
 ## Milestones
 
@@ -262,6 +325,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 3. **Embedding** (done): sessions, host functions that answer now or later, timers, `fetch`, and modules a host
    supplies.
 4. **Resumption** (done): snapshots of a session between turns, or while one waits.
-5. **Web and Node library**: the rest of `Intl`, and names of months and zones beyond English.
+5. **Web and Node library**: `Intl` for numbers, dates, time zones, relative times, lists, plurals and the order of
+   texts (done). Ranges, durations and names in more languages are open.
 6. **Speed**: measured against IsoJS's `conformance/bench` programs. A release build with `--lto=full` spends
    9 to 24% fewer cycles on them than one without.

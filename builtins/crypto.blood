@@ -49,7 +49,7 @@ priv fn install_subtle_crypto(mut vm: Vm) {
     let subtle = add_obj(mut vm.heap, .Some(sp), .SubtleCrypto)
     let ck = name(mut vm.heap, "crypto")
     if find_data(vm, vm.realm.global, ck) is .Some(.Object(c)) {
-        add_prop(mut vm.heap, c, name(mut vm.heap, "subtle"), .Object(subtle), F_ALL)
+        add_prop(mut vm.heap, c, name(mut vm.heap, "subtle"), .Object(subtle), F_HIDDEN)
     }
     install_intl(mut vm)
 }

@@ -171,7 +171,8 @@ pub enum Kind {
     /// `items` holds compiled component patterns, regexps, group name arrays, and hasRegExpGroups.
     UrlPattern
     BroadcastChannel
-    IntlRelativeTimeFormat
+    /// A row of `formats`. `items` holds the function its getter gave, if any.
+    IntlFormat(u32)
     IntlDisplayNames
     MessageChannel
     MessagePort
@@ -185,8 +186,6 @@ pub enum Kind {
     SubtleCrypto
     CryptoKey
     IntlLocale
-    IntlPluralRules
-    IntlListFormat
     /// Goes through a list of pairs. `items` holds the list, or nothing once it is done.
     PairIter { at: u32, mode: IterMode }
     /// `items` holds the getter and the setter.
@@ -263,6 +262,7 @@ pub struct Heap {
     priv promises: Pool<PromiseData>
     priv coroutines: Pool<Coroutine>
     priv regexps: Pool<RegExpData>
+    priv formats: Pool<Format>
     priv buffers: Pool<ByteData>
     priv views: Pool<View>
     priv weak_refs: Pool<WeakRefData>
@@ -296,7 +296,7 @@ impl std.Default for Value { fn default() -> Self { .Undefined } }
 pub fn Heap.new() -> Heap {
     let h = Heap {
         objs: Arena.new(), strs: Arena.new(), cells: Arena.new(), bigs: Arena.new()
-        closures: Pool.new(), maps: Pool.new(), promises: Pool.new(), coroutines: Pool.new(), regexps: Pool.new()
+        closures: Pool.new(), maps: Pool.new(), promises: Pool.new(), coroutines: Pool.new(), regexps: Pool.new(), formats: Pool.new()
         buffers: Pool.new(), views: Pool.new(), weak_refs: Pool.new(), registries: Pool.new(), pending_finalizers: [], pending_finalizer_head: 0, pending_finalizer_live: 0, buffer_bytes: 0
         shapes: [std.Default.default()], free_shapes: [], retired: [], symbols: [], free_symbols: []
         atoms: Atoms { table: Vec.filled(1024, 0), count: 0 }, units: [], blank: .Ascii(""), debt: 0, fuel: 0, epoch: 1

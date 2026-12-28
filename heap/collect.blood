@@ -327,6 +327,7 @@ priv fn release_row(mut h: Heap, at: u64) {
         .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => h.coroutines.release(row)
         .Promise(row) => h.promises.release(row)
         .RegExp(row) => h.regexps.release(row)
+        .IntlFormat(row) => h.formats.release(row)
         .ArrayBuffer(row) => {
             h.buffer_bytes -= h.buffers.rows[row].bytes.len()
             h.buffers.release(row)
@@ -374,6 +375,7 @@ priv fn own_bytes(kind: Kind) -> u64 {
         .FinalizationRegistry(_) => 48
         .Generator(_) | .AsyncGenerator(_) | .Coroutine(_) => 208
         .RegExp(_) => 160
+        .IntlFormat(_) => 560
         _ => 0
     }
 }
@@ -402,6 +404,10 @@ priv fn row_bytes(h: Heap, kind: Kind) -> u64 {
             h.coroutines.rows[row].stack.len() * 16 + h.coroutines.rows[row].tries.len() * 8 + h.coroutines.rows[row].queue.len() * 40
         }
         .RegExp(row) => regexp_bytes(h.regexps.rows[row])
+        .IntlFormat(row) => match h.formats.rows[row] {
+            .Number(f) => f.powers.len() + f.around.len()
+            _ => 0
+        }
         _ => 0
     }
 }

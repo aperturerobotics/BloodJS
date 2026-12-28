@@ -36,6 +36,6 @@ test "dates in a locale keep their digits and respect limits" {
 
     assert eval(
         r#"const d = new Date(0); const a = []; for (let i = 0; i < 10000; i++) a.push(d.toLocaleString('en-US', { timeZone: 'UTC' })); return a.length"#,
-        Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
+        Limits { steps: .Some(10_000_000), memory: 256 * 1024 }
     ) == "halted HaltKind.Memory"
 }

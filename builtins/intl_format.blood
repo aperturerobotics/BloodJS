@@ -1,0 +1,663 @@
+/// The formatters of `Intl`: `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `ListFormat` and `RelativeTimeFormat`.
+/// An object of any of them owns a row of `formats` with its options as they were read, and its first item is the function
+/// that its getter `format` or `compare` gave.
+namespace js
+
+@derive(Copy, Eq) priv enum FormatClass { Number, Date, Collate, Plural, List, Relative }
+
+priv const FORMAT_CLASSES: [(FormatClass, str); 6] = [
+    (.Number, "NumberFormat"), (.Date, "DateTimeFormat"), (.Collate, "Collator"), (.Plural, "PluralRules"), (.List, "ListFormat"), (.Relative, "RelativeTimeFormat")
+]
+
+@derive(bind.Pack)
+priv enum Format {
+    None
+    Number(NumberForm)
+    Date(DateForm)
+    Collate(CollateForm)
+    /// Whether it is for ordinal numbers.
+    Plural(NumberForm, bool)
+    List(ListForm)
+    Relative(RelativeForm)
+}
+
+impl std.Default for Format { fn default() -> Self { .None } }
+
+@derive(bind.Pack)
+priv struct CollateForm {
+    tag: str
+    collation: Collation
+    /// The row of [[LETTER_ORDERS]].
+    tailoring: Option<u64>
+    kind: str
+    /// As in [[CASES_FIRST]].
+    first: u64
+    search: bool
+}
+
+@derive(bind.Pack)
+priv struct ListForm { tag: str, row: u64, kind: u64, width: u64 }
+
+@derive(bind.Pack)
+priv struct RelativeForm { width: u64, auto: bool, number: NumberForm }
+
+priv const LIST_KINDS: [str; 3] = ["conjunction", "disjunction", "unit"]
+priv const TEXT_WIDTHS: [str; 3] = ["long", "short", "narrow"]
+priv const WIDTH_KEYS: [str; 3] = ["4", "3", "5"]
+priv const CASES_FIRST: [str; 3] = ["upper", "lower", "false"]
+priv const PLURAL_CHOICES: [str; 11] = [
+    "localeMatcher", "type", "minimumIntegerDigits", "minimumFractionDigits", "maximumFractionDigits", "minimumSignificantDigits"
+    "maximumSignificantDigits", "roundingIncrement", "roundingMode", "roundingPriority", "trailingZeroDisplay"
+]
+
+/// Adds the classes to `intl`, the object that becomes the global `Intl`.
+priv fn install_formats(mut vm: Vm, intl: ObjId) {
+    for i in 0..FORMAT_CLASSES.len() {
+        let class = FORMAT_CLASSES[i].0
+        let title = FORMAT_CLASSES[i].1
+        let which = Value.Num(i.to_f64())
+        let proto = proto_object(mut vm, vm.realm.object)
+        let ctor = native_fn(mut vm, title, 0, .FormatConstructor, [.Object(proto), which])
+        add_prop(mut vm.heap, ctor, K_PROTOTYPE, .Object(proto), F_NONE)
+        add_prop(mut vm.heap, proto, K_CONSTRUCTOR, .Object(ctor), F_HIDDEN)
+        format_method(mut vm, ctor, "supportedLocalesOf", 1, .FormatSupported, which)
+        format_method(mut vm, proto, "resolvedOptions", 0, .FormatOptions, which)
+        if class == .Plural {
+            format_method(mut vm, proto, "select", 1, .PluralSelect, which)
+            format_method(mut vm, proto, "selectRange", 2, .PluralSelectRange, which)
+        } else if class == .List || class == .Relative {
+            let count: u8 = if class == .List { 1 } else { 2 }
+            format_method(mut vm, proto, "format", count, .FormatText, which)
+            format_method(mut vm, proto, "formatToParts", count, .FormatParts, which)
+        } else {
+            let name_of = if class == .Collate { "compare" } else { "format" }
+            let f = native_fn(mut vm, "get $name_of", 0, .FormatBinder, [which])
+            let pair = accessor_pair(mut vm, .Object(f), .Undefined)
+            add_prop(mut vm.heap, proto, name(mut vm.heap, name_of), pair, Flags { bits: CONFIGURABLE | ACCESSOR })
+            if class != .Collate { format_method(mut vm, proto, "formatToParts", 1, .FormatParts, which) }
+        }
+        tag(mut vm, proto, "Intl.$title")
+        add_prop(mut vm.heap, intl, name(mut vm.heap, title), .Object(ctor), F_HIDDEN)
+    }
+    format_method(mut vm, intl, "supportedValuesOf", 1, .IntlSupportedValuesOf, .Undefined)
+}
+
+priv fn format_method(mut vm: Vm, o: ObjId, title: str, length: u8, n: Native, which: Value) {
+    let f = native_fn(mut vm, title, length, n, [which])
+    add_prop(mut vm.heap, o, name(mut vm.heap, title), .Object(f), F_HIDDEN)
+}
+
+priv fn captured_class(vm: Vm, a: Args, i: u64) -> u64 { if captured(vm, a, i) is .Num(n) { n.to_u64() } else { 0 } }
+
+/// The row of the formatter that a method of class `which` is called on.
+priv fn this_format(mut vm: Vm, code: Code, a: Args, which: u64, method: str) -> (ObjId, u32) fails { Fault } {
+    if this_of(vm, a) is .Object(o) {
+        if kind_of(vm.heap, o) is .IntlFormat(row) {
+            let class: FormatClass = match vm.heap.formats.rows[row] {
+                .None | .Number(_) => .Number
+                .Date(_) => .Date
+                .Collate(_) => .Collate
+                .Plural(_, _) => .Plural
+                .List(_) => .List
+                .Relative(_) => .Relative
+            }
+            if class == FORMAT_CLASSES[which].0 { return (o, row) }
+        }
+    }
+    fail type_error(mut vm, code, "Intl.${FORMAT_CLASSES[which].1}.prototype.$method called on incompatible receiver.")
+}
+
+// Making one.
+
+priv fn format_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let which = captured_class(vm, a, 1)
+    let class = FORMAT_CLASSES[which].0
+    let title = FORMAT_CLASSES[which].1
+    if a.target is .Undefined && (class == .Plural || class == .List || class == .Relative) {
+        fail type_error(mut vm, code, "Constructor Intl.$title requires 'new'.")
+    }
+    let usual = captured_proto(vm, a)
+    let floor = vm.roots.len()
+    let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
+    let l = chosen_locale(mut vm, code, arg(vm, a, 0))?
+    let v = arg(vm, a, 1)
+    let form: Format = match class {
+        .Number => .Number(number_form(mut vm, code, l, v)?)
+        .Date => .Date(date_form(mut vm, code, l, v, .Any)?)
+        .Collate => .Collate(collate_form(mut vm, code, l, v)?)
+        .Plural => plural_format(mut vm, code, l, v)?
+        .List => .List(list_form(mut vm, code, l, v)?)
+        .Relative => .Relative(relative_form(mut vm, code, l, v)?)
+    }
+    tick(mut vm, code)?
+    let row = vm.heap.formats.add(move form)
+    let o = add_obj(mut vm.heap, .Some(proto), .IntlFormat(row))
+    vm.roots.truncate(floor)
+    .Object(o)
+}
+
+/// The language tag a formatter says it uses: `base`, with those keywords of the tag it was given that had an effect. Each of
+/// `keys` is a keyword, what the tag set it to, and what holds.
+priv fn resolved_tag(base: str, keys: [(str, str, str)]) -> str {
+    let out = base.clone()
+    let any = false
+    for k in keys {
+        if k.1.is_empty() || k.1 != k.2 { continue }
+        if !any { out.push("-u") }
+        any = true
+        out.push("-${k.0}")
+        if k.1 != "true" { out.push("-${k.1}") }
+    }
+    out
+}
+
+/// The tag and the row of [[LOCALE_TEXTS]] for `l`, or those of English when it has none.
+priv fn texts_of(l: Locale) -> (str, u64) { nearest_text(l) ?? ("en-US", text_row("en") ?? ROOT_TEXT) }
+
+priv fn collate_form(mut vm: Vm, code: Code, move l: Locale, v: Value) -> CollateForm needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let asked = l.collation.clone()
+    let (c, usage, first) = read_collation(mut vm, code, mut l, v, "")?
+    vm.roots.truncate(floor)
+    let base = texts_of(l).0
+    let tailoring = tailoring_of(l.language, l.collation)
+    let kind = if !l.collation.is_empty() && tailoring is .Some(i) && LETTER_ORDERS[i].0 == "${l.language}-${l.collation}" { l.collation.clone() } else { "default" }
+    let tag = resolved_tag(base, [("co", asked, kind.clone()), ("kf", l.first.clone(), CASES_FIRST[first].clone()), ("kn", l.numeric.clone(), if c.numeric { "true" } else { "false" })])
+    CollateForm { tag, collation: c, tailoring, kind, first, search: usage == 1 }
+}
+
+priv fn plural_format(mut vm: Vm, code: Code, l: Locale, v: Value) -> Format needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let f = plain_form(l.clone())
+    let (base, row) = texts_of(l)
+    f.tag = base
+    f.row = row
+    let c = read_choices(mut vm, code, v, PLURAL_CHOICES)?
+    let _ = choose(mut vm, code, c[0], "localeMatcher", ["lookup", "best fit"])?
+    let ordinal = choose(mut vm, code, c[1], "type", ["cardinal", "ordinal"])? == .Some(1)
+    read_digits_choices(mut vm, code, mut f, c[2..11])?
+    vm.roots.truncate(floor)
+    .Plural(move f, ordinal)
+}
+
+/// Options that have to be an object if they are given.
+priv fn object_choices(mut vm: Vm, code: Code, v: Value, names: [str], title: str) -> Vec<Value> needs { Host } fails { Fault } {
+    if !(v is .Undefined | .Object(_)) { fail type_error(mut vm, code, "Intl.$title options must be an object.") }
+    read_choices(mut vm, code, v, names)?
+}
+
+priv fn list_form(mut vm: Vm, code: Code, l: Locale, v: Value) -> ListForm needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let c = object_choices(mut vm, code, v, ["localeMatcher", "type", "style"], "ListFormat")?
+    let _ = choose(mut vm, code, c[0], "localeMatcher", ["lookup", "best fit"])?
+    let kind = choose(mut vm, code, c[1], "type", LIST_KINDS)? ?? 0
+    let width = choose(mut vm, code, c[2], "style", TEXT_WIDTHS)? ?? 0
+    vm.roots.truncate(floor)
+    let (tag, row) = texts_of(l)
+    ListForm { tag, row, kind, width }
+}
+
+priv fn relative_form(mut vm: Vm, code: Code, l: Locale, v: Value) -> RelativeForm needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let c = read_choices(mut vm, code, v, ["localeMatcher", "numberingSystem", "style", "numeric"])?
+    let _ = choose(mut vm, code, c[0], "localeMatcher", ["lookup", "best fit"])?
+    let asked = ""
+    if !(c[1] is .Undefined) {
+        asked = keyword_text(mut vm, code, c[1])? ?? fail range_error(mut vm, code, "numberingSystem is not a well-formed numbering system value")
+    }
+    let width = choose(mut vm, code, c[2], "style", TEXT_WIDTHS)? ?? 0
+    let auto = choose(mut vm, code, c[3], "numeric", ["always", "auto"])? == .Some(1)
+    vm.roots.truncate(floor)
+    let number = plain_form(l.clone())
+    let (base, row) = texts_of(l)
+    number.row = row
+    settle_number_form(mut number, asked)
+    number.tag = resolved_tag(base, [("nu", l.numbers.clone(), number.system.clone())])
+    RelativeForm { width, auto, number }
+}
+
+// Methods.
+
+/// The getter `format` or `compare`, whose function stays the same.
+priv fn format_binder(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    let which = captured_class(vm, a, 0)
+    let (o, _) = this_format(mut vm, code, a, which, if FORMAT_CLASSES[which].0 == .Collate { "compare" } else { "format" })?
+    if vm.heap.objs.get(o).items.len() > 0 { return item(vm.heap, o, 0) }
+    let f = native_fn(mut vm, "", if FORMAT_CLASSES[which].0 == .Collate { 2 } else { 1 }, .FormatBound, [.Object(o)])
+    set_items(mut vm.heap, o, [.Object(f)])
+    .Object(f)
+}
+
+priv fn format_bound(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = captured(vm, a, 0) else { return .Undefined }
+    let .IntlFormat(row) = kind_of(vm.heap, o) else { return .Undefined }
+    if vm.heap.formats.rows[row] is .Collate(f) {
+        let c = f.collation
+        let tailoring = f.tailoring
+        let x = arg_str(mut vm, code, a, 0)?
+        let y = arg_str(mut vm, code, a, 1)?
+        return compare_texts(mut vm, code, x, y, c, tailoring)?
+    }
+    let p = format_value(mut vm, code, row, arg(vm, a, 0))?
+    made_text(mut vm, code, Text.of(p.text))?
+}
+
+/// The text a number or date formatter makes of `v`.
+priv fn format_value(mut vm: Vm, code: Code, row: u32, v: Value) -> Parts needs { Host } fails { Fault } {
+    if vm.heap.formats.rows[row] is .Date(_) {
+        let t = if v is .Undefined { Host.now_ms().floor() } else { time_clip(to_number(mut vm, code, v)?) }
+        if t.is_nan() { fail range_error(mut vm, code, "Invalid time value") }
+        spend(mut vm.heap, 20)
+        return if vm.heap.formats.rows[row] is .Date(f) { write_date(f, t) } else { no_parts() }
+    }
+    let x = read_amount(mut vm, code, v)?
+    spend(mut vm.heap, 10)
+    if vm.heap.formats.rows[row] is .Number(f) { write_number(f, x.negative, x.places, x.shown) } else { no_parts() }
+}
+
+priv fn format_text(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let which = captured_class(vm, a, 0)
+    let (o, row) = this_format(mut vm, code, a, which, "format")?
+    if FORMAT_CLASSES[which].0 == .Relative {
+        let (p, _) = write_relative(mut vm, code, row, a)?
+        return str_value(mut vm.heap, p.text)
+    }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let list = collect_string_list(mut vm, code, arg(vm, a, 0))?
+    let n = vm.heap.objs.get(list).items.len()
+    let out = TextBuilder.new()
+    for i in 0..n {
+        tick(mut vm, code)?
+        if i > 0 { out.push_str(list_joint(mut vm, row, list, i, n)) }
+        if item(vm.heap, list, i) is .Str(s) { out.push_text(flat_text(mut vm, s)) }
+        if out.len() > MAX_STRING { fail too_long(mut vm, code) }
+    }
+    let res = made_text(mut vm, code, out.finish())?
+    vm.roots.truncate(floor)
+    res
+}
+
+priv fn format_parts(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let which = captured_class(vm, a, 0)
+    let class = FORMAT_CLASSES[which].0
+    let (o, row) = this_format(mut vm, code, a, which, "formatToParts")?
+    if class == .Relative {
+        let (p, unit) = write_relative(mut vm, code, row, a)?
+        return parts_value(mut vm, code, p, "unit", unit)?
+    }
+    if class != .List {
+        let p = format_value(mut vm, code, row, arg(vm, a, 0))?
+        return parts_value(mut vm, code, p)?
+    }
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let list = collect_string_list(mut vm, code, arg(vm, a, 0))?
+    let n = vm.heap.objs.get(list).items.len()
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let here = vm.roots.len()
+    for i in 0..n {
+        if i > 0 {
+            let s = list_joint(mut vm, row, list, i, n)
+            if !s.is_empty() {
+                let joint = hold(mut vm, str_value(mut vm.heap, s))
+                push_list_part(mut vm, code, out, "literal", joint)?
+            }
+        }
+        push_list_part(mut vm, code, out, "element", item(vm.heap, list, i))?
+        vm.roots.truncate(here)
+    }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+priv fn push_list_part(mut vm: Vm, code: Code, out: ObjId, kind: str, v: Value) needs { Host } fails { Fault } {
+    tick(mut vm, code)?
+    let o = hold_obj(mut vm, new_object(mut vm))
+    put_text(mut vm, o, "type", kind)
+    put_value(mut vm, o, "value", v)
+    append_item(mut vm, code, out, .Object(o))?
+}
+
+priv fn first_units(mut vm: Vm, s: StrId, n: u64) -> str {
+    let t = flat_text(mut vm, s)
+    t.slice(0, std.num.min(t.len(), n)).to_utf8()
+}
+
+/// What stands before item `i` of the `n` in `list`.
+priv fn list_joint(mut vm: Vm, row: u32, list: ObjId, i: u64, n: u64) -> str {
+    let .List(f) = vm.heap.formats.rows[row] else { return "" }
+    let last = i == n - 1
+    let forms = find_text(f.row, .Words, "L${["a", "o", "u"][f.kind]}${WIDTH_KEYS[f.width]}")
+    let p = list_item(forms, if n == 2 { 3 } else if i == 1 { 0 } else if last { 2 } else { 1 })
+    let from = (index_in(p, "@", 0) ?? 0) + 1
+    let out = p[from..index_in(p, "#", 0) ?? p.len()].clone()
+    let language = f.tag.split("-")[0].clone()
+    if !last || language != "es" && language != "he" { return out }
+
+    // Some words change before some sounds.
+    let next = if item(vm.heap, list, i) is .Str(s) { first_units(mut vm, s, 3) } else { "" }
+    if language == "he" {
+        let hebrew = false
+        for c in next.chars() {
+            hebrew = c >= 0x5d0 && c <= 0x5ea
+            break
+        }
+        return if out.ends_with(" ו") && !hebrew { "$out-" } else { out }
+    }
+    next = std.text.lower(next)
+    if out == " y " && (next.starts_with("i") || next.starts_with("hi") && !next.starts_with("hia") && !next.starts_with("hie")) { return " e " }
+    if out == " o " && (next.starts_with("o") || next.starts_with("ho") || next.starts_with("8")) { return " u " }
+    if out == " o " && next.starts_with("11") {
+        let whole = if item(vm.heap, list, i) is .Str(s) { first_units(mut vm, s, 4) } else { "" }
+        if whole.len() == 2 || whole.byte(2) == ' ' { return " u " }
+    }
+    out
+}
+
+priv fn collect_string_list(mut vm: Vm, code: Code, v: Value) -> ObjId needs { Host } fails { Fault } {
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    if v is .Undefined { return out }
+    let at = iter_operands(mut vm, code, v)?
+    while iter_next(mut vm, code, at)? is .Some(raw) {
+        let step_floor = vm.roots.len()
+        let x = hold(mut vm, raw)
+        tick(mut vm, code)?
+        if !(x is .Str(_)) {
+            iter_close_quiet(mut vm, code, at)?
+            drop_values(mut vm, 2)
+            vm.roots.truncate(step_floor)
+            fail type_error(mut vm, code, "Intl.ListFormat iterable elements must be strings.")
+        }
+        append_item(mut vm, code, out, x)?
+        vm.roots.truncate(step_floor)
+    }
+    drop_values(mut vm, 2)
+    out
+}
+
+// Relative times.
+
+priv const TIME_UNITS: [str; 8] = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"]
+
+/// The text for the two arguments, and the unit without a plural.
+priv fn write_relative(mut vm: Vm, code: Code, row: u32, a: Args) -> (Parts, str) needs { Host } fails { Fault } {
+    let n = to_number(mut vm, code, arg(vm, a, 0))?
+    let given = to_text(mut vm, code, arg(vm, a, 1))?.to_utf8()
+    let unit = for u in TIME_UNITS { if given == u || given.len() == u.len() + 1 && given.starts_with(u) && given.ends_with("s") { break u.clone() } } else { "" }
+    if unit.is_empty() { fail range_error(mut vm, code, "Invalid unit argument for format() '$given'") }
+    if !n.is_finite() { fail range_error(mut vm, code, "Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()") }
+    spend(mut vm.heap, 20)
+    let out = no_parts()
+    let .Relative(f) = vm.heap.formats.rows[row] else { return (out, unit) }
+    let forms = find_text(f.number.row, .Words, "R${WIDTH_KEYS[f.width]}$unit")
+    let x = amount_of(n)
+    if f.auto && n.abs() <= 2.0 && n == n.trunc() {
+        let phrase = list_item(forms, (n + 2.0).to_u64())
+        if !phrase.is_empty() {
+            add_part(mut out, .Literal, phrase)
+            return (out, unit)
+        }
+    }
+    let w = written(f.number, x.places, false)
+    let form = plural_form(list_item(forms, if x.negative { 5 } else { 6 }), plural_of(f.number.l, PLURAL_RULES, operands_of(w.whole, w.tail, 0)))
+    let at = index_in(form, "@", 0) ?? form.len()
+    add_part(mut out, .Literal, form[0..at])
+    if at < form.len() {
+        let digits = write_number(f.number, false, x.places, .None)
+        let from: u64 = 0
+        for e in digits.ends {
+            add_part(mut out, e.0, digits.text[from..e.1])
+            from = e.1
+        }
+        add_part(mut out, .Literal, form[at + 1..])
+    }
+    (out, unit)
+}
+
+// Plurals.
+
+priv fn rules_of(l: Locale, ordinal: bool) -> str { if ordinal { plural_rules(l, ORDINAL_RULES) } else { plural_rules(l, PLURAL_RULES) } }
+
+/// The category of `x`, and how it is written.
+priv fn category_of(f: NumberForm, ordinal: bool, x: Amount) -> (u8, str) {
+    if x.shown is .Some(_) { return ('x', if x.shown == .Some(.Nan) { "NaN" } else { "∞" }) }
+    let w = written(f, x.places, x.negative)
+    let c = plural_in(rules_of(f.l, ordinal), operands_of(w.whole, w.tail, 0))
+    (c, "${if x.negative { "-" } else { "" }}${w.whole}.${w.tail}")
+}
+
+priv fn plural_select(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, row) = this_format(mut vm, code, a, captured_class(vm, a, 0), "select")?
+    let x = amount_of(to_number(mut vm, code, arg(vm, a, 0))?)
+    spend(mut vm.heap, 10)
+    let c = if vm.heap.formats.rows[row] is .Plural(f, ordinal) { category_of(f, ordinal, x).0 } else { 'x' }
+    str_value(mut vm.heap, plural_name(c))
+}
+
+priv fn plural_select_range(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, row) = this_format(mut vm, code, a, captured_class(vm, a, 0), "selectRange")?
+    if arg(vm, a, 0) is .Undefined || arg(vm, a, 1) is .Undefined { fail type_error(mut vm, code, "Intl.PluralRules.selectRange requires start and end.") }
+    let n = to_number(mut vm, code, arg(vm, a, 0))?
+    let m = to_number(mut vm, code, arg(vm, a, 1))?
+    if n.is_nan() || m.is_nan() { fail range_error(mut vm, code, "Intl.PluralRules.selectRange received NaN.") }
+    spend(mut vm.heap, 20)
+    let c: u8 = 'x'
+    if vm.heap.formats.rows[row] is .Plural(f, ordinal) {
+        let from = category_of(f, ordinal, amount_of(n))
+        let to = category_of(f, ordinal, amount_of(m))
+        c = to.0
+        if from.1 == to.1 { c = from.0 } else {
+            for r in RANGE_PLURALS {
+                if !r.0.contains(" ${f.l.language} ") { continue }
+                c = 'x'
+                for x in r.1.split(" ") { if x.byte(0) == from.0 && x.byte(1) == to.0 { c = x.byte(2) } }
+            }
+        }
+    }
+    str_value(mut vm.heap, plural_name(c))
+}
+
+// Options as they were read.
+
+priv fn format_options(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let (_, row) = this_format(mut vm, code, a, captured_class(vm, a, 0), "resolvedOptions")?
+    let floor = vm.roots.len()
+    let o = hold_obj(mut vm, new_object(mut vm))
+    let list: Vec<(str, OptionValue)> = []
+    match vm.heap.formats.rows[row] {
+        .Number(f) => number_options(f, mut list)
+        .Date(f) => date_options(f, mut list)
+        .Collate(f) => {
+            let c = f.collation
+            list.push(("locale", .Text(f.tag.clone())))
+            list.push(("usage", .Text(if f.search { "search" } else { "sort" })))
+            list.push(("sensitivity", .Text(match c.sensitivity { .Base => "base", .Accent => "accent", .Case => "case", .Variant => "variant" })))
+            list.push(("ignorePunctuation", .Flag(c.skip_marks)))
+            list.push(("collation", .Text(f.kind.clone())))
+            list.push(("numeric", .Flag(c.numeric)))
+            list.push(("caseFirst", .Text(CASES_FIRST[f.first].clone())))
+        }
+        .Plural(f, ordinal) => {
+            list.push(("locale", .Text(f.tag.clone())))
+            list.push(("type", .Text(if ordinal { "ordinal" } else { "cardinal" })))
+            digits_options(f, mut list)
+            let names: Vec<str> = []
+            let rules = ";${rules_of(f.l, ordinal)}"
+            for c in PLURAL_LETTERS {
+                let mark = ";"
+                mark.push_char(std.text.Char(c.to_u32()))
+                if c == 'x' || rules.contains(mark) { names.push(plural_name(c)) }
+            }
+            list.push(("pluralCategories", .List(names)))
+            rounding_options(f, mut list)
+        }
+        .List(f) => {
+            list.push(("locale", .Text(f.tag.clone())))
+            list.push(("type", .Text(LIST_KINDS[f.kind].clone())))
+            list.push(("style", .Text(TEXT_WIDTHS[f.width].clone())))
+        }
+        .Relative(f) => {
+            list.push(("locale", .Text(f.number.tag.clone())))
+            list.push(("style", .Text(TEXT_WIDTHS[f.width].clone())))
+            list.push(("numeric", .Text(if f.auto { "auto" } else { "always" })))
+            list.push(("numberingSystem", .Text(f.number.system.clone())))
+        }
+        .None => {}
+    }
+    for x in list {
+        match x.1 {
+            .Text(s) => put_text(mut vm, o, x.0, s)
+            .Flag(b) => put_value(mut vm, o, x.0, .Bool(b))
+            .Count(n) => put_value(mut vm, o, x.0, .Num(n.to_f64()))
+            .List(names) => {
+                let l = text_array(mut vm, code, names)?
+                put_value(mut vm, o, x.0, l)
+            }
+        }
+    }
+    vm.roots.truncate(floor)
+    .Object(o)
+}
+
+/// The value of an option.
+priv enum OptionValue { Text(str), Flag(bool), Count(u64), List(Vec<str>) }
+
+/// A held array of texts.
+priv fn text_array(mut vm: Vm, code: Code, names: [str]) -> Value needs { Host } fails { Fault } {
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let floor = vm.roots.len()
+    for n in names {
+        let v = hold(mut vm, str_value(mut vm.heap, n))
+        append_item(mut vm, code, out, v)?
+        vm.roots.truncate(floor)
+    }
+    .Object(out)
+}
+
+priv fn digits_options(f: NumberForm, mut list: Vec<(str, OptionValue)>) {
+    list.push(("minimumIntegerDigits", .Count(f.whole)))
+    if f.precision != .Significant {
+        list.push(("minimumFractionDigits", .Count(f.lo)))
+        list.push(("maximumFractionDigits", .Count(f.hi)))
+    }
+    if f.precision != .Fraction {
+        list.push(("minimumSignificantDigits", .Count(f.sig_lo)))
+        list.push(("maximumSignificantDigits", .Count(f.sig_hi)))
+    }
+}
+
+priv fn rounding_options(f: NumberForm, mut list: Vec<(str, OptionValue)>) {
+    list.push(("roundingIncrement", .Count(f.step)))
+    let mode: u64 = 0
+    for i in 0..ROUNDINGS.len() { if ROUNDINGS[i] == f.rounding { mode = i } }
+    list.push(("roundingMode", .Text(ROUNDING_NAMES[mode].clone())))
+    list.push(("roundingPriority", .Text(if f.precision == .More { "morePrecision" } else if f.precision == .Less { "lessPrecision" } else { "auto" })))
+    list.push(("trailingZeroDisplay", .Text(if f.strip { "stripIfInteger" } else { "auto" })))
+}
+
+priv fn number_options(f: NumberForm, mut list: Vec<(str, OptionValue)>) {
+    list.push(("locale", .Text(f.tag.clone())))
+    list.push(("numberingSystem", .Text(f.system.clone())))
+    list.push(("style", .Text(match f.style { .Decimal => "decimal", .Percent => "percent", .Currency => "currency", .Unit => "unit" })))
+    if f.style == .Currency {
+        list.push(("currency", .Text(f.money.clone())))
+        list.push(("currencyDisplay", .Text(MONEY_SHOWN[f.shown].clone())))
+        list.push(("currencySign", .Text(if f.accounting { "accounting" } else { "standard" })))
+    }
+    if f.style == .Unit {
+        list.push(("unit", .Text(f.unit.clone())))
+        list.push(("unitDisplay", .Text(UNIT_WIDTHS[f.unit_width].clone())))
+    }
+    digits_options(f, mut list)
+    list.push(("useGrouping", match f.grouping { .Never => .Flag(false), .Auto => .Text("auto"), .Always => .Text("always"), .Min2 => .Text("min2") }))
+    list.push(("notation", .Text(match f.notation { .Standard => "standard", .Scientific => "scientific", .Engineering => "engineering", .Compact => "compact" })))
+    if f.notation == .Compact { list.push(("compactDisplay", .Text(if f.long { "long" } else { "short" }))) }
+    let sign: u64 = 0
+    for i in 0..SIGNS_SHOWN.len() { if SIGNS_SHOWN[i] == f.sign { sign = i } }
+    list.push(("signDisplay", .Text(SIGN_NAMES[sign].clone())))
+    rounding_options(f, mut list)
+}
+
+priv fn date_options(f: DateForm, mut list: Vec<(str, OptionValue)>) {
+    list.push(("locale", .Text(f.tag.clone())))
+    list.push(("calendar", .Text(f.calendar.clone())))
+    list.push(("numberingSystem", .Text(f.system.clone())))
+    list.push(("timeZone", .Text(f.zone.name.clone())))
+    let hour = hour_letter(f.pattern)
+    if hour != 0 {
+        for i in 0..4u64 { if CYCLE_LETTERS[i].byte(0) == hour { list.push(("hourCycle", .Text(HOUR_CYCLES[i].clone()))) } }
+        list.push(("hour12", .Flag(hour == 'h' || hour == 'K')))
+    }
+    if f.day_style is .None && f.time_style is .None {
+        let fields = pattern_fields(f.pattern)
+        for want in [("Ec", "weekday"), ("G", "era"), ("y", "year"), ("ML", "month"), ("d", "day"), ("B", "dayPeriod"), ("hHkK", "hour"), ("m", "minute"), ("s", "second"), ("S", "fractionalSecondDigits"), ("zOv", "timeZoneName")] {
+            for x in fields {
+                let c = std.text.Char(x.letter.to_u32())
+                let letter = ""
+                letter.push_char(c)
+                if !want.0.contains(letter) { continue }
+                if letter == "S" {
+                    list.push((want.1.clone(), .Count(x.size)))
+                    break
+                }
+                let long = x.size == 4
+                let shown = match letter {
+                    "z" => if long { "long" } else { "short" }
+                    "O" => if long { "longOffset" } else { "shortOffset" }
+                    "v" => if long { "longGeneric" } else { "shortGeneric" }
+                    "E" | "c" | "G" | "B" => if long { "long" } else if x.size == 5 { "narrow" } else { "short" }
+                    _ => match x.size { 1 => "numeric", 2 => "2-digit", 4 => "long", 5 => "narrow", _ => "short" }
+                }
+                list.push((want.1.clone(), .Text(shown)))
+                break
+            }
+        }
+    }
+    if f.day_style is .Some(i) { list.push(("dateStyle", .Text(DATE_STYLES[i].clone()))) }
+    if f.time_style is .Some(i) { list.push(("timeStyle", .Text(DATE_STYLES[i].clone()))) }
+}
+
+// What there is.
+
+priv fn format_supported(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let given = hold(mut vm, intl_get_canonical_locales(mut vm, code, a)?)
+    let c = read_choices(mut vm, code, arg(vm, a, 1), ["localeMatcher"])?
+    let _ = choose(mut vm, code, c[0], "localeMatcher", ["lookup", "best fit"])?
+    let names: Vec<str> = []
+    if given is .Object(o) {
+        for i in 0..vm.heap.objs.get(o).items.len() {
+            tick(mut vm, code)?
+            let .Str(s) = item(vm.heap, o, i) else { continue }
+            let tag = flat_text(mut vm, s).to_utf8()
+            if read_locale(tag) is .Some(l) { if nearest_text(l) is .Some(_) { names.push(tag) } }
+        }
+    }
+    let out = text_array(mut vm, code, names)?
+    vm.roots.truncate(floor)
+    out
+}
+
+priv fn intl_supported_values_of(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let key = to_text(mut vm, code, arg(vm, a, 0))?.to_utf8()
+    let names: Vec<str> = []
+    match key {
+        "calendar" => { names = ["buddhist", "gregory", "persian"] }
+        "collation" => { names = ["phonebk", "trad"] }
+        "currency" => { for x in CURRENCIES.trim().split(" ") { names.push(x.clone()) } }
+        "numberingSystem" => {
+            names.push("hanidec")
+            for z in DIGIT_ZEROS { names.push(z.0.clone()) }
+            sort_strs(mut names)
+        }
+        "timeZone" => { for z in ZONES { names.push(z.name.clone()) } }
+        "unit" => { for x in UNITS.trim().split(" ") { names.push(x.clone()) } }
+        _ => fail range_error(mut vm, code, "Invalid key : $key")
+    }
+    spend(mut vm.heap, names.len())
+    let floor = vm.roots.len()
+    let out = text_array(mut vm, code, names)?
+    vm.roots.truncate(floor)
+    out
+}

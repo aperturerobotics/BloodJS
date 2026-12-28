@@ -223,17 +223,23 @@ priv fn string_locale_compare(mut vm: Vm, code: Code, a: Args) -> Value needs { 
     let tailoring: Option<u64> = .None
     if a.count > 1 {
         let l = chosen_locale(mut vm, code, arg(vm, a, 1), "String.localeCompare: ")?
-        c = read_collation(mut vm, code, mut l, arg(vm, a, 2))?
+        c = read_collation(mut vm, code, mut l, arg(vm, a, 2), "String.localeCompare: ")?.0
         tailoring = tailoring_of(l.language, l.collation)
-        if tailoring is .Some(i) && tailoring != vm.tables.own_of {
-            if vm.tables.normal is .None { vm.tables.normal = .Some(Normalizer.new()) }
-            if vm.tables.normal is .Some(n) { vm.tables.own = own_letters(n, LETTER_ORDERS[i].1) }
-            vm.tables.own_of = tailoring
-        }
     }
+    compare_texts(mut vm, code, s, m, c, tailoring)?
+}
+
+/// Compares two strings that are in use, with the letters of row `tailoring` of [[LETTER_ORDERS]].
+priv fn compare_texts(mut vm: Vm, code: Code, s: StrId, m: StrId, c: Collation, tailoring: Option<u64>) -> Value needs { Host } fails { Fault } {
+    if tailoring is .Some(i) && tailoring != vm.tables.own_of {
+        if vm.tables.normal is .None { vm.tables.normal = .Some(Normalizer.new()) }
+        if vm.tables.normal is .Some(n) { vm.tables.own = own_letters(n, LETTER_ORDERS[i].1) }
+        vm.tables.own_of = tailoring
+    }
+    flatten(mut vm.heap, s)
     flatten(mut vm.heap, m)
     let ascii = text_of(vm.heap, s) is .Ascii(_) && text_of(vm.heap, m) is .Ascii(_)
-    if a.count == 1 && text_of(vm.heap, s) is .Ascii(x) && text_of(vm.heap, m) is .Ascii(y) {
+    if tailoring is .None && is_plain(c) && text_of(vm.heap, s) is .Ascii(x) && text_of(vm.heap, m) is .Ascii(y) {
         if collate_ascii(x, y) is .Some(got) {
             spend(mut vm.heap, got.1 / 8)
             return order_value(got.0)
@@ -246,9 +252,11 @@ priv fn string_locale_compare(mut vm: Vm, code: Code, a: Args) -> Value needs { 
     let blank = Normalizer.blank()
     while true {
         let own: [OwnLetter] = if tailoring is .None { [] } else { vm.tables.own }
-        let normal = if !ascii && vm.tables.normal is .Some(n) { n } else { blank }
         let before = order.work
-        let got = collate(mut order, text_of(vm.heap, s), text_of(vm.heap, m), c, own, normal)
+        // The tables are passed on as they are: a binding for either would copy them.
+        let got = if !ascii && vm.tables.normal is .Some(n) { collate(mut order, text_of(vm.heap, s), text_of(vm.heap, m), c, own, n) } else {
+            collate(mut order, text_of(vm.heap, s), text_of(vm.heap, m), c, own, blank)
+        }
         spend(mut vm.heap, (order.work - before) / 8)
         if got is .Some(o) { return order_value(o) }
         tick(mut vm, code)?
@@ -256,24 +264,35 @@ priv fn string_locale_compare(mut vm: Vm, code: Code, a: Args) -> Value needs { 
     .Num(0.0)
 }
 
-/// What a language tag's keywords and the options say about comparing. A collation in the options goes into `l`.
-priv fn read_collation(mut vm: Vm, code: Code, mut l: Locale, v: Value) -> Collation needs { Host } fails { Fault } {
-    let by = "String.localeCompare: "
+priv fn is_plain(c: Collation) -> bool {
+    c.sensitivity == .Variant && !c.numeric && !c.upper_first && !c.skip_marks && !c.dotless && c.ahead.1 == 0
+}
+
+/// What a language tag's keywords and the options say about comparing, with the numbers of the options `usage` and
+/// `caseFirst`. A collation in the options goes into `l`. A mistake starts with `by`.
+priv fn read_collation(mut vm: Vm, code: Code, mut l: Locale, v: Value, by: str) -> (Collation, u64, u64) needs { Host } fails { Fault } {
     let c = read_choices(mut vm, code, v, ["usage", "localeMatcher", "collation", "numeric", "caseFirst", "sensitivity", "ignorePunctuation"])?
-    let _ = choose(mut vm, code, c[0], "${by}usage", ["sort", "search"])?
+    let usage = choose(mut vm, code, c[0], "${by}usage", ["sort", "search"])? ?? 0
     let _ = choose(mut vm, code, c[1], "${by}localeMatcher", ["lookup", "best fit"])?
     if !(c[2] is .Undefined) {
         l.collation = keyword_text(mut vm, code, c[2])? ?? fail range_error(mut vm, code, "${by}collation is not a well-formed collation value")
     }
-    let first = choose(mut vm, code, c[4], "${by}caseFirst", ["upper", "lower", "false"])?
-    Collation {
+    let first = choose(mut vm, code, c[4], "${by}caseFirst", CASES_FIRST)? ?? match l.first {
+        "upper" => 0
+        "lower" => 1
+        "false" => 2
+        _ => if l.language == "da" && usage == 0 { 0 } else { 2 }
+    }
+    let search = usage == 1
+    let out = Collation {
         numeric: if c[3] is .Undefined { l.numeric == "true" } else { truthy(vm, c[3]) }
-        upper_first: match first { .Some(i) => i == 0, .None => l.first == "upper" || l.first.is_empty() && l.language == "da" }
+        upper_first: first == 0
         sensitivity: match choose(mut vm, code, c[5], "${by}sensitivity", ["base", "accent", "case", "variant"])? ?? 3 { 0 => .Base, 1 => .Accent, 2 => .Case, _ => .Variant }
-        skip_marks: if c[6] is .Undefined { l.language == "th" } else { truthy(vm, c[6]) }
-        ahead: script_ahead(l.language)
+        skip_marks: if c[6] is .Undefined { l.language == "th" && !search } else { truthy(vm, c[6]) }
+        ahead: if search || l.script == "Latn" { (0, 0) } else { script_ahead(l.language) }
         dotless: l.language == "tr" || l.language == "az"
     }
+    (out, usage, first)
 }
 
 // Slicing.

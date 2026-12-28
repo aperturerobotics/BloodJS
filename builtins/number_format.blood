@@ -1,0 +1,688 @@
+/// Numbers written for people: `Intl.NumberFormat` and what `toLocaleString` does with numbers and bigints.
+namespace js
+
+@derive(Copy, Eq, bind.Pack) priv enum Grouping { Auto, Always, Min2, Never }
+@derive(Copy, Eq, bind.Pack) priv enum SignShown { Auto, Never, Always, ExceptZero, Negative }
+@derive(Copy, Eq, bind.Pack) priv enum Rounding { Ceil, Floor, Expand, Trunc, HalfCeil, HalfFloor, HalfExpand, HalfTrunc, HalfEven }
+@derive(Copy, Eq, bind.Pack) priv enum Precision { Fraction, Significant, More, Less }
+@derive(Copy, Eq, bind.Pack) priv enum NumberStyle { Decimal, Percent, Currency, Unit }
+@derive(Copy, Eq, bind.Pack) priv enum Notation { Standard, Scientific, Engineering, Compact }
+
+/// How to write a number: the options as they were resolved, and the texts of the locale that they call for.
+@derive(bind.Pack)
+priv struct NumberForm {
+    tag: str
+    l: Locale
+    /// The row of [[LOCALE_TEXTS]].
+    row: u64
+    /// The row of [[NUMBER_MARKS]].
+    marks: u64
+    system: str
+    style: NumberStyle
+    /// The code of the currency, and which of code, symbol, narrow symbol and name to show.
+    money: str
+    shown: u64
+    accounting: bool
+    unit: str
+    /// Whether units are short, narrow or long.
+    unit_width: u64
+    notation: Notation
+    long: bool
+    whole: u64
+    lo: u64
+    hi: u64
+    sig_lo: u64
+    sig_hi: u64
+    precision: Precision
+    step: u64
+    rounding: Rounding
+    strip: bool
+    grouping: Grouping
+    sign: SignShown
+    /// The pattern for positive numbers, and after a tab that for negative ones where they have one.
+    pattern: str
+    symbol: str
+    /// The patterns for each power of ten from three up, for compact numbers.
+    powers: str
+    /// The forms of what goes around the number for a unit or the name of a currency.
+    around: str
+}
+
+priv fn plain_form(move l: Locale) -> NumberForm {
+    NumberForm {
+        tag: "", l, row: ROOT_TEXT, marks: 0, system: "", style: .Decimal, money: "", shown: 1, accounting: false, unit: "", unit_width: 0, notation: .Standard
+        long: false, whole: 1, lo: 0, hi: 3, sig_lo: 1, sig_hi: 21, precision: .Fraction, step: 1, rounding: .HalfExpand, strip: false, grouping: .Auto
+        sign: .Auto, pattern: "#", symbol: "", powers: "", around: ""
+    }
+}
+
+priv const NUMBER_CHOICES: [str; 21] = [
+    "localeMatcher", "numberingSystem", "style", "currency", "currencyDisplay", "currencySign", "unit", "unitDisplay", "notation"
+    "minimumIntegerDigits", "minimumFractionDigits", "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits"
+    "roundingIncrement", "roundingMode", "roundingPriority", "trailingZeroDisplay", "compactDisplay", "useGrouping", "signDisplay"
+]
+
+priv const NUMBER_STYLES: [str; 4] = ["decimal", "percent", "currency", "unit"]
+priv const MONEY_SHOWN: [str; 4] = ["code", "symbol", "narrowSymbol", "name"]
+priv const MONEY_SIGNS_SHOWN: [str; 2] = ["standard", "accounting"]
+priv const UNIT_WIDTHS: [str; 3] = ["short", "narrow", "long"]
+priv const NOTATIONS: [str; 4] = ["standard", "scientific", "engineering", "compact"]
+priv const ROUNDING_NAMES: [str; 9] = ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"]
+priv const ROUNDINGS: [Rounding; 9] = [.Ceil, .Floor, .Expand, .Trunc, .HalfCeil, .HalfFloor, .HalfExpand, .HalfTrunc, .HalfEven]
+priv const PRIORITIES: [str; 3] = ["auto", "morePrecision", "lessPrecision"]
+priv const SIGN_NAMES: [str; 5] = ["auto", "never", "always", "exceptZero", "negative"]
+priv const SIGNS_SHOWN: [SignShown; 5] = [.Auto, .Never, .Always, .ExceptZero, .Negative]
+priv const STEPS: [u64; 15] = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000]
+
+/// The units that ECMA-402 allows, alone or two of them with "-per-" between.
+priv const UNITS: str = " acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year "
+
+/// Reads the options of `Intl.NumberFormat` in its order.
+priv fn number_form(mut vm: Vm, code: Code, l: Locale, v: Value) -> NumberForm needs { Host } fails { Fault } {
+    let f = plain_form(l.clone())
+    let (base, row) = texts_of(l)
+    f.row = row
+    let floor = vm.roots.len()
+    let c = read_choices(mut vm, code, v, NUMBER_CHOICES)?
+    let _ = choose(mut vm, code, c[0], "localeMatcher", ["lookup", "best fit"])?
+    let asked = ""
+    if !(c[1] is .Undefined) {
+        asked = keyword_text(mut vm, code, c[1])? ?? fail range_error(mut vm, code, "numberingSystem is not a well-formed numbering system value")
+    }
+    let style = choose(mut vm, code, c[2], "style", NUMBER_STYLES)? ?? 0
+    if !(c[3] is .Undefined) {
+        f.money = choice_text(mut vm, code, c[3])?
+        if f.money.len() != 3 || !is_letters(f.money) { fail range_error(mut vm, code, "currency is not a well-formed currency code") }
+        f.money = std.text.upper(f.money)
+    }
+    f.shown = choose(mut vm, code, c[4], "currencyDisplay", MONEY_SHOWN)? ?? 1
+    f.accounting = choose(mut vm, code, c[5], "currencySign", MONEY_SIGNS_SHOWN)? == .Some(1)
+    if !(c[6] is .Undefined) {
+        f.unit = choice_text(mut vm, code, c[6])?
+        if !is_unit(f.unit) { fail range_error(mut vm, code, "unit is not a well-formed unit identifier") }
+    }
+    f.unit_width = choose(mut vm, code, c[7], "unitDisplay", UNIT_WIDTHS)? ?? 0
+    if style == 2 && f.money.is_empty() { fail type_error(mut vm, code, "currency must be a string") }
+    if style == 3 && f.unit.is_empty() { fail type_error(mut vm, code, "unit must be a string") }
+    f.style = match style { 1 => .Percent, 2 => .Currency, 3 => .Unit, _ => .Decimal }
+    f.notation = match choose(mut vm, code, c[8], "notation", NOTATIONS)? ?? 0 { 1 => .Scientific, 2 => .Engineering, 3 => .Compact, _ => .Standard }
+    let compact = f.notation == .Compact
+    read_digits_choices(mut vm, code, mut f, c[9..18])?
+    f.long = choose(mut vm, code, c[18], "compactDisplay", ["short", "long"])? == .Some(1)
+    f.grouping = if c[19] is .Undefined { if compact { .Min2 } else { .Auto } } else { choose_grouping(mut vm, code, c[19])? }
+    f.sign = SIGNS_SHOWN[choose(mut vm, code, c[20], "signDisplay", SIGN_NAMES)? ?? 0]
+    vm.roots.truncate(floor)
+    settle_number_form(mut f, asked)
+    f.tag = resolved_tag(base, [("nu", l.numbers.clone(), f.system.clone())])
+    f
+}
+
+/// Reads the options for digits, which are those of [[NUMBER_CHOICES]] from `minimumIntegerDigits` to `trailingZeroDisplay`.
+priv fn read_digits_choices(mut vm: Vm, code: Code, mut f: NumberForm, c: [Value]) needs { Host } fails { Fault } {
+    let compact = f.notation == .Compact
+    f.whole = choose_count(mut vm, code, c[0], "minimumIntegerDigits", 1, 21)? ?? 1
+    f.step = choose_count(mut vm, code, c[5], "roundingIncrement", 1, 5000)? ?? 1
+    let known = false
+    for x in STEPS { if x == f.step { known = true } }
+    if !known {
+        fail range_error(mut vm, code, "roundingIncrement must be one of 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000")
+    }
+    f.rounding = ROUNDINGS[choose(mut vm, code, c[6], "roundingMode", ROUNDING_NAMES)? ?? 6]
+    let priority = choose(mut vm, code, c[7], "roundingPriority", PRIORITIES)? ?? 0
+    f.strip = choose(mut vm, code, c[8], "trailingZeroDisplay", ["auto", "stripIfInteger"])? == .Some(1)
+
+    let cents = if f.style == .Currency && f.notation == .Standard { cents_of(f.money) } else { 0 }
+    f.lo = cents
+    f.hi = if f.style == .Currency && f.notation == .Standard { cents } else if f.style == .Percent || f.step != 1 { 0 } else { 3 }
+    let significant = !(c[3] is .Undefined && c[4] is .Undefined)
+    let fraction = !(c[1] is .Undefined && c[2] is .Undefined)
+    if significant {
+        f.sig_lo = choose_count(mut vm, code, c[3], "minimumSignificantDigits", 1, 21)? ?? 1
+        f.sig_hi = choose_count(mut vm, code, c[4], "maximumSignificantDigits", f.sig_lo, 21)? ?? 21
+    }
+    if priority != 0 || !significant {
+        let lo = choose_count(mut vm, code, c[1], "minimumFractionDigits", 0, 100)?
+        let hi = choose_count(mut vm, code, c[2], "maximumFractionDigits", 0, 100)?
+        if lo is .Some(x) {
+            if hi is .Some(y) { if x > y { fail range_error(mut vm, code, "Computed minimumFractionDigits is larger than maximumFractionDigits") } }
+            f.lo = x
+            f.hi = hi ?? std.num.max(f.hi, x)
+        } else if hi is .Some(y) {
+            f.lo = std.num.min(f.lo, y)
+            f.hi = y
+        }
+    }
+    f.precision = if priority == 1 { .More } else if priority == 2 { .Less } else if significant { .Significant } else { .Fraction }
+    if priority == 0 && !significant && !fraction && compact {
+        f.precision = .More
+        f.lo = 0
+        f.hi = 0
+        f.sig_hi = 2
+    }
+    if f.step != 1 {
+        if f.precision != .Fraction { fail type_error(mut vm, code, "rounding type is not fraction-digits while roundingIncrement is specified") }
+        if f.lo != f.hi {
+            fail range_error(mut vm, code, "maximumFractionDigits and minimumFractionDigits are different while roundingIncrement is specified")
+        }
+    }
+}
+
+/// How many digits the amounts of a currency have after the point.
+priv fn cents_of(money: str) -> u64 {
+    if (try CENTS.find(" $money")) is .Ok(i) { (CENTS.byte(i + 4) - '0').to_u64() } else { 2 }
+}
+
+priv fn is_unit(s: str) -> bool {
+    if s.contains(" ") { return false }
+    if UNITS.contains(" $s ") { return true }
+    let i = index_in(s, "-per-", 0) ?? return false
+    UNITS.contains(" ${s[0..i]} ") && UNITS.contains(" ${s[i + 5..]} ")
+}
+
+priv fn choose_grouping(mut vm: Vm, code: Code, v: Value) -> Grouping needs { Host } fails { Fault } {
+    if v is .Bool(b) { return if b { .Always } else { .Never } }
+    if !truthy(vm, v) { return .Never }
+    let s = choice_text(mut vm, code, v)?
+    if s == "true" || s == "false" || s == "auto" { return .Auto }
+    if s == "always" { return .Always }
+    if s == "min2" { return .Min2 }
+    fail range_error(mut vm, code, "useGrouping must be either true, false, \"min2\", \"auto\", or \"always\"")
+}
+
+/// Finds the texts for the options in `f`, with the numbering system `asked` for if the engine knows it.
+priv fn settle_number_form(mut f: NumberForm, asked: str) {
+    let system = if knows_system(asked) { asked.clone() } else if knows_system(f.l.numbers) { f.l.numbers.clone() } else { "" }
+    f.marks = marks_of(f.l, system)
+    f.system = if system.is_empty() { NUMBER_MARKS[f.marks].system.clone() } else { system }
+    let name = f.style == .Currency && f.shown == 3
+    match f.style {
+        .Percent => { if f.notation == .Compact { f.around = unit_forms(f.row, "percent", 0) } else { f.pattern = number_text(f, "%") } }
+        .Currency => {
+            f.symbol = f.money.clone()
+            let list = find_text(f.row, .Numbers, "$$${f.money}")
+            if f.shown == 1 || f.shown == 2 {
+                let (symbol, narrow) = (list_item(list, 0), list_item(list, 1))
+                if !symbol.is_empty() { f.symbol = symbol }
+                if f.shown == 2 && !narrow.is_empty() { f.symbol = narrow }
+            }
+            if name {
+                let names = find_text(f.row, .Numbers, "n${f.money}")
+                if names.is_empty() { names = "x${f.money}" }
+                let around = number_text(f, "u")
+                f.around = join_forms(around, names)
+            } else { f.pattern = number_text(f, if f.accounting { "a" } else { "c" }) }
+        }
+        .Unit => {
+            // Percent has a pattern of its own, unless its name is asked for.
+            if f.unit == "percent" && f.unit_width != 2 && f.notation != .Compact { f.pattern = number_text(f, "%") } else { f.around = unit_forms(f.row, f.unit, f.unit_width) }
+        }
+        .Decimal => {}
+    }
+    if f.notation == .Compact {
+        f.powers = number_text(f, if f.long { "Kl" } else if f.style == .Currency && !name { "Kc" } else { "Ks" })
+
+        // Currencies have short compact patterns alone.
+        if f.long && f.style == .Currency && !name { f.powers = number_text(f, "Kc") }
+    }
+}
+
+/// Text `key` of the numbers of the locale, for its numbering system if that has some.
+priv fn number_text(f: NumberForm, key: str) -> str {
+    if f.system != "latn" {
+        let s = find_text(f.row, .Numbers, "${f.system}/$key")
+        if !s.is_empty() { return s }
+    }
+    find_text(f.row, .Numbers, key)
+}
+
+/// The first letters of the forms that [[plural_form]] reads.
+priv const PLURAL_LETTERS: [u8; 6] = ['z', 'o', 't', 'f', 'm', 'x']
+
+/// For each category of plurals, the pattern with the name in it.
+priv fn join_forms(patterns: str, names: str) -> str {
+    let out = ""
+    for c in PLURAL_LETTERS {
+        let s = plural_form(patterns, c).replace("¤", plural_form(names, c))
+        out.push_char(std.text.Char(c.to_u32()))
+        out.push(s)
+        if c != 'x' { out.push(";") }
+    }
+    out
+}
+
+priv fn unit_forms(row: u64, unit: str, width: u64) -> str {
+    let w: str = if width == 0 { "U3" } else if width == 1 { "U5" } else { "U4" }
+    let known = find_text(row, .Words, "$w$unit")
+    if !known.is_empty() { return list_item(known, 1) }
+    let i = index_in(unit, "-per-", 0) ?? return "x@ $unit"
+    let over = list_item(find_text(row, .Words, "$w${unit[0..i]}"), 1)
+    let under = find_text(row, .Words, "$w${unit[i + 5..]}")
+    let per = list_item(under, 0)
+    if per.is_empty() {
+        let one = plural_form(list_item(under, 1), 'o').replace("@", "")
+        per = find_text(row, .Words, "${w}per").replace("#", trim_spaces(one))
+    }
+    let out = ""
+    for c in PLURAL_LETTERS {
+        out.push_char(std.text.Char(c.to_u32()))
+        out.push(per.replace("@", plural_form(over, c)))
+        if c != 'x' { out.push(";") }
+    }
+    out
+}
+
+priv fn trim_spaces(s: str) -> str {
+    let p = no_parts()
+    add_word(mut p, .Unit, s)
+    let from: u64 = 0
+    for e in p.ends {
+        if e.0 == .Unit { return p.text[from..e.1].clone() }
+        from = e.1
+    }
+    s.clone()
+}
+
+// Digits.
+
+/// The number `digits * 10^exp`, without its sign.
+priv struct Places { digits: std.bigint.BigInt, exp: i64 }
+
+priv fn no_places() -> Places { Places { digits: std.bigint.BigInt.zero(), exp: 0 } }
+
+priv const POW10: [u64; 20] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000
+    10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000
+    1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000
+]
+
+priv fn ten_to(n: i64) -> std.bigint.BigInt {
+    if n >= 0 && n < 20 { return std.bigint.BigInt.from_u64(POW10[n.to_u64()]) }
+    std.bigint.BigInt.from_u64(10).pow(n.to_u32())
+}
+
+/// Rounds `p` to a multiple of `step * 10^to`.
+priv fn round_places(p: Places, to: i64, step: u64, how: Rounding, negative: bool) -> Places {
+    let digits = if p.exp > to { p.digits.mul(ten_to(p.exp - to)) } else { p.digits.clone() }
+    if p.exp >= to && step == 1 { return Places { digits: move digits, exp: to } }
+    let by = std.bigint.BigInt.from_u64(step)
+    let unit = if p.exp < to { ten_to(to - p.exp).mul(by) } else { by.clone() }
+    let (q, r) = digits.div_rem(unit) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    let up = !r.is_zero() && match how {
+        .Ceil => !negative
+        .Floor => negative
+        .Expand => true
+        .Trunc => false
+        _ => {
+            let off = r.shl(1).sub(unit)
+            if !off.is_zero() { !off.is_neg() } else {
+                match how {
+                    .HalfCeil => !negative
+                    .HalfFloor => negative
+                    .HalfTrunc => false
+                    .HalfEven => !big_even(q)
+                    _ => true
+                }
+            }
+        }
+    }
+    Places { digits: (if up { q.add(std.bigint.BigInt.one()) } else { move q }).mul(by), exp: to }
+}
+
+/// Where the first digit of `p` is, as a power of ten.
+priv fn first_place(p: Places) -> i64 { if p.digits.is_zero() { 0 } else { p.digits.to_str().len().to_i64() - 1 + p.exp } }
+
+/// The digits of `p` before and after the point, with at least `lo` after it and no needless zeros.
+priv fn split_places(p: Places, lo: u64) -> (str, str) {
+    let s = p.digits.to_str()
+    if p.exp >= 0 {
+        let head = if p.digits.is_zero() { "0" } else if p.exp == 0 { s } else { "$s${"0".repeat(p.exp.to_u64())}" }
+        let tail = if lo == 0 { "" } else { "0".repeat(lo) }
+        return (head, tail)
+    }
+    let after = (0 - p.exp).to_u64()
+    if s.len() <= after { s = "${"0".repeat(after + 1 - s.len())}$s" }
+    let at = s.len() - after
+    let end = s.len()
+    while end > at + lo && s.byte(end - 1) == '0' { end -= 1 }
+    let tail = s[at..end].clone()
+    if tail.len() < lo { tail = "$tail${"0".repeat(lo - tail.len())}" }
+    (s[0..at].clone(), tail)
+}
+
+/// Rounds `p` as `f` says. Gives also the fewest digits to show after the point.
+priv fn round_number(f: NumberForm, p: Places, negative: bool) -> (Places, u64) {
+    let use_count = f.precision != .Fraction
+    let r = no_places()
+    if use_count {
+        r = round_places(p, first_place(p) - f.sig_hi.to_i64() + 1, 1, f.rounding, negative)
+        if f.precision != .Significant { use_count = (first_place(r) - f.sig_hi.to_i64() + 1 <= 0 - f.hi.to_i64()) == (f.precision == .More) }
+    }
+    if !use_count { r = round_places(p, 0 - f.hi.to_i64(), f.step, f.rounding, negative) }
+    let lo = if use_count { std.num.max(f.sig_lo.to_i64() - 1 - first_place(r), 0).to_u64() } else { f.lo }
+    (r, lo)
+}
+
+/// A number as it will be written.
+priv struct Written {
+    whole: str
+    tail: str
+    zero: bool
+    /// The power of ten that a scientific or compact number leaves out.
+    power: i64
+    /// The pattern of a compact number, or empty.
+    around: str
+}
+
+priv fn written(f: NumberForm, p: Places, negative: bool) -> Written {
+    let q = Places { digits: p.digits.clone(), exp: if f.style == .Percent { p.exp + 2 } else { p.exp } }
+    let place = first_place(q)
+    let power = power_of(f, place)
+    let r = round_number(f, Places { digits: q.digits.clone(), exp: q.exp - power }, negative)
+
+    // Rounding up may have made a digit more, for which there may be another power.
+    if !r.0.digits.is_zero() && first_place(r.0) > place - power {
+        let next = power_of(f, place + 1)
+        if next != power {
+            power = next
+            r = round_number(f, Places { digits: q.digits.clone(), exp: q.exp - power }, negative)
+        }
+    }
+    let zero = r.0.digits.is_zero()
+    let (whole, tail) = split_places(r.0, r.1)
+    if f.strip && tail.replace("0", "").is_empty() { tail = "" }
+    if whole.len() < f.whole { whole = "${"0".repeat(f.whole - whole.len())}$whole" }
+    let around = ""
+    if f.notation == .Compact && !zero {
+        let forms = power_forms(f, first_place(r.0) + power)
+        around = if whole == "1" && tail.is_empty() && forms.starts_with("1") { plural_form(forms, '1') } else { plural_form(forms, plural_of(f.l, PLURAL_RULES, operands_of(whole, tail, 0))) }
+        if around == "0" { around = "" }
+    }
+    Written { whole, tail, zero, power, around }
+}
+
+/// The power of ten to leave out of a number whose first digit is at `place`.
+priv fn power_of(f: NumberForm, place: i64) -> i64 {
+    match f.notation {
+        .Standard => 0
+        .Scientific => place
+        .Engineering => floor_div(place, 3) * 3
+        .Compact => {
+            let form = plural_form(power_forms(f, place), 'x')
+            let zeros: i64 = 0
+            let quoted = false
+            let bare = true
+            for c in form.chars() {
+                if c == 0x27 { quoted = !quoted } else if c == '0' && !quoted { zeros += 1 } else { bare = false }
+            }
+            if bare || zeros == 0 { 0 } else { std.num.min(place, 14) - zeros + 1 }
+        }
+    }
+}
+
+priv fn power_forms(f: NumberForm, place: i64) -> str { if place < 3 { "" } else { list_item(f.powers, std.num.min(place, 14).to_u64() - 3) } }
+
+// Putting it together.
+
+/// What stands in an affix for the signs and the currency, once quotes are gone.
+priv const AT_MINUS: u8 = 1
+priv const AT_PLUS: u8 = 2
+priv const AT_PERCENT: u8 = 3
+priv const AT_MONEY: u8 = 4
+
+/// What a pattern has before and after the number.
+priv fn split_pattern(p: str) -> (str, str) {
+    let (head, tail) = ("", "")
+    let after = false
+    let quoted = false
+    for c in p.chars() {
+        if c == 0x27 {
+            quoted = !quoted
+            continue
+        }
+        let digit = !quoted && (c == '#' || c == '0' || c == ',' || c == '.')
+        if digit {
+            after = true
+            continue
+        }
+        let mark: u32 = if quoted { c } else if c == '-' { 1 } else if c == '+' { 2 } else if c == '%' { 3 } else if c == '¤' { 4 } else { c }
+        if after { tail.push_char(std.text.Char(mark)) } else { head.push_char(std.text.Char(mark)) }
+    }
+    (head, tail)
+}
+
+/// Writes a number given by its digits, or NaN or infinity when it has none.
+priv fn write_number(f: NumberForm, negative: bool, p: Places, shown: Option<PartKind>) -> Parts {
+    let m: view NumberMarks = NUMBER_MARKS[f.marks]
+    let w = if shown is .None { written(f, p, negative) } else { Written { whole: "", tail: "", zero: false, power: 0, around: "" } }
+    let nan = shown == .Some(.Nan)
+    let minus = !nan && negative && match f.sign {
+        .Never => false
+        .ExceptZero | .Negative => !w.zero
+        _ => true
+    }
+    let plus = !minus && match f.sign {
+        .Always => true
+        .ExceptZero => !w.zero && !nan
+        _ => false
+    }
+
+    // The pattern for negative numbers serves for a plus sign too, if it has a minus sign to put it in place of.
+    let pattern = if w.around.is_empty() { f.pattern.clone() } else { w.around.clone() }
+    let tab = index_in(pattern, "\t", 0) ?? pattern.len()
+    let below = if tab < pattern.len() { pattern[tab + 1..].clone() } else { "" }
+    let use_below = !below.is_empty() && (minus || plus && below.contains("-"))
+    let (head, tail) = split_pattern(if use_below { below } else { pattern[0..tab].clone() })
+    if !use_below && minus { head = "\u{1}$head" }
+    if !use_below && plus { head = "\u{2}$head" }
+    if use_below && plus { head = head.replace("\u{1}", "\u{2}") }
+
+    let out = no_parts()
+    let forms = ""
+    if !f.around.is_empty() {
+        let c: u8 = 'x'
+        if shown is .None {
+            let o = operands_of(w.whole, w.tail, w.power)
+            if f.notation == .Compact {
+                // Here a compact number counts as all of the number.
+                let r = round_number(f, Places { digits: p.digits.clone(), exp: if f.style == .Percent { p.exp + 2 } else { p.exp } }, negative)
+                let (whole, tail) = split_places(r.0, r.1)
+                o = operands_of(whole, tail, 0)
+            }
+            c = plural_of(f.l, PLURAL_RULES, o)
+        }
+        forms = plural_form(f.around, c)
+    }
+    let kind: PartKind = match f.style { .Unit => .Unit, .Percent => .PercentSign, _ => .Currency }
+    let affix: PartKind = if w.around.is_empty() { .Literal } else { .Compact }
+    let at = index_in(forms, "@", 0) ?? forms.len()
+    add_word(mut out, kind, forms[0..at])
+    write_affix(mut out, f, m, head, true, shown is .None, affix)
+    if shown is .Some(k) { add_part(mut out, k, number_text(f, if nan { "sN" } else { "sI" })) } else if w.around.is_empty() || w.around.contains("0") { write_digits(mut out, f, m, w) }
+    write_affix(mut out, f, m, tail, false, shown is .None, affix)
+    if at < forms.len() { add_word(mut out, kind, forms[at + 1..]) }
+    out
+}
+
+priv fn write_digits(mut out: Parts, f: NumberForm, m: NumberMarks, w: Written) {
+    let (point, comma) = (m.point.clone(), m.comma.clone())
+    let group = m.group
+    if f.style == .Currency {
+        let marks = number_text(f, "p")
+        let (own_point, own_comma) = (list_item(marks, 1), list_item(marks, 3))
+        if !own_point.is_empty() { point = own_point }
+        if !own_comma.is_empty() { comma = own_comma }
+    }
+    if f.pattern.contains("#,##0") { group = 3 }
+    if f.pattern.contains("#,##,##0") { group = 2 }
+    let lead = std.num.max(m.lead, if f.grouping == .Min2 || f.grouping == .Auto && f.notation == .Compact { 2 } else { 1 })
+    if f.grouping == .Always { lead = 1 }
+    let grouped = f.grouping != .Never && w.whole.len() >= 3 + lead
+    let run = ""
+    let b: [u8] = w.whole
+    for i in 0..b.len() {
+        push_digit(mut run, f.system, b[i] - '0')
+        let left = b.len() - 1 - i
+        if grouped && left >= 3 && (left - 3) % group == 0 {
+            add_part(mut out, .Integer, run)
+            add_part(mut out, .Group, comma)
+            run = ""
+        }
+    }
+    add_part(mut out, .Integer, run)
+    if !w.tail.is_empty() {
+        add_part(mut out, .Decimal, point)
+        add_part(mut out, .Fraction, local_digits(w.tail, f.system))
+    }
+    if f.notation is .Scientific | .Engineering {
+        add_part(mut out, .ExponentSeparator, number_text(f, "sE"))
+        if w.power < 0 { add_word(mut out, .ExponentMinusSign, m.minus) }
+        add_part(mut out, .ExponentInteger, local_digits("${w.power.abs()}", f.system))
+    }
+}
+
+/// ASCII digits in the digits of `system`.
+priv fn local_digits(s: str, system: str) -> str {
+    if system == "latn" { return s.clone() }
+    let out = ""
+    let b: [u8] = s
+    for d in b { push_digit(mut out, system, d - '0') }
+    out
+}
+
+/// Writes what stands before or after the number, with a space between letters and digits next to each other.
+priv fn write_affix(mut out: Parts, f: NumberForm, m: NumberMarks, s: str, before: bool, digits: bool, kind: PartKind) {
+    let run = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        i += scalar_bytes(c)
+        if c > 4 {
+            run.push_char(std.text.Char(c))
+            continue
+        }
+        add_word(mut out, kind, run)
+        run = ""
+        match c.to_u8() {
+            AT_MINUS => add_word(mut out, .MinusSign, m.minus)
+            AT_PLUS => add_word(mut out, .PlusSign, m.plus)
+            AT_PERCENT => add_word(mut out, if f.style == .Unit { .Unit } else { .PercentSign }, number_text(f, "s%"))
+            _ => {
+                // Letters keep a space from the digits.
+                let first = f.symbol.is_empty() || !joins_digits(std.text.decode_char(f.symbol, 0).c)
+                if !before && digits && i == 1 && first { add_part(mut out, .Literal, "\u{a0}") }
+                add_word(mut out, .Currency, f.symbol)
+                let last = 0
+                for x in f.symbol.chars() { last = x }
+                if before && digits && i == s.len() && !joins_digits(last) { add_part(mut out, .Literal, "\u{a0}") }
+            }
+        }
+    }
+    add_word(mut out, kind, run)
+}
+
+priv fn scalar_bytes(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 } }
+
+/// Whether a digit may stand right next to `c` in the symbol of a currency, as it is a symbol or a space.
+priv fn joins_digits(c: u32) -> bool {
+    c == '$' || c == '+' || c == '|' || c >= 0xa2 && c <= 0xa9 && c != 0xa7 || c == ' ' || c == 0xa0 || c == 0x58f || c == 0x60b || c == 0x9f2 || c == 0x9f3 || c == 0xe3f || c == 0x17db || c >= 0x20a0 && c < 0x20d0 || c == 0xfdfc || c == 0x202f
+}
+
+priv fn knows_system(system: str) -> bool {
+    if system == "hanidec" { return true }
+    for z in DIGIT_ZEROS { if z.0 == system { return true } }
+    false
+}
+
+// Values.
+
+/// A number to write: whether it is below zero or is negative zero, its digits, and what it is if it has none.
+priv struct Amount { negative: bool, places: Places, shown: Option<PartKind> }
+
+priv fn amount_of(n: f64) -> Amount {
+    let a = Amount { negative: n < 0.0 || n == 0.0 && n.to_bits() != 0, places: no_places(), shown: .None }
+    if n.is_nan() || n.is_infinite() {
+        a.shown = .Some(if n.is_nan() { .Nan } else { .Infinity })
+        return a
+    }
+    if n != 0.0 {
+        let raw = ""
+        raw.push_f64_shortest(n.abs())
+        let d = decimal_of(raw)
+        a.places = Places { digits: std.bigint.BigInt.parse(d.digits) ?? std.bigint.BigInt.zero(), exp: d.point - d.digits.len().to_i64() }
+    }
+    a
+}
+
+/// The most digits of a text that count. One with more is read as a number first.
+priv const MOST_DIGITS: u64 = 1000
+
+/// The value of an argument to `format`. A bigint or a decimal in a text keeps all its digits.
+priv fn read_amount(mut vm: Vm, code: Code, v: Value) -> Amount needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let p = hold(mut vm, to_primitive(mut vm, code, v, .Number)?)
+    if p is .BigInt(b) {
+        spend_digits(mut vm.heap, b)
+        let out = Amount { negative: big_of(vm.heap, b).is_neg(), places: Places { digits: big_of(vm.heap, b).abs(), exp: 0 }, shown: .None }
+        vm.roots.truncate(floor)
+        return out
+    }
+    if p is .Str(s) {
+        if str_len(vm.heap, s) <= MOST_DIGITS {
+            if read_decimal(flat_text(mut vm, s).to_utf8().trim()) is .Some(a) {
+                vm.roots.truncate(floor)
+                return a
+            }
+        }
+    }
+    let n = to_number(mut vm, code, p)?
+    vm.roots.truncate(floor)
+    amount_of(n)
+}
+
+/// Reads digits with an optional sign, point and exponent, and nothing else.
+priv fn read_decimal(s: str) -> Option<Amount> {
+    let b: [u8] = s
+    let i: u64 = 0
+    let negative = b.len() > 0 && b[0] == '-'
+    if b.len() > 0 && (b[0] == '-' || b[0] == '+') { i = 1 }
+    let digits = ""
+    let exp: i64 = 0
+    let point = false
+    while i < b.len() && (b[i] >= '0' && b[i] <= '9' || b[i] == '.' && !point) {
+        if b[i] == '.' { point = true } else {
+            digits.push(s[i..i + 1])
+            if point { exp -= 1 }
+        }
+        i += 1
+    }
+    if digits.is_empty() { return .None }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        let down = i < b.len() && b[i] == '-'
+        if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+        if b.len() - i > 4 || !is_digits(s[i..]) { return .None }
+        let e = read_int(s[i..]) ?? return .None
+        if e > 400 { return .None }
+        exp += if down { 0 - e } else { e }
+        i = b.len()
+    }
+    if i < b.len() { return .None }
+    .Some(Amount { negative, places: Places { digits: std.bigint.BigInt.parse(digits) ?? return .None, exp }, shown: .None })
+}
+
+priv fn number_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let n = this_num(mut vm, code, a, "toLocaleString")?
+    let l = chosen_locale(mut vm, code, arg(vm, a, 0))?
+    let f = number_form(mut vm, code, l, arg(vm, a, 1))?
+    let x = amount_of(n)
+    str_value(mut vm.heap, write_number(f, x.negative, x.places, x.shown).text)
+}
+
+priv fn big_int_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let b = this_big(mut vm, code, a)?
+    let l = chosen_locale(mut vm, code, arg(vm, a, 0))?
+    let f = number_form(mut vm, code, l, arg(vm, a, 1))?
+    spend_digits(mut vm.heap, b)
+    let x = big_of(vm.heap, b).abs()
+    let s = write_number(f, big_of(vm.heap, b).is_neg(), Places { digits: move x, exp: 0 }, .None).text
+    made_text(mut vm, code, Text.of(s))?
+}

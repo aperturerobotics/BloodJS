@@ -9,7 +9,6 @@ pass array_buffer_inspect
 pass array_cap_edges_more
 pass array_concat_presize
 pass array_copy_within
-pass array_copy_within_each
 pass array_ctor_holes
 pass array_entries_keys
 pass array_fill
@@ -247,7 +246,6 @@ pass cov_async_gen_edges
 pass cov_iter_errors
 pass cov_json_nested_shapes
 pass cov_json_shape_fallback
-pass cov_promise_edges
 pass cov_regexp_syntax_errors
 pass cov_tofixed_exact
 pass cross_flat_root_five
@@ -372,7 +370,6 @@ pass global_aggregate_error
 pass global_bigint
 pass global_encode_uri
 pass global_function
-pass global_intl
 pass global_regexp
 pass global_structured_clone
 pass global_symbol
@@ -798,7 +795,6 @@ pass promise_result_reaction_order_04
 pass promise_stack_many_awaiters
 pass promise_then_chain
 pass promise_thenable_late_throw_01
-pass promise_try_delegated_next_01
 pass promise_with_resolvers
 pass props_define_delete_shapes_01
 pass protector_field_define

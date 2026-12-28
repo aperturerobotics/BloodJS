@@ -9,9 +9,10 @@
 /// refuses one that differs.
 namespace js
 
-/// Raise this when an instruction changes its place or its meaning, or when what is packed here does. The
+/// Raise this when an instruction changes its place or its meaning, or when what is packed here does, or when a
+/// row of the tables for locales, zones or collation does, which formatters refer to by number. The
 /// digest shows a change in the built-ins by itself.
-priv const SNAPSHOT_FORMAT: u64 = 3
+priv const SNAPSHOT_FORMAT: u64 = 4
 
 priv const SNAPSHOT_MAGIC: [u8; 8] = [66, 76, 79, 79, 68, 74, 83, 0]
 /// The magic, the digest of the build and the digest of what follows.

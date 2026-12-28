@@ -1,0 +1,340 @@
+/// Looking up the text that [[LOCALE_TEXTS]] has for a locale, and the plural rules that choose between forms of it.
+namespace js
+
+/// What one locale says otherwise than the one it is under. Each part is a line for each key, as `\nkey=value`, and ends
+/// with a line break. `|` parts the items of a list and `;` the forms for the categories of plurals, each after the letter
+/// of its category: z, o, t, f, m, or x for all others, and 1 for just the number one. `@` stands for the number or first item in a pattern.
+///
+/// The keys of `dates`, where 4, 3 and 5 are wide, abbreviated and narrow and `~` goes before those of another calendar:
+/// M and L for months in a date and alone, E and c for weekdays likewise, B and b for the parts of the day and their hours,
+/// `a` for am and pm, G for eras, d, t and h with 0 to 3 for the styles of dates, times and both together,
+/// k for the pattern of a skeleton, A for the pattern that adds a field, and N for its name.
+///
+/// Those of `numbers`, where `arab/` or the like goes before those of a numbering system: `%`, `c`, `a` and `u` for the patterns
+/// of percentages, currencies, accounting and currencies by name, s with a sign for symbols, Ks, Kl and Kc for compact
+/// numbers from a thousand up, `p` for marks, $ for the symbol and narrow symbol of a currency, and n for its names.
+///
+/// Those of `words`: R for relative times, U for units and L for lists: `a` for "and", `o` for "or" and `u` for units.
+///
+/// Those of `zones`: `g` and `h` for offsets, `r` for a place, m for the names of a group of zones and n for those of
+/// one zone, long and then short, each generic, standard and daylight.
+priv struct LocaleText {
+    tag: str
+    under: str
+    /// The locales, between spaces, that say nothing otherwise than this one.
+    same: str
+    dates: str
+    numbers: str
+    words: str
+    zones: str
+}
+
+@derive(Copy, Eq) priv enum TextPart { Dates, Numbers, Words, Zones }
+
+/// The row of what most languages share.
+priv const ROOT_TEXT: u64 = 0
+
+/// The row that has the texts of locale `tag`.
+priv fn text_row(tag: str) -> Option<u64> {
+    if tag.is_empty() { return .None }
+    let lo: u64 = 0
+    let hi = LOCALE_TEXTS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if LOCALE_TEXTS[mid].tag < tag { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < LOCALE_TEXTS.len() && LOCALE_TEXTS[lo].tag == tag { return .Some(lo) }
+    let want = " $tag "
+    for i in 0..LOCALE_TEXTS.len() { if LOCALE_TEXTS[i].same.contains(want) { return .Some(i) } }
+    .None
+}
+
+/// The locale with texts that is nearest to `l`, and its row: `l` itself, or `l` without its last parts.
+priv fn nearest_text(l: Locale) -> Option<(str, u64)> {
+    let language: str = match l.language {
+        "iw" => "he"
+        "in" => "id"
+        "tl" => "fil"
+        "mo" => "ro"
+        _ => l.language.clone()
+    }
+    let with_script = if l.script.is_empty() { language.clone() } else { "$language-${l.script}" }
+    if !l.area.is_empty() {
+        let tag = "$with_script-${l.area}"
+        if text_row(tag) is .Some(i) { return .Some((tag, i)) }
+    }
+    if text_row(with_script) is .Some(i) { return .Some((with_script, i)) }
+    if text_row(language) is .Some(i) { return .Some((language, i)) }
+    .None
+}
+
+/// The text under `key` for the locale of `row`, or empty when it has none.
+priv fn find_text(row: u64, part: TextPart, key: str) -> str {
+    let want = key.clone()
+    while true {
+        let line = "\n$want="
+        let at = row
+        while true {
+            let t: view LocaleText = LOCALE_TEXTS[at]
+            let s: view str = match part { .Dates => t.dates, .Numbers => t.numbers, .Words => t.words, .Zones => t.zones }
+            if (try s.find(line)) is .Ok(i) {
+                let from = i + line.len()
+                let end = index_in(s, "\n", from) ?? s.len()
+                return s[from..end].clone()
+            }
+            if at == ROOT_TEXT { break }
+            at = text_row(t.under) ?? ROOT_TEXT
+        }
+        want = other_key(want)
+        if want.is_empty() { break }
+    }
+    ""
+}
+
+/// The key whose text stands in when no row has `key`: names alone are those in a date, and narrow ones are short ones,
+/// which are long ones.
+priv fn other_key(key: str) -> str {
+    let b: [u8] = key
+    let i: u64 = if b.len() > 0 && b[0] == '~' { 1 } else { 0 }
+    if b.len() == i + 2 && b[i + 1] >= '3' && b[i + 1] <= '5' {
+        if b[i] == 'L' { return "${key[0..i]}M${key[i + 1..]}" }
+        if b[i] == 'c' { return "E${key[i + 1..]}" }
+    }
+    let at: u64 = if b.len() > 2 && b[0] == 'L' { 2 } else { 1 }
+    if b.len() <= at || !(b[0] == 'R' || b[0] == 'U' || b[0] == 'B' || b[0] == 'L' && at == 2) { return "" }
+    if b[at] == '5' { return "${key[0..at]}3${key[at + 1..]}" }
+    if b[at] == '3' { return "${key[0..at]}4${key[at + 1..]}" }
+    ""
+}
+
+/// Item `i` of a list between bars.
+priv fn list_item(list: str, i: u64) -> str {
+    let from: u64 = 0
+    for _ in 0..i { from = (index_in(list, "|", from) ?? return "") + 1 }
+    let end = index_in(list, "|", from) ?? list.len()
+    list[from..end].clone()
+}
+
+// Plurals.
+
+/// What the rules for plurals look at in a number: the digits before the point, where more than 18 count as a great number
+/// with the same last ones; how many digits come after it, and those as a number with and without the zeros at the end;
+/// and the power of ten that a scientific number leaves out, where any below zero counts as a great one.
+@derive(Copy) priv struct Operands { i: u64, v: u64, f: u64, t: u64, e: u64 }
+
+/// The operands of a number written as `whole` and `tail` times ten to the `e`.
+priv fn operands_of(whole: str, tail: str, e: i64) -> Operands {
+    let up = std.num.min(std.num.max(e, 0), 40).to_u64()
+    let down = std.num.min(std.num.max(0 - e, 0), 40).to_u64()
+    let digits = "${"0".repeat(down)}$whole$tail"
+    let point = whole.len() + up
+    if digits.len() < point { digits.push("0".repeat(point - digits.len())) }
+    let b: [u8] = digits
+    let i: u64 = 0
+    for k in 0..point { if point - k <= 18 { i = i * 10 + (b[k] - '0').to_u64() } }
+    if point > 18 && whole != "0" { i += 1_000_000_000_000_000_000 }
+    let f: u64 = 0
+    let t: u64 = 0
+    for k in point..std.num.min(b.len(), point + 18) {
+        f = f * 10 + (b[k] - '0').to_u64()
+        if b[k] != '0' { t = f }
+    }
+    Operands { i, v: b.len() - point, f, t, e: if e < 0 { 99 } else { up } }
+}
+
+/// The letter of the category that a number is in by `rules`, which are [[PLURAL_RULES]] or [[ORDINAL_RULES]].
+priv fn plural_of(l: Locale, rules: [(str, str)], o: Operands) -> u8 { plural_in(plural_rules(l, rules), o) }
+
+priv fn plural_in(text: str, o: Operands) -> u8 {
+    if text.is_empty() { return 'x' }
+    for rule in text.split(";") {
+        let cases = rule[1..].clone()
+        for either in cases.split(" or ") {
+            let all = for one in either.split(" and ") { if !rule_holds(one, o) { break false } } else { true }
+            if all { return rule.byte(0) }
+        }
+    }
+    'x'
+}
+
+priv fn plural_rules(l: Locale, rules: [(str, str)]) -> str {
+    let near = " ${l.language}-${l.area} "
+    let far = " ${l.language} "
+    for r in rules { if r.0.contains(near) { return r.1.clone() } }
+    for r in rules { if r.0.contains(far) { return r.1.clone() } }
+    ""
+}
+
+/// Whether a relation such as `n % 100 = 3..10,13` holds.
+priv fn rule_holds(s: str, o: Operands) -> bool {
+    let w = s.split(" ")
+    let whole = true
+    let x = match w[0] {
+        "n" => {
+            whole = o.t == 0
+            o.i
+        }
+        "i" => o.i
+        "v" => o.v
+        "f" => o.f
+        "t" => o.t
+        _ => o.e
+    }
+    let at: u64 = 1
+    if w[1] == "%" {
+        x = x % (read_count(w[2]) ?? 1)
+        at = 3
+    }
+    let found = whole && for r in w[at + 1].split(",") {
+        let ends = r.split("..")
+        let lo = read_count(ends[0]) ?? 0
+        let hi = if ends.len() > 1 { read_count(ends[1]) ?? lo } else { lo }
+        if x >= lo && x <= hi { break true }
+    } else { false }
+    found == (w[at] == "=")
+}
+
+/// The form for category `c` of those that [[LocaleText]] puts together.
+priv fn plural_form(forms: str, c: u8) -> str {
+    let from: u64 = 0
+    while from < forms.len() {
+        let end = index_in(forms, ";", from) ?? forms.len()
+        let b = forms.byte(from)
+        if b == c || b == 'x' { return forms[from + 1..end].clone() }
+        from = end + 1
+    }
+    ""
+}
+
+priv fn plural_name(c: u8) -> str {
+    match c { 'z' => "zero", 'o' => "one", 't' => "two", 'f' => "few", 'm' => "many", _ => "other" }
+}
+
+// Text in parts.
+
+/// Text with the kind of each part of it, as `formatToParts` gives.
+priv struct Parts {
+    text: str
+    /// The kind of each part and where it ends.
+    ends: Vec<(PartKind, u64)>
+}
+
+@derive(Copy, Eq) priv enum PartKind {
+    Literal, Integer, Group, Decimal, Fraction, MinusSign, PlusSign, PercentSign, Currency, Unit, Compact, ExponentSeparator, ExponentMinusSign
+    ExponentInteger, Infinity, Nan, Era, Year, Month, Day, Weekday, DayPeriod, Hour, Minute, Second, FractionalSecond, TimeZoneName, Element
+}
+
+priv fn part_name(k: PartKind) -> str {
+    match k {
+        .Literal => "literal"
+        .Integer => "integer"
+        .Group => "group"
+        .Decimal => "decimal"
+        .Fraction => "fraction"
+        .MinusSign => "minusSign"
+        .PlusSign => "plusSign"
+        .PercentSign => "percentSign"
+        .Currency => "currency"
+        .Unit => "unit"
+        .Compact => "compact"
+        .ExponentSeparator => "exponentSeparator"
+        .ExponentMinusSign => "exponentMinusSign"
+        .ExponentInteger => "exponentInteger"
+        .Infinity => "infinity"
+        .Nan => "nan"
+        .Era => "era"
+        .Year => "year"
+        .Month => "month"
+        .Day => "day"
+        .Weekday => "weekday"
+        .DayPeriod => "dayPeriod"
+        .Hour => "hour"
+        .Minute => "minute"
+        .Second => "second"
+        .FractionalSecond => "fractionalSecond"
+        .TimeZoneName => "timeZoneName"
+        .Element => "element"
+    }
+}
+
+priv fn no_parts() -> Parts { Parts { text: "", ends: [] } }
+
+/// Adds text of one kind. Literal text joins the literal text before it.
+priv fn add_part(mut p: Parts, kind: PartKind, s: str) {
+    if s.is_empty() { return }
+    p.text.push(s)
+    let n = p.ends.len()
+    if n > 0 && kind == .Literal && p.ends[n - 1].0 == kind { p.ends[n - 1].1 = p.text.len() } else { p.ends.push((kind, p.text.len())) }
+}
+
+/// Adds the text of a unit, a currency or the like, with the spaces around it as literal text.
+priv fn add_word(mut p: Parts, kind: PartKind, s: str) {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && space_at(s, from) > 0 { from += space_at(s, from) }
+    if from == to {
+        add_part(mut p, .Literal, s)
+        return
+    }
+    while true {
+        let k = s.floor_char_boundary(to - 1)
+        if space_at(s, k) == 0 { break }
+        to = k
+    }
+    add_part(mut p, .Literal, s[0..from])
+    add_part(mut p, kind, s[from..to])
+    add_part(mut p, .Literal, s[to..])
+}
+
+/// Where `what` first stands in `s` from byte `from` on.
+priv fn index_in(s: str, what: str, from: u64) -> Option<u64> { (try s.find_from(what, from)).ok() }
+
+priv fn read_int(s: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(s)
+    n
+}
+
+priv fn read_count(s: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+/// The bytes of the space or mark of direction at `i`, or zero.
+priv fn space_at(s: str, i: u64) -> u64 {
+    if s.byte(i) == ' ' { return 1 }
+    if s[i..].starts_with("\u{a0}") || s[i..].starts_with("\u{61c}") { return 2 }
+    if s[i..].starts_with("\u{202f}") || s[i..].starts_with("\u{200f}") || s[i..].starts_with("\u{200e}") { return 3 }
+    0
+}
+
+/// The array of objects that `formatToParts` gives, each with the property `more` if it has a name, except for literal text.
+priv fn parts_value(mut vm: Vm, code: Code, p: Parts, more: str = "", value: str = "") -> Value needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let out = hold_obj(mut vm, new_array(mut vm, []))
+    let from: u64 = 0
+    for e in p.ends {
+        tick(mut vm, code)?
+        let o = hold_obj(mut vm, new_object(mut vm))
+        let kind = part_name(e.0)
+        put_text(mut vm, o, "type", kind)
+        put_text(mut vm, o, "value", p.text[from..e.1])
+        if !more.is_empty() && e.0 != .Literal { put_text(mut vm, o, more, value) }
+        append_item(mut vm, code, out, .Object(o))?
+        vm.roots.truncate(floor + 1)
+        from = e.1
+    }
+    vm.roots.truncate(floor)
+    .Object(out)
+}
+
+/// Gives held object `o` a property with a text.
+priv fn put_text(mut vm: Vm, o: ObjId, key: str, s: str) {
+    let v = hold(mut vm, str_value(mut vm.heap, s))
+    put_value(mut vm, o, key, v)
+}
+
+/// Gives held object `o` a property with a value that is held or no reference.
+priv fn put_value(mut vm: Vm, o: ObjId, key: str, v: Value) {
+    let k = name(mut vm.heap, key)
+    add_prop(mut vm.heap, o, k, v, F_ALL)
+}

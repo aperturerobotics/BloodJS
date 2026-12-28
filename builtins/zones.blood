@@ -1,0 +1,219 @@
+/// Time zones: what a name stands for, the offset from UTC at a moment, and what people call it.
+namespace js
+
+/// A time zone of the IANA database.
+priv struct ZoneData {
+    name: str
+    /// Its other names, between spaces.
+    also: str
+    /// What English calls the place, when that is not the end of the name.
+    place: str
+    /// The groups of zones it has been in, as numbers in [[ZONE_GROUPS]] or `-`, each with the minute it joined after `@`.
+    groups: str
+    /// Three parts between semicolons. The first has the offsets in seconds, after `*` for daylight time. The second has
+    /// the changes in order: a letter for the offset, then a number, as in unicode/tables.blood, that says how much later it
+    /// came than the last: twice the quarters of an hour, or one more than twice the seconds. The third has the rule since:
+    /// the usual offset and, where clocks change, that of daylight time, and the month, week, weekday and second of both starts.
+    history: str
+}
+
+/// The offset from UTC at a moment.
+@derive(Copy) priv struct Offset { seconds: i64, daylight: bool }
+
+/// A time zone, from the database or with one offset.
+@derive(bind.Pack)
+priv struct Zone {
+    /// Its row in [[ZONES]].
+    row: Option<u64>
+    seconds: i64
+    name: str
+}
+
+priv fn utc_zone() -> Zone { Zone { row: .None, seconds: 0, name: "UTC" } }
+
+/// Where counting the changes of each zone starts, in seconds from 1970.
+priv const FIRST_CHANGE: i64 = -10_000_000_000
+
+/// Reads the name of a time zone, in any case, or an offset such as `+05:30`.
+priv fn read_zone(s: str) -> Option<Zone> {
+    if !s.is_ascii() || s.is_empty() { return .None }
+    let low = std.text.lower(s)
+    let first = low.byte(0)
+    if first == '+' || first == '-' {
+        let minutes = read_offset(low)?
+        let sign = if minutes < 0 { "-" } else { "+" }
+        return .Some(Zone { row: .None, seconds: minutes * 60, name: "$sign${pad(minutes.abs() / 60, 2)}:${pad(minutes.abs() % 60, 2)}" })
+    }
+    let bare = if low.starts_with("etc/") { low[4..].clone() } else { low.clone() }
+    if lists(["utc", "uct", "zulu", "universal", "gmt", "gmt0", "gmt+0", "gmt-0", "greenwich"], bare) { return .Some(utc_zone()) }
+    if low.starts_with("etc/gmt") && bare.len() > 4 && bare.len() < 7 && (bare.byte(3) == '+' || bare.byte(3) == '-') && is_digits(bare[4..]) && bare.byte(4) != '0' {
+        // These count hours behind Greenwich.
+        let h = read_int(bare[4..]) ?? return .None
+        if bare.byte(3) == '+' && h <= 12 { return .Some(Zone { row: .None, seconds: 0 - h * 3600, name: "Etc/GMT+$h" }) }
+        if bare.byte(3) == '-' && h <= 14 { return .Some(Zone { row: .None, seconds: h * 3600, name: "Etc/GMT-$h" }) }
+        return .None
+    }
+    let want = " $low "
+    for i in 0..ZONES.len() {
+        let z: view ZoneData = ZONES[i]
+        if z.name.len() == low.len() && std.text.lower(z.name) == low { return .Some(Zone { row: .Some(i), seconds: 0, name: z.name.clone() }) }
+        if z.also.len() <= low.len() { continue }
+        if (try std.text.lower(z.also).find(want)) is .Ok(at) { return .Some(Zone { row: .Some(i), seconds: 0, name: z.also[at + 1..at + 1 + low.len()].clone() }) }
+    }
+    .None
+}
+
+/// The minutes of an offset: hours of two digits, and maybe minutes, with or without a colon.
+priv fn read_offset(s: str) -> Option<i64> {
+    let n = s.len()
+    if n < 3 || !is_digits(s[1..3]) { return .None }
+    let rest: str = if n > 3 && s.byte(3) == ':' { s[4..] } else { s[3..] }
+    if n != 3 && (rest.len() != 2 || !is_digits(rest)) { return .None }
+    let h = read_int(s[1..3]) ?? return .None
+    let m = if n == 3 { 0 } else { read_int(rest) ?? return .None }
+    if h > 23 || m > 59 { return .None }
+    .Some(if s.byte(0) == '-' { 0 - h * 60 - m } else { h * 60 + m })
+}
+
+/// The offset of `z` at `t`, in milliseconds from 1970.
+priv fn offset_at(z: Zone, t: f64) -> Offset {
+    let .Some(row) = z.row else { return Offset { seconds: z.seconds, daylight: false } }
+    zone_offset(row, (t / 1000.0).floor().to_i64())
+}
+
+priv fn zone_offset(row: u64, t: i64) -> Offset {
+    let s: view str = ZONES[row].history
+    let b: [u8] = s
+    let kinds_end = index_in(s, ";", 0) ?? return Offset { seconds: 0, daylight: false }
+    let kind: u64 = 0
+    let when = FIRST_CHANGE
+    let i = kinds_end + 1
+    while b[i] != ';' {
+        let next = b[i]
+        i += 1
+        let n: i64 = 0
+        let shift: i64 = 1
+        while true {
+            let d = (if b[i] == '~' { 44 } else { b[i] - 48 }).to_i64()
+            i += 1
+            n += d % 32 * shift
+            shift *= 32
+            if d < 32 { break }
+        }
+        when += if n % 2 == 0 { n / 2 * 900 } else { n / 2 }
+        if when > t { return offset_kind(s[0..kinds_end], kind) }
+        kind = (next - 'a').to_u64()
+    }
+    offset_by_rule(s[i + 1..], t)
+}
+
+/// Offset `i` of the first part of [[ZoneData.history]].
+priv fn offset_kind(kinds: str, i: u64) -> Offset {
+    let at: u64 = 0
+    for k in kinds.split(" ") {
+        if at == i {
+            let daylight = k.starts_with("*")
+            return Offset { seconds: read_int(if daylight { k[1..] } else { k }) ?? 0, daylight }
+        }
+        at += 1
+    }
+    Offset { seconds: 0, daylight: false }
+}
+
+priv fn offset_by_rule(rule: str, t: i64) -> Offset {
+    let n: Vec<i64> = []
+    for x in rule.split(" ") { n.push(read_int(x) ?? 0) }
+    let usual = Offset { seconds: n[0], daylight: false }
+    if n.len() < 10 { return usual }
+    let year = civil((t + n[0]).to_f64() * 1000.0).year
+    let on = rule_start(year, n[2], n[3], n[4]) + n[5] - n[0]
+    let off = rule_start(year, n[6], n[7], n[8]) + n[9] - n[1]
+    let daylight = if on < off { t >= on && t < off } else { t >= on || t < off }
+    if daylight { Offset { seconds: n[1], daylight: true } } else { usual }
+}
+
+/// The second at which the `week`th `weekday` of a month starts; the fifth is the last.
+priv fn rule_start(year: i64, month: i64, week: i64, weekday: i64) -> i64 {
+    let first = days_from_civil(year, month, 1)
+    let next = if month == 12 { days_from_civil(year + 1, 1, 1) } else { days_from_civil(year, month + 1, 1) }
+    let day = first + floor_mod(weekday - floor_mod(first + 4, 7), 7) + 7 * (week - 1)
+    if day >= next { day -= 7 }
+    day * 86_400
+}
+
+/// The name CLDR gives the group of zones that `row` is in at `t`, in seconds from 1970, or empty. It has none for the time before.
+priv fn zone_group(row: u64, t: i64) -> str {
+    if t < 0 { return "" }
+    let out = ""
+    for g in ZONES[row].groups.split(" ") {
+        let p = g.split("@")
+        if p.len() > 1 && (read_int(p[1]) ?? 0) * 60 > t { break }
+        out = if read_count(p[0]) is .Some(i) { ZONE_GROUPS[i].clone() } else { "" }
+    }
+    out
+}
+
+/// How to call a time zone.
+@derive(Copy, Eq) priv enum ZoneStyle { Short, Long, ShortOffset, LongOffset, ShortGeneric, LongGeneric }
+
+/// The name of `z` at `t`, in milliseconds from 1970, in the locale of `row` and the digits of `system`. A zone the locale has no name for goes by
+/// its offset, or in English by its place.
+priv fn zone_name(row: u64, system: str, z: Zone, t: f64, how: ZoneStyle) -> str {
+    let off = offset_at(z, t)
+    let long = how == .Long || how == .LongGeneric
+    if how == .ShortOffset || how == .LongOffset { return offset_name(row, system, off.seconds, how == .LongOffset) }
+    if z.row is .None && z.name == "UTC" && (how == .Short || how == .Long) {
+        let names = find_text(row, .Zones, "UTC")
+        let s = list_item(names, if long { 0 } else { 1 })
+        return if !s.is_empty() { s } else if long { offset_name(row, system, 0, true) } else { "UTC" }
+    }
+    let .Some(at) = z.row else { return offset_name(row, system, off.seconds, long) }
+    let secs = (t / 1000.0).floor().to_i64()
+    let generic = how == .ShortGeneric || how == .LongGeneric
+
+    // Where clocks stay as they are, the generic name is the standard one.
+    let still = generic && !off.daylight
+    if still { for i in 0..13i64 { if zone_offset(at, secs + (i - 6) * MONTH).daylight { still = false } } }
+    let kind: u64 = if generic { if still { 1 } else { 0 } } else if off.daylight { 2 } else { 1 }
+    let own = find_text(row, .Zones, "n${ZONES[at].name}")
+    let group = zone_group(at, secs)
+    let shared = if group.is_empty() { "" } else { find_text(row, .Zones, "m$group") }
+    let half: u64 = if long { 0 } else { 3 }
+    for list in [own, shared] {
+        if list.is_empty() { continue }
+        let s = list_item(list, half + kind)
+        if s.is_empty() && still { s = list_item(list, half) }
+        if !s.is_empty() { return s }
+    }
+    let area_form = find_text(row, .Zones, "r")
+    if generic && find_text(row, .Zones, "g") == "GMT@" && area_form == "@ Time" {
+        let name: view str = ZONES[at].name
+        let end: u64 = 0
+        for i in 0..name.len() { if name.byte(i) == '/' { end = i + 1 } }
+        return area_form.replace("@", if ZONES[at].place.is_empty() { name[end..].clone().replace("_", " ") } else { ZONES[at].place.clone() })
+    }
+    offset_name(row, system, off.seconds, long)
+}
+
+priv const MONTH: i64 = 30 * 86_400
+
+/// An offset as text, such as `GMT-8`, or `GMT-08:00` when it is `long`.
+priv fn offset_name(row: u64, system: str, seconds: i64, long: bool) -> str {
+    let form = list_item(find_text(row, .Zones, "h"), if seconds < 0 { 1 } else { 0 })
+    let s = seconds.abs()
+    let (h, m) = (s / 3600, s / 60 % 60)
+    let two = form.contains("HH") && long || long
+    let hour = if two { pad(h, 2) } else { "$h" }
+    let out = form.replace("HH", "H").replace("H", hour)
+    let sep = if form.contains(".") { "." } else { ":" }
+    if !long && m == 0 && s % 60 == 0 { out = out[0..index_in(out, sep, 0) ?? out.len()].clone() } else {
+        out = out.replace("mm", pad(m, 2))
+        if s % 60 != 0 { out = "$out$sep${pad(s % 60, 2)}" }
+    }
+    if system != "latn" {
+        let own = ""
+        for c in out.chars() { if c >= '0' && c <= '9' { push_digit(mut own, system, c.to_u8() - '0') } else { own.push_char(std.text.Char(c)) } }
+        out = move own
+    }
+    find_text(row, .Zones, "g").replace("@", out)
+}

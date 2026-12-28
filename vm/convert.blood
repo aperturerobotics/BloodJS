@@ -112,7 +112,6 @@ priv fn kind_tag(k: Kind) -> str {
         .Url => "URL"
         .UrlPattern => "URLPattern"
         .BroadcastChannel => "BroadcastChannel"
-        .IntlRelativeTimeFormat => "Intl.RelativeTimeFormat"
         .IntlDisplayNames => "Intl.DisplayNames"
         .MessageChannel => "MessageChannel"
         .MessagePort => "MessagePort"
@@ -123,7 +122,7 @@ priv fn kind_tag(k: Kind) -> str {
         .Headers => "Headers"
         .TextEncoder => "TextEncoder"
         .TextDecoder { .. } => "TextDecoder"
-        .Plain | .RawJson(_) | .DisposableStack { .. } | .AsyncDisposableStack { .. } | .Blob | .File | .FormData | .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .IterHelper { .. } | .IterWrapper | .AsyncFromSync | .RegExpIter | .Coroutine(_) | .Accessor | .PairIter { .. } | .Proxy { .. } | .Event | .EventTarget | .AbortSignal | .AbortController | .SubtleCrypto | .CryptoKey | .IntlLocale | .IntlPluralRules | .IntlListFormat | .Performance | .PerfEntry | .Response | .Request | .QueuingStrategy | .ReadableStream | .ReadableController | .ReadableReader | .ReadableAsyncIter | .WritableStream | .WritableController | .WritableWriter | .TransformStream | .TransformController => "Object"
+        .Plain | .RawJson(_) | .DisposableStack { .. } | .AsyncDisposableStack { .. } | .Blob | .File | .FormData | .ArrayIter { .. } | .MapIter { .. } | .SetIter { .. } | .StringIter { .. } | .IterHelper { .. } | .IterWrapper | .AsyncFromSync | .RegExpIter | .Coroutine(_) | .Accessor | .PairIter { .. } | .Proxy { .. } | .Event | .EventTarget | .AbortSignal | .AbortController | .SubtleCrypto | .CryptoKey | .IntlLocale | .IntlFormat(_) | .Performance | .PerfEntry | .Response | .Request | .QueuingStrategy | .ReadableStream | .ReadableController | .ReadableReader | .ReadableAsyncIter | .WritableStream | .WritableController | .WritableWriter | .TransformStream | .TransformController => "Object"
     }
 }
 

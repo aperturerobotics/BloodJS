@@ -311,9 +311,9 @@ Set `steps` or `timeout` for any script you do not trust. The VM checks `timeout
 ## Status
 
 BloodJS is in active development, and its public API may still change. The compiler, bytecode VM,
-garbage collector, standard library, persistent sessions, sync and async host functions, host-supplied
-ES modules, TypeScript syntax, timer and `fetch` hooks, isolate snapshots, and `bloodjs` CLI work today.
-Planned work includes broader `Intl` coverage.
+garbage collector, standard library, persistent sessions, sync and async host functions,
+host-supplied ES modules, TypeScript syntax, timer and `fetch` hooks, isolate snapshots, and
+`bloodjs` CLI work today. Planned work includes `Intl` ranges and durations.
 
 ## Architecture
 
@@ -335,9 +335,16 @@ The engine is a single Blood package at the repository root, organized by direct
 | `cmd/bloodjs/` | command-line runner package |
 | `examples/` | embedding examples, and `check.sh`, which runs them |
 | `conformance/` | runner for IsoJS's recorded conformance cases |
-| `tools/` | generator for the Unicode tables |
+| `tools/` | generators for the Unicode, locale, and time zone tables |
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for design details and known gaps.
+
+## Performance
+
+On IsoJS's 15 benchmark programs, a `--lto=full` build of BloodJS finishes a whole program 1.08 times
+as fast as IsoJS on the geometric mean, because it starts sooner. Once warm, it reaches 0.77 of
+IsoJS's throughput. Both engines ran on the same busy machine.
+[ARCHITECTURE.md](ARCHITECTURE.md#speed) lists every program and how we measured it.
 
 ## Security model
 
@@ -368,8 +375,11 @@ Built-ins include:
 - **ECMAScript.** `Object`, `Array`, `String`, `Number`, `BigInt`, `Symbol`, `Math`, `JSON`, `Date`,
   `RegExp`, `Promise`, `Proxy`, `Reflect`, `Atomics`, `Iterator` helpers, typed arrays, resizable
   `ArrayBuffer`, `DisposableStack`, and strong and weak collections.
-- **Internationalization.** `Intl.Locale`, `Intl.PluralRules`, `Intl.ListFormat`,
-  `Intl.RelativeTimeFormat`, `Intl.DisplayNames`, `Intl.Segmenter`, and `Intl.getCanonicalLocales`.
+- **Internationalization.** `Intl.NumberFormat`, `Intl.DateTimeFormat`, `Intl.RelativeTimeFormat`,
+  `Intl.Collator`, `Intl.PluralRules`, `Intl.ListFormat`, `Intl.Locale`, `Intl.DisplayNames`,
+  `Intl.Segmenter`, `Intl.getCanonicalLocales`, and `Intl.supportedValuesOf`. The engine embeds CLDR
+  48 text for 45 languages and the rules of every IANA time zone, so results never depend on the
+  host.
 - **Web and Node.** `URL`, `URLSearchParams`, `URLPattern`, `Headers`, `Request`, `Response`,
   `Blob`, `File`, `FormData`, `EventTarget`, `AbortController`, `performance`, `crypto`,
   `TextEncoder`, `TextDecoder`, `ReadableStream`, `WritableStream`, `TransformStream`,

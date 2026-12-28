@@ -44,6 +44,13 @@ empty shape of its own even when a program gives them all one prototype. Array e
 An array whose elements lie far apart, or have attributes of their own, keeps them in slots under index
 keys instead, and built-ins pass over its gaps. `vm/sparse.blood` moves elements between the two.
 
+**A private name is a binding, and a private member is a property.** Evaluating a class makes a new name for
+each `#x` it declares and binds it in the class's scope, where methods capture it like a `const`. So nested
+classes, shadowing and classes made in a loop need no rules of their own. `o.#x` searches the shape of `o`
+alone, under a key of a kind that nothing else looks for: listing, copying and JSON pass over it, freezing
+leaves it writable, and a proxy's handler never hears of it. Each instance has a slot for every private method as
+well as every field, and all of them count toward the 64 keys of a shared shape. `vm/private.blood` has the rest.
+
 **One stack, no native recursion for program calls.** A call lays the callee's frame over its
 arguments. Program functions calling program functions stay inside one `exec` loop. Only a built-in
 that calls back into the program nests another. `Limits.stack` gives the native stack a run may use.
@@ -179,6 +186,7 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `new String`, `new Number` and `new Boolean` make wrapper objects.
 - Typed arrays inherit their methods from `%TypedArray%`, and `Uint8Array` converts arguments as the others do.
 - `super.x` works in every method, arrow and destructuring target.
+- Classes can have private members and static blocks. IsoJS refuses both, and some of its cases record that.
 - Every program is strict code, so octal literals, `with` and names such as `yield` are refused.
 - `await x` always waits at the top level, but a declaration may take the name, as in IsoJS. Reading it back
   there takes `\u0061wait`. IsoJS refuses some programs that do so, by rules of its own.
@@ -199,13 +207,13 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 
 - A typed array in a host function's arguments crosses as an object of its elements. Replies can hold bytes.
 - A host function cannot stream a body or belong to a lazy namespace, as IsoJS's can.
-- `fetch` ignores `signal`, reads and writes whole bodies, and gives the host any method text unchecked.
+- `fetch` ignores `signal`, and reads and writes whole bodies.
 - There is no `setInterval`.
 - `Object.getOwnPropertyDescriptor` shows a host module's exports as accessors. A module that declares
   `using` at its top cannot export its own bindings.
 - A snapshot is taken between turns or while one waits for the host, never while code runs.
-- No private members, static blocks or TypeScript. Without a module from the host, an `import`
-  finds a global by its module name, or `url`, `util` and `buffer`.
+- No TypeScript. Without a module from the host, an `import` finds a global by its module name, or `url`,
+  `util` and `buffer`.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - `shift`, `splice`, `sort` and the other methods that move elements in place refuse an array longer than
   `Limits.array`, or one with an element that is an accessor or has attributes of its own.
@@ -221,8 +229,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 ## Milestones
 
 1. **Core** (done): syntax, bytecode, machine, collector, objects, built-ins, promises, the ratchet.
-2. **ECMAScript parity**: private members and static blocks. IsoJS refuses both, and 128 of its cases record
-   that, so adding them lowers the count of cases that agree.
+2. **ECMAScript parity** (done): private members and static blocks.
 3. **Embedding** (done): sessions, host functions that answer now or later, timers, `fetch`, and modules a host
    supplies.
 4. **Resumption** (done): snapshots of a session between turns, or while one waits.

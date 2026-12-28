@@ -1196,7 +1196,7 @@ priv fn bind(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, init: bool) {
             gen_expr(mut g, ast, res, key)
             emit(mut g, .Rot3)
             emit(mut g, .Rot3)
-            emit(mut g, .PutElem)
+            emit(mut g, elem_op(ast, key, .PutElem, .Put))
         }
         .SuperMember(_) | .SuperIndex(_) => {
             let slot = new_slot(mut g)
@@ -1209,6 +1209,9 @@ priv fn bind(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, init: bool) {
         _ => { emit(mut g, .Pop) }
     }
 }
+
+/// The instruction for `object[key]`: `elem`, or `private` when the key is a private name.
+priv fn elem_op(ast: Ast, key: ExprId, elem: Op, private: PrivateOp) -> Op { if ast.expr(key) is .PrivateName(_) { .Private(private) } else { elem } }
 
 priv fn put_member(mut g: Gen, ast: Ast, name: NameId) {
     let n = name_of(mut g, ast, name)
@@ -1251,7 +1254,7 @@ priv fn bind_array(mut g: Gen, ast: Ast, res: Resolution, list: [ExprId], init: 
                 gen_expr(mut g, ast, res, object)
                 gen_expr(mut g, ast, res, key)
                 emit(mut g, .IterStep(slot))
-                emit(mut g, .PutElem)
+                emit(mut g, elem_op(ast, key, .PutElem, .Put))
             }
             _ => {
                 emit(mut g, .IterStep(slot))
@@ -1300,7 +1303,7 @@ priv fn bind_object(mut g: Gen, ast: Ast, res: Resolution, props: [Prop], init: 
                 let ic = new_ic(mut g)
                 emit(mut g, .GetProp { name: n, ic })
             }
-            .Computed(k) => {
+            .Computed(k) | .Private { at: k, .. } => {
                 gen_expr(mut g, ast, res, k)
                 emit(mut g, .ToKey)
                 if has_rest {
@@ -1480,6 +1483,7 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
             emit(mut g, .Call((parts.len() + 1).to_u32()))
         }
         .Ident(name) => load_ident(mut g, ast, res, e, name)
+        .PrivateName(_) => { if res.idents[e.at] is .Some(sym) { load_sym(mut g, ast, res, sym, false) } }
         .This => gen_this(mut g, ast, res)
         .NewTarget => gen_internal(mut g, ast, res, N_NEW_TARGET, .NewTarget)
         .Array(list) => gen_array(mut g, ast, res, list)
@@ -1495,7 +1499,7 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
                 gen_expr(mut g, ast, res, left)
                 gen_expr(mut g, ast, res, right)
                 g.body.pos = pos
-                emit(mut g, binary_op(op))
+                emit(mut g, elem_op(ast, left, binary_op(op), .In))
             }
         }
         .Logical { op, left, right } => {
@@ -1541,7 +1545,7 @@ priv fn gen_expr(mut g: Gen, ast: Ast, res: Resolution, e: ExprId) {
             if optional { chain_exit(mut g, .JumpIfNullish(0)) }
             gen_expr(mut g, ast, res, key)
             g.body.pos = pos
-            emit(mut g, .GetElem)
+            emit(mut g, elem_op(ast, key, .GetElem, .Get))
         }
         .SuperMember(_) | .SuperIndex(_) => {
             gen_super_ref(mut g, ast, res, e)
@@ -1670,6 +1674,15 @@ priv fn gen_key(mut g: Gen, ast: Ast, res: Resolution, key: PropKey) {
             gen_expr(mut g, ast, res, e)
             emit(mut g, .ToKey)
         }
+        .Private { at, .. } => gen_expr(mut g, ast, res, at)
+    }
+}
+
+/// What a function defined under `key` is called, when that is known before the program runs.
+priv fn key_hint(mut g: Gen, ast: Ast, key: Option<PropKey>) -> Option<u32> {
+    match key {
+        .Some(.Name(n) | .Private { name: n, .. }) => .Some(name_of(mut g, ast, n))
+        _ => .None
     }
 }
 
@@ -1695,7 +1708,7 @@ priv fn gen_object(mut g: Gen, ast: Ast, res: Resolution, props: [Prop]) {
                         emit(mut g, .DefField { name: n, ic })
                     }
                 }
-                .Computed(_) => {
+                .Computed(_) | .Private { .. } => {
                     gen_key(mut g, ast, res, p.key)
                     gen_expr(mut g, ast, res, p.value)
                     if is_anonymous(ast, p.value) { emit(mut g, .NameFunction) }
@@ -1799,7 +1812,11 @@ priv fn callee_text(ast: Ast, e: ExprId) -> Option<str> {
         }
         .Index { object, key, .. } => {
             let o = callee_text(ast, object)?
-            if ast.expr(key) is .Str(t) { .Some("$o.${ast.text(t).to_utf8()}") } else { .None }
+            match ast.expr(key) {
+                .Str(t) => .Some("$o.${ast.text(t).to_utf8()}")
+                .PrivateName(n) => .Some("$o.${ast.names[n.at]}")
+                _ => .None
+            }
         }
         .Call { callee, .. } => {
             let f = callee_text(ast, callee)?
@@ -1826,7 +1843,7 @@ priv fn gen_callee(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, optional: b
             if opt { chain_exit(mut g, .JumpIfNullish(0)) }
             gen_expr(mut g, ast, res, key)
             g.body.pos = ast.pos(e)
-            emit(mut g, .GetElemMethod)
+            emit(mut g, elem_op(ast, key, .GetElemMethod, .Method))
         }
         .SuperMember(_) | .SuperIndex(_) => {
             gen_super_ref(mut g, ast, res, e)
@@ -1934,13 +1951,13 @@ priv fn gen_assign(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, op: AssignO
             gen_expr(mut g, ast, res, object)
             gen_expr(mut g, ast, res, key)
             let short: Option<u64> = .None
-            if op != .Plain { emit(mut g, .GetElemKeep) }
+            if op != .Plain { emit(mut g, elem_op(ast, key, .GetElemKeep, .Keep)) }
             if op is .Logical(l) { short = .Some(jump(mut g, short_circuit(l))) }
             gen_expr(mut g, ast, res, value)
             g.body.pos = pos
             if op is .Binary(b) { emit(mut g, binary_op(b)) }
             if short is .Some(at) {
-                emit(mut g, .SetElem)
+                emit(mut g, elem_op(ast, key, .SetElem, .Set))
                 let end = jump(mut g, .Jump(0))
                 patch(mut g, at)
                 emit(mut g, .Rot3)
@@ -1950,7 +1967,7 @@ priv fn gen_assign(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, op: AssignO
                 if !want { emit(mut g, .Pop) }
                 return
             }
-            emit(mut g, if want { .SetElem } else { .PutElem })
+            emit(mut g, if want { elem_op(ast, key, .SetElem, .Set) } else { elem_op(ast, key, .PutElem, .Put) })
         }
         .SuperMember(_) | .SuperIndex(_) => {
             let mark = g.body.next
@@ -2043,14 +2060,14 @@ priv fn gen_update(mut g: Gen, ast: Ast, res: Resolution, e: ExprId, inc: bool, 
             gen_expr(mut g, ast, res, object)
             gen_expr(mut g, ast, res, key)
             g.body.pos = pos
-            emit(mut g, .GetElemKeep)
+            emit(mut g, elem_op(ast, key, .GetElemKeep, .Keep))
             if post {
                 emit(mut g, .ToNumeric)
                 emit(mut g, .Dup)
                 emit(mut g, .Rot4)
             }
             emit(mut g, step)
-            emit(mut g, if want && prefix { .SetElem } else { .PutElem })
+            emit(mut g, if want && prefix { elem_op(ast, key, .SetElem, .Set) } else { elem_op(ast, key, .PutElem, .Put) })
         }
         .SuperMember(_) | .SuperIndex(_) => {
             let mark = g.body.next
@@ -2138,6 +2155,12 @@ priv fn gen_class(mut g: Gen, ast: Ast, res: Resolution, id: ClassId, hint: Opti
     let mark = g.body.next
     let scope = res.class_scopes[id.at]
     enter_scope(mut g, ast, res, scope)
+    for sym in res.scopes[scope.at].syms {
+        if res.syms[sym.at].kind != .Private { continue }
+        let n = name_of(mut g, ast, res.syms[sym.at].name)
+        emit(mut g, .NewPrivate(n))
+        init_sym(mut g, res, sym)
+    }
     let name = match c.name { .Some(n) => name_of(mut g, ast, n), .None => hint ?? name_entry(mut g, "") }
     if c.parent is .Some(p) { gen_expr(mut g, ast, res, p) }
     g.body.pos = c.pos
@@ -2149,29 +2172,38 @@ priv fn gen_class(mut g: Gen, ast: Ast, res: Resolution, id: ClassId, hint: Opti
     }
     emit(mut g, .Class { extends: c.parent is .Some(_) })
 
+    // Private methods come first, as an instance has them before any of its fields.
+    for m in c.members {
+        g.body.pos = m.pos
+        if m.kind != .Init && m.key is .Some(.Private { .. }) { gen_private_method(mut g, ast, res, m) }
+    }
+
     // Members in order, with a static field's computed key kept until its turn.
     let keys: Vec<Option<u32>> = []
     for m in c.members {
         g.body.pos = m.pos
+        let .Some(key) = m.key else { continue }
         if m.kind != .Init {
+            if key is .Private { .. } { continue }
             let .Some(f) = m.func else { continue }
             if m.is_static { emit(mut g, .Swap) }
-            gen_key(mut g, ast, res, m.key)
-            gen_closure(mut g, ast, res, f, match m.key { .Name(n) => .Some(name_of(mut g, ast, n)), .Computed(_) => .None })
-            if m.key is .Computed(_) { emit(mut g, .NameFunction) }
+            gen_key(mut g, ast, res, key)
+            let known = key_hint(mut g, ast, m.key)
+            gen_closure(mut g, ast, res, f, known)
+            if key is .Computed(_) { emit(mut g, .NameFunction) }
             emit(mut g, .DefMethod { kind: method_kind(m.kind), enumerable: false })
             if m.is_static { emit(mut g, .Swap) }
         } else if m.is_static {
-            if m.key is .Computed(_) {
+            if key is .Computed(_) {
                 let slot = new_slot(mut g)
-                gen_key(mut g, ast, res, m.key)
+                gen_key(mut g, ast, res, key)
                 emit(mut g, .Set(slot))
                 keys.push(.Some(slot))
             } else {
                 keys.push(.None)
             }
         } else {
-            gen_key(mut g, ast, res, m.key)
+            gen_key(mut g, ast, res, key)
             gen_field_init(mut g, ast, res, m)
             emit(mut g, .AddField)
         }
@@ -2187,7 +2219,14 @@ priv fn gen_class(mut g: Gen, ast: Ast, res: Resolution, id: ClassId, hint: Opti
     for m in c.members {
         if m.kind != .Init || !m.is_static { continue }
         g.body.pos = m.pos
-        if keys[i] is .Some(slot) { emit(mut g, .Get(slot)) } else { gen_key(mut g, ast, res, m.key) }
+        let .Some(key) = m.key else {
+            let .Some(f) = m.func else { continue }
+            let label = name_entry(mut g, "<static block>")
+            gen_closure(mut g, ast, res, f, .Some(label))
+            emit(mut g, .StaticBlock)
+            continue
+        }
+        if keys[i] is .Some(slot) { emit(mut g, .Get(slot)) } else { gen_key(mut g, ast, res, key) }
         i += 1
         gen_field_init(mut g, ast, res, m)
         emit(mut g, .StaticField)
@@ -2195,10 +2234,29 @@ priv fn gen_class(mut g: Gen, ast: Ast, res: Resolution, id: ClassId, hint: Opti
     g.body.next = mark
 }
 
+/// Defines a private method or accessor, with both of its halves, for the class or for its instances.
+priv fn gen_private_method(mut g: Gen, ast: Ast, res: Resolution, m: ClassMember) {
+    let (.Some(key), .Some(f)) = (m.key, m.func) else { return }
+    gen_key(mut g, ast, res, key)
+    let hint = key_hint(mut g, ast, m.key)
+    if m.kind is .Set && m.half is .None { emit(mut g, .Undefined) }
+    if m.kind is .Set && m.half is .Some(getter) { gen_closure(mut g, ast, res, getter, hint) }
+    gen_closure(mut g, ast, res, f, hint)
+    if m.kind is .Method {
+        emit(mut g, .PrivateMethod { is_static: m.is_static })
+        return
+    }
+    if m.kind is .Get {
+        if m.half is .Some(setter) { gen_closure(mut g, ast, res, setter, hint) } else { emit(mut g, .Undefined) }
+    }
+    emit(mut g, .PrivateAccessor { is_static: m.is_static })
+}
+
 /// Pushes the function that gives a field's value, or undefined when it has no initializer.
 priv fn gen_field_init(mut g: Gen, ast: Ast, res: Resolution, m: ClassMember) {
     if m.func is .Some(f) {
-        gen_closure(mut g, ast, res, f, match m.key { .Name(n) => .Some(name_of(mut g, ast, n)), .Computed(_) => .None })
+        let hint = key_hint(mut g, ast, m.key)
+        gen_closure(mut g, ast, res, f, hint)
     } else {
         emit(mut g, .Undefined)
     }

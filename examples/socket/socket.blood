@@ -19,6 +19,7 @@ const requests = [
     ['http://api.example@other.example/'],
     ['http://169.254.169.254/latest/meta-data'],
     ['https://api.example/'],
+    ['http://api.example/', { method: 'DELETE' }],
     ['http://api.example/', { method: 'GET / HTTP/1.1\r\nX-Smuggled: 1' }],
 ]
 const answers = await Promise.all(requests.map(r => ask(...r)))
@@ -40,7 +41,7 @@ priv fn refusal(r: js.HttpRequest) -> Option<str> {
     let url = std.url.parse(r.url) ?? return .Some("The host cannot read this URL.")
     if url.origin() != ORIGIN { return .Some("The host does not allow ${url.origin()}.") }
 
-    // The engine passes on any method, and a line break in one would let the script write its own request.
+    // The engine refuses a method that could break up the request, but passes on any other.
     if r.method != "GET" && r.method != "POST" { return .Some("The host allows only GET and POST.") }
     .None
 }

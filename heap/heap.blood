@@ -87,7 +87,8 @@ pub enum Kind {
     /// An array whose elements are in slots, under index keys: see [[make_sparse]].
     Sparse { length: u32 }
     Arguments
-    /// A row of `closures`. A class's instance fields are in `items`, as key and initializer pairs.
+    /// A row of `closures`. A class's instance fields are in `items`, as key and initializer pairs, after a pair of
+    /// name and function or [[Kind.Accessor]] for each private method: see [[init_private]].
     Function(u32)
     /// A built-in, with any values it closes over in `items`.
     Native(Native)

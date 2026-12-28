@@ -32,7 +32,12 @@ pub enum AssignOp { Plain, Binary(BinaryOp), Logical(LogicalOp) }
 pub enum PropKind { Init, Shorthand, Method, Get, Set, Spread }
 
 @derive(Copy)
-pub enum PropKey { Name(NameId), Computed(ExprId) }
+pub enum PropKey {
+    Name(NameId)
+    Computed(ExprId)
+    /// A class's own `#name`, with the [[Expr.PrivateName]] that reads it.
+    Private { name: NameId, at: ExprId }
+}
 
 @derive(Copy)
 pub struct Prop {
@@ -82,6 +87,8 @@ pub enum Expr {
     Template { quasis: Vec<Quasi>, parts: Vec<ExprId> }
     Tagged { tag: ExprId, quasis: Vec<Quasi>, parts: Vec<ExprId> }
     Ident(NameId)
+    /// `#name`, with its `#`. It stands only as the key of an `Index`, or on the left of `in`.
+    PrivateName(NameId)
     This
     NewTarget
     Array(Vec<ExprId>)
@@ -197,11 +204,14 @@ pub struct Func {
 @derive(Copy)
 pub struct ClassMember {
     pub is_static: bool
-    /// `.Init` for a field.
+    /// `.Init` for a field or a static block.
     pub kind: PropKind
-    pub key: PropKey
-    /// The method, or a `FieldInit` function that returns the field's value.
+    /// Absent for a static block.
+    pub key: Option<PropKey>
+    /// The method, or a `FieldInit` function that returns the field's value or runs the block.
     pub func: Option<FuncId>
+    /// The other half of a private accessor, which is one member however far apart its halves stand.
+    pub half: Option<FuncId>
     pub pos: u32
 }
 

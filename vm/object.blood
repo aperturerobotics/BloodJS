@@ -831,6 +831,8 @@ priv fn restrict(mut vm: Vm, code: Code, o: ObjId, seal: bool, freeze: bool) {
         let s = vm.heap.objs.slots[row].value.shape
         spend(mut vm.heap, vm.heap.shapes[s].props.len() / 8)
         for i in 0..vm.heap.shapes[s].props.len() {
+            // Freezing an object leaves its private members as they are.
+            if is_private(vm.heap.shapes[s].props[i].key) { continue }
             let f = vm.heap.shapes[s].props[i].flags
             let bits = f.bits & ~CONFIGURABLE
             if freeze && !has(f, ACCESSOR) { bits = bits & ~WRITABLE }

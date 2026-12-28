@@ -24,6 +24,9 @@ pub struct Key { priv bits: u64 }
 
 priv const KEY_SYMBOL: u64 = 1u64 << 62
 priv const KEY_INDEX: u64 = 2u64 << 62
+/// A class's `#name`, by its symbol. It is neither a name, a symbol nor an index, so nothing that lists, copies or
+/// writes out an object's properties sees one.
+priv const KEY_PRIVATE: u64 = 7u64 << 61
 /// Stands in a long key list where a property was removed. It equals no key a program has.
 priv const KEY_GONE: Key = Key { bits: 3u64 << 62 }
 
@@ -32,6 +35,7 @@ priv const KEY_GONE: Key = Key { bits: 3u64 << 62 }
 @inline priv fn name_key(s: StrId) -> Key { Key { bits: s.gen.to_u64() << 32 | s.slot.to_u64() } }
 @inline priv fn is_name(k: Key) -> bool { k.bits >> 62 == 0 }
 @inline priv fn is_symbol(k: Key) -> bool { k.bits >> 62 == 1 }
+@inline priv fn is_private(k: Key) -> bool { k.bits >> 61 == 7 }
 
 /// The array index `k` is, if it is one.
 @inline priv fn key_index(k: Key) -> Option<u32> { if k.bits >> 62 == 2 { .Some(k.bits.to_u32()) } else { .None } }
@@ -66,6 +70,8 @@ priv struct Atoms { table: Vec<u64>, count: u64 }
 priv struct Symbol {
     /// The description, absent for `Symbol()`.
     text: Option<Text>
+    /// Whether it is a class's `#name`, which no program sees as a value.
+    private: bool = false
     /// Whether `Symbol.for` made it.
     registered: bool
     /// Whether this symbol slot currently holds a live symbol.
@@ -260,10 +266,11 @@ priv fn key_value(mut h: Heap, k: Key) -> Value {
     if is_symbol(k) { .Symbol(key_symbol(k)) } else { .Str(key_str(k)) }
 }
 
-/// A key for an error message: `name`, `0` or `Symbol(name)`.
+/// A key for an error message: `name`, `0`, `Symbol(name)` or `#name`.
 priv fn key_show(h: Heap, k: Key) -> str {
     if key_index(k) is .Some(i) { return "$i" }
     if is_symbol(k) { return symbol_show(h, key_symbol(k)) }
+    if is_private(k) { return match h.symbols[key_symbol(k).at].text { .Some(t) => t.to_utf8(), .None => "" } }
     text_of(h, key_str(k)).to_utf8()
 }
 

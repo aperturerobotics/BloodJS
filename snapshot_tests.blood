@@ -35,6 +35,11 @@ test "a snapshot keeps functions and what they share" {
     keeps("import { URL as U } from 'url'; const e = new RangeError('far'); let err; try { null.x } catch (x) { err = x }", "[U === URL, e instanceof RangeError, e.message, err.name]", r#"[true,true,"far","TypeError"]"#)
 }
 
+test "a snapshot keeps private members" {
+    keeps("class P { #x = 1; static #n = 0; #m() { return this.#x * 10 } get #g() { return this.#x } set #g(v) { this.#x = v; P.#n++ } static { this.made = () => P.#n } up() { this.#g++; return this.#m() } static has(o) { return #x in o } }; class Q extends P { #x = 'q'; own() { return this.#x } } const p = new P(), q = new Q(); p.up(); const other = class { #x = 1 }; const o = new other()", "let r; try { P.prototype.up.call(o) } catch (e) { r = e.name } [p.up(), q.up(), new P().up(), P.made(), q.own(), P.has(q), P.has(o), r, Object.keys(p)]", r#"[30,20,20,4,"q",true,false,"TypeError",[]]"#)
+    keeps("class P { #x = 1; *g() { yield this.#x; this.#x = yield 2; yield this.#x } } const p = new P(), it = p.g(); it.next(); it.next()", "[it.next(5).value, p.g().next().value]", "[5,5]")
+}
+
 test "a snapshot keeps functions that wait" {
     keeps("function* g(n) { try { while (true) n += yield n } finally { log.push('end') } } const log = []; const it = g(1); it.next(); it.next(2)", "[it.next(4).value, it.return(9), log]", r#"[7,{"value":9,"done":true},["end"]]"#)
     keeps("let go, bad; const got = []; const p = new Promise((a, b) => { go = a; bad = b }); (async () => { try { got.push(await p) } catch (e) { got.push(e) } got.push('after') })(); 0", "go(5); bad(6); await p; await null; got", r#"[5,"after"]"#)

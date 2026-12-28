@@ -427,7 +427,15 @@ priv fn make_request(mut vm: Vm, code: Code, a: Args, proto: ObjId) -> ObjId nee
     let init_has_body = false
     if init is .Object(oo) {
         let mv = get(mut vm, code, init, oo, name(mut vm.heap, "method"))?
-        if !(mv is .Undefined) { method_str = normalize_http_method(to_text(mut vm, code, mv)?.to_utf8()) }
+        if !(mv is .Undefined) {
+            let asked = to_text(mut vm, code, mv)?.to_utf8()
+            spend(mut vm.heap, asked.len() / 8)
+            if !is_http_token(asked) {
+                vm.roots.truncate(floor)
+                fail type_error(mut vm, code, "Request method must be an HTTP token.")
+            }
+            method_str = normalize_http_method(asked)
+        }
         let hv = get(mut vm, code, init, oo, name(mut vm.heap, "headers"))?
         if !(hv is .Undefined) { headers = make_headers_from(mut vm, code, hv)? }
         let bv = get(mut vm, code, init, oo, name(mut vm.heap, "body"))?

@@ -394,6 +394,10 @@ priv fn init_fields(mut vm: Vm, code: Code, o: ObjId, f: ObjId) needs { Host } f
         let k = item(vm.heap, f, i)
         let init = item(vm.heap, f, i + 1)
         i += 2
+        if private_key(vm.heap, k) is .Some(key) {
+            init_private(mut vm, code, o, key, init)?
+            continue
+        }
         let v: Value = .Undefined
         if !(init is .Undefined) { v = call(mut vm, code, init, .Object(o), [k])? }
         let floor = vm.roots.len()

@@ -1,0 +1,189 @@
+/// Private class members: `#name` fields, methods and accessors, and static blocks.
+///
+/// Evaluating a class makes a new private name for each `#name` it declares: a symbol no program can reach, in a
+/// binding of the class's scope that its functions capture as they would a `const`. An object keeps its private
+/// members among its own properties, under keys made from those names that nothing else looks for. So whether an
+/// object has a member is one search of its own shape. It never asks a prototype or a proxy's handler, and it does
+/// not matter whether the object is frozen.
+namespace js
+
+/// A private field. A method has no flags, as nothing can assign it, and an accessor has only `ACCESSOR`.
+priv const F_PRIVATE_FIELD: Flags = Flags { bits: WRITABLE }
+
+/// `-> private name`
+@inline(never)
+priv fn new_private(mut vm: Vm, code: Code, name: u32) {
+    let text = Text.of(key_show(vm.heap, code.names[name]))
+    let s = add_symbol(mut vm.heap, .Some(move text))
+    vm.heap.symbols[s.at].private = true
+    push(mut vm, .Symbol(s))
+}
+
+/// The key of private name `v`; nothing when `v` is a key of a program's own.
+@inline
+priv fn private_key(h: Heap, v: Value) -> Option<Key> {
+    if v is .Symbol(s) { if h.symbols[s.at].private { return .Some(Key { bits: KEY_PRIVATE | s.at.to_u64() }) } }
+    .None
+}
+
+/// Gives `o` a private member, which it must not have yet. A constructor may return an object that was made before,
+/// so the same object can come here twice.
+priv fn add_private_prop(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, flags: Flags) fails { Fault } {
+    if shape_find(vm.heap.shapes[vm.heap.objs.get(o).shape], key) is .Some(_) {
+        fail type_error(mut vm, code, "Cannot define private member ${key_show(vm.heap, key)} twice on the same object.")
+    }
+    charge(mut vm.heap, 1)
+    add_prop(mut vm.heap, o, key, v, flags)
+}
+
+/// Gives new instance `o` one of its class's private members: a field when `init` is an initializer or undefined,
+/// or else a method, or an [[Kind.Accessor]].
+@inline(never)
+priv fn init_private(mut vm: Vm, code: Code, o: ObjId, key: Key, init: Value) needs { Host } fails { Fault } {
+    if init is .Object(f) {
+        match kind_of(vm.heap, f) {
+            .Accessor => return add_private_prop(mut vm, code, o, key, init, Flags { bits: ACCESSOR })?
+            .Function(row) => {
+                if code.protos[vm.heap.closures.rows[row].proto].kind != .FieldInit { return add_private_prop(mut vm, code, o, key, init, F_NONE)? }
+            }
+            _ => {}
+        }
+    }
+    let floor = vm.roots.len()
+    let v: Value = if init is .Undefined { .Undefined } else { call(mut vm, code, init, .Object(o), [])? }
+    let _ = hold(mut vm, v)
+    add_private_prop(mut vm, code, o, key, v, F_PRIVATE_FIELD)?
+    vm.roots.truncate(floor)
+}
+
+/// `constructor prototype name method -> constructor prototype`
+@inline(never)
+priv fn private_method(mut vm: Vm, code: Code, is_static: bool) fails { Fault } {
+    let f = peek(vm, 0)
+    if peek(vm, if is_static { 3 } else { 2 }) is .Object(home) { set_home(mut vm, f, home) }
+    declare_private(mut vm, code, is_static, f, F_NONE)?
+}
+
+/// `constructor prototype name getter setter -> constructor prototype`
+@inline(never)
+priv fn private_accessor(mut vm: Vm, code: Code, is_static: bool) fails { Fault } {
+    let setter = peek(vm, 0)
+    let getter = peek(vm, 1)
+    if peek(vm, if is_static { 4 } else { 3 }) is .Object(home) {
+        set_home(mut vm, getter, home)
+        set_home(mut vm, setter, home)
+    }
+    let pair = accessor_pair(mut vm, getter, setter)
+    let _ = pop(mut vm)
+    set_top(mut vm, pair)
+    declare_private(mut vm, code, is_static, pair, Flags { bits: ACCESSOR })?
+}
+
+/// `constructor prototype name member -> constructor prototype`, giving `member` to the class, or noting it for
+/// [[init_private]].
+priv fn declare_private(mut vm: Vm, code: Code, is_static: bool, member: Value, flags: Flags) fails { Fault } {
+    let name = peek(vm, 1)
+    if peek(vm, 3) is .Object(c) {
+        if !is_static {
+            push_item(mut vm.heap, c, name)
+            push_item(mut vm.heap, c, member)
+        } else if private_key(vm.heap, name) is .Some(key) {
+            add_private_prop(mut vm, code, c, key, member, flags)?
+        }
+    }
+    drop_values(mut vm, 2)
+}
+
+/// `constructor block -> constructor`
+@inline(never)
+priv fn static_block(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
+    let block = peek(vm, 0)
+    let c = peek(vm, 1)
+    if c is .Object(o) { set_home(mut vm, block, o) }
+    let _ = call(mut vm, code, block, c, [])?
+    let _ = pop(mut vm)
+}
+
+/// Does `op` to the operands on the stack.
+@inline(never)
+priv fn private_op(mut vm: Vm, code: Code, op: PrivateOp) needs { Host } fails { Fault } {
+    match op {
+        .Get => {
+            let v = get_private(mut vm, code, peek(vm, 1), peek(vm, 0))?
+            let _ = pop(mut vm)
+            set_top(mut vm, v)
+        }
+        .Keep => {
+            let v = get_private(mut vm, code, peek(vm, 1), peek(vm, 0))?
+            push(mut vm, v)
+        }
+        .Method => {
+            let o = peek(vm, 1)
+            let v = get_private(mut vm, code, o, peek(vm, 0))?
+            let _ = pop(mut vm)
+            set_top(mut vm, v)
+            push(mut vm, o)
+        }
+        .Set => {
+            let v = peek(vm, 0)
+            set_private(mut vm, code, peek(vm, 2), peek(vm, 1), v)?
+            drop_values(mut vm, 2)
+            set_top(mut vm, v)
+        }
+        .Put => {
+            set_private(mut vm, code, peek(vm, 2), peek(vm, 1), peek(vm, 0))?
+            drop_values(mut vm, 3)
+        }
+        .In => {
+            let .Object(o) = peek(vm, 0) else { fail type_error(mut vm, code, "The 'in' operator requires a data object on the right-hand side.") }
+            let found = find_private(vm, o, peek(vm, 1)) is .Some(_)
+            let _ = pop(mut vm)
+            set_top(mut vm, .Bool(found))
+        }
+    }
+}
+
+/// The slot and flags of the member of `o` that private name `name` stands for.
+priv fn find_private(vm: Vm, o: ObjId, name: Value) -> Option<(u32, Flags)> {
+    let key = private_key(vm.heap, name)?
+    let shape = vm.heap.objs.get(o).shape
+    let at = shape_find(vm.heap.shapes[shape], key)?
+    .Some((at, vm.heap.shapes[shape].props[at].flags))
+}
+
+/// `target.#name`
+priv fn get_private(mut vm: Vm, code: Code, target: Value, name: Value) -> Value needs { Host } fails { Fault } {
+    let .Object(o) = target else { fail no_private(mut vm, code, target, name, "read") }
+    let .Some((at, flags)) = find_private(vm, o, name) else { fail no_private(mut vm, code, target, name, "read") }
+    let v = slot_value(vm, o, at)
+    if !has(flags, ACCESSOR) { return v }
+    let .Object(pair) = v else { return .Undefined }
+    let getter = item(vm.heap, pair, 0)
+    if getter is .Undefined { fail type_error(mut vm, code, "Private member ${private_text(vm, name)} has no getter.") }
+    call(mut vm, code, getter, target, [])?
+}
+
+/// `target.#name = v`
+priv fn set_private(mut vm: Vm, code: Code, target: Value, name: Value, v: Value) needs { Host } fails { Fault } {
+    let .Object(o) = target else { fail no_private(mut vm, code, target, name, "write") }
+    let .Some((at, flags)) = find_private(vm, o, name) else { fail no_private(mut vm, code, target, name, "write") }
+    if has(flags, ACCESSOR) {
+        let .Object(pair) = slot_value(vm, o, at) else { return }
+        let setter = item(vm.heap, pair, 1)
+        if setter is .Undefined { fail type_error(mut vm, code, "Private member ${private_text(vm, name)} has no setter.") }
+        let _ = call(mut vm, code, setter, target, [v])?
+        return
+    }
+    if !has(flags, WRITABLE) { fail type_error(mut vm, code, "Cannot assign to private method ${private_text(vm, name)}.") }
+    let row = vm.heap.objs.index(o)
+    vm.heap.objs.slots[row].value.slots[at] = v
+}
+
+/// The error for a `target` that lacks `name`: `verb` is what was asked of it.
+priv fn no_private(mut vm: Vm, code: Code, target: Value, name: Value, verb: str) -> Fault {
+    let what = private_text(vm, name)
+    if is_nullish(target) { return type_error(mut vm, code, "Cannot read properties of ${describe(vm, target)} (reading '$what').") }
+    type_error(mut vm, code, "Cannot $verb private member $what of an object whose class did not declare it.")
+}
+
+priv fn private_text(vm: Vm, name: Value) -> str { if private_key(vm.heap, name) is .Some(k) { key_show(vm.heap, k) } else { "" } }

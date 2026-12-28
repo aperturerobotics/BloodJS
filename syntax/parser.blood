@@ -18,8 +18,10 @@ priv struct Context {
     loops: u32 = 0
     switches: u32 = 0
     no_in: bool = false
-    /// In a class field's initializer, which has no `arguments`.
+    /// In a class field's initializer or a static block, which has no `arguments`.
     field: bool = false
+    /// In a static block, where `await` is reserved and nothing returns.
+    block: bool = false
 }
 
 @derive(Copy)
@@ -193,7 +195,7 @@ priv fn binding_name(mut p: Parser) -> NameId fails { SyntaxError } {
 /// Refuses `name` where a strict-mode identifier must stand.
 priv fn check_name(p: Parser, name: NameId, pos: u32) fails { SyntaxError } {
     if name.at > LAST_RESERVED { return }
-    if name == N_AWAIT && (p.ctx.top || !p.ctx.is_async) { return }
+    if name == N_AWAIT && (p.ctx.top || !p.ctx.is_async) && !p.ctx.block { return }
     fail error_at(pos, "The keyword '${p.lx.names.list[name.at]}' is reserved")
 }
 
@@ -270,6 +272,7 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
         .Break | .Continue => parse_jump(mut p, pos)?
         .Return => {
             if p.is_module && p.ctx.top { fail error_at(pos, "Illegal return statement: a module exports its results") }
+            if p.ctx.block { fail error_at(pos, "A class static block cannot return") }
             advance(mut p)?
             let value: Option<ExprId> = if p.tok.kind == .Semi || p.tok.kind == .RBrace || p.tok.kind == .Eof || p.tok.nl { .None } else { .Some(parse_expr(mut p)?) }
             semicolon(mut p)?
@@ -1170,6 +1173,7 @@ priv fn parse_arrow(mut p: Parser, move params: Vec<ExprId>, is_async: bool, pos
     let outer = p.ctx
     p.ctx.is_async = is_async
     p.ctx.top = false
+    p.ctx.block = false
     p.ctx.is_generator = false
     p.ctx.loops = 0
     p.ctx.switches = 0
@@ -1269,7 +1273,7 @@ priv fn infix_of(k: Tok) -> Option<(u32, Infix)> {
 /// Reads binary operators that bind tighter than `above`.
 priv fn parse_binary(mut p: Parser, above: u32) -> ExprId fails { SyntaxError } {
     let pos = p.tok.start
-    let left = parse_unary(mut p)?
+    let left = if p.tok.kind == .Hash { parse_brand(mut p, above)? } else { parse_unary(mut p)? }
     while infix_of(p.tok.kind) is .Some(found) {
         let (level, op) = found
         if level <= above || (p.tok.kind == .In && p.ctx.no_in) { break }
@@ -1291,6 +1295,19 @@ priv fn parse_binary(mut p: Parser, above: u32) -> ExprId fails { SyntaxError } 
         }
     }
     left
+}
+
+/// Reads the `#name in object` that starts here, where operators must bind tighter than `above`.
+priv fn parse_brand(mut p: Parser, above: u32) -> ExprId fails { SyntaxError } {
+    let pos = p.tok.start
+    let (level, _) = infix_of(.In) ?? (0, .Binary(.In))
+    let (_, left) = private_name(mut p)?
+    if p.tok.kind != .In || p.ctx.no_in || level <= above { fail error_at(pos, "A private name must follow a dot or stand before 'in'") }
+    advance(mut p)?
+    enter(mut p)?
+    let right = parse_binary(mut p, level)?
+    p.depth -= 1
+    add_expr(mut p, pos, .Binary { op: .In, left, right })
 }
 
 /// Whether `e` is an unparenthesized logical operand that cannot stand beside `op`.
@@ -1317,6 +1334,7 @@ priv fn parse_unary(mut p: Parser) -> ExprId fails { SyntaxError } {
         let arg = parse_unary(mut p)?
         p.depth -= 1
         if u == .Delete && p.exprs[arg.at] is .Ident(_) { fail error_at(pos, "Delete of an unqualified identifier in strict mode") }
+        if u == .Delete && is_private_member(p, arg) { fail error_at(pos, "Private members cannot be deleted") }
         return add_expr(mut p, pos, .Unary { op: u, arg })
     }
     if p.tok.kind == .Inc || p.tok.kind == .Dec {
@@ -1346,10 +1364,38 @@ priv fn parse_unary(mut p: Parser) -> ExprId fails { SyntaxError } {
     e
 }
 
+/// Whether `e` is `object.#name`, perhaps in parentheses or an optional chain.
+priv fn is_private_member(p: Parser, e: ExprId) -> bool {
+    match p.exprs[e.at] {
+        .Paren(inner) | .Chain(inner) => is_private_member(p, inner)
+        .Index { key, .. } => p.exprs[key.at] is .PrivateName(_)
+        _ => false
+    }
+}
+
+/// Reads `#name` as one name, `#` included, and gives the expression that reads it.
+priv fn private_name(mut p: Parser) -> (NameId, ExprId) fails { SyntaxError } {
+    let pos = p.tok.start
+    advance(mut p)?
+    if p.tok.start != pos + 1 { fail error_at(pos, "Unexpected token '#'") }
+    let bare = property_name(mut p)?
+    let name = intern_name(mut p.lx.names, "#${p.lx.names.list[bare.at]}")
+    (name, add_expr(mut p, pos, .PrivateName(name)))
+}
+
+/// Reads the name after the dot that follows `object`, whose expression starts at `pos`.
+priv fn parse_member(mut p: Parser, pos: u32, object: ExprId, optional: bool) -> ExprId fails { SyntaxError } {
+    if p.tok.kind == .Hash {
+        let (_, key) = private_name(mut p)?
+        return add_expr(mut p, pos, .Index { object, key, optional })
+    }
+    let name = property_name(mut p)?
+    add_expr(mut p, pos, .Member { object, name, optional })
+}
+
 /// Any name, reserved or not, as after a dot.
 priv fn property_name(mut p: Parser) -> NameId fails { SyntaxError } {
     if p.tok.kind != .Ident && !(p.tok.name.at < KEYWORD_TOKS.len() && KEYWORD_TOKS[p.tok.name.at] == p.tok.kind) {
-        if p.tok.kind == .Hash { fail error_at(p.tok.start, "Private class members are not supported") }
         fail unexpected(p)
     }
     let name = p.tok.name
@@ -1395,8 +1441,7 @@ priv fn parse_new(mut p: Parser) -> ExprId fails { SyntaxError } {
         match p.tok.kind {
             .Dot => {
                 advance(mut p)?
-                let name = property_name(mut p)?
-                callee = add_expr(mut p, pos, .Member { object: callee, name, optional: false })
+                callee = parse_member(mut p, pos, callee, false)?
             }
             .LBracket => {
                 advance(mut p)?
@@ -1426,8 +1471,7 @@ priv fn parse_postfix(mut p: Parser) -> ExprId fails { SyntaxError } {
         match p.tok.kind {
             .Dot => {
                 advance(mut p)?
-                let name = property_name(mut p)?
-                e = add_expr(mut p, pos, .Member { object: e, name, optional: false })
+                e = parse_member(mut p, pos, e, false)?
             }
             .OptChain => {
                 in_chain = true
@@ -1440,8 +1484,7 @@ priv fn parse_postfix(mut p: Parser) -> ExprId fails { SyntaxError } {
                     expect(mut p, .RBracket, "]")?
                     e = add_expr(mut p, pos, .Index { object: e, key, optional: true })
                 } else {
-                    let name = property_name(mut p)?
-                    e = add_expr(mut p, pos, .Member { object: e, name, optional: true })
+                    e = parse_member(mut p, pos, e, true)?
                 }
             }
             .LBracket => {
@@ -1515,7 +1558,7 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
             }
             check_name(p, t.name, pos)?
             note_await(mut p, t.name, pos)
-            if p.ctx.field && t.name == N_ARGUMENTS { fail error_at(pos, "A class field initializer cannot use 'arguments'") }
+            if p.ctx.field && t.name == N_ARGUMENTS { fail error_at(pos, "A class field initializer or static block cannot use 'arguments'") }
             advance(mut p)?
             add_expr(mut p, pos, .Ident(t.name))
         }
@@ -1559,7 +1602,6 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
         .LBrace => parse_object(mut p)?
         .LParen => parse_group(mut p)?
         .Super => parse_super(mut p)?
-        .Hash => fail error_at(pos, "Private class members are not supported")
         .Import => parse_import_expr(mut p)?
         _ => fail unexpected(p)
     }
@@ -1730,7 +1772,7 @@ priv fn parse_modifiers(mut p: Parser) -> Modifiers fails { SyntaxError } {
 }
 
 priv fn key_name(k: PropKey) -> Option<NameId> {
-    match k { .Name(n) => .Some(n), .Computed(_) => .None }
+    match k { .Name(n) | .Private { name: n, .. } => .Some(n), .Computed(_) => .None }
 }
 
 priv fn parse_object(mut p: Parser) -> ExprId fails { SyntaxError } {
@@ -1811,6 +1853,7 @@ priv fn parse_function(mut p: Parser, is_async: bool, declares: bool) -> FuncId 
             let outer = p.ctx
             p.ctx.is_async = is_async
             p.ctx.top = false
+            p.ctx.block = false
             name = .Some(binding_name(mut p)?)
             p.ctx = outer
         }
@@ -1872,6 +1915,42 @@ priv fn parse_function_rest(mut p: Parser, kind: FuncKind, is_async: bool, is_ge
     add_func(mut p, Func { name, kind, is_async, is_generator, binds_name: false, params: move params, body: move body, result: .None, pos, end })
 }
 
+/// A private name a class has declared: which member it is, and whether another half may still join it.
+@derive(Copy)
+priv struct PrivateDecl { member: u64, open: bool }
+
+/// Reads the body of a static block, a function of its own that runs with the class as `this`.
+priv fn parse_static_block(mut p: Parser, pos: u32) -> FuncId fails { SyntaxError } {
+    let outer = p.ctx
+    p.ctx = Context { super_member: true, new_target: true, field: true, block: true }
+    let labels = std.mem.take(mut p.labels)
+    let cover = p.cover
+    p.cover = .None
+    let waits = p.waits
+    let body = parse_body(mut p, outer)?
+    p.waits = waits
+    p.cover = cover
+    p.labels = move labels
+    let end = p.last_end
+    add_func(mut p, Func { name: .None, kind: .FieldInit, is_async: false, is_generator: false, binds_name: false, params: [], body: move body, result: .None, pos, end })
+}
+
+/// Adds private member `m`, called `name`, to `members`. A name is declared once, or by a getter and a setter
+/// that are both static or both not, which become one member.
+priv fn add_private(mut p: Parser, mut members: Vec<ClassMember>, mut names: Map<u32, PrivateDecl>, name: NameId, m: ClassMember) fails { SyntaxError } {
+    if names.get_cloned(name.at) is .Some(old) {
+        let first = members[old.member]
+        if !old.open || !(m.kind is .Get | .Set) || m.kind == first.kind || m.is_static != first.is_static {
+            fail error_at(m.pos, "Identifier '${p.lx.names.list[name.at]}' has already been declared")
+        }
+        members[old.member].half = m.func
+        names.insert(name.at, PrivateDecl { member: old.member, open: false })
+        return
+    }
+    names.insert(name.at, PrivateDecl { member: members.len(), open: m.kind is .Get | .Set })
+    members.push(m)
+}
+
 priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxError } {
     let pos = p.tok.start
     enter(mut p)?
@@ -1886,6 +1965,7 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
     expect(mut p, .LBrace, "{")?
     let ctor: Option<FuncId> = .None
     let members: Vec<ClassMember> = []
+    let privates: Map<u32, PrivateDecl> = Map.new()
     while p.tok.kind != .RBrace {
         if eat(mut p, .Semi)? { continue }
         let at = p.tok.start
@@ -1897,11 +1977,22 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
                 advance(mut p)?
             }
         }
-        if is_static && p.tok.kind == .LBrace { fail error_at(at, "Class static blocks are not supported") }
+        if is_static && p.tok.kind == .LBrace {
+            let f = parse_static_block(mut p, at)?
+            members.push(ClassMember { is_static, kind: .Init, key: .None, func: .Some(f), half: .None, pos: at })
+            continue
+        }
         // A method's text starts after `static`.
         let from = p.tok.start
         let m = parse_modifiers(mut p)?
-        let key = parse_key(mut p)?
+        let key: PropKey = if p.tok.kind == .Hash {
+            let from = p.tok.start
+            let (name, id) = private_name(mut p)?
+            if p.lx.names.list[name.at] == "#constructor" { fail error_at(from, "Classes may not have a private member named '#constructor'") }
+            .Private { name, at: id }
+        } else {
+            parse_key(mut p)?
+        }
         if m.kind != .Init || p.tok.kind == .LParen {
             let kind: PropKind = if m.kind == .Init { .Method } else { m.kind }
             let is_ctor = !is_static && key is .Name(n) && n == N_CONSTRUCTOR
@@ -1913,7 +2004,8 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
             }
             if is_static && key is .Name(n) && n == N_PROTOTYPE { fail error_at(at, "Classes may not have a static property named 'prototype'") }
             let f = parse_method(mut p, key, kind, m, .Method, from)?
-            members.push(ClassMember { is_static, kind, key, func: .Some(f), pos: at })
+            let member = ClassMember { is_static, kind, key: .Some(key), func: .Some(f), half: .None, pos: at }
+            if key is .Private { name: n, .. } { add_private(mut p, mut members, mut privates, n, member)? } else { members.push(member) }
             continue
         }
         if key is .Name(n) && (n == N_CONSTRUCTOR || (is_static && n == N_PROTOTYPE)) { fail error_at(at, "Classes may not have a field named 'constructor'") }
@@ -1927,7 +2019,8 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
             func = .Some(add_func(mut p, Func { name: .None, kind: .FieldInit, is_async: false, is_generator: false, binds_name: false, params: [], body: [], result: .Some(value), pos: at, end }))
         }
         semicolon(mut p)?
-        members.push(ClassMember { is_static, kind: .Init, key, func, pos: at })
+        let member = ClassMember { is_static, kind: .Init, key: .Some(key), func, half: .None, pos: at }
+        if key is .Private { name: n, .. } { add_private(mut p, mut members, mut privates, n, member)? } else { members.push(member) }
     }
     advance(mut p)?
     p.depth -= 1

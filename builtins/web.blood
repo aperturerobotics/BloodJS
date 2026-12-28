@@ -566,16 +566,20 @@ priv fn this_headers(mut vm: Vm, code: Code, a: Args, method: str) -> ObjId fail
     fail type_error(mut vm, code, "Headers.prototype.$method called on incompatible receiver ${describe(vm, v)}.")
 }
 
-/// Name `k` in lowercase. It must be a token as HTTP defines one.
-priv fn header_name(mut vm: Vm, code: Code, k: StrId) -> str fails { Fault } {
-    let s = flat_text(mut vm, k).to_utf8()
-    let ok = s != ""
+/// Whether `s` is a token as HTTP defines one, which header names and methods are.
+priv fn is_http_token(s: str) -> bool {
     let bytes: [u8] = s
     for b in bytes {
-        if !is_alpha(b) && !is_digit(b) && !(b is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~') { ok = false }
+        if !is_alpha(b) && !is_digit(b) && !(b is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~') { return false }
     }
+    s != ""
+}
+
+/// Name `k` in lowercase, which must be a token.
+priv fn header_name(mut vm: Vm, code: Code, k: StrId) -> str fails { Fault } {
+    let s = flat_text(mut vm, k).to_utf8()
     spend(mut vm.heap, s.len() / 8)
-    if !ok { fail type_error(mut vm, code, "Invalid header name: '$s'") }
+    if !is_http_token(s) { fail type_error(mut vm, code, "Invalid header name: '$s'") }
     std.text.ascii_lower_str(s)
 }
 

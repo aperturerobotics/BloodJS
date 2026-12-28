@@ -1,0 +1,123 @@
+namespace js
+
+/// Whether `src` compiles, which finds private names no class declares as well as what the grammar refuses.
+priv fn compiles(src: str) -> bool { (try compile(src, 8 * 1024 * 1024)) is .Ok(_) }
+
+/// Where compiling `src` fails and why.
+priv fn compile_error(src: str) -> str {
+    match (try compile(src, 8 * 1024 * 1024)) { .Ok(_) => "compiled", .Err(e) => "${e.pos} ${e.message}" }
+}
+
+test "private names and static blocks compile where the grammar has them" {
+    for src in [
+        r#"class A { #x; #y = 1; static #z; #m() {} static async *#n() {} get #g() { return 1 } set #g(v) {} static get #h() { return 1 } static set #h(v) {} }"#
+        r#"class A { #x; m(o) { return #x in o && !(#x in o) || #x in o in o } }"#
+        r#"class A { #x
+#y
+get
+#z() { return 1 } m() { return this.#x } }"#
+        r#"class A { #x; m() { return class { n(o) { return o.#x } } } }"#
+        r#"class A { m() { return this.#late } #late }"#
+        r#"class A { #x; [(o => o.#x, 'k')] = 1 }"#
+        r#"class A { #x; m() { delete this.#x.y; delete this.#x[0]; delete (0, this.#x) } }"#
+        r#"class A { static #prototype; #static; #get; #async; static static; static async; static get; #await }"#
+        r#"class A { static {} static { ; } static { var a; { let a } } static { function f() {} class B {} } }"#
+        r#"class A { static { (function await(await) {}); (class { await() {} }); ({ await: 1 }).await; (function* () { yield }) } }"#
+        r#"class A { static { () => { return }; (async () => { await 1 }); x: while (1) break x } }"#
+        r#"class A { static { super.x; super['y'] = 1; new.target } }"#
+        r#"for (const i of [1]) { class A { static { i } } }"#
+        r#"class A extends B { #x; constructor() { super().#x = 1; new this.#x.y; new (this.#x)() } }"#
+        r#"class A { #x; m() { return class extends (o => o.#x) {} } }"#
+        r#"class A { static { class B { x = await } } }"#
+    ] {
+        assert compile_error(src) == "compiled"
+    }
+}
+
+test "private names and static blocks are refused everywhere else" {
+    let taken: Vec<str> = []
+    for src in [
+        r#"this.#x"#
+        r#"#x in {}"#
+        r#"class A { m() { this.#x } }"#
+        r#"class A { #x; } new A().#x"#
+        r#"function f() { return o?.#x }"#
+        r#"class A { #x; #x }"#
+        r#"class A { #x; #x() {} }"#
+        r#"class A { get #x() { return 1 } get #x() { return 1 } }"#
+        r#"class A { get #x() { return 1 } static set #x(v) {} }"#
+        r#"class A { get #x() { return 1 } set #x(v) {} #x }"#
+        r#"class A { get #x() { return 1 } set #x(v) {} set #x(v) {} }"#
+        r#"class A { #x() {} set #x(v) {} }"#
+        r#"class A { static #x; #x }"#
+        r#"class A { #constructor }"#
+        r#"class A { #constructor() {} }"#
+        r#"class A { static get #constructor() { return 1 } }"#
+        r#"class A { #x; m() { delete this.#x } }"#
+        r#"class A { #x; m() { delete ((this.#x)) } }"#
+        r#"class A { #x; m() { delete this?.#x } }"#
+        r#"class A { #x; m() { delete (this?.a.#x) } }"#
+        r#"class A { # x }"#
+        r#"class A { #x; m() { this.# x } }"#
+        r#"class A { #x; m() { this.#
+x } }"#
+        r#"class A { #1 }"#
+        r#"class A { #'x' }"#
+        r#"class A { #[x] }"#
+        r#"class A { ##x }"#
+        r#"class A { #x; m() { #x } }"#
+        r#"class A { #x; m(o) { (#x) in o } }"#
+        r#"class A { #x; m(o) { 1 + #x in o } }"#
+        r#"class A { #x; m(o) { #x in #x in o } }"#
+        r#"class A { #x; m(o) { #x = 1 } }"#
+        r#"class A { #x; m(o) { #x + 1 } }"#
+        r#"class A { #x; m(o) { o in #x } }"#
+        r#"class A { #x; m(o) { for (#x in o) ; } }"#
+        r#"class A { #x; m(o) { for (#x in o; ;) ; } }"#
+        r#"class A extends B { #x; m() { super.#x } }"#
+        r#"({ #x: 1 })"#
+        r#"({ #x() {} })"#
+        r#"class A { #x; m() { ({ #x }) } }"#
+        r#"class A { #x; m({ #x: y }) {} }"#
+        r#"class A extends (o => o.#x) { #x }"#
+        r#"class A extends (class { m() { this.#x } }) { #x }"#
+        r#"class A { static { return } }"#
+        r#"class A { static { if (1) { return 1 } } }"#
+        r#"class A { static { await } }"#
+        r#"class A { static { await 1 } }"#
+        r#"class A { static { let await } }"#
+        r#"class A { static { ({ await }) } }"#
+        r#"class A { static { await: 1 } }"#
+        r#"class A { static { function await() {} } }"#
+        r#"class A { static { class await {} } }"#
+        r#"class A { static { (await) => 0 } }"#
+        r#"class A { static { await => 0 } }"#
+        r#"class A { static { ((x = await) => 0) } }"#
+        r#"class A { static { class B { [await] } } }"#
+        r#"class A { static { for await (const x of y) ; } }"#
+        r#"class A { static { arguments } }"#
+        r#"class A { static { () => arguments } }"#
+        r#"class A { #x = arguments }"#
+        r#"class A { static { super() } }"#
+        r#"class A extends B { static { super() } }"#
+        r#"class A { static { () => super() } }"#
+        r#"class A { static { let a; let a } }"#
+        r#"class A { static { let a; var a } }"#
+        r#"x: while (1) { class A { static { break x } } }"#
+        r#"while (1) { class A { static { break } } }"#
+        r#"while (1) { class A { static { continue } } }"#
+        r#"function* g() { class A { static { yield } } }"#
+        r#"class A { static async { } }"#
+        r#"class A { static { "#
+        r#"class A { static { let x = { a = 1 } } }"#
+    ] {
+        if compiles(src) { taken.push(src.clone()) }
+    }
+    assert std.text.join(taken, "\n") == ""
+}
+
+test "an error about a private name says where it is" {
+    assert compile_error("class A { m() { return this.#x } }") == "28 No class around this declares '#x'"
+    assert compile_error("class A { #x; #x }") == "14 Identifier '#x' has already been declared"
+    assert compile_error("class A { static { return } }") == "19 A class static block cannot return"
+}

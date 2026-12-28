@@ -62,7 +62,7 @@ priv fn mark_str(mut h: Heap, mut m: Marker, s: StrId) {
 priv fn mark_key(mut h: Heap, mut m: Marker, k: Key) {
     if is_name(k) {
         let _ = arena_mark(mut h.strs, key_str(k))
-    } else if is_symbol(k) {
+    } else if is_symbol(k) || is_private(k) {
         mark_sym(mut h, mut m, key_symbol(k))
     }
 }

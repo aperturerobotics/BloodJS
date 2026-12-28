@@ -18,6 +18,8 @@ priv enum SymKind {
     SelfName
     /// `this`, `arguments` and the like, held in a slot because an arrow captures them.
     Internal
+    /// A class's `#name`, bound to a new name each time the class is evaluated.
+    Private
 }
 
 @derive(Copy)
@@ -68,7 +70,7 @@ priv struct FuncInfo {
 priv struct Resolution {
     syms: Vec<Sym>
     scopes: Vec<Scope>
-    /// The binding each `Ident` expression names; absent for a global.
+    /// The binding each `Ident` or `PrivateName` expression names; absent for a global.
     idents: Vec<Option<SymId>>
     /// The `Ident` and `This` expressions that must check for an uninitialized binding.
     checks: Vec<bool>
@@ -77,7 +79,7 @@ priv struct Resolution {
     /// The scope of a `catch`, by its `try`.
     catch_scopes: Vec<Option<ScopeId>>
     funcs: Vec<FuncInfo>
-    /// The scope holding each class's own name.
+    /// The scope holding each class's own name and its private names.
     class_scopes: Vec<ScopeId>
     kind: SourceKind
     /// The binding behind each of the module's exports that is one of its own.
@@ -635,6 +637,11 @@ priv fn walk_inner(mut r: Resolver, ast: Ast, e: ExprId) fails { SyntaxError } {
             if options is .Some(x) { walk_expr(mut r, ast, x)? }
         }
         .Ident(name) => walk_ident(mut r, ast, e, name)
+        .PrivateName(name) => {
+            let .Some(sym) = lookup(r, name) else { fail error_at(ast.pos(e), "No class around this declares '${ast.name(name)}'") }
+            r.out.idents[e.at] = .Some(sym)
+            let _ = use_sym(mut r, sym)
+        }
         .This => r.out.idents[e.at] = use_internal(mut r, ast, N_THIS)
         .NewTarget => r.out.idents[e.at] = use_internal(mut r, ast, N_NEW_TARGET)
         .Template { parts, .. } => walk_list(mut r, ast, parts)?
@@ -721,10 +728,16 @@ priv fn walk_class(mut r: Resolver, ast: Ast, id: ClassId) fails { SyntaxError }
     r.out.class_scopes[id.at] = s
     let own: Option<SymId> = match c.name { .Some(name) => .Some(add_sym(mut r, s, name, .Const)), .None => .None }
     if c.parent is .Some(e) { walk_expr(mut r, ast, e)? }
+
+    // What the class extends sees only the private names of the classes around it.
+    for m in c.members {
+        if m.key is .Some(.Private { name, .. }) { let _ = add_sym(mut r, s, name, .Private) }
+    }
     if c.ctor is .Some(f) { walk_func(mut r, ast, f, .Some(s))? }
     for m in c.members {
-        if m.key is .Computed(e) { walk_expr(mut r, ast, e)? }
+        if m.key is .Some(.Computed(e) | .Private { at: e, .. }) { walk_expr(mut r, ast, e)? }
         if m.func is .Some(f) { walk_func(mut r, ast, f, .Some(s))? }
+        if m.half is .Some(f) { walk_func(mut r, ast, f, .Some(s))? }
     }
     if own is .Some(sym) { r.out.syms[sym.at].ready = true }
     r.scope = outer

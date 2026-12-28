@@ -155,3 +155,7 @@ test "Request getter URLSearchParams rooting, GET/HEAD rejection before consumin
     """, Limits { stress: true })
     assert r == "\"ok\""
 }
+
+test "a request's method is an HTTP token" {
+    check(r#"const t = m => { try { return new Request('https://example.com', { method: m }).method } catch (e) { return e.name } }; return ['patch', 'purge', "a!#$%&'*+-.^_|~9", 'GET / HTTP/1.1\r\nX: 1', 'GET\n', ' GET', 'G ET', 'GET\0', 'a\x7f', 'a:b', 'a/b', '\u00e9', ''].map(t)"#, r#"["PATCH","purge","a!#$%&'*+-.^_|~9","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"]"#)
+}

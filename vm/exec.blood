@@ -876,6 +876,11 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     }
                 }
                 .StaticField => static_field(mut vm, code)?
+                .StaticBlock => static_block(mut vm, code)?
+                .NewPrivate(name) => new_private(mut vm, code, name)
+                .PrivateMethod { is_static } => private_method(mut vm, code, is_static)?
+                .PrivateAccessor { is_static } => private_accessor(mut vm, code, is_static)?
+                .Private(op) => private_op(mut vm, code, op)?
 
                 .IterInit(slot) => iter_init(mut vm, code, base + slot, .Loop)?
                 .PatternInit(slot) => iter_init(mut vm, code, base + slot, .Pattern)?
@@ -1546,6 +1551,11 @@ priv fn static_field(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
             v = call(mut vm, code, init, c, [k])?
         }
         set_top(mut vm, v)
+        if private_key(vm.heap, k) is .Some(key) {
+            add_private_prop(mut vm, code, o, key, v, F_PRIVATE_FIELD)?
+            drop_values(mut vm, 2)
+            return
+        }
         let key = to_key(mut vm, code, k)?
         if key == K_PROTOTYPE { fail type_error(mut vm, code, "Classes may not have a static property named 'prototype'.") }
         define_field(mut vm, code, o, key, v)?

@@ -7,6 +7,23 @@ namespace js
 @derive(Copy, Eq, Show, bind.Pack)
 pub enum MethodKind { Method, Get, Set }
 
+/// What `Private` does with an object and a private name, as the `Elem` instruction beside each does with a key.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum PrivateOp {
+    /// As `GetElem`.
+    Get
+    /// As `GetElemKeep`.
+    Keep
+    /// As `GetElemMethod`.
+    Method
+    /// As `SetElem`.
+    Set
+    /// As `PutElem`.
+    Put
+    /// `name object -> bool`, whether the object has it.
+    In
+}
+
 /// The error constructor a compiled-in failure uses.
 @derive(Copy, Eq, Show, bind.Pack)
 pub enum ErrorKind { Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError, AggregateError }
@@ -275,6 +292,17 @@ pub enum Op {
     AddField
     /// `constructor key init -> constructor`, defining a static field.
     StaticField
+    /// `constructor block -> constructor`, running a static block.
+    StaticBlock
+    /// `-> private name`, one that no other class has, called `name`.
+    NewPrivate(u32)
+    /// `constructor prototype name method -> constructor prototype`, for the class itself or for its instances.
+    PrivateMethod { is_static: bool }
+    /// `constructor prototype name getter setter -> constructor prototype`, as `PrivateMethod`. Either half may be
+    /// undefined.
+    PrivateAccessor { is_static: bool }
+    /// See [[PrivateOp]].
+    Private(PrivateOp)
 
     /// `iterable ->`, opening an iterator in the slot and the one after it.
     IterInit(u32)

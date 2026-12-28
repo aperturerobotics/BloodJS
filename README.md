@@ -233,8 +233,8 @@ Both are off by default. `Session.define_timers()` adds `setTimeout` and `clearT
 | `fetch(id, request) -> Reply` | Send the `js.HttpRequest` and reply `.Later`. Answer with `.Response(js.HttpResponse)`. |
 
 The program chooses the URL, so check it against what you allow before you connect, and again after each
-redirect. It chooses the method too, and the engine does not check that, so accept only methods you know.
-`examples/socket` does both.
+redirect. It chooses the method too. The engine checks only that it is an HTTP token, so accept only
+methods you know. `examples/socket` does both.
 
 ### Modules
 
@@ -292,7 +292,7 @@ Set `steps` or `timeout` for any script you do not trust. The VM checks `timeout
 BloodJS is in active development, and its public API may still change. The compiler, bytecode VM,
 garbage collector, standard library, persistent sessions, sync and async host functions, host-supplied
 ES modules, timer and `fetch` hooks, isolate snapshots, and `bloodjs` CLI work today. Planned work
-includes private class members, class static blocks, and broader `Intl` coverage.
+includes TypeScript and broader `Intl` coverage.
 
 ## Architecture
 
@@ -354,8 +354,8 @@ Built-ins include:
   `TextEncoder`, `TextDecoder`, `ReadableStream`, `WritableStream`, `TransformStream`,
   `BroadcastChannel`, `MessageChannel`, `structuredClone`, `console`, and `Buffer`.
 
-BloodJS does not support private class members, class static blocks, or TypeScript. An `import` finds
-the modules your host supplies and built-in ones such as `url`, `util`, and `buffer`.
+BloodJS does not support TypeScript. An `import` finds the modules your host supplies and built-in ones
+such as `url`, `util`, and `buffer`.
 
 ## Development
 

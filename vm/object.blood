@@ -475,11 +475,19 @@ priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { H
     let far = vm.heap.objs.slots[row].value.kind
     let have = if far is .Sparse { length } { length.to_u64() } else { vm.heap.objs.slots[row].value.items.len() }
     if to == have { return true }
-    if vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) != 0 { return false }
+    if vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_FIXED_LENGTH) != 0 { return false }
     if to < have {
         if far is .Sparse { .. } { return cut_far(mut vm, o, to.to_u32()) }
-        vm.heap.objs.slots[row].value.items.truncate(to)
-        return true
+
+        // The elements of a sealed array stay, and only holes go.
+        let end = to
+        if vm.heap.objs.slots[row].value.flags & O_SEALED != 0 {
+            end = have
+            while end > to && vm.heap.objs.slots[row].value.items[end - 1] is .Hole { end -= 1 }
+            spend(mut vm.heap, (have - end) / 16)
+        }
+        vm.heap.objs.slots[row].value.items.truncate(end)
+        return end == to
     }
     check_length(mut vm, code, to)?
     if far is .Sparse { .. } {
@@ -662,7 +670,7 @@ priv fn delete(mut vm: Vm, code: Code, o: ObjId, key: Key) -> bool needs { Host 
         .Slot { at, flags } => {
             if !has(flags, CONFIGURABLE) { return false }
             remove_prop(mut vm.heap, o, at)
-            if vm.far.of == .Some(o) { vm.far.of = .None }
+            if key_index(key) is .Some(i) { note_far(mut vm, o, i, false) }
             true
         }
         .Elem(i) => {

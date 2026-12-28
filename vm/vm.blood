@@ -312,7 +312,7 @@ priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
         max_depth: levels_in(limits.stack)
         heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: FarKeys { of: .None, keys: [] }, append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
+        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: no_far(), append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
         scope: Map.new(), staged: [], code_bytes: 0, code_mark: CODE_SLACK
         turn: .Over, modules: [], module_index: Map.new(), imports: [], pending: Map.new(), last_call: 0
@@ -844,7 +844,7 @@ priv fn collect(mut vm: Vm, code: Code) {
     sweep(mut vm.heap)
     for c in mut vm.ics { c = NO_IC }
     vm.iter_guard = NO_GUARD
-    vm.far = FarKeys { of: .None, keys: [] }
+    vm.far = no_far()
     let bytes = heap_bytes(vm.heap) + vm_bytes(vm)
     vm.over = bytes > vm.base + vm.limits.memory
     pace(mut vm, bytes)

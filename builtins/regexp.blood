@@ -45,11 +45,12 @@ priv fn make_regexp(mut vm: Vm, code: Code, proto: ObjId, pattern: Value, flags:
     } else if !(flags is .Undefined) {
         fail throw_error(mut vm, code, .SyntaxError, "RegExp flags must be a string of flag characters (e.g. \"g\", \"gi\"), not ${if flags is .Null { "null" } else { key_show(vm.heap, type_name(vm, flags)) }}.")
     }
-    let program = match try compile_regex(source, fl) {
+    let (program, work) = match try read_regex(source, fl, false) {
         .Ok(p) => p
         .Err(e) => fail throw_error(mut vm, code, .SyntaxError, if method == "" { e.message } else { "String.$method received the string${e.message["new RegExp(...) received".len()..]}" })
     }
     charge(mut vm.heap, 4 + program.insts.len())
+    spend(mut vm.heap, work)
     let sorted = ""
     for i in 0..8u64 {
         let c: str = "dgimsuvy"[i..i + 1]

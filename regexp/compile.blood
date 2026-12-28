@@ -43,7 +43,9 @@ priv enum Inst {
 priv struct CharSet {
     ranges: Vec<CharRange>
     /// The members of a `v` class that are not one character.
-    strings: Vec<Vec<u32>>
+    strings: Strings
+    /// Whether the way it is written allows such members, even if it has none.
+    may: bool
     not: bool
 }
 
@@ -97,6 +99,8 @@ priv enum Node {
 priv const NO_MAX: u32 = 0xffff_ffff
 /// The deepest nesting of groups.
 priv const RE_DEPTH: u32 = 200
+/// The most characters the strings of a pattern's properties may take, which is some 300 times `RGI_Emoji`.
+priv const MAX_LOADED: u64 = 1 << 22
 
 priv struct ReParser {
     src: Vec<u32>
@@ -113,12 +117,20 @@ priv struct ReParser {
     /// Names of the groups before this place that a match can go through together with one here.
     taken: Vec<Text>
     depth: u32
+    /// Whether only mistakes matter, and not the strings of properties.
+    checks: bool
+    /// How many characters the strings of properties have taken so far.
+    loaded: u64
 }
 
 @derive(Show) pub struct RegexError { pub message: str }
 
 /// Compiles `source` under `flags`.
-priv fn compile_regex(source: Text, flags: str) -> Regex fails { RegexError } {
+priv fn compile_regex(source: Text, flags: str) -> Regex fails { RegexError } { read_regex(source, flags, false)?.0 }
+
+/// As [[compile_regex]], with the steps to charge for the strings of its properties. With `checks` set it only looks for
+/// mistakes: it leaves those strings out, which no mistake depends on, and the result matches nothing useful.
+priv fn read_regex(source: Text, flags: str, checks: bool) -> (Regex, u64) fails { RegexError } {
     if !flags.is_ascii() { fail bad_flags(flags) }
     let seen = ""
     for i in 0..flags.len() {
@@ -127,7 +139,7 @@ priv fn compile_regex(source: Text, flags: str) -> Regex fails { RegexError } {
         seen.push(f)
     }
     if flags.contains("u") && flags.contains("v") { fail bad_flags(flags) }
-    compile_pattern(source, flags) catch { e =>
+    compile_pattern(source, flags, checks) catch { e =>
         fail RegexError { message: "new RegExp(...) received ${quoted(source)}, which is not a valid regular expression pattern (${e.message}). To match special characters like ( ) [ ] { } + * ? . literally, escape them with a backslash (e.g. \"\\\\(\") or test for them with String.includes instead." }
     }
 }
@@ -136,7 +148,7 @@ priv fn bad_flags(flags: str) -> RegexError {
     RegexError { message: "new RegExp(...) received invalid flags ${quoted(Text.of(flags))} (Invalid flags supplied to RegExp constructor.). Valid flags are d, g, i, m, s, u, v, and y." }
 }
 
-priv fn compile_pattern(source: Text, flags: str) -> Regex fails { RegexError } {
+priv fn compile_pattern(source: Text, flags: str, checks: bool) -> (Regex, u64) fails { RegexError } {
     let unicode = flags.contains("u") || flags.contains("v")
     let src: Vec<u32> = []
     let i: u64 = 0
@@ -150,7 +162,7 @@ priv fn compile_pattern(source: Text, flags: str) -> Regex fails { RegexError } 
             i += 1
         }
     }
-    let p = ReParser { src: move src, at: 0, groups: 1, names: [], named: false, total: 1, unicode, sets: flags.contains("v"), mode: Mode { fold: flags.contains("i"), lines: flags.contains("m"), dot_all: flags.contains("s") }, taken: [], depth: 0 }
+    let p = ReParser { src: move src, at: 0, groups: 1, names: [], named: false, total: 1, unicode, sets: flags.contains("v"), mode: Mode { fold: flags.contains("i"), lines: flags.contains("m"), dot_all: flags.contains("s") }, taken: [], depth: 0, checks, loaded: 0 }
     count_groups(mut p)
     let node = re_alt(mut p)?
     if p.at < p.src.len() { fail re_error("unmatched parentheses") }
@@ -160,13 +172,14 @@ priv fn compile_pattern(source: Text, flags: str) -> Regex fails { RegexError } 
     out.insts.push(.Save(1))
     out.insts.push(.Matched)
     out.names = move p.names
-    out
+    (move out, p.loaded / 2)
 }
 
 priv const BAD_ESCAPE: str = "invalid escaped character for Unicode pattern"
 priv const BAD_REFERENCE: str = "invalid \\k<> named backreference"
 priv const BAD_RANGE: str = "invalid range in character class for Unicode pattern"
 priv const BAD_SETS: str = "invalid operation in class set"
+priv const NO_NEGATION: str = "negated class set may contain strings"
 priv const BAD_MEMBER: str = "invalid class set character"
 
 /// Why a pattern is wrong. [[compile_regex]] says which pattern.
@@ -292,7 +305,7 @@ priv fn re_atom(mut p: ReParser) -> Node fails { RegexError } {
         '$' => return .End
         '.' => return .Any
         '(' => return re_group(mut p)?
-        '[' => return class_node(re_class(mut p)?)
+        '[' => return .Set(re_class(mut p)?)
         '\\' => return re_escape(mut p)?
         '*' | '+' | '?' => fail re_error("nothing to repeat")
         '{' => {
@@ -410,7 +423,7 @@ priv fn has_property(name: str, c: u32) -> bool {
 priv fn set_of_ranges(list: [(u32, u32)], not: bool) -> CharSet {
     let ranges: Vec<CharRange> = []
     for r in list { ranges.push(CharRange { lo: r.0, hi: r.1 }) }
-    CharSet { ranges: if not { negate_set(ranges) } else { move ranges }, strings: [], not: false }
+    CharSet { ranges: if not { negate_set(ranges) } else { move ranges }, strings: no_strings(), may: false, not: false }
 }
 
 /// The class a `\\d`, `\\w` or `\\s` escape names, or nothing for another letter.
@@ -464,8 +477,17 @@ priv fn re_class_escape(mut p: ReParser) -> Option<CharSet> fails { RegexError }
             p.at += 1
         }
         p.at += 1
+        if p.sets {
+            if string_property(name, p.checks) is .Some(s) {
+                if c == 'P' { fail re_error(NO_NEGATION) }
+                p.loaded += s.strings.chars.len()
+                if p.loaded > MAX_LOADED { fail re_error("Regular expression is too large") }
+                tidy_class(p, mut s)
+                return .Some(move s)
+            }
+        }
         let .Some(s) = property_set(name) else { fail re_error("invalid property expression") }
-        return .Some(CharSet { ranges: if c == 'P' { negate_set(s) } else { move s }, strings: [], not: false })
+        return .Some(CharSet { ranges: if c == 'P' { negate_set(s) } else { move s }, strings: no_strings(), may: false, not: false })
     }
     .None
 }
@@ -568,14 +590,14 @@ priv fn re_hex(p: ReParser, at: u64, n: u64) -> Option<u32> {
 /// Reads a class after its `[`.
 priv fn re_class(mut p: ReParser) -> CharSet fails { RegexError } {
     let not = re_eat(mut p, '^')
-    let out = CharSet { ranges: [], strings: [], not: false }
+    let out = CharSet { ranges: [], strings: no_strings(), may: false, not: false }
     if p.sets {
         p.depth += 1
         if p.depth > RE_DEPTH { fail re_error("Regular expression is too deeply nested") }
         re_class_members(mut p, mut out)?
         p.depth -= 1
         if not {
-            if !out.strings.is_empty() { fail re_error("negated class set may contain strings") }
+            if out.may { fail re_error(NO_NEGATION) }
             out.ranges = complement(p, out.ranges)
         }
         return out
@@ -623,7 +645,7 @@ priv fn re_class_members(mut p: ReParser, mut out: CharSet) fails { RegexError }
             fail re_error(if next != .Union { BAD_SETS } else if op == .Some(.And) { "Unexpected character in class set intersection" } else { "Unexpected character in class set subtraction" })
         }
         if !first { op = .Some(next) }
-        let member = CharSet { ranges: [], strings: [], not: false }
+        let member = CharSet { ranges: [], strings: no_strings(), may: false, not: false }
         let lo = re_class_member(mut p, mut member)?
         if lo is .None && re_peek(p, 0) == '-' && re_peek(p, 1) != '-' { fail re_error(if c == '[' { BAD_SETS } else { BAD_RANGE }) }
         if lo is .Some(a) {
@@ -638,21 +660,30 @@ priv fn re_class_members(mut p: ReParser, mut out: CharSet) fails { RegexError }
             }
             member.ranges.push(CharRange { lo: a, hi })
         }
-        tidy_set(mut member.ranges)
         if next == .Union {
-            out.ranges.append_copy(member.ranges)
-            for s in member.strings { if !out.strings.contains(s) { out.strings.push(s.clone()) } }
-            tidy_set(mut out.ranges)
+            add_set(mut out, move member)
         } else {
+            tidy_class(p, mut out)
+            tidy_class(p, mut member)
+
             // Under `i`, sets are compared by the folded forms of their members.
             let keep = next == .And
             let have = if p.mode.fold { fold_set(out.ranges, true) } else { out.ranges.clone() }
             let other = if p.mode.fold { fold_set(member.ranges, true) } else { member.ranges.clone() }
             out.ranges = intersect_sets(have, if keep { move other } else { negate_set(other) })
-            out.strings.retain { s => member.strings.contains(s) == keep }
+            out.strings = pick_strings(out.strings, member.strings, keep)
+            if keep { out.may = out.may && member.may }
         }
         first = false
     }
+    tidy_class(p, mut out)
+}
+
+/// Puts the members of `s` in order. Under `i` its strings take their folded forms.
+priv fn tidy_class(p: ReParser, mut s: CharSet) {
+    tidy_set(mut s.ranges)
+    if p.mode.fold { for c in mut s.strings.chars { c = fold_case(c, true) } }
+    tidy_strings(mut s.strings)
 }
 
 /// The characters outside `s`. Under `i` these are the folded forms no member of `s` has.
@@ -678,7 +709,10 @@ priv fn re_class_member(mut p: ReParser, mut out: CharSet) -> Option<u32> fails 
             let x = re_peek(p, 0)
             if x == '|' || x == '}' {
                 p.at += 1
-                if s.len() == 1 { out.ranges.push(CharRange { lo: s[0], hi: s[0] }) } else if !out.strings.contains(s) { out.strings.push(s.clone()) }
+                if s.len() == 1 { out.ranges.push(CharRange { lo: s[0], hi: s[0] }) } else {
+                    push_string(mut out.strings, s)
+                    out.may = true
+                }
                 s.clear()
                 if x == '}' { return .None }
                 continue
@@ -708,26 +742,13 @@ priv fn re_class_atom(mut p: ReParser, mut out: CharSet) -> Option<u32> fails { 
 }
 
 /// Adds the members of `s` to `out`.
-priv fn add_set(mut out: CharSet, move s: CharSet) { out.ranges.append_copy(s.ranges) }
+priv fn add_set(mut out: CharSet, move s: CharSet) {
+    out.ranges.append_copy(s.ranges)
+    append_strings(mut out.strings, s.strings)
+    out.may = out.may || s.may
+}
 
 // Emitting.
-
-/// The node of a class. Its strings are alternatives, longest first.
-priv fn class_node(move s: CharSet) -> Node {
-    if s.strings.is_empty() { return .Set(move s) }
-    let strings = std.mem.take(mut s.strings)
-    strings.sort_by { a, b => b.len().cmp(a.len()) }
-    let list: Vec<Node> = []
-    let ranges: Option<CharSet> = .Some(move s)
-    for x in strings {
-        if x.is_empty() { if ranges.take() is .Some(r) { list.push(.Set(move r)) } }
-        let chars: Vec<Node> = []
-        for c in x { chars.push(.Char(c)) }
-        list.push(.Seq(move chars))
-    }
-    if ranges.take() is .Some(r) { list.push(.Set(move r)) }
-    .Alt(move list)
-}
 
 /// The most instructions a pattern may compile to.
 priv const RE_MAX_INSTS: u64 = 1 << 20
@@ -738,10 +759,7 @@ priv fn gen_node(mut r: Regex, names: [(Text, u32)], n: Node, back: bool, mode: 
         .Empty => {}
         .Char(c) => r.insts.push(.Char { c: if mode.fold { fold_case(c, r.unicode) } else { c }, back, fold: mode.fold })
         .Any => r.insts.push(.Any { all: mode.dot_all, back })
-        .Set(s) => {
-            r.sets.push(tester(s, mode.fold, r.unicode))
-            r.insts.push(.Set { at: (r.sets.len() - 1).to_u32(), back, fold: mode.fold })
-        }
+        .Set(s) => if !s.strings.ends.is_empty() { gen_strings(mut r, s, back, mode) } else { gen_set(mut r, s.ranges, s.not, back, mode) }
         .Under { inner, mode: other } => gen_node(mut r, names, inner.view(), back, other)?
         .Seq(list) => {
             for i in 0..list.len() { gen_node(mut r, names, list[if back { list.len() - 1 - i } else { i }], back, mode)? }
@@ -797,7 +815,8 @@ priv fn gen_node(mut r: Regex, names: [(Text, u32)], n: Node, back: bool, mode: 
 /// Whether `n` always reads at least one character.
 priv fn always_moves(n: Node) -> bool {
     match n {
-        .Char(_) | .Any | .Set(_) => true
+        .Char(_) | .Any => true
+        .Set(s) => s.strings.ends.is_empty() || s.strings.ends[0] > 0
         .Seq(list) => {
             for x in list { if always_moves(x) { return true } }
             false
@@ -876,12 +895,17 @@ priv fn choice(greedy: bool, body: u64, end: u64) -> Inst {
     if greedy { .Split { first: body.to_u32(), second: end.to_u32() } } else { .Split { first: end.to_u32(), second: body.to_u32() } }
 }
 
-priv fn tester(s: CharSet, fold: bool, unicode: bool) -> Tester {
-    let ranges = if fold { fold_set(s.ranges, unicode) } else { s.ranges.clone() }
+priv fn gen_set(mut r: Regex, s: [CharRange], not: bool, back: bool, mode: Mode) {
+    r.sets.push(tester(s, not, mode.fold, r.unicode))
+    r.insts.push(.Set { at: (r.sets.len() - 1).to_u32(), back, fold: mode.fold })
+}
+
+priv fn tester(s: [CharRange], not: bool, fold: bool, unicode: bool) -> Tester {
+    let ranges = if fold { fold_set(s, unicode) } else { s.to_vec() }
     let low = [false; 128]
     for r in ranges {
         if r.lo >= 128 { break }
         for c in r.lo..std.num.min(r.hi + 1, 128) { low[c] = true }
     }
-    Tester { low, ranges: move ranges, not: s.not }
+    Tester { low, ranges: move ranges, not }
 }

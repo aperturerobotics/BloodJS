@@ -238,7 +238,8 @@ test "a power as large as a bigint may be is not refused" {
 
 test "an array takes no more room than there is" {
     assert eval("const a = []; a[100000] = 1; return [a.length, Object.keys(a)]", Limits { memory: 1_000_000 }) == "[100001,[\"100000\"]]"
-    assert eval("const a = []; a[100000] = 1; a.reverse(); return 1", Limits { memory: 1_000_000 }) == "halted HaltKind.Memory"
+    assert eval("const a = []; a[100000] = 1; a.reverse(); return [a.length, Object.keys(a)]", Limits { memory: 1_000_000 }) == "[100001,[\"0\"]]"
+    assert eval("const a = []; a[100000] = 1; a.fill(0); return 1", Limits { memory: 1_000_000 }) == "halted HaltKind.Memory"
     assert eval("const a = []; a[4e9] = 1; a.length = 100000; return a.length", Limits { memory: 1_000_000 }) == "100000"
     assert eval("for (let i = 0; i < 200; i++) { const a = []; a[50000] = i } return 1", Limits { memory: 1_000_000 }) == "1"
 

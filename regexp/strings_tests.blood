@@ -1,0 +1,72 @@
+namespace js
+
+test "each emoji sequence matches whole, forwards and backwards" {
+    let counts: Vec<(str, u64)> = [("Basic_Emoji", 1400), ("Emoji_Keycap_Sequence", 12), ("RGI_Emoji_Modifier_Sequence", 665), ("RGI_Emoji_Flag_Sequence", 259), ("RGI_Emoji_Tag_Sequence", 3), ("RGI_Emoji_ZWJ_Sequence", 1614), ("RGI_Emoji", 3953)]
+    for x in counts {
+        let name = x.0
+        let .Some(set) = string_property(name, false) else {
+            assert name == "known"
+            return
+        }
+        let count = set.strings.ends.len()
+        for r in set.ranges { count += (r.hi - r.lo + 1).to_u64() }
+        std.test.assert_eq("how many $name has", count, x.1)
+        let ahead = compile_regex(Text.of("\\p{$name}"), "v")?
+        let behind = compile_regex(Text.of("(?<=^\\p{$name})$$"), "v")?
+        let m = Matcher { saves: [], counters: [], log: [], fuel: 100_000_000 }
+        for i in 0..set.strings.ends.len() {
+            let s = ""
+            for c in member_at(set.strings, i) { s.push(std.text.from_scalar(c)) }
+            let t = Text.of(s)
+            if match_at(ahead, t, 0, mut m) != .Yes || m.saves[1].to_u64() != t.len() { std.test.assert_eq("$name reads", "a part", s) }
+            if match_at(behind, t, t.len(), mut m) != .Yes { std.test.assert_eq("$name reads back", "nothing", s) }
+        }
+        assert ahead.insts.len() < 4000
+    }
+}
+
+test "emoji in text" {
+    check(r#"return ['a👩‍👩‍👧‍👦b🏳️‍🌈👍🏽 7️⃣ 🇨🇭 ❤️ ❤ 🏴󠁧󠁢󠁷󠁬󠁳󠁿 7 © ⌚'.match(/\p{RGI_Emoji}/gv), '👍🏽👍'.match(/\p{RGI_Emoji_Modifier_Sequence}|\p{Basic_Emoji}/gv), '👨‍⚕️'.replace(/\p{Basic_Emoji}/v, '-'), '🇨🇭🇨'.match(/\p{RGI_Emoji_Flag_Sequence}+/v)[0], /^\p{Emoji_Keycap_Sequence}$/v.test('7️⃣'), /^\p{Emoji_Keycap_Sequence}$/v.test('7'), /^\p{RGI_Emoji_Tag_Sequence}$/v.test('🏴󠁧󠁢󠁷󠁬󠁳󠁿'), /^\p{RGI_Emoji_ZWJ_Sequence}$/v.test('👩‍👩')]"#, r#"[["👩‍👩‍👧‍👦","🏳️‍🌈","👍🏽","7️⃣","🇨🇭","❤️","🏴󠁧󠁢󠁷󠁬󠁳󠁿","⌚"],["👍🏽","👍"],"-‍⚕️","🇨🇭",true,false,true,false]"#)
+
+    // Letting go of the longest match tries the shorter ones.
+    check(r#"return [/^\p{RGI_Emoji}\u200d👩/v.exec('👩‍👩‍👧')?.[0].length, /(?<=(\p{RGI_Emoji}))x/v.exec('👩‍👩‍👧x')[1].length, /^(?:\p{RGI_Emoji}|a)+$/v.test('👍a👍🏽'), 'x👍🏽y👍'.split(/\p{RGI_Emoji}/v)]"#, r#"[5,8,true,["x","y",""]]"#)
+}
+
+test "sets take and leave out strings" {
+    check(r#"return ['👍👍🏽👩‍⚕️7️⃣'.match(/[\p{RGI_Emoji}--\p{RGI_Emoji_Modifier_Sequence}--\p{RGI_Emoji_ZWJ_Sequence}]/gv), '👍👍🏽👩‍⚕️'.match(/[\p{RGI_Emoji}&&\p{RGI_Emoji_Modifier_Sequence}]/gv), '👍👍🏽7é'.match(/[\p{RGI_Emoji}\p{L}\d]/gv), '👍🏽🎉👍'.match(/[\p{RGI_Emoji}--\q{👍🏽|🎉}]/gv), '🇨🇭🇫🇷'.match(/[\p{RGI_Emoji_Flag_Sequence}&&\q{🇫🇷|x}]/gv), /[\p{RGI_Emoji}&&\p{ASCII}]/v.test('7️⃣')]"#, r#"[["👍","👍","🏽","👩","⚕️","7️⃣"],["👍🏽"],["👍","👍🏽","7","é"],["👍","🏽","👍"],["🇫🇷"],false]"#)
+    assert at_start("[\\q{ab|cb|cd}x\\q{abd}]+", "v", "abdcdxcb!") == "0-8"
+    assert at_start("[\\q{|a|ab|abc}]", "v", "abcd") == "0-3"
+    assert at_start("[\\q{|ab}]*c", "v", "ababc") == "0-5"
+    assert at_start("[\\q{abc|ab|a}](bc|c)", "v", "abc") == "0-3 2-3"
+    assert at_start("(?:[\\q{|a}]){2,3}b", "v", "aab") == "0-3"
+    assert at_start("[^[\\q{ab}&&a]]", "v", "b") == "0-1"
+    assert at_start("[\\q{ab}&&a]", "v", "ab") == "no"
+}
+
+test "a lookbehind takes the longest string that ends there" {
+    let r = compile_regex(Text.of("(?<=([\\q{b|ab|xab|bxab}]))c"), "v")?
+    let m = Matcher { saves: [], counters: [], log: [], fuel: 1000 }
+    assert match_at(r, Text.of("bxabc"), 4, mut m) == .Yes
+    assert m.saves[2] == 0 && m.saves[3] == 4
+}
+
+test "strings without case" {
+    check(r#"return [/[\q{KM|k}]/vi.exec('xkm')[0], /[\q{KM|ab}--\q{km}]/vi.exec('KMab')[0], /[\q{KM|ab}&&\q{km|x}]/vi.exec('abkM')[0], /^[\q{\u212a1|z}]$/vi.test('K1'), /^\p{RGI_Emoji}$/vi.test('\u24dc\ufe0f'), /^\p{RGI_Emoji}$/v.test('\u24dc\ufe0f')]"#, r#"["km","ab","kM",true,true,false]"#)
+}
+
+test "a class that may hold strings cannot be negated" {
+    for x in ["\\P{RGI_Emoji}", "[\\P{Basic_Emoji}]", "[^\\p{RGI_Emoji}]", "[^\\p{RGI_Emoji}--\\p{RGI_Emoji}]", "[^\\p{RGI_Emoji}&&\\q{ab}]", "[^\\q{}]", "[^\\q{ab}--\\q{ab}]"] {
+        std.test.assert_eq("under v", at_start(x, "v", ""), refused(x, "negated class set may contain strings"))
+    }
+    for x in ["\\p{RGI_Emoji}", "\\P{RGI_Emoji}", "[\\p{Basic_Emoji}]"] { std.test.assert_eq("under u", at_start(x, "u", ""), refused(x, "invalid property expression")) }
+    for x in ["\\p{RGI_Emoji=Yes}", "\\p{rgi_emoji}", "\\p{RGI_Emoji_Sequence}"] { std.test.assert_eq("no such name", at_start(x, "v", ""), refused(x, "invalid property expression")) }
+
+    // These cannot hold any, whatever is on the other side.
+    for x in ["[^\\p{L}--\\p{RGI_Emoji}]", "[^\\p{RGI_Emoji}&&\\p{L}]", "[^\\q{a|b}]"] { std.test.assert_eq("may be negated", at_start(x, "v", "1"), "0-1") }
+}
+
+test "the work of compiling strings counts" {
+    assert eval(r#"for (let i = 0; i < 1000; i++) new RegExp('\\p{RGI_Emoji}', 'v'); return 1"#, Limits { steps: .Some(1_000_000) }) == "halted HaltKind.Steps"
+    assert eval(r#"for (let i = 0; i < 1000; i++) new RegExp('\\p{L}', 'v'); return 1"#, Limits { steps: .Some(1_000_000) }) == "1"
+    check(r#"try { new RegExp('\\p{RGI_Emoji}'.repeat(1000), 'v') } catch (e) { return [e.name, e.message.includes('Regular expression is too large')] }"#, r#"["SyntaxError",true]"#)
+}

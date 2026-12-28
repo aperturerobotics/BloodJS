@@ -1686,7 +1686,7 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
             let r = p.tok
             advance(mut p)?
             let flags = r.extra ?? NO_TEXT
-            let _ = compile_regex(p.lx.texts[r.text.at], p.lx.texts[flags.at].to_utf8()) catch { e => fail error_at(pos, e.message) }
+            let _ = read_regex(p.lx.texts[r.text.at], p.lx.texts[flags.at].to_utf8(), true) catch { e => fail error_at(pos, e.message) }
             add_expr(mut p, pos, .Regex { pattern: r.text, flags })
         }
         .Null => simple(mut p, .Null)?

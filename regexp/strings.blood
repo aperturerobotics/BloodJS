@@ -1,0 +1,213 @@
+/// The strings in a `v` class, from `\q{...}` or a property such as `RGI_Emoji`. Thousands may share their beginnings
+/// and ends, so they compile to a graph of steps in which each shared part stands once.
+namespace js
+
+/// Strings one after another, each ending in `chars` where `ends` says. [[tidy_strings]] puts them in order.
+priv struct Strings { chars: Vec<u32>, ends: Vec<u64> }
+
+priv fn no_strings() -> Strings { Strings { chars: [], ends: [] } }
+
+@inline
+priv fn member_at(s: Strings, i: u64) -> [u32] { s.chars.view_of()[if i == 0 { 0 } else { s.ends[i - 1] }..s.ends[i]] }
+
+priv fn push_string(mut s: Strings, x: [u32]) {
+    for c in x { s.chars.push(c) }
+    s.ends.push(s.chars.len())
+}
+
+priv fn append_strings(mut s: Strings, x: Strings) {
+    let from = s.chars.len()
+    s.chars.append_copy(x.chars)
+    for e in x.ends { s.ends.push(from + e) }
+}
+
+/// How many characters `a` and `b` start with in common.
+priv fn shared_start(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a[i] != b[i] { return i } }
+    n
+}
+
+priv fn string_order(a: [u32], b: [u32]) -> std.Ordering {
+    let n = shared_start(a, b)
+    if n < a.len() && n < b.len() { a[n].cmp(b[n]) } else { a.len().cmp(b.len()) }
+}
+
+/// Puts the strings in order and leaves out repeats.
+priv fn tidy_strings(mut s: Strings) {
+    let tidy = for i in 1..std.num.max(s.ends.len(), 1) {
+        if string_order(member_at(s, i - 1), member_at(s, i)) != .Less { break false }
+    } else { true }
+    if tidy { return }
+    let order: Vec<u64> = []
+    for i in 0..s.ends.len() { order.push(i) }
+    order.sort_by { a, b => string_order(member_at(s, a), member_at(s, b)) }
+    let out = no_strings()
+    for i in order { if out.ends.is_empty() || string_order(member_at(out, out.ends.len() - 1), member_at(s, i)) != .Equal { push_string(mut out, member_at(s, i)) } }
+    s = move out
+}
+
+/// The strings of `a` that are in `b`, or with `keep` unset those that are not. Both are in order, and so is the result.
+priv fn pick_strings(a: Strings, b: Strings, keep: bool) -> Strings {
+    let out = no_strings()
+    let j: u64 = 0
+    for i in 0..a.ends.len() {
+        while j < b.ends.len() && string_order(member_at(b, j), member_at(a, i)) == .Less { j += 1 }
+        if (j < b.ends.len() && string_order(member_at(b, j), member_at(a, i)) == .Equal) == keep { push_string(mut out, member_at(a, i)) }
+    }
+    out
+}
+
+/// Reads the strings of [[SEQUENCES]].
+priv fn decode_sequences(data: str) -> Strings {
+    let out = no_strings()
+    let r = NumReader { data: data.clone(), at: 0 }
+    let s: Vec<u32> = []
+    while !r.done() {
+        s.truncate(r.next().to_u64())
+        for _ in 0..r.next() { s.push(r.next()) }
+        push_string(mut out, s)
+    }
+    out
+}
+
+/// The characters and the strings with property `name`, when it is one that strings can have. With `checks` set the
+/// result says no more than that.
+priv fn string_property(name: str, checks: bool) -> Option<CharSet> {
+    let out = CharSet { ranges: [], strings: no_strings(), may: true, not: false }
+    let found = false
+    for x in SEQUENCES {
+        if name != x.0 && name != "RGI_Emoji" { continue }
+        found = true
+        if checks { break }
+        out.ranges.append_move(decode_set(x.1))
+        append_strings(mut out.strings, decode_sequences(x.2))
+    }
+    if found { .Some(move out) } else { .None }
+}
+
+// The graph.
+
+/// A place in the graph: what may follow, by the character read, and whether a string may end here.
+priv struct Fork { next: Vec<(u32, u32)>, ends: bool }
+
+/// The place where a string ends and none goes on.
+priv const LAST_PLACE: u32 = 0
+
+/// The places of strings in order, the start last. Equal ones are one, and each comes after those it leads to.
+priv fn places_of(s: Strings) -> Vec<Fork> {
+    let places: Vec<Fork> = [Fork { next: [], ends: true }]
+    let known: Map<Vec<u32>, u32> = Map.new()
+    known.insert([1], LAST_PLACE)
+
+    // The places along the last string, which the next one may still add to.
+    let path: Vec<Fork> = [Fork { next: [], ends: false }]
+    for i in 0..s.ends.len() + 1 {
+        let same = if i == 0 || i == s.ends.len() { 0 } else { shared_start(member_at(s, i - 1), member_at(s, i)) }
+        if i > 0 {
+            let last = member_at(s, i - 1)
+            let d = last.len()
+            while d > same {
+                let id = add_fork(mut places, mut known, mut path[d])
+                d -= 1
+                path[d].next.push((last[d], id))
+            }
+        }
+        if i == s.ends.len() { break }
+        let n = member_at(s, i).len()
+        for _ in path.len()..n + 1 { path.push(Fork { next: [], ends: false }) }
+        path[n].ends = true
+    }
+    places.push(std.mem.replace(mut path[0], Fork { next: [], ends: false }))
+    places
+}
+
+/// The number of the place equal to `p`, which is left blank.
+priv fn add_fork(mut places: Vec<Fork>, mut known: Map<Vec<u32>, u32>, mut p: Fork) -> u32 {
+    let key: Vec<u32> = [if p.ends { 1 } else { 0 }]
+    for x in p.next {
+        key.push(x.0)
+        key.push(x.1)
+    }
+    if known.get_cloned(key) is .Some(id) {
+        p.next.clear()
+        p.ends = false
+        return id
+    }
+    let id = places.len().to_u32()
+    known.insert(move key, id)
+    places.push(std.mem.replace(mut p, Fork { next: [], ends: false }))
+    id
+}
+
+/// Emits a class with strings. Longer ones are tried first, so a place goes on before it ends.
+priv fn gen_strings(mut r: Regex, s: CharSet, back: bool, mode: Mode) {
+    let strings = no_strings()
+    let c: Vec<u32> = []
+    for i in 0..s.strings.ends.len() {
+        c.clear()
+        let x = member_at(s.strings, i)
+        for k in 0..x.len() {
+            let y = x[if back { x.len() - 1 - k } else { k }]
+            c.push(if mode.fold { fold_case(y, r.unicode) } else { y })
+        }
+        push_string(mut strings, c)
+    }
+    tidy_strings(mut strings)
+    let places = places_of(strings)
+    let start = places.len() - 1
+
+    // Most text has nothing that starts a member, so ask that once before many choices.
+    if !places[start].ends && places[start].next.len() > 4 {
+        let first = s.ranges.clone()
+        for x in places[start].next { first.push(CharRange { lo: x.0, hi: x.0 }) }
+        tidy_set(mut first)
+        let at = r.insts.len()
+        r.insts.push(.Look { ahead: !back, not: false, next: at.to_u32() + 3 })
+        gen_set(mut r, first, false, back, mode)
+        r.insts.push(.Matched)
+    }
+
+    // Where each place starts, and the jumps to it.
+    let starts: Vec<u32> = Vec.filled(places.len(), 0)
+    let jumps: Vec<(u64, u32)> = []
+    for k in 0..start {
+        let id = start - k
+        starts[id] = r.insts.len().to_u32()
+        let next = places[id].next.clone()
+        next.sort_by { a, b => a.1.cmp(b.1).then(a.0.cmp(b.0)) }
+        let more = places[id].ends || id == start && !s.ranges.is_empty()
+        let i: u64 = 0
+        while i < next.len() {
+            let to = next[i].1
+            let chars: Vec<CharRange> = []
+            while i < next.len() && next[i].1 == to {
+                chars.push(CharRange { lo: next[i].0, hi: next[i].0 })
+                i += 1
+            }
+            tidy_set(mut chars)
+            let split = r.insts.len()
+            let choice = i < next.len() || more
+            if choice { r.insts.push(.Split { first: split.to_u32() + 1, second: 0 }) }
+            gen_set(mut r, chars, false, back, mode)
+
+            // The next place emitted needs no jump.
+            if choice || to != id.to_u32() - 1 {
+                jumps.push((r.insts.len(), to))
+                r.insts.push(.Jump(0))
+            }
+            if choice { r.insts[split] = .Split { first: split.to_u32() + 1, second: r.insts.len().to_u32() } }
+        }
+        if !more { continue }
+        if id == start && !s.ranges.is_empty() {
+            let split = r.insts.len()
+            if places[id].ends { r.insts.push(.Split { first: split.to_u32() + 1, second: split.to_u32() + 2 }) }
+            gen_set(mut r, s.ranges, s.not, back, mode)
+        }
+        if id == 1 { continue }
+        jumps.push((r.insts.len(), LAST_PLACE))
+        r.insts.push(.Jump(0))
+    }
+    starts[LAST_PLACE] = r.insts.len().to_u32()
+    for j in jumps { r.insts[j.0] = .Jump(starts[j.1]) }
+}

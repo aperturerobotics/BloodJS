@@ -72,36 +72,73 @@ priv fn this_object(mut vm: Vm, code: Code, a: Args, name: str) -> ObjId fails {
     hold_obj(mut vm, to_object(mut vm, code, v)?)
 }
 
-/// The receiver as an array whose items `name` may change, and whose length too when `resize` is set.
-priv fn this_array(mut vm: Vm, code: Code, a: Args, name: str, resize: bool) -> ObjId fails { Fault } {
+/// The receiver as an array, for method `name`, which changes it.
+priv fn this_array(mut vm: Vm, code: Code, a: Args, name: str) -> ObjId fails { Fault } {
     let v = this_of(vm, a)
-    if v is .Object(o) {
-        if is_list(kind_of(vm.heap, o)) {
-            if obj_has(vm.heap, o, O_FROZEN) && !resize && writes_frozen(vm, o, name) {
-                let n = own_count(vm, o)
-                fail type_error(mut vm, code, if name == "pop" && n > 0.0 { "Cannot delete property '${num_to_str(n - 1.0)}'." } else { "Cannot assign to read only property '0'." })
-            }
-            if resize && (obj_has(vm.heap, o, O_SEALED | O_FIXED_LENGTH) || !obj_has(vm.heap, o, O_EXTENSIBLE)) {
-                fail type_error(mut vm, code, "Cannot add property ${num_to_str(own_count(vm, o))}, object is not extensible.")
-            }
-            if !make_dense(mut vm, o) {
-                let n = own_count(vm, o).to_u64()
-                check_length(mut vm, code, n)?
-                if !has_room(vm, n) { fail .Halt(.Memory) }
-                fail type_error(mut vm, code, "Array.prototype.$name needs an array whose elements are all plain.")
-            }
-            return o
-        }
-    }
+    if v is .Object(o) { if is_list(kind_of(vm.heap, o)) { return o } }
     fail type_error(mut vm, code, "Array.prototype.$name called on incompatible receiver ${describe(vm, v)}.")
 }
 
-/// Whether `name` writes to frozen array `o`. Engines agree that there is nothing to put in order below two
-/// elements. `copyWithin` finds out when it writes, after it has converted its arguments.
-priv fn writes_frozen(vm: Vm, o: ObjId, name: str) -> bool {
-    if name == "copyWithin" { return false }
-    !(name == "reverse" || name == "sort") || own_count(vm, o) >= 2.0
+/// Whether a method may change the items of array `o` all at once, as nothing would notice: its elements are plain, it
+/// is open to change, and no prototype has elements of its own. Otherwise the method goes through the elements one at
+/// a time in the order ECMAScript gives, as each may be code to run or a write to refuse.
+@inline
+priv fn moves_plainly(mut vm: Vm, code: Code, o: ObjId) -> bool needs { Host } fails { Fault } {
+    if !is_open(vm, o) { return false }
+    !proto_has_indices(mut vm, code, o)? && (kind_of(vm.heap, o) is .Array || make_dense(mut vm, o))
 }
+
+/// Whether array `o` takes and loses elements freely.
+@inline
+priv fn is_open(vm: Vm, o: ObjId) -> bool { vm.heap.objs.get(o).flags & (O_EXTENSIBLE | O_FROZEN | O_SEALED | O_FIXED_LENGTH) == O_EXTENSIBLE }
+
+priv fn delete_elem(mut vm: Vm, code: Code, o: ObjId, i: u64) needs { Host } fails { Fault } {
+    let key = pos_key(mut vm, i)
+    if !delete(mut vm, code, o, key)? { fail type_error(mut vm, code, "Cannot delete property '${key_show(vm.heap, key)}'.") }
+}
+
+priv fn write_elem(mut vm: Vm, code: Code, o: ObjId, i: u64, v: Value) needs { Host } fails { Fault } {
+    let key = pos_key(mut vm, i)
+    let out = try_set(mut vm, code, o, key, v, .Object(o))?
+
+    // Past the end of a frozen array it is the growth that is refused.
+    if out == .ReadOnly && i.to_f64() >= own_count(vm, o) { out = .NotExtensible }
+    must_set(mut vm, code, out, .Object(o), key)?
+}
+
+/// Moves the `count` elements from `from` on to `to` on, the last one first when `back` is set. A gap moves too.
+priv fn move_elems(mut vm: Vm, code: Code, o: ObjId, from: u64, to: u64, count: u64, back: bool) needs { Host } fails { Fault } {
+    let k: u64 = 0
+    while k < count {
+        let i = if back { count - 1 - k } else { k }
+        let gap = std.num.min(gap_at(mut vm, o, from + i, back), gap_at(mut vm, o, to + i, back))
+        if gap >= count - k { return }
+        k += gap
+        i = if back { count - 1 - k } else { k }
+        k += 1
+        tick(mut vm, code)?
+        if has_index(mut vm, code, o, from + i)? {
+            let v = get_index(mut vm, code, o, from + i)?
+            write_elem(mut vm, code, o, to + i, v)?
+        } else {
+            delete_elem(mut vm, code, o, to + i)?
+        }
+    }
+}
+
+/// Deletes the elements from `from` up to `to`, the last one first when `back` is set.
+priv fn delete_elems(mut vm: Vm, code: Code, o: ObjId, from: u64, to: u64, back: bool) needs { Host } fails { Fault } {
+    let k: u64 = 0
+    while from + k < to {
+        let gap = gap_at(mut vm, o, if back { to - 1 - k } else { from + k }, back)
+        if gap >= to - from - k { return }
+        k += gap + 1
+        tick(mut vm, code)?
+        delete_elem(mut vm, code, o, if back { to - k } else { from + k - 1 })?
+    }
+}
+
+priv fn write_length(mut vm: Vm, code: Code, o: ObjId, n: u64) needs { Host } fails { Fault } { set(mut vm, code, o, K_LENGTH, .Num(n.to_f64()))? }
 
 /// Takes array `o`'s items to work on; [[put_items]] gives them back.
 priv fn take_items(mut vm: Vm, o: ObjId) -> Vec<Value> {
@@ -200,8 +237,8 @@ priv fn array_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
 // Changing the receiver.
 
 priv fn array_push(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    if this_of(vm, a) is .Object(s) { if kind_of(vm.heap, s) is .Sparse { length } { return push_far(mut vm, code, a, s, length)? } }
-    let o = this_array(mut vm, code, a, "push", true)?
+    let o = this_array(mut vm, code, a, "push")?
+    if kind_of(vm.heap, o) is .Sparse { .. } || !moves_plainly(mut vm, code, o)? { return push_far(mut vm, code, a, o)? }
     let row = vm.heap.objs.index(o)
     let n = vm.heap.objs.slots[row].value.items.len()
     if n + a.count.to_u64() > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
@@ -211,49 +248,89 @@ priv fn array_push(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
 }
 
 priv fn array_pop(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    if this_of(vm, a) is .Object(s) { if kind_of(vm.heap, s) is .Sparse { length } { return pop_far(mut vm, code, s, length)? } }
-    let o = this_array(mut vm, code, a, "pop", false)?
-    if obj_has(vm.heap, o, O_SEALED) { fail type_error(mut vm, code, "Cannot delete property '0'.") }
+    let o = this_array(mut vm, code, a, "pop")?
     let row = vm.heap.objs.index(o)
-    let v = vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
-    if v is .Hole { .Undefined } else { v }
-}
-
-priv fn array_shift(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let o = this_array(mut vm, code, a, "shift", false)?
-    if obj_has(vm.heap, o, O_SEALED) { fail type_error(mut vm, code, "Cannot delete property '0'.") }
-    let row = vm.heap.objs.index(o)
-    if vm.heap.objs.slots[row].value.items.is_empty() { return .Undefined }
     let n = vm.heap.objs.slots[row].value.items.len()
-    vm.heap.fuel -= (n / 64).to_i64()
-    let v = vm.heap.objs.slots[row].value.items.try_remove(0) ?? .Undefined
-    if v is .Hole { .Undefined } else { v }
+
+    // An element that is there asks no prototype.
+    if n == 0 || !is_open(vm, o) || vm.heap.objs.slots[row].value.items[n - 1] is .Hole { return pop_far(mut vm, code, o)? }
+    vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
 }
 
-priv fn array_unshift(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let o = this_array(mut vm, code, a, "unshift", a.count > 0)?
-    let items = args_from(vm, a, 0)
-    let old = take_items(mut vm, o)
-    items.append_copy(old)
-    if items.len() > vm.limits.array {
-        put_items(mut vm, o, move old)
-        fail range_error(mut vm, code, "Invalid array length")
+priv fn array_shift(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_array(mut vm, code, a, "shift")?
+    if moves_plainly(mut vm, code, o)? {
+        let row = vm.heap.objs.index(o)
+        vm.heap.fuel -= (vm.heap.objs.slots[row].value.items.len() / 64).to_i64()
+        let v = vm.heap.objs.slots[row].value.items.try_remove(0) ?? .Undefined
+        return if v is .Hole { .Undefined } else { v }
     }
-    charge(mut vm.heap, a.count.to_u64() + items.len() / 64)
-    let n = items.len()
-    put_items(mut vm, o, move items)
-    .Num(n.to_f64())
+    let n = length_of(mut vm, code, o)?.to_u64()
+    if n == 0 {
+        write_length(mut vm, code, o, 0)?
+        return .Undefined
+    }
+    let first = hold(mut vm, get_index(mut vm, code, o, 0)?)
+    move_elems(mut vm, code, o, 1, 0, n - 1, false)?
+    delete_elem(mut vm, code, o, n - 1)?
+    write_length(mut vm, code, o, n - 1)?
+    first
 }
 
-priv fn array_reverse(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
-    let o = this_array(mut vm, code, a, "reverse", false)?
-    let items = take_items(mut vm, o)
-    vm.heap.fuel -= (items.len() / 64).to_i64()
-    items.reverse()
-    put_items(mut vm, o, move items)
+priv fn array_unshift(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_array(mut vm, code, a, "unshift")?
+    let count = a.count.to_u64()
+    if moves_plainly(mut vm, code, o)? {
+        let items = args_from(vm, a, 0)
+        let old = take_items(mut vm, o)
+        items.append_copy(old)
+        if items.len() > vm.limits.array {
+            put_items(mut vm, o, move old)
+            fail range_error(mut vm, code, "Invalid array length")
+        }
+        charge(mut vm.heap, count + items.len() / 64)
+        let n = items.len()
+        put_items(mut vm, o, move items)
+        return .Num(n.to_f64())
+    }
+    let n = length_of(mut vm, code, o)?.to_u64()
+    if n + count > MAX_LENGTH { fail range_error(mut vm, code, "Invalid array length") }
+    if count > 0 { move_elems(mut vm, code, o, 0, count, n, true)? }
+    for i in 0..a.count { write_elem(mut vm, code, o, i.to_u64(), arg(vm, a, i))? }
+    write_length(mut vm, code, o, n + count)?
+    .Num((n + count).to_f64())
+}
+
+priv fn array_reverse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let o = this_array(mut vm, code, a, "reverse")?
+    if moves_plainly(mut vm, code, o)? {
+        let items = take_items(mut vm, o)
+        vm.heap.fuel -= (items.len() / 64).to_i64()
+        items.reverse()
+        put_items(mut vm, o, move items)
+        return .Object(o)
+    }
+    let n = length_of(mut vm, code, o)?.to_u64()
+    let floor = vm.roots.len()
+    let k: u64 = 0
+    while k < n / 2 {
+        let gap = std.num.min(gap_at(mut vm, o, k, false), gap_at(mut vm, o, n - 1 - k, true))
+        if gap >= n / 2 - k { break }
+        k += gap
+        let i = k
+        let j = n - 1 - k
+        k += 1
+        tick(mut vm, code)?
+        let has_low = has_index(mut vm, code, o, i)?
+        let low: Value = if has_low { hold(mut vm, get_index(mut vm, code, o, i)?) } else { .Undefined }
+        let has_high = has_index(mut vm, code, o, j)?
+        let high: Value = if has_high { hold(mut vm, get_index(mut vm, code, o, j)?) } else { .Undefined }
+        if has_high { write_elem(mut vm, code, o, i, high)? } else if has_low { delete_elem(mut vm, code, o, i)? }
+        if has_low { write_elem(mut vm, code, o, j, low)? } else if has_high { delete_elem(mut vm, code, o, j)? }
+        vm.roots.truncate(floor)
+    }
     .Object(o)
 }
-
 
 /// True when any prototype above `o` may intercept an indexed write, using shape indexed summaries and metered traversal.
 priv fn proto_has_indices(mut vm: Vm, code: Code, o: ObjId) -> bool needs { Host } fails { Fault } {
@@ -271,92 +348,55 @@ priv fn proto_has_indices(mut vm: Vm, code: Code, o: ObjId) -> bool needs { Host
 }
 
 priv fn array_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let o = this_array(mut vm, code, a, "fill", false)?
+    let o = this_array(mut vm, code, a, "fill")?
     let n = length_of(mut vm, code, o)?
     let from = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
     let to = relative(mut vm, code, a, 2, n, n)?.to_u64()
-
-    // Converting the arguments may have frozen the array or spread its elements out.
-    let _ = this_array(mut vm, code, a, "fill", false)?
+    if from >= to { return .Object(o) }
     let v = arg(vm, a, 0)
-    let row = vm.heap.objs.index(o)
-    let len_items = vm.heap.objs.slots[row].value.items.len()
-    let end = std.num.min(to, len_items)
-    let cost = if end > from { std.num.max(n.to_u64() / 64, (end - from) / 16) } else { n.to_u64() / 64 }
-    spend(mut vm.heap, cost)
-    tick(mut vm, code)?
-    if to > from {
-        let plain = !obj_has(vm.heap, o, O_SEALED) && to <= len_items
-        if plain {
-            let has_hole = for i in from..to {
-                if vm.heap.objs.slots[row].value.items[i] is .Hole { break true }
-            } else { false }
-            if has_hole && (!obj_has(vm.heap, o, O_EXTENSIBLE) || proto_has_indices(mut vm, code, o)?) {
-                plain = false
-            }
-        }
-        if plain {
-            for i in from..to { vm.heap.objs.slots[row].value.items[i] = v }
-        } else {
-            for i in from..to {
-                tick(mut vm, code)?
-                set(mut vm, code, o, pos_key(mut vm, i), v)?
-            }
-        }
+
+    // Converting the arguments may have changed the array in any way.
+    if moves_plainly(mut vm, code, o)? && to <= vm.heap.objs.get(o).items.len() {
+        spend(mut vm.heap, std.num.max(n.to_u64() / 64, (to - from) / 16))
+        tick(mut vm, code)?
+        let row = vm.heap.objs.index(o)
+        for i in from..to { vm.heap.objs.slots[row].value.items[i] = v }
+        return .Object(o)
+    }
+    for i in from..to {
+        tick(mut vm, code)?
+        write_elem(mut vm, code, o, i, v)?
     }
     .Object(o)
 }
 
 priv fn array_copy_within(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let o = this_array(mut vm, code, a, "copyWithin", false)?
+    let o = this_array(mut vm, code, a, "copyWithin")?
     let n = length_of(mut vm, code, o)?
     let to = relative(mut vm, code, a, 0, n, 0.0)?.to_u64()
     let from = relative(mut vm, code, a, 1, n, 0.0)?.to_u64()
     let end = relative(mut vm, code, a, 2, n, n)?.to_u64()
     if end <= from { return .Object(o) }
     let count = std.num.min(end - from, n.to_u64() - to)
-    let row = vm.heap.objs.index(o)
 
-    // Converting the arguments may have resized the array, and a hole reads through to the prototype.
-    let plain = !obj_has(vm.heap, o, O_SEALED) && std.num.max(from, to) + count <= vm.heap.objs.slots[row].value.items.len()
-    if plain {
-        spend(mut vm.heap, count / 16)
-        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
-        for i in from..from + count { if vm.heap.objs.slots[row].value.items[i] is .Hole { plain = false } }
-        if plain {
-            let has_dest_hole = for i in to..to + count {
-                if vm.heap.objs.slots[row].value.items[i] is .Hole { break true }
-            } else { false }
-            if has_dest_hole && (!obj_has(vm.heap, o, O_EXTENSIBLE) || proto_has_indices(mut vm, code, o)?) {
-                plain = false
-            }
-        }
-    }
-    if plain {
-        if to < from {
-            for i in 0..count {
-                let v = vm.heap.objs.slots[row].value.items[from + i]
-                vm.heap.objs.slots[row].value.items[to + i] = v
-            }
-        } else if to > from {
-            for k in 0..count {
-                let i = count - 1 - k
-                let v = vm.heap.objs.slots[row].value.items[from + i]
-                vm.heap.objs.slots[row].value.items[to + i] = v
-            }
-        }
+    // Converting the arguments may have changed the array in any way.
+    if !moves_plainly(mut vm, code, o)? || std.num.max(from, to) + count > vm.heap.objs.get(o).items.len() {
+        move_elems(mut vm, code, o, from, to, count, from < to && to < from + count)?
         return .Object(o)
     }
-    let back = from < to && to < from + count
-    for k in 0..count {
-        tick(mut vm, code)?
-        let i = if back { count - 1 - k } else { k }
-        let key = pos_key(mut vm, to + i)
-        if has_index(mut vm, code, o, from + i)? {
-            let v = get_index(mut vm, code, o, from + i)?
-            set(mut vm, code, o, key, v)?
-        } else if !delete(mut vm, code, o, key)? {
-            fail type_error(mut vm, code, "Cannot delete property '${key_show(vm.heap, key)}'.")
+    spend(mut vm.heap, count / 16)
+    tick(mut vm, code)?
+    let row = vm.heap.objs.index(o)
+    if to < from {
+        for i in 0..count {
+            let v = vm.heap.objs.slots[row].value.items[from + i]
+            vm.heap.objs.slots[row].value.items[to + i] = v
+        }
+    } else if to > from {
+        for k in 0..count {
+            let i = count - 1 - k
+            let v = vm.heap.objs.slots[row].value.items[from + i]
+            vm.heap.objs.slots[row].value.items[to + i] = v
         }
     }
     .Object(o)
@@ -379,25 +419,35 @@ priv fn spliced(items: [Value], from: u64, count: u64, with: [Value]) -> Vec<Val
 }
 
 priv fn array_splice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let o = this_array(mut vm, code, a, "splice", true)?
+    let o = this_array(mut vm, code, a, "splice")?
     let n = length_of(mut vm, code, o)?
     let (from, count) = splice_range(mut vm, code, a, n)?
+    let with = args_from(vm, a, 2)
+    let end = n.to_u64() - count
+    let total = end + with.len()
 
     // Converting the arguments may have changed the array in any way.
-    let _ = this_array(mut vm, code, a, "splice", true)?
-    let with = args_from(vm, a, 2)
-    let items = take_items(mut vm, o)
-    items.truncate(n.to_u64())
-    for _ in items.len()..n.to_u64() { items.push(.Hole) }
-    let removed = items.view_of()[from..from + count].to_vec()
-    let next = spliced(items, from, count, with)
-    if next.len() > vm.limits.array {
-        put_items(mut vm, o, move items)
-        fail range_error(mut vm, code, "Invalid array length")
+    if moves_plainly(mut vm, code, o)? && n.to_u64() == vm.heap.objs.get(o).items.len() {
+        if total > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
+        charge(mut vm.heap, with.len() + total / 64)
+        let items = take_items(mut vm, o)
+        let removed = items.view_of()[from..from + count].to_vec()
+        let next = spliced(items, from, count, with)
+        put_items(mut vm, o, move next)
+        return .Object(new_array(mut vm, move removed))
     }
-    charge(mut vm.heap, with.len() + next.len() / 64)
-    put_items(mut vm, o, move next)
-    .Object(new_array(mut vm, move removed))
+    if total > MAX_LENGTH { fail range_error(mut vm, code, "Invalid array length") }
+    let out = blank_list(mut vm, count)?
+    copy_span(mut vm, code, out, o, from, from + count)?
+    if with.len() < count {
+        move_elems(mut vm, code, o, from + count, from + with.len(), end - from, false)?
+        delete_elems(mut vm, code, o, total, n.to_u64(), true)?
+    } else if with.len() > count {
+        move_elems(mut vm, code, o, from + count, from + with.len(), end - from, true)?
+    }
+    for i in 0..with.len() { write_elem(mut vm, code, o, from + i, with[i])? }
+    write_length(mut vm, code, o, total)?
+    .Object(out)
 }
 
 // Copies.
@@ -459,9 +509,8 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
         return .Object(new_array(mut vm, move part))
     }
     if kind_of(vm.heap, o) is .Sparse { .. } {
-        let out = blank_list(mut vm, code, std.num.max(from, to) - from)?
-        let k = from
-        while visit(mut vm, o, mut k, to, false) is .Some(i) { copy_elem(mut vm, code, out, i - from, o, i)? }
+        let out = blank_list(mut vm, std.num.max(from, to) - from)?
+        copy_span(mut vm, code, out, o, from, to)?
         return .Object(out)
     }
     let out = hold_obj(mut vm, new_array(mut vm, []))
@@ -472,19 +521,29 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
     .Object(out)
 }
 
-/// A held array of `n` holes.
-priv fn blank_list(mut vm: Vm, code: Code, n: u64) -> ObjId fails { Fault } {
-    check_length(mut vm, code, n)?
+/// A held array of `n` holes, sparse when it is longer than one that keeps its elements together may be.
+priv fn blank_list(mut vm: Vm, n: u64) -> ObjId fails { Fault } {
+    if n > vm.limits.array {
+        let o = hold_obj(mut vm, new_array(mut vm, []))
+        set_kind(mut vm.heap, o, .Sparse { length: n.to_u32() })
+        return o
+    }
     take_room(mut vm, n)?
     hold_obj(mut vm, new_array(mut vm, Vec.filled(n, .Hole)))
 }
 
-/// Copies element `i` of `o`, if it is there, to index `to` of array `out`.
+/// Copies the elements of `o` from `from` up to `to` to the start of array `out`.
+priv fn copy_span(mut vm: Vm, code: Code, out: ObjId, o: ObjId, from: u64, to: u64) needs { Host } fails { Fault } {
+    let k = from
+    while visit(mut vm, o, mut k, to, false) is .Some(i) { copy_elem(mut vm, code, out, i - from, o, i)? }
+}
+
+/// Copies element `i` of `o`, if it is there, to index `to` of array `out`, which is as long already.
 priv fn copy_elem(mut vm: Vm, code: Code, out: ObjId, to: u64, o: ObjId, i: u64) needs { Host } fails { Fault } {
     tick(mut vm, code)?
     if has_index(mut vm, code, o, i)? {
         let v = get_index(mut vm, code, o, i)?
-        set_item(mut vm.heap, out, to, v)
+        if kind_of(vm.heap, out) is .Array { set_item(mut vm.heap, out, to, v) } else { let _ = add_far(mut vm, out, to.to_u32(), v) }
     }
 }
 
@@ -1053,25 +1112,41 @@ priv fn comparator(mut vm: Vm, code: Code, a: Args, name: str) -> Value fails { 
 
 priv fn array_sort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let f = comparator(mut vm, code, a, "Array.prototype.sort")?
-    let o = this_array(mut vm, code, a, "sort", false)?
-    let n = vm.heap.objs.get(o).items.len()
-    if n < 2 { return .Object(o) }
-    let all = vm.heap.objs.get(o).items.clone()
-    all.retain { v => !(v is .Hole) }
-    let c = hold_obj(mut vm, new_array(mut vm, move all))
-    let out = sort_copy(mut vm, code, c, f)?
-    out.reserve(n - out.len())
-    for _ in out.len()..n { out.push(.Hole) }
+    let o = this_array(mut vm, code, a, "sort")?
+    let n = length_of(mut vm, code, o)?.to_u64()
 
-    // The comparator may have changed the array in any way, and closed it with fewer elements than there are to put
-    // back. What it added past the end stays.
-    let _ = this_array(mut vm, code, a, "sort", false)?
-    if obj_has(vm.heap, o, O_FROZEN) { fail type_error(mut vm, code, "Cannot assign to read only property '0'.") }
-    let left = vm.heap.objs.get(o).items.len()
-    if left < n && (obj_has(vm.heap, o, O_FIXED_LENGTH) || !obj_has(vm.heap, o, O_EXTENSIBLE)) { fail not_extensible(mut vm, code, pos_key(mut vm, left)) }
-    let now = take_items(mut vm, o)
-    if now.len() > n { append(mut out, now.view_of()[n..]) }
-    put_items(mut vm, o, move out)
+    // Engines agree that there is nothing to put in order below two elements.
+    if n < 2 { return .Object(o) }
+    let c = hold_obj(mut vm, new_array(mut vm, []))
+    if moves_plainly(mut vm, code, o)? {
+        let all = vm.heap.objs.get(o).items.clone()
+        all.retain { v => !(v is .Hole) }
+        put_items(mut vm, c, move all)
+    } else {
+        let k: u64 = 0
+        while visit(mut vm, o, mut k, n, false) is .Some(i) {
+            if has_index(mut vm, code, o, i)? {
+                let v = get_index(mut vm, code, o, i)?
+                append_item(mut vm, code, c, v)?
+            } else {
+                tick(mut vm, code)?
+            }
+        }
+    }
+    let out = sort_copy(mut vm, code, c, f)?
+
+    // The comparator may have changed the array in any way.
+    if moves_plainly(mut vm, code, o)? && n == vm.heap.objs.get(o).items.len() {
+        out.reserve(n - out.len())
+        for _ in out.len()..n { out.push(.Hole) }
+        put_items(mut vm, o, move out)
+        return .Object(o)
+    }
+    for i in 0..out.len() {
+        tick(mut vm, code)?
+        write_elem(mut vm, code, o, i, out[i])?
+    }
+    delete_elems(mut vm, code, o, out.len(), n, false)?
     .Object(o)
 }
 

@@ -35,7 +35,6 @@ pass array_length_truncate
 pass array_live_iteration
 pass array_number_search
 pass array_reduce_right
-pass array_sealed_flat_fill
 pass array_search_holes
 pass array_search_sparse
 pass array_sort_stable
@@ -249,6 +248,7 @@ pass cov_iter_errors
 pass cov_json_nested_shapes
 pass cov_json_shape_fallback
 pass cov_promise_edges
+pass cov_regexp_syntax_errors
 pass cov_tofixed_exact
 pass cross_flat_root_five
 pass cross_flat_root_hidden

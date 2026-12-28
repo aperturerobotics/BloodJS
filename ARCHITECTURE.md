@@ -43,6 +43,14 @@ Arrays, typed arrays and functions find some names outside their slots, so each 
 empty shape of its own even when a program gives them all one prototype. Array elements live in a dense vector beside the slots.
 An array whose elements lie far apart, or have attributes of their own, keeps them in slots under index
 keys instead, and built-ins pass over its gaps. `vm/sparse.blood` moves elements between the two.
+`shift`, `splice`, `sort` and the other methods that change an array in place move plain elements in bulk.
+When an element has an accessor or attributes, a prototype has elements, or the array is closed or far longer
+than what it holds, they follow the standard's steps instead, one present element at a time.
+
+**A character class can hold strings.** `\q{…}` and the emoji sequence properties put strings of several
+characters beside a class's ranges. The compiler merges the strings into the smallest set of branches that
+share beginnings and ends, and the matcher tries longer strings first. Compiling them costs steps, and a
+pattern that names too many is refused.
 
 **A private name is a binding, and a private member is a property.** Evaluating a class makes a new name for
 each `#x` it declares and binds it in the class's scope, where methods capture it like a `const`. So nested
@@ -176,7 +184,8 @@ IsoJS's `foundation` and `std` have no counterpart yet. Its `gpu`,
 `mobile`, `mobilegpu` and `live` packages are outside this rewrite.
 
 `perl tools/unicode.pl > unicode/tables.blood` writes the Unicode tables from the data that comes with
-Perl. They are at Unicode 17.0.0.
+Perl. `tools/emoji.pl` writes `unicode/emoji.blood` from the two emoji sequence files that Unicode publishes.
+Both are at Unicode 17.0.0.
 
 ## Tests
 
@@ -210,6 +219,7 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - An `import` inside a block or function is refused when the program is parsed. IsoJS throws when it runs.
 - What an `import` binds cannot be assigned.
 - `using` disposes of what it declares when its block ends. IsoJS reads the declaration and never disposes.
+- Sorting a sealed or otherwise closed array that has holes throws a `TypeError`. IsoJS fills the holes.
 - `/\w/i` does not match `ſ`. Only a pattern with `u` or `v` folds it to `s`.
 - `Math.sumPrecise` rounds negative sums correctly. IsoJS copies its reference host's error of one last place.
 - Functions convert to text in arithmetic. IsoJS throws.
@@ -234,9 +244,8 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 - A snapshot is taken between turns or while one waits for the host, never while code runs.
 - Without a module from the host, an `import` finds a global by its module name, or `url`,
   `util` and `buffer`.
-- `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
-- `shift`, `splice`, `sort` and the other methods that move elements in place refuse an array longer than
-  `Limits.array`, or one with an element that is an accessor or has attributes of its own.
+- `shift`, `splice`, `sort` and the other methods that change an array in place refuse a receiver that is not
+  an array.
 - Local time is UTC. A `timeZone` option takes UTC, GMT and fixed offsets, and refuses any other zone.
 - `toLocaleString` knows the number marks and digits of every CLDR locale. Percentages and currencies are
   written for English only and refused elsewhere, and units and compact notation are always refused.

@@ -110,6 +110,9 @@ pub struct Limits {
     pub stress: bool = false
     /// Whether `new` applies to a plain function, as well as to classes.
     pub function_constructors: bool = false
+    /// Whether the source is TypeScript, whose types the parser skips without checking them. Modules follow it too,
+    /// unless their name ends like that of a TypeScript or JavaScript file: see [[is_typescript]].
+    pub typescript: bool = false
 }
 
 /// A source linked into the code, and where its entries start in each table. They end where the next one's start.

@@ -51,6 +51,23 @@ alone, under a key of a kind that nothing else looks for: listing, copying and J
 leaves it writable, and a proxy's handler never hears of it. Each instance has a slot for every private method as
 well as every field, and all of them count toward the 64 keys of a shared shape. `vm/private.blood` has the rest.
 
+**TypeScript is JavaScript with its types skipped.** With `Limits.typescript` the parser reads past annotations,
+type declarations, overloads, modifiers, type arguments and assertions, as esbuild's parser does. It builds no
+tree for them and checks none of them. The nodes that remain keep their places in the source, so line numbers need no
+map, and nothing after the parser knows that there were types. `syntax/types.blood` skips the types, and
+`syntax/parser.blood` calls it where one may stand, only in this mode.
+
+One token of lookahead tells most types apart. Two forms need more, so the parser tries them and goes back when
+they do not fit. Type arguments in an expression, as in `f<T>(x)`, are tokens without a tree, and TypeScript's own rule about
+the next token decides. An arrow with a return type between `?` and `:` is read whole, because its first colon
+may be the conditional's. The parser remembers by position how each attempt ended, and stops a source
+that makes it read much more than its own length again. This keeps hostile nesting from taking exponential time.
+
+What needs code of its own is a `SyntaxError`: enums, namespaces that hold values, constructor parameter
+properties, decorators, `import x = …` and `export = …`. Node's type stripping draws the same line, except that
+BloodJS also reads `<T>x`. `accessor` is read as a modifier and dropped, which leaves an ordinary field. An `import` goes only if
+it says `type`, or if each of its names does, because the parser cannot know whether another module's export is a type.
+
 **One stack, no native recursion for program calls.** A call lays the callee's frame over its
 arguments. Program functions calling program functions stay inside one `exec` loop. Only a built-in
 that calls back into the program nests another. `Limits.stack` gives the native stack a run may use.
@@ -174,7 +191,7 @@ the cases that agree, and the default mode fails if one stops agreeing. Each cas
 - **place**: both engines reject the source at the same line and column. The wording differs.
 - **reject**: both reject the source at different places. A source can also land here because it uses
   syntax BloodJS does not have.
-- **skip**: the case needs TypeScript, IsoJS's host fixture, a fixed clock or added globals.
+- **skip**: the case needs IsoJS's host fixture, a fixed clock or added globals.
 - **fail**: everything else.
 
 ## Differences from IsoJS on purpose
@@ -199,6 +216,9 @@ IsoJS follows a dialect in several places. BloodJS follows ECMAScript there:
 - `Array.fromAsync` is an ordinary function to `Object.prototype.toString`.
 - URLs follow WHATWG where the `url` crate differs: a drive letter written `C|` becomes `C:`. `Headers` gives
   `set-cookie` in its place among the names, and arguments convert with the program's `toString`.
+- TypeScript is stripped, not checked. IsoJS also refuses some of what a type checker would, such as an overload
+  without an implementation or a second declaration of a `declare`d name, and BloodJS runs those programs. It also
+  reads `<T>x`, which IsoJS refuses.
 
 BloodJS also counts steps and live bytes its own way. A limit stops the same runaway programs, but
 not at the same instruction, so IsoJS's exact step cases do not apply.
@@ -212,7 +232,7 @@ not at the same instruction, so IsoJS's exact step cases do not apply.
 - `Object.getOwnPropertyDescriptor` shows a host module's exports as accessors. A module that declares
   `using` at its top cannot export its own bindings.
 - A snapshot is taken between turns or while one waits for the host, never while code runs.
-- No TypeScript. Without a module from the host, an `import` finds a global by its module name, or `url`,
+- Without a module from the host, an `import` finds a global by its module name, or `url`,
   `util` and `buffer`.
 - `\p{…}` in a pattern does not know the emoji sequence properties such as `RGI_Emoji`.
 - `shift`, `splice`, `sort` and the other methods that move elements in place refuse an array longer than

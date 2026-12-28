@@ -209,3 +209,26 @@ test "modules count against the limits" {
         assert run_source("for (;;) import('wide' + Math.random())", Limits { steps: .Some(100_000) }) == .Halted(.Steps)
     }
 }
+
+/// What `source` gives, itself TypeScript or not.
+priv fn ran(source: str, typescript: bool) -> str needs { Host } { ending_text(run_source(source, Limits { steps: .Some(1_000_000), typescript })) }
+
+test "a module is TypeScript by its name, or like the program" {
+    let list: Vec<(str, str)> = [
+        ("a.ts", "import type { T } from 'types.ts'; import { type U, c } from 'c.js'; export type { T }; export { type U, c }; export const a: number = 1 as T; export interface I {} export abstract class B<T> { x: T = 2 as any } export declare const gone: 1; export default function f(x: number): void; export default function f(x: any) { return x }")
+        ("c.js", "const f = (x, y) => y, T = 1; export const c = f(f < T, T > (0))")
+        ("plain", "export let v: number = 3")
+        ("types.ts", "throw new Error('types are never loaded')")
+        ("bad.ts", "let a = 1\n  enum E {}")
+        ("late.mts", "export default interface Foo { a: 1 }\nexport type { Foo }; export * from 'a.ts'; export type * from 'missing'")
+    ]
+    provide { ModuleHost(list) } {
+        std.test.assert_eq("from JavaScript", ran("import f, { a, c, B } from './a.ts'; import * as all from 'a.ts'; [f(5), a, c, new B().x, Object.keys(all)]", false), r#"[5,1,true,2,["B","a","c","default"]]"#)
+        std.test.assert_eq("from TypeScript", ran("import f, { a, c, type I } from './a.ts'; [f(a) as number, c]", true), "[1,true]")
+        std.test.assert_eq("a dynamic import", ran("const m: any = await import('late.mts'); [m.a, Object.keys(m)]", true), r#"[1,["B","a","c"]]"#)
+        std.test.assert_eq("no extension, in TypeScript", ran("import { v } from 'plain'; v", true), "3")
+        std.test.assert_eq("no extension, in JavaScript", ran("import { v } from 'plain'; v", false), "threw SyntaxError: plain:1:13: Expected a semicolon or an implicit semicolon after a statement, but found none")
+        std.test.assert_eq("an enum", ran("import 'bad.ts'", false), "threw SyntaxError: bad.ts:2:3: TypeScript enums are not supported. Use a plain object instead.")
+        std.test.assert_eq("a type taken for a value", ran("import { I } from 'a.ts'; I", true).starts_with("threw SyntaxError"), true)
+    }
+}

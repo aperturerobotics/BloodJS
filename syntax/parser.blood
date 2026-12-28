@@ -56,13 +56,16 @@ priv struct Parser {
     is_module: bool
     exports: Vec<ExportName>
     stars: Vec<TextId>
+    /// Whether the source is TypeScript. Without it nothing in `types` is used.
+    ts: bool
+    types: TypeState
 }
 
 /// Parses `src`, nested at most `nesting` deep, as a program body. A program that ends in an expression statement returns its value.
-pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } { parse_as(src, nesting, false)? }
+pub fn parse(src: str, nesting: u32) -> Ast fails { SyntaxError } { parse_as(src, nesting, false, false)? }
 
-/// As [[parse]], or for a module, whose last expression is not a result.
-priv fn parse_as(src: str, nesting: u32, is_module: bool) -> Ast fails { SyntaxError } {
+/// As [[parse]], or for a module, whose last expression is not a result. `ts` reads TypeScript, without its types.
+priv fn parse_as(src: str, nesting: u32, is_module: bool, ts: bool) -> Ast fails { SyntaxError } {
     let expr_cap = std.num.min(src.len() / 8, 4096)
     let stmt_cap = std.num.min(src.len() / 24, 1024)
     let p = Parser {
@@ -71,12 +74,15 @@ priv fn parse_as(src: str, nesting: u32, is_module: bool) -> Ast fails { SyntaxE
         last_end: 0, ctx: Context { is_async: true, top: true }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
         exprs: Vec.with_capacity(expr_cap), expr_pos: Vec.with_capacity(expr_cap)
         stmts: Vec.with_capacity(stmt_cap), stmt_pos: Vec.with_capacity(stmt_cap)
-        funcs: [], classes: [], is_module, exports: [], stars: []
+        funcs: [], classes: [], is_module, exports: [], stars: [], ts, types: new_types()
     }
-    let body = parse_program(mut p) catch { e =>
+    let body = parse_program(mut p) catch { e => {
+        let at = e.pos.to_u64()
+        if ts && at < src.len() && src.byte(at) == '@' && e.message.starts_with("Invalid Character") { fail error_at(e.pos, "Decorators are not supported") }
+
         // `await(x)` waits even so, which is the likelier mistake.
         fail if p.named_await is .Some(at) && at < e.pos { error_at(at, "The keyword 'await' is reserved") } else { e }
-    }
+    } }
     let result: Option<ExprId> = .None
     check_exports(p)?
     if !is_module && body.len() > 0 && p.stmts[body[body.len() - 1].at] is .Expr(e) {
@@ -98,7 +104,11 @@ priv fn parse_as(src: str, nesting: u32, is_module: bool) -> Ast fails { SyntaxE
 priv fn parse_program(mut p: Parser) -> Vec<StmtId> fails { SyntaxError } {
     p.tok = next_token(mut p.lx)?
     let body: Vec<StmtId> = []
-    while p.tok.kind != .Eof { body.push(parse_statement(mut p, true)?) }
+    while p.tok.kind != .Eof {
+        let s = parse_statement(mut p, true)?
+        if p.types.erased is .Some(e) && e == s { continue }
+        body.push(s)
+    }
     body
 }
 
@@ -133,6 +143,12 @@ priv fn peek_token(mut p: Parser) -> Token fails { SyntaxError } {
 }
 
 priv fn error_at(pos: u32, message: str) -> SyntaxError { SyntaxError { pos, message: message.clone() } }
+
+/// The error for an expression that would only do as a pattern, for the sake of what is at `pos`.
+priv fn not_pattern(p: Parser, pos: u32) -> SyntaxError {
+    let c = p.lx.src[pos.to_u64()]
+    error_at(pos, if c == ':' { "Unexpected token ':'" } else if c == '?' { "Unexpected token '?'" } else { "Invalid assignment in object literal" })
+}
 
 /// The error for finding the current token where it cannot be.
 priv fn unexpected(p: Parser) -> SyntaxError {
@@ -231,6 +247,7 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
             d
         }
         .Const => {
+            if p.ts && peek_token(mut p)?.kind == .Enum { fail error_at(pos, ENUMS) }
             if !declares { fail error_at(pos, "Lexical declaration cannot appear in a single-statement context") }
             advance(mut p)?
             let d = parse_declarators(mut p, .Const, pos, .None)?
@@ -239,8 +256,8 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
         }
         .Function => {
             if !declares { fail error_at(pos, "Function declaration cannot appear in a single-statement context") }
-            let f = parse_function(mut p, false, true)?
-            add_stmt(mut p, pos, .Func(f))
+            let f = parse_function(mut p, false, true, true)?
+            if was_signature(mut p) { erased(mut p, pos) } else { add_stmt(mut p, pos, .Func(f)) }
         }
         .Class => {
             if !declares { fail error_at(pos, "Class declaration cannot appear in a single-statement context") }
@@ -298,7 +315,12 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
             if next.kind == .LParen || next.kind == .Dot { parse_expr_statement(mut p, pos)? } else { parse_import(mut p, pos)? }
         }
         .Export => parse_export(mut p, pos)?
+        .Enum if p.ts => fail error_at(pos, ENUMS)
         .Ident => {
+            if p.ts && type_statement_ahead(mut p)? {
+                if !declares { fail error_at(pos, "Lexical declaration cannot appear in a single-statement context") }
+                return parse_type_statement(mut p, pos)?
+            }
             if at_word(p, N_LET) {
                 if !declares { fail error_at(pos, "Lexical declaration cannot appear in a single-statement context") }
                 advance(mut p)?
@@ -316,8 +338,8 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
             if at_word(p, N_ASYNC) && next.kind == .Function && !next.nl {
                 if !declares { fail error_at(pos, "Function declaration cannot appear in a single-statement context") }
                 advance(mut p)?
-                let f = parse_function(mut p, true, true)?
-                return add_stmt(mut p, pos, .Func(f))
+                let f = parse_function(mut p, true, true, true)?
+                return if was_signature(mut p) { erased(mut p, pos) } else { add_stmt(mut p, pos, .Func(f)) }
             }
             if next.kind == .Colon { return parse_labeled(mut p, pos)? }
             parse_expr_statement(mut p, pos)?
@@ -341,6 +363,11 @@ priv fn parse_import(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
     if p.depth > 1 { fail error_at(pos, "An import declaration may only appear at the top level of the program.") }
     advance(mut p)?
     let bindings: Vec<ImportBinding> = []
+    let types: u32 = 0
+    if p.ts && p.tok.kind == .Ident {
+        if skip_type_import(mut p)? { return erased(mut p, pos) }
+        if peek_token(mut p)?.kind == .Assign { fail error_at(pos, IMPORT_EQUALS) }
+    }
     if p.tok.kind != .Str {
         // `source` and `defer` are phases before what they apply to, and plain names before `from`.
         let next = peek_token(mut p)?
@@ -358,7 +385,7 @@ priv fn parse_import(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
         } else if more {
             expect(mut p, .LBrace, "{")?
             while p.tok.kind != .RBrace {
-                bindings.push(parse_import_name(mut p)?)
+                if skip_type_name(mut p)? { types += 1 } else { bindings.push(parse_import_name(mut p)?) }
                 if p.tok.kind != .RBrace { expect(mut p, .Comma, ",")? }
             }
             advance(mut p)?
@@ -368,6 +395,9 @@ priv fn parse_import(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
     }
     let from = module_source(mut p)?
     semicolon(mut p)?
+
+    // An import of nothing but types does not load the module.
+    if types > 0 && bindings.is_empty() { return erased(mut p, pos) }
     add_stmt(mut p, pos, .Import { from, bindings: move bindings })
 }
 
@@ -394,12 +424,18 @@ priv fn name_text(mut p: Parser, n: NameId) -> TextId {
 
 priv fn add_export(mut p: Parser, pos: u32, name: TextId, what: ExportWhat) { p.exports.push(ExportName { name, what, pos }) }
 
+priv const NO_EXPORTS: str = "Exports aren't available. Return the result instead."
+
 /// Reads an export declaration from its keyword. What it declares is a statement like any other, and what it
 /// passes on from another module an import that binds nothing.
 priv fn parse_export(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
-    if !p.is_module { fail error_at(pos, "Exports aren't available. Return the result instead.") }
+    if !p.is_module && !p.ts { fail error_at(pos, NO_EXPORTS) }
     if p.depth > 1 { fail error_at(pos, "An export declaration may only appear at the top level of a module.") }
     advance(mut p)?
+    if p.ts {
+        if skip_type_export(mut p, pos)? { return erased(mut p, pos) }
+        if !p.is_module { fail error_at(pos, NO_EXPORTS) }
+    }
     let at = p.tok.start
     if eat(mut p, .Default)? { return parse_export_default(mut p, at)? }
     if eat(mut p, .Star)? {
@@ -418,7 +454,7 @@ priv fn parse_export(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
     }
     if p.tok.kind == .LBrace { return parse_export_list(mut p, pos)? }
     let next = peek_token(mut p)?
-    let declares = p.tok.kind is .Var | .Const | .Function | .Class || at_word(p, N_LET) || at_word(p, N_ASYNC) && next.kind == .Function && !next.nl
+    let declares = p.tok.kind is .Var | .Const | .Function | .Class || at_word(p, N_LET) || at_word(p, N_ASYNC) && next.kind == .Function && !next.nl || p.ts && type_statement_ahead(mut p)?
     if !declares { fail unexpected(p) }
     let s = parse_statement_inner(mut p, true)?
     let names: Vec<NameId> = []
@@ -443,15 +479,17 @@ priv fn parse_export_list(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError
     let first = p.exports.len()
     let firsts: Vec<(Token, TextId)> = []
     while p.tok.kind != .RBrace {
-        let tok = p.tok
-        let name = export_name(mut p)?
-        let shown = name
-        if at_text(p, "as") {
-            advance(mut p)?
-            shown = export_name(mut p)?
+        if !skip_type_name(mut p)? {
+            let tok = p.tok
+            let name = export_name(mut p)?
+            let shown = name
+            if at_text(p, "as") {
+                advance(mut p)?
+                shown = export_name(mut p)?
+            }
+            firsts.push((tok, name))
+            add_export(mut p, tok.start, shown, .Local(tok.name))
         }
-        firsts.push((tok, name))
-        add_export(mut p, tok.start, shown, .Local(tok.name))
         if p.tok.kind != .RBrace { expect(mut p, .Comma, ",")? }
     }
     advance(mut p)?
@@ -487,6 +525,10 @@ priv fn parse_export_default(mut p: Parser, pos: u32) -> StmtId fails { SyntaxEr
     let unnamed = intern_name(mut p.lx.names, "default")
     let shown = name_text(mut p, unnamed)
     let start = p.tok.start
+    if p.ts && at_text(p, "abstract") {
+        let next = peek_token(mut p)?
+        if next.kind == .Class && !next.nl { advance(mut p)? }
+    }
     if p.tok.kind == .Class {
         let c = parse_class(mut p, false)?
         let name = p.classes[c.at].name ?? unnamed
@@ -498,7 +540,8 @@ priv fn parse_export_default(mut p: Parser, pos: u32) -> StmtId fails { SyntaxEr
     let is_async = at_word(p, N_ASYNC) && next.kind == .Function && !next.nl
     if p.tok.kind == .Function || is_async {
         if is_async { advance(mut p)? }
-        let f = parse_function(mut p, is_async, false)?
+        let f = parse_function(mut p, is_async, false, true)?
+        if was_signature(mut p) { return erased(mut p, start) }
         let name = p.funcs[f.at].name ?? unnamed
         p.funcs[f.at].name = .Some(name)
         p.funcs[f.at].binds_name = false
@@ -640,6 +683,7 @@ priv fn parse_using_rest(mut p: Parser, pos: u32, first_at: u32, first: NameId, 
     let name = first
     let list: Vec<Declarator> = []
     while true {
+        skip_annotation(mut p)?
         if !eat(mut p, .Assign)? { fail error_at(p.last_end, "Missing initializer in using declaration") }
         let value = parse_assign(mut p)?
         list.push(use_declarator(mut p, at, name, value, waits))
@@ -730,6 +774,11 @@ priv fn parse_declarators(mut p: Parser, kind: DeclKind, pos: u32, first: Option
     while true {
         let target = match ready { .Some(t) => t, .None => parse_binding(mut p)? }
         ready = .None
+        if p.ts && p.tok.kind == .Not && !p.tok.nl {
+            advance(mut p)?
+            if p.tok.kind != .Colon { fail unexpected(p) }
+        }
+        skip_annotation(mut p)?
         let init: Option<ExprId> = .None
         if eat(mut p, .Assign)? {
             init = .Some(parse_assign(mut p)?)
@@ -812,6 +861,7 @@ priv fn parse_try(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
     if eat(mut p, .Catch)? {
         if eat(mut p, .LParen)? {
             param = .Some(parse_binding(mut p)?)
+            skip_annotation(mut p)?
             expect(mut p, .RParen, ")")?
         }
         handler = .Some(parse_block_stmt(mut p)?)
@@ -892,7 +942,7 @@ priv fn parse_for(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
             check_pattern(p, e, false)?
             return parse_for_each(mut p, pos, .None, e, is_await)?
         }
-        if p.cover is .Some(at) { fail error_at(at, "Invalid assignment in object literal") }
+        if p.cover is .Some(at) { fail not_pattern(p, at) }
         p.cover = outer
         init = .Some(add_stmt(mut p, start, .Expr(e)))
     }
@@ -933,7 +983,7 @@ priv fn parse_for_using(mut p: Parser, pos: u32, start: u32, waits: bool, is_awa
         p.stmts[whole.at] = .ForOf { decl, target: t, object, body: block, is_await: a }
         return whole
     }
-    if is_await || p.tok.kind != .Assign { fail unexpected(p) }
+    if is_await || p.tok.kind != .Assign && !(p.ts && p.tok.kind == .Colon) { fail unexpected(p) }
     let d = parse_using_rest(mut p, start, at, name, waits)?
     p.ctx.no_in = false
     let uses = p.uses.take()
@@ -961,7 +1011,7 @@ priv fn parse_expr(mut p: Parser) -> ExprId fails { SyntaxError } {
     let outer = p.cover
     p.cover = .None
     let e = parse_expr_cover(mut p)?
-    if p.cover is .Some(at) { fail error_at(at, "Invalid assignment in object literal") }
+    if p.cover is .Some(at) { fail not_pattern(p, at) }
     p.cover = outer
     e
 }
@@ -981,7 +1031,7 @@ priv fn parse_assign(mut p: Parser) -> ExprId fails { SyntaxError } {
     let outer = p.cover
     p.cover = .None
     let e = parse_assign_cover(mut p)?
-    if p.cover is .Some(at) { fail error_at(at, "Invalid assignment in object literal") }
+    if p.cover is .Some(at) { fail not_pattern(p, at) }
     p.cover = outer
     e
 }
@@ -1018,10 +1068,12 @@ priv fn parse_assign_cover(mut p: Parser) -> ExprId fails { SyntaxError } {
 priv fn parse_assign_inner(mut p: Parser) -> ExprId fails { SyntaxError } {
     let pos = p.tok.start
     if p.ctx.is_generator && at_word(p, N_YIELD) { return parse_yield(mut p)? }
+    p.types.start = pos
+    let is_middle = p.ts && p.types.middle == pos
     if at_word(p, N_ASYNC) {
         // `async x => ...`; `async (x) => ...` is read as a call first.
         let next = peek_token(mut p)?
-        if next.kind == .Ident && !next.nl {
+        if next.kind == .Ident && !next.nl && !(p.ts && is_any_text(p, next, CASTS) && token_ahead(mut p, 2)?.kind != .Arrow) {
             advance(mut p)?
             let at = p.tok.start
             let outer = p.ctx
@@ -1036,6 +1088,7 @@ priv fn parse_assign_inner(mut p: Parser) -> ExprId fails { SyntaxError } {
     let outer = p.cover
     p.cover = .None
     let left = parse_conditional(mut p)?
+    if is_middle { p.types.middle = pos }
     if p.tok.kind == .Arrow && !p.tok.nl {
         let params: Option<Vec<ExprId>> = match p.exprs[left.at] {
             .Ident(name) if !is_parenthesized(p, left) => .Some([left])
@@ -1059,12 +1112,14 @@ priv fn parse_assign_inner(mut p: Parser) -> ExprId fails { SyntaxError } {
     }
     if p.exprs[left.at] is .ArrowParams(_) { fail unexpected(p) }
     if assign_op(p.tok.kind) is .Some(op) {
+        if p.types.cast_end == p.last_end { fail unexpected(p) }
         if op == .Plain && p.exprs[left.at] is .Array(_) | .Object(_) {
             check_pattern(p, left, false)?
         } else {
             check_simple_target(p, left)?
         }
         advance(mut p)?
+        if is_middle { p.types.middle = p.tok.start }
         let value = parse_assign(mut p)?
         p.cover = outer
         return add_expr(mut p, pos, .Assign { op, target: left, value })
@@ -1093,6 +1148,7 @@ priv fn check_simple_target(p: Parser, e: ExprId) fails { SyntaxError } {
 /// Refuses `e` as a pattern. A `binding` pattern holds only names; an assignment one may hold members.
 priv fn check_pattern(p: Parser, e: ExprId, binding: bool) fails { SyntaxError } {
     let pos = p.expr_pos[e.at]
+    if p.ts && binding && p.types.casts.get_cloned(e.at) is .Some(at) { fail error_at(at, "A type cannot be asserted of what is being declared") }
     match p.exprs[e.at] {
         .Ident(name) => {
             check_name(p, name, pos)?
@@ -1186,6 +1242,7 @@ priv fn parse_arrow(mut p: Parser, move params: Vec<ExprId>, is_async: bool, pos
         body = parse_body(mut p, outer)?
         check_directives(p, params, body, pos)?
     } else {
+        if p.types.middle == pos { p.types.middle = p.tok.start }
         result = .Some(parse_assign(mut p)?)
         p.ctx = outer
     }
@@ -1225,12 +1282,18 @@ priv fn parse_conditional(mut p: Parser) -> ExprId fails { SyntaxError } {
     let pos = p.tok.start
     let cond = parse_binary(mut p, 0)?
     if p.tok.kind != .Question { return cond }
+
+    // An arrow's optional parameter, for the parentheses around it to finish.
+    if p.ts && (peek_token(mut p)?.kind is .Colon | .Comma | .RParen) { return cond }
+    let is_middle = p.ts && p.types.middle == pos
     advance(mut p)?
     let outer = p.ctx.no_in
     p.ctx.no_in = false
+    p.types.middle = p.tok.start
     let yes = parse_assign(mut p)?
     p.ctx.no_in = outer
     expect(mut p, .Colon, ":")?
+    if is_middle { p.types.middle = p.tok.start }
     let no = parse_assign(mut p)?
     add_expr(mut p, pos, .Cond { cond, yes, no })
 }
@@ -1274,7 +1337,11 @@ priv fn infix_of(k: Tok) -> Option<(u32, Infix)> {
 priv fn parse_binary(mut p: Parser, above: u32) -> ExprId fails { SyntaxError } {
     let pos = p.tok.start
     let left = if p.tok.kind == .Hash { parse_brand(mut p, above)? } else { parse_unary(mut p)? }
-    while infix_of(p.tok.kind) is .Some(found) {
+    while true {
+        let .Some(found) = infix_of(p.tok.kind) else {
+            if p.ts && skip_cast(mut p, left, above)? { continue }
+            break
+        }
         let (level, op) = found
         if level <= above || (p.tok.kind == .In && p.ctx.no_in) { break }
         if p.exprs[left.at] is .ArrowParams(_) { fail unexpected(p) }
@@ -1354,6 +1421,7 @@ priv fn parse_unary(mut p: Parser) -> ExprId fails { SyntaxError } {
         p.waits = .Some(pos)
         return add_expr(mut p, pos, .Await(arg))
     }
+    if p.ts && at_open_angle(p) { return parse_angle(mut p)? }
     let e = parse_postfix(mut p)?
     if (p.tok.kind == .Inc || p.tok.kind == .Dec) && !p.tok.nl {
         let inc = p.tok.kind == .Inc
@@ -1393,17 +1461,20 @@ priv fn parse_member(mut p: Parser, pos: u32, object: ExprId, optional: bool) ->
     add_expr(mut p, pos, .Member { object, name, optional })
 }
 
+/// Whether `t` is a name, reserved or not.
+@inline
+priv fn names_property(t: Token) -> bool { t.kind == .Ident || t.name.at < KEYWORD_TOKS.len() && KEYWORD_TOKS[t.name.at] == t.kind }
+
 /// Any name, reserved or not, as after a dot.
 priv fn property_name(mut p: Parser) -> NameId fails { SyntaxError } {
-    if p.tok.kind != .Ident && !(p.tok.name.at < KEYWORD_TOKS.len() && KEYWORD_TOKS[p.tok.name.at] == p.tok.kind) {
-        fail unexpected(p)
-    }
+    if !names_property(p.tok) { fail unexpected(p) }
     let name = p.tok.name
     advance(mut p)?
     name
 }
 
-priv fn parse_args(mut p: Parser) -> Vec<ExprId> fails { SyntaxError } {
+/// Reads the arguments of a call. Those of one that may be an `async` arrow's `params` can have types.
+priv fn parse_args(mut p: Parser, params: bool) -> Vec<ExprId> fails { SyntaxError } {
     expect(mut p, .LParen, "(")?
     let outer = p.ctx.no_in
     p.ctx.no_in = false
@@ -1413,8 +1484,13 @@ priv fn parse_args(mut p: Parser) -> Vec<ExprId> fails { SyntaxError } {
         if eat(mut p, .Ellipsis)? {
             let e = parse_assign_cover(mut p)?
             list.push(add_expr(mut p, pos, .Spread(e)))
+            if params && p.ts && p.tok.kind == .Colon {
+                if p.cover is .None { p.cover = .Some(p.tok.start) }
+                skip_annotation(mut p)?
+            }
         } else {
             list.push(parse_assign_cover(mut p)?)
+            if params { finish_param(mut p, mut list)? }
         }
         if p.tok.kind != .RParen { expect(mut p, .Comma, ",")? }
     }
@@ -1450,10 +1526,12 @@ priv fn parse_new(mut p: Parser) -> ExprId fails { SyntaxError } {
                 callee = add_expr(mut p, pos, .Index { object: callee, key, optional: false })
             }
             .OptChain => fail error_at(p.tok.start, "Constructors in/after an Optional Chain are not allowed")
+            .Not if p.ts && !p.tok.nl => skip_non_null(mut p, callee)?
+            .Lt | .Shl if p.ts => { if !try_type_args(mut p) { break } }
             _ => break
         }
     }
-    let args: Vec<ExprId> = if p.tok.kind == .LParen { parse_args(mut p)? } else { [] }
+    let args: Vec<ExprId> = if p.tok.kind == .LParen { parse_args(mut p, false)? } else { [] }
     p.depth -= 1
     add_expr(mut p, pos, .New { callee, args: move args })
 }
@@ -1467,6 +1545,9 @@ priv fn parse_postfix(mut p: Parser) -> ExprId fails { SyntaxError } {
         if p.funcs[f.at].kind == .Arrow { return e }
     }
     let in_chain = false
+    let can_be_arrow = p.types.start == pos
+    let must_be_arrow = false
+    let is_middle = p.types.middle == pos
     while true {
         match p.tok.kind {
             .Dot => {
@@ -1476,8 +1557,12 @@ priv fn parse_postfix(mut p: Parser) -> ExprId fails { SyntaxError } {
             .OptChain => {
                 in_chain = true
                 advance(mut p)?
+                if p.ts && at_open_angle(p) {
+                    skip_type_args(mut p)?
+                    if p.tok.kind != .LParen { fail unexpected(p) }
+                }
                 if p.tok.kind == .LParen {
-                    let args = parse_args(mut p)?
+                    let args = parse_args(mut p, false)?
                     e = add_expr(mut p, pos, .Call { callee: e, args: move args, optional: true })
                 } else if eat(mut p, .LBracket)? {
                     let key = parse_expr(mut p)?
@@ -1498,10 +1583,13 @@ priv fn parse_postfix(mut p: Parser) -> ExprId fails { SyntaxError } {
             }
             .LParen => {
                 // `async (...)` may be an arrow's parameters, so its arguments may be patterns.
-                let is_async = p.exprs[e.at] is .Ident(name) && name == N_ASYNC && !p.tok.nl
-                let args = parse_args(mut p)?
+                let is_async = p.exprs[e.at] is .Ident(name) && name == N_ASYNC && !p.tok.nl && (can_be_arrow || !p.ts)
+                let args = parse_args(mut p, is_async)?
+                if is_async && p.ts && p.tok.kind == .Colon { let _ = skip_arrow_return(mut p, args, pos, true, is_middle)? }
                 if !(is_async && p.tok.kind == .Arrow) {
-                    if p.cover is .Some(at) { fail error_at(at, "Invalid assignment in object literal") }
+                    if must_be_arrow { fail unexpected(p) }
+                    if p.cover is .Some(at) { fail not_pattern(p, at) }
+                    if p.tok.kind == .Arrow { fail unexpected(p) }
                 }
                 e = add_expr(mut p, pos, .Call { callee: e, args: move args, optional: false })
                 if is_async && p.tok.kind == .Arrow { return e }
@@ -1510,6 +1598,18 @@ priv fn parse_postfix(mut p: Parser) -> ExprId fails { SyntaxError } {
                 if in_chain { fail error_at(p.tok.start, "Tagged template expressions are not permitted in an optional chain") }
                 let (quasis, parts) = parse_template(mut p, true)?
                 e = add_expr(mut p, pos, .Tagged { tag: e, quasis: move quasis, parts: move parts })
+            }
+            .Not if p.ts && !p.tok.nl => skip_non_null(mut p, e)?
+            .Lt | .Shl if p.ts => {
+                // No line may break between `async` and what an arrow takes.
+                if p.tok.nl { can_be_arrow = false }
+                let at = p.tok.start
+                if try_type_args(mut p) {
+                    if p.tok.kind != .LParen { p.types.casts.insert(e.at, at) }
+                } else {
+                    must_be_arrow = can_be_arrow && p.exprs[e.at] is .Ident(name) && name == N_ASYNC && try_type_params(mut p)
+                    if !must_be_arrow { break }
+                }
             }
             _ => break
         }
@@ -1530,17 +1630,20 @@ priv fn parse_template(mut p: Parser, tagged: bool) -> (Vec<Quasi>, Vec<ExprId>)
         p.ctx.no_in = false
         parts.push(parse_expr(mut p)?)
         p.ctx.no_in = outer
-        if p.tok.kind != .RBrace { fail unexpected(p) }
-
-        // Resume the template right after the brace.
-        let start = p.tok.start
-        p.lx.pos = start.to_u64() + 1
-        let t = Token { kind: .Eof, extra: .None, start, ..p.tok }
-        lex_template(mut p.lx, mut t)?
-        t.end = p.lx.pos.to_u32()
-        p.tok = t
+        resume_template(mut p)?
     }
     (move quasis, move parts)
+}
+
+/// Goes on with a template right after the brace that ends an expression in it.
+priv fn resume_template(mut p: Parser) fails { SyntaxError } {
+    if p.tok.kind != .RBrace { fail unexpected(p) }
+    let start = p.tok.start
+    p.lx.pos = start.to_u64() + 1
+    let t = Token { kind: .Eof, extra: .None, start, ..p.tok }
+    lex_template(mut p.lx, mut t)?
+    t.end = p.lx.pos.to_u32()
+    p.tok = t
 }
 
 priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
@@ -1552,7 +1655,7 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
                 let next = peek_token(mut p)?
                 if next.kind == .Function && !next.nl {
                     advance(mut p)?
-                    let f = parse_function(mut p, true, false)?
+                    let f = parse_function(mut p, true, false, false)?
                     return add_expr(mut p, pos, .Func(f))
                 }
             }
@@ -1591,7 +1694,7 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
         .False => simple(mut p, .False)?
         .This => simple(mut p, .This)?
         .Function => {
-            let f = parse_function(mut p, false, false)?
+            let f = parse_function(mut p, false, false, false)?
             add_expr(mut p, pos, .Func(f))
         }
         .Class => {
@@ -1619,8 +1722,8 @@ priv fn parse_super(mut p: Parser) -> ExprId fails { SyntaxError } {
     match p.tok.kind {
         .LParen => {
             if !p.ctx.super_call { fail error_at(pos, "Super calls are not permitted outside constructors or in nested functions inside constructors.") }
-            let args = parse_args(mut p)?
-            if p.cover is .Some(at) { fail error_at(at, "Invalid assignment in object literal") }
+            let args = parse_args(mut p, false)?
+            if p.cover is .Some(at) { fail not_pattern(p, at) }
             add_expr(mut p, pos, .SuperCall(move args))
         }
         .Dot => {
@@ -1648,6 +1751,8 @@ priv fn parse_group(mut p: Parser) -> ExprId fails { SyntaxError } {
     p.ctx.no_in = false
     let list: Vec<ExprId> = []
     let only_params = false
+    let can_be_arrow = p.ts && p.types.start == pos
+    let is_middle = p.types.middle == pos
     while true {
         if p.tok.kind == .RParen {
             only_params = true
@@ -1657,17 +1762,20 @@ priv fn parse_group(mut p: Parser) -> ExprId fails { SyntaxError } {
         if eat(mut p, .Ellipsis)? {
             let e = parse_binding(mut p)?
             list.push(add_expr(mut p, at, .Spread(e)))
+            skip_annotation(mut p)?
             only_params = true
             break
         }
         list.push(parse_assign_cover(mut p)?)
+        finish_param(mut p, mut list)?
         if !eat(mut p, .Comma)? { break }
     }
     p.ctx.no_in = outer
     expect(mut p, .RParen, ")")?
+    if can_be_arrow && p.tok.kind == .Colon { let _ = skip_arrow_return(mut p, list, pos, false, is_middle)? }
     if p.tok.kind == .Arrow && !p.tok.nl { return add_expr(mut p, pos, .ArrowParams(move list)) }
     if only_params { fail unexpected(p) }
-    if p.cover is .Some(at) { fail error_at(at, "Invalid assignment in object literal") }
+    if p.cover is .Some(at) { fail not_pattern(p, at) }
     let inner = if list.len() == 1 { list[0] } else { add_expr(mut p, p.expr_pos[list[0].at], .Seq(move list)) }
     add_expr(mut p, pos, .Paren(inner))
 }
@@ -1752,7 +1860,7 @@ priv fn parse_modifiers(mut p: Parser) -> Modifiers fails { SyntaxError } {
     let m = Modifiers { kind: .Init, is_async: false, is_generator: false }
     if p.tok.kind == .Ident && !p.tok.escaped && (p.tok.name == N_GET || p.tok.name == N_SET || p.tok.name == N_ASYNC) {
         let next = peek_token(mut p)?
-        let names = !(next.kind is .Comma | .Colon | .LParen | .RBrace | .Assign | .Semi | .Eof)
+        let names = !(next.kind is .Comma | .Colon | .LParen | .RBrace | .Assign | .Semi | .Eof) && !(p.ts && ends_name(next))
         if p.tok.name == N_ASYNC {
             if names && !next.nl {
                 advance(mut p)?
@@ -1792,9 +1900,9 @@ priv fn parse_object(mut p: Parser) -> ExprId fails { SyntaxError } {
             let m = parse_modifiers(mut p)?
             let first = p.tok
             let key = parse_key(mut p)?
-            if m.kind != .Init || p.tok.kind == .LParen {
+            if m.kind != .Init || p.tok.kind == .LParen || p.ts && at_open_angle(p) {
                 let kind: PropKind = if m.kind == .Init { .Method } else { m.kind }
-                let f = parse_method(mut p, key, kind, m, .Method, at)?
+                let f = parse_method(mut p, key, kind, m, false, at)?
                 let value = add_expr(mut p, at, .Func(f))
                 props.push(Prop { kind, key, value, pos: at })
             } else if eat(mut p, .Colon)? {
@@ -1828,19 +1936,19 @@ priv fn parse_object(mut p: Parser) -> ExprId fails { SyntaxError } {
     add_expr(mut p, pos, .Object(move props))
 }
 
-/// Reads a method from its parameter list.
-priv fn parse_method(mut p: Parser, key: PropKey, kind: PropKind, m: Modifiers, as_kind: FuncKind, pos: u32) -> FuncId fails { SyntaxError } {
-    let k: FuncKind = match kind { .Get => .Getter, .Set => .Setter, _ => as_kind }
+/// Reads a method from its parameter list, or with `signs` an overload of one: see [[was_signature]].
+priv fn parse_method(mut p: Parser, key: PropKey, kind: PropKind, m: Modifiers, signs: bool, pos: u32) -> FuncId fails { SyntaxError } {
+    let k: FuncKind = match kind { .Get => .Getter, .Set => .Setter, _ => .Method }
     let at = p.tok.start
-    let f = parse_function_rest(mut p, k, m.is_async, m.is_generator, key_name(key), pos)?
+    let f = parse_function_rest(mut p, k, m.is_async, m.is_generator, key_name(key), signs && k == .Method, pos)?
     if k == .Getter && p.funcs[f.at].params.len() != 0 { fail error_at(at, "A 'get' accessor must not have any formal parameters.") }
     if k == .Setter && p.funcs[f.at].params.len() != 1 { fail error_at(at, "A 'set' accessor must have exactly one parameter.") }
     if k == .Setter && p.exprs[p.funcs[f.at].params[0].at] is .Spread(_) { fail error_at(p.expr_pos[p.funcs[f.at].params[0].at], "A 'set' accessor cannot have a rest parameter") }
     f
 }
 
-/// Reads a `function` declaration or expression from its keyword.
-priv fn parse_function(mut p: Parser, is_async: bool, declares: bool) -> FuncId fails { SyntaxError } {
+/// Reads a `function` declaration or expression from its keyword, or with `signs` an overload: see [[was_signature]].
+priv fn parse_function(mut p: Parser, is_async: bool, declares: bool, signs: bool) -> FuncId fails { SyntaxError } {
     let pos = if is_async { p.last_end - 5 } else { p.tok.start }
     advance(mut p)?
     let is_generator = eat(mut p, .Star)?
@@ -1860,7 +1968,7 @@ priv fn parse_function(mut p: Parser, is_async: bool, declares: bool) -> FuncId 
     } else if declares {
         fail error_at(p.tok.start, "Expected function name")
     }
-    let f = parse_function_rest(mut p, .Normal, is_async, is_generator, name, pos)?
+    let f = parse_function_rest(mut p, .Normal, is_async, is_generator, name, signs, pos)?
     if !declares && name is .Some(_) { p.funcs[f.at].binds_name = true }
     f
 }
@@ -1877,7 +1985,7 @@ priv fn check_directives(p: Parser, params: [ExprId], body: [StmtId], pos: u32) 
     }
 }
 
-priv fn parse_function_rest(mut p: Parser, kind: FuncKind, is_async: bool, is_generator: bool, name: Option<NameId>, pos: u32) -> FuncId fails { SyntaxError } {
+priv fn parse_function_rest(mut p: Parser, kind: FuncKind, is_async: bool, is_generator: bool, name: Option<NameId>, signs: bool, pos: u32) -> FuncId fails { SyntaxError } {
     let outer = p.ctx
     let is_method = !(kind == .Normal)
     p.ctx = Context { is_async, is_generator, super_member: is_method, super_call: kind == .DerivedConstructor, new_target: true }
@@ -1885,18 +1993,25 @@ priv fn parse_function_rest(mut p: Parser, kind: FuncKind, is_async: bool, is_ge
     let cover = p.cover
     p.cover = .None
     let waits = p.waits
+    if p.ts && at_open_angle(p) { skip_type_params(mut p)? }
     let open = p.tok.start
     expect(mut p, .LParen, "(")?
     let params: Vec<ExprId> = []
     while p.tok.kind != .RParen {
+        if p.ts && skip_this_param(mut p)? { continue }
         let at = p.tok.start
         if eat(mut p, .Ellipsis)? {
             let e = parse_binding(mut p)?
             params.push(add_expr(mut p, at, .Spread(e)))
+            skip_annotation(mut p)?
             if p.tok.kind != .RParen { fail error_at(at, "A rest parameter must be last in a parameter list") }
             break
         }
         let e = parse_binding(mut p)?
+        if p.ts {
+            let _ = eat(mut p, .Question)?
+            skip_annotation(mut p)?
+        }
         if eat(mut p, .Assign)? {
             let value = parse_assign(mut p)?
             e = add_expr(mut p, at, .Assign { op: .Plain, target: e, value })
@@ -1906,7 +2021,16 @@ priv fn parse_function_rest(mut p: Parser, kind: FuncKind, is_async: bool, is_ge
     }
     no_waits(p, open)?
     advance(mut p)?
-    let body = parse_body(mut p, outer)?
+    if p.ts && p.tok.kind == .Colon { skip_colon_return(mut p)? }
+    let body: Vec<StmtId> = []
+    if signs && p.ts && p.tok.kind != .LBrace {
+        p.ctx = outer
+        semicolon(mut p)?
+        p.types.signature = true
+    } else {
+        body = parse_body(mut p, outer)?
+        p.types.signature = false
+    }
     p.waits = waits
     check_directives(p, params, body, pos)?
     p.labels = move labels
@@ -1956,12 +2080,15 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
     enter(mut p)?
     advance(mut p)?
     let name: Option<NameId> = .None
-    if p.tok.kind == .Ident { name = .Some(binding_name(mut p)?) } else if declares { fail error_at(p.tok.start, "Expected a class name") }
+    if p.tok.kind == .Ident && !(p.ts && at_text(p, "implements")) { name = .Some(binding_name(mut p)?) } else if declares { fail error_at(p.tok.start, "Expected a class name") }
+    if p.ts && at_open_angle(p) { skip_type_params(mut p)? }
     let parent: Option<ExprId> = .None
     if eat(mut p, .Extends)? {
         parent = .Some(parse_postfix(mut p)?)
-        if p.cover is .Some(at) { fail error_at(at, "Invalid assignment in object literal") }
+        if p.cover is .Some(at) { fail not_pattern(p, at) }
+        if p.ts && at_open_angle(p) { skip_type_args(mut p)? }
     }
+    if p.ts { skip_implements(mut p)? }
     expect(mut p, .LBrace, "{")?
     let ctor: Option<FuncId> = .None
     let members: Vec<ClassMember> = []
@@ -1970,7 +2097,14 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
         if eat(mut p, .Semi)? { continue }
         let at = p.tok.start
         let is_static = false
-        if at_word(p, N_STATIC) {
+        if p.ts {
+            let words = member_words(mut p)?
+            if words.erases || index_ahead(mut p)? {
+                skip_class_member(mut p, words)?
+                continue
+            }
+            is_static = words.is_static
+        } else if at_word(p, N_STATIC) {
             let next = peek_token(mut p)?
             if !(next.kind is .LParen | .Assign | .Semi | .RBrace) {
                 is_static = true
@@ -1993,22 +2127,29 @@ priv fn parse_class(mut p: Parser, declares: bool) -> ClassId fails { SyntaxErro
         } else {
             parse_key(mut p)?
         }
-        if m.kind != .Init || p.tok.kind == .LParen {
+        if p.ts && !eat(mut p, .Question)? && p.tok.kind == .Not && !p.tok.nl {
+            advance(mut p)?
+            if m.kind != .Init || p.tok.kind == .LParen || at_open_angle(p) { fail unexpected(p) }
+        }
+        if m.kind != .Init || p.tok.kind == .LParen || p.ts && at_open_angle(p) {
             let kind: PropKind = if m.kind == .Init { .Method } else { m.kind }
             let is_ctor = !is_static && key is .Name(n) && n == N_CONSTRUCTOR
             if is_ctor {
                 if kind != .Method || m.is_async || m.is_generator { fail error_at(at, "Class constructor may not be an accessor, generator or async") }
                 if ctor is .Some(_) { fail error_at(at, "Multiple constructor implementations are not allowed.") }
-                ctor = .Some(parse_function_rest(mut p, if parent is .Some(_) { .DerivedConstructor } else { .Constructor }, false, false, name, pos)?)
+                ctor = .Some(parse_function_rest(mut p, if parent is .Some(_) { .DerivedConstructor } else { .Constructor }, false, false, name, true, pos)?)
+                if was_signature(mut p) { ctor = .None }
                 continue
             }
             if is_static && key is .Name(n) && n == N_PROTOTYPE { fail error_at(at, "Classes may not have a static property named 'prototype'") }
-            let f = parse_method(mut p, key, kind, m, .Method, from)?
+            let f = parse_method(mut p, key, kind, m, true, from)?
+            if was_signature(mut p) { continue }
             let member = ClassMember { is_static, kind, key: .Some(key), func: .Some(f), half: .None, pos: at }
             if key is .Private { name: n, .. } { add_private(mut p, mut members, mut privates, n, member)? } else { members.push(member) }
             continue
         }
         if key is .Name(n) && (n == N_CONSTRUCTOR || (is_static && n == N_PROTOTYPE)) { fail error_at(at, "Classes may not have a field named 'constructor'") }
+        skip_annotation(mut p)?
         let func: Option<FuncId> = .None
         if eat(mut p, .Assign)? {
             let outer = p.ctx

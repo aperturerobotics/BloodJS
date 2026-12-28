@@ -21,10 +21,11 @@ pub fn Session.new() -> Session {
 /// those of a turn a limit stops, with every job it had queued, and the session can go on.
 pub fn Session.eval(mut s: Session, source: str, move limits: Limits) -> Ending needs { Host } {
     let stack = limits.stack
+    let ts = limits.typescript
     start_turn(mut s.vm, mut s.code, move limits)
     s.vm.turn = .Over
     s.vm.staged.clear()
-    let module = match try compile_turn(source, stack, bases(s.vm, s.code)) {
+    let module = match try compile_turn(source, stack, bases(s.vm, s.code), ts) {
         .Ok(m) => m
         .Err(e) => return rejected(source, e)
     }

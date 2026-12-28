@@ -36,10 +36,14 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
     let inline: Option<str> = .None
     let file = ""
     let limits = js.Limits {}
+    let typescript = false
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(a) {
         if a == "--case" {
             is_case = true
+            i += 1
+        } else if a == "--typescript" {
+            typescript = true
             i += 1
         } else if a == "-e" || a == "--eval" {
             let .Some(code) = std.sys.Env.arg(i + 1) else {
@@ -66,11 +70,12 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
             i += 1
         }
     }
+    limits.typescript = typescript || inline is .None && js.is_typescript(file, false)
     let source = if inline is .Some(code) {
         code
     } else {
         if file == "" {
-            std.sys.Stdio.eprintln("usage: bloodjs [--case] [--steps N] [--memory N] [--timeout MS] (-e CODE | FILE)")
+            std.sys.Stdio.eprintln("usage: bloodjs [--case] [--steps N] [--memory N] [--timeout MS] [--typescript] (-e CODE | FILE)")
             return 2
         }
         std.sys.Fs.read_text(file) ?? {
@@ -127,7 +132,8 @@ priv fn run_case(source: str, move limits: js.Limits) -> u8 needs { js.Host, std
     0
 }
 
-/// The limits on a case's leading `// limits: steps=N heap=N ...` line, over the command line's. A case
+/// The limits on a case's leading `// limits: steps=N heap=N ...` line, over the command line's. A
+/// `// lang: typescript` line does what `--typescript` does. A case
 /// that neither gives a timeout stops after 20 seconds.
 priv fn case_limits(source: str, move limits: js.Limits) -> js.Limits {
     if limits.timeout is .None { limits.timeout = .Some(CASE_TIMEOUT) }
@@ -137,6 +143,7 @@ priv fn case_limits(source: str, move limits: js.Limits) -> js.Limits {
         let line_end = if end > at && source.byte(end - 1) == 13 { end - 1 } else { end }
         let line = source[at..line_end].clone()
         if !line.starts_with("//") { break }
+        if line == "// lang: typescript" { limits.typescript = true }
         if line.starts_with("// limits:") {
             for field in line.split(" ") {
                 let eq = field.find("=") ?? continue

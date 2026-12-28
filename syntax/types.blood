@@ -1,0 +1,1154 @@
+/// TypeScript, which the parser reads as JavaScript with types between its tokens. As in esbuild, what only a type
+/// checker needs is skipped where it stands, without a tree, and every node keeps its place in the source.
+///
+/// One token tells most types apart from expressions. Two places need more, so they are tried and taken back:
+/// `f<T>(x)`, which could compare, and the return type of an arrow, whose colon could belong to `a ? (b) : c`.
+/// What each try found is kept by position, so that nesting them does not multiply the work.
+namespace js
+
+/// What reading TypeScript needs besides the parser's own state.
+priv struct TypeState {
+    /// Where the type arguments tried in an expression end, by the place of their `<`, and 0 where there are none.
+    args: Map<u32, u32>
+    /// The `<` of each list being tried.
+    open: Vec<u32>
+    trying: bool
+    /// Whether the parentheses at each place an arrow was tried, between a `?` and its `:`, hold its parameters.
+    arrows: Map<u32, bool>
+    /// Where the last assignment expression starts, the only place for an arrow.
+    start: u32
+    /// Where the expression between a `?` and its `:` starts, or the one that ends it.
+    middle: u32
+    /// How many bytes were read again for the sake of `arrows`.
+    again: u64
+    /// Where a type was asserted, by the expression. A parameter may not have that.
+    casts: Map<u32, u32>
+    /// Where the last assertion ended, which nothing can be assigned to.
+    cast_end: u32
+    /// Whether the function just read is a signature without a body.
+    signature: bool
+    /// The last statement that left nothing behind.
+    erased: Option<StmtId>
+}
+
+priv const NOWHERE: u32 = 0xffff_ffff
+
+priv fn new_types() -> TypeState {
+    TypeState { args: Map.new(), open: [], trying: false, arrows: Map.new(), start: NOWHERE, middle: NOWHERE, again: 0, casts: Map.new(), cast_end: NOWHERE, signature: false, erased: .None }
+}
+
+/// How a type reads: only as a type, as a parameter's name or pattern too, or only as that.
+@derive(Copy, Eq)
+priv enum TypeShape { Type, Either, Param }
+
+/// A place the lexer can go back to while nothing was added to the tree.
+@derive(Copy)
+priv struct Place { tok: Token, last_end: u32, at: u64, texts: u64, depth: u32 }
+
+priv fn mark_place(p: Parser) -> Place { Place { tok: p.tok, last_end: p.last_end, at: p.lx.pos, texts: p.lx.texts.len(), depth: p.depth } }
+
+priv fn go_back(mut p: Parser, to: Place) {
+    p.tok = to.tok
+    p.last_end = to.last_end
+    p.lx.pos = to.at
+    p.lx.texts.truncate(to.texts)
+    p.depth = to.depth
+}
+
+/// The `n`th token after the current one, which stays current.
+priv fn token_ahead(mut p: Parser, n: u32) -> Token fails { SyntaxError } {
+    let here = p.lx.pos
+    let t = p.tok
+    for _ in 0..n { t = next_token(mut p.lx)? }
+    p.lx.pos = here
+    t
+}
+
+priv fn is_text(p: Parser, t: Token, word: str) -> bool { t.kind == .Ident && !t.escaped && p.lx.names.list[t.name.at] == word }
+
+priv fn is_any_text(p: Parser, t: Token, words: [str]) -> bool {
+    for w in words { if is_text(p, t, w) { return true } }
+    false
+}
+
+/// Goes on from the byte at `end`, wherever the token there ended.
+priv fn read_from(mut p: Parser, end: u32) fails { SyntaxError } {
+    p.last_end = end
+    p.lx.pos = end.to_u64()
+    p.tok = next_token(mut p.lx)?
+}
+
+priv fn at_open_angle(p: Parser) -> bool { p.tok.kind is .Lt | .Shl }
+
+/// Reads a `<`, which may be half of a `<<`.
+priv fn open_angle(mut p: Parser) fails { SyntaxError } {
+    if !at_open_angle(p) { fail unexpected(p) }
+    read_from(mut p, p.tok.start + 1)?
+}
+
+/// Reads a `>`, which the lexer may have joined to what follows.
+priv fn close_angle(mut p: Parser) fails { SyntaxError } {
+    if !(p.tok.kind is .Gt | .Ge | .Shr | .UShr | .ShrAssign | .UShrAssign) { fail unexpected(p) }
+    read_from(mut p, p.tok.start + 1)?
+}
+
+// Types.
+
+/// Skips `: T`, if it is there.
+priv fn skip_annotation(mut p: Parser) fails { SyntaxError } {
+    if !p.ts || p.tok.kind != .Colon { return }
+    advance(mut p)?
+    skip_type(mut p, false)?
+}
+
+/// Skips a type. An `extends` after a `plain` one is not its own, as where a conditional type names what it
+/// compares with.
+priv fn skip_type(mut p: Parser, plain: bool) fails { SyntaxError } {
+    if skip_shape(mut p, plain)? == .Param { fail unexpected(p) }
+}
+
+/// Skips what may be a type or the pattern of a function type's parameter.
+priv fn skip_shape(mut p: Parser, plain: bool) -> TypeShape fails { SyntaxError } {
+    enter(mut p)?
+    let leads = eat(mut p, .Or)?
+    if eat(mut p, .And)? { leads = true }
+    let shape = skip_operand(mut p, plain)?
+    if leads && shape == .Either { shape = .Type }
+    while p.tok.kind is .Or | .And {
+        if shape == .Param { fail unexpected(p) }
+        advance(mut p)?
+        let _ = eat(mut p, .And)?
+        if skip_operand(mut p, plain)? == .Param { fail unexpected(p) }
+        shape = .Type
+    }
+    if !plain && p.tok.kind == .Extends && !p.tok.nl {
+        advance(mut p)?
+        skip_type(mut p, true)?
+        skip_branches(mut p)?
+        shape = .Type
+    }
+    p.depth -= 1
+    shape
+}
+
+/// Skips `? A : B`, the rest of a conditional type.
+priv fn skip_branches(mut p: Parser) fails { SyntaxError } {
+    expect(mut p, .Question, "?")?
+    skip_type(mut p, false)?
+    expect(mut p, .Colon, ":")?
+    skip_type(mut p, false)?
+}
+
+/// Skips one operand of `|` and `&`.
+priv fn skip_operand(mut p: Parser, plain: bool) -> TypeShape fails { SyntaxError } {
+    let shape: TypeShape = .Type
+    match p.tok.kind {
+        .Ident => {
+            let next = peek_token(mut p)?
+            if is_any_text(p, p.tok, ["keyof", "readonly"]) && starts_type(next) || at_text(p, "unique") && is_text(p, next, "symbol") {
+                enter(mut p)?
+                advance(mut p)?
+                let _ = skip_operand(mut p, plain)?
+                p.depth -= 1
+                return .Type
+            }
+            if at_text(p, "abstract") && next.kind == .New {
+                advance(mut p)?
+                return skip_operand(mut p, plain)?
+            }
+            if at_text(p, "infer") && next.kind == .Ident {
+                advance(mut p)?
+                advance(mut p)?
+                if eat(mut p, .Extends)? {
+                    skip_type(mut p, true)?
+
+                    // The name had no bound after all when a conditional type goes on here.
+                    if !plain && p.tok.kind == .Question { skip_branches(mut p)? }
+                }
+            } else {
+                let is_plain = is_any_text(p, p.tok, PLAIN_TYPES)
+                advance(mut p)?
+                if p.tok.kind == .Dot || at_open_angle(p) && !is_plain { skip_qualified(mut p)? } else { shape = .Either }
+            }
+        }
+        .This => {
+            advance(mut p)?
+            shape = .Either
+        }
+        .Void | .Null | .True | .False | .Str | .Num | .BigInt => advance(mut p)?
+        .Minus => {
+            advance(mut p)?
+            if !(p.tok.kind is .Num | .BigInt) { fail unexpected(p) }
+            advance(mut p)?
+        }
+        .Typeof => {
+            advance(mut p)?
+            if p.tok.kind == .Import {
+                skip_import_type(mut p)?
+            } else {
+                if !(p.tok.kind is .Ident | .This) { fail unexpected(p) }
+                advance(mut p)?
+                skip_qualified(mut p)?
+            }
+        }
+        .Import => skip_import_type(mut p)?
+        .TemplateChunk { .. } => skip_template_type(mut p)?
+        .LBracket => shape = skip_tuple(mut p)?
+        .LBrace => shape = skip_members(mut p)?
+        .New => {
+            advance(mut p)?
+            skip_function_type(mut p)?
+            return .Type
+        }
+        .Lt | .Shl => {
+            skip_function_type(mut p)?
+            return .Type
+        }
+        .LParen => { if skip_group(mut p)? { return .Type } }
+        _ => fail unexpected(p)
+    }
+    while p.tok.kind == .LBracket && !p.tok.nl {
+        if shape == .Param { fail unexpected(p) }
+        advance(mut p)?
+        if p.tok.kind != .RBracket { skip_type(mut p, false)? }
+        expect(mut p, .RBracket, "]")?
+        shape = .Type
+    }
+    shape
+}
+
+/// The built-in types, which take no arguments, so that a `<` after one compares.
+priv const PLAIN_TYPES: [str; 9] = ["any", "bigint", "never", "number", "object", "string", "symbol", "undefined", "unknown"]
+
+/// Whether a type can start with `t`, so that a word before it is an operator.
+priv fn starts_type(t: Token) -> bool {
+    t.kind is .Ident | .This | .Void | .Null | .True | .False | .Str | .Num | .BigInt | .Minus | .Typeof | .Import | .TemplateChunk { .. } | .LBracket | .LBrace | .LParen | .New
+}
+
+/// Skips the `.b.c<T>` after a name.
+priv fn skip_qualified(mut p: Parser) fails { SyntaxError } {
+    while eat(mut p, .Dot)? {
+        if p.tok.kind == .Hash { let _ = private_name(mut p)? } else { let _ = property_name(mut p)? }
+    }
+    if at_open_angle(p) && !p.tok.nl { skip_type_args(mut p)? }
+}
+
+/// Skips `import("m").A<T>`.
+priv fn skip_import_type(mut p: Parser) fails { SyntaxError } {
+    advance(mut p)?
+    expect(mut p, .LParen, "(")?
+    let _ = string_token(mut p, "a module name")?
+    if eat(mut p, .Comma)? && p.tok.kind != .RParen {
+        skip_type(mut p, false)?
+        let _ = eat(mut p, .Comma)?
+    }
+    expect(mut p, .RParen, ")")?
+    skip_qualified(mut p)?
+}
+
+priv fn skip_template_type(mut p: Parser) fails { SyntaxError } {
+    while true {
+        let .TemplateChunk { tail } = p.tok.kind else { fail unexpected(p) }
+        advance(mut p)?
+        if tail { return }
+        skip_type(mut p, false)?
+        resume_template(mut p)?
+    }
+}
+
+/// Skips `[A, name?: B, ...C[]]`.
+priv fn skip_tuple(mut p: Parser) -> TypeShape fails { SyntaxError } {
+    advance(mut p)?
+    let shape: TypeShape = .Either
+    while p.tok.kind != .RBracket {
+        // Only a pattern has holes.
+        if eat(mut p, .Comma)? {
+            shape = both(shape, .Param)
+            continue
+        }
+        let _ = eat(mut p, .Ellipsis)?
+        let next = peek_token(mut p)?
+        if names_property(p.tok) && (next.kind == .Colon || p.tok.kind != .Ident && next.kind == .Question) {
+            advance(mut p)?
+            let _ = eat(mut p, .Question)?
+            skip_annotation(mut p)?
+            shape = .Type
+        } else {
+            shape = both(shape, skip_shape(mut p, false)?)
+            if eat(mut p, .Question)? {
+                shape = .Type
+                skip_annotation(mut p)?
+            }
+        }
+        if p.tok.kind != .RBracket { expect(mut p, .Comma, ",")? }
+    }
+    advance(mut p)?
+    shape
+}
+
+/// How something made of both `a` and `b` reads.
+priv fn both(a: TypeShape, b: TypeShape) -> TypeShape { if a == .Either { b } else if b == .Either || a == b { a } else { .Type } }
+
+/// Skips a type in parentheses, or a function type, and gives whether it was the latter.
+priv fn skip_group(mut p: Parser) -> bool fails { SyntaxError } {
+    advance(mut p)?
+    let next = peek_token(mut p)?
+    let shape: TypeShape = .Param
+    if (p.tok.kind is .RParen | .Ellipsis) || (p.tok.kind is .Ident | .This) && (next.kind is .Colon | .Comma | .Question) {
+        skip_params(mut p)?
+    } else {
+        shape = skip_shape(mut p, false)?
+        if shape != .Type && (p.tok.kind is .Colon | .Comma | .Question) {
+            shape = .Param
+            skip_param_rest(mut p)?
+            skip_params(mut p)?
+        } else {
+            expect(mut p, .RParen, ")")?
+        }
+    }
+    if shape == .Param || shape == .Either && p.tok.kind == .Arrow {
+        expect(mut p, .Arrow, "=>")?
+        skip_return(mut p)?
+        return true
+    }
+    false
+}
+
+/// Skips a function type from its type parameters.
+priv fn skip_function_type(mut p: Parser) fails { SyntaxError } {
+    if at_open_angle(p) { skip_type_params(mut p)? }
+    expect(mut p, .LParen, "(")?
+    skip_params(mut p)?
+    expect(mut p, .Arrow, "=>")?
+    skip_return(mut p)?
+}
+
+/// Skips what can be left of a parameter after its name, and the comma after it.
+priv fn skip_param_rest(mut p: Parser) fails { SyntaxError } {
+    let _ = eat(mut p, .Question)?
+    skip_annotation(mut p)?
+    if p.tok.kind != .RParen { expect(mut p, .Comma, ",")? }
+}
+
+/// Skips the parameters of a function without a body, and the `)` after them.
+priv fn skip_params(mut p: Parser) fails { SyntaxError } {
+    while p.tok.kind != .RParen {
+        let _ = eat(mut p, .Ellipsis)?
+        let next = peek_token(mut p)?
+        if is_any_text(p, p.tok, PARAM_WORDS) && (next.kind is .Ident | .LBrace | .LBracket) { advance(mut p)? }
+        if p.tok.kind is .Ident | .This {
+            advance(mut p)?
+        } else if !(p.tok.kind is .LBrace | .LBracket) || skip_shape(mut p, false)? == .Type {
+            fail unexpected(p)
+        }
+        skip_param_rest(mut p)?
+    }
+    advance(mut p)?
+}
+
+/// Skips the type a function returns, which may say what the function proves about an argument.
+priv fn skip_return(mut p: Parser) fails { SyntaxError } {
+    let next = peek_token(mut p)?
+    if at_text(p, "asserts") && (next.kind is .Ident | .This) && !next.nl && !is_text(p, next, "is") {
+        advance(mut p)?
+        next = peek_token(mut p)?
+        if !is_text(p, next, "is") || next.nl { return advance(mut p)? }
+    }
+    if (p.tok.kind is .Ident | .This) && is_text(p, next, "is") && !next.nl {
+        advance(mut p)?
+        advance(mut p)?
+    }
+    skip_type(mut p, false)?
+}
+
+/// Skips `<A, B>`.
+priv fn skip_type_args(mut p: Parser) fails { SyntaxError } {
+    let at = p.tok.start
+    if p.types.trying {
+        if p.types.args.get_cloned(at) is .Some(end) {
+            if end == 0 { fail unexpected(p) }
+            return read_from(mut p, end)?
+        }
+        p.types.open.push(at)
+    }
+    open_angle(mut p)?
+    skip_type_list(mut p)?
+    close_angle(mut p)?
+    if p.types.trying {
+        let _ = p.types.open.try_pop()
+        p.types.args.insert(at, p.last_end)
+    }
+}
+
+priv fn skip_type_list(mut p: Parser) fails { SyntaxError } {
+    while true {
+        skip_type(mut p, false)?
+        if !eat(mut p, .Comma)? { return }
+    }
+}
+
+/// Skips `<T extends A = B, const U>`.
+priv fn skip_type_params(mut p: Parser) fails { SyntaxError } {
+    open_angle(mut p)?
+    skip_param_list(mut p)?
+}
+
+/// Skips type parameters from after their `<`.
+priv fn skip_param_list(mut p: Parser) fails { SyntaxError } {
+    while true {
+        while (p.tok.kind is .Const | .In) || at_text(p, "out") {
+            let next = peek_token(mut p)?
+            if p.tok.kind == .Ident && !(next.kind is .Ident | .In | .Const) { break }
+            advance(mut p)?
+        }
+        skip_name(mut p)?
+        if eat(mut p, .Extends)? { skip_type(mut p, false)? }
+        if eat(mut p, .Assign)? { skip_type(mut p, false)? }
+        if !eat(mut p, .Comma)? || p.tok.kind == .Gt { break }
+    }
+    close_angle(mut p)?
+}
+
+priv fn skip_name(mut p: Parser) fails { SyntaxError } {
+    if p.tok.kind != .Ident { fail unexpected(p) }
+    advance(mut p)?
+}
+
+// The members of object types, interfaces and classes.
+
+/// Skips `{ a: A; b?(): B }`, a mapped type among them.
+priv fn skip_members(mut p: Parser) -> TypeShape fails { SyntaxError } {
+    advance(mut p)?
+    let shape: TypeShape = .Either
+    while p.tok.kind != .RBrace {
+        if eat(mut p, .Ellipsis)? {
+            skip_name(mut p)?
+            shape = both(shape, .Param)
+        } else {
+            shape = both(shape, skip_member(mut p)?)
+        }
+        if eat(mut p, .Comma)? || p.tok.kind == .RBrace { continue }
+        if !eat(mut p, .Semi)? && !p.tok.nl { fail unexpected(p) }
+        if shape == .Param { fail unexpected(p) }
+        shape = .Type
+    }
+    advance(mut p)?
+    shape
+}
+
+/// Whether `next` ends the name of a member, so that a word before it is the name.
+priv fn ends_name(next: Token) -> bool { next.kind is .Colon | .Question | .Not | .LParen | .Lt | .Comma | .Semi | .RBrace | .Assign | .Eof }
+
+priv fn skip_member(mut p: Parser) -> TypeShape fails { SyntaxError } {
+    let shape: TypeShape = .Either
+    if p.tok.kind is .Plus | .Minus {
+        advance(mut p)?
+        if !at_text(p, "readonly") { fail unexpected(p) }
+    }
+    let next = peek_token(mut p)?
+    if is_any_text(p, p.tok, ["readonly", "get", "set"]) && !ends_name(next) {
+        advance(mut p)?
+        next = peek_token(mut p)?
+        shape = .Type
+    }
+    if eat(mut p, .LBracket)? {
+        next = peek_token(mut p)?
+        if p.tok.kind == .Ident && next.kind == .Colon {
+            advance(mut p)?
+            skip_annotation(mut p)?
+            shape = .Type
+        } else if p.tok.kind == .Ident && next.kind == .In {
+            advance(mut p)?
+            advance(mut p)?
+            skip_type(mut p, false)?
+            if at_text(p, "as") {
+                advance(mut p)?
+                skip_type(mut p, false)?
+            }
+            shape = .Type
+        } else {
+            skip_type(mut p, false)?
+        }
+        expect(mut p, .RBracket, "]")?
+    } else if names_property(p.tok) || (p.tok.kind is .Str | .Num | .BigInt) {
+        if p.tok.kind != .Ident && next.kind != .Colon { shape = .Type }
+        advance(mut p)?
+    } else if p.tok.kind != .LParen && !at_open_angle(p) {
+        fail unexpected(p)
+    }
+    if p.tok.kind is .Plus | .Minus {
+        advance(mut p)?
+        if p.tok.kind != .Question { fail unexpected(p) }
+    }
+    if eat(mut p, .Question)? { shape = .Type }
+    if p.tok.kind == .LParen || at_open_angle(p) {
+        skip_signature(mut p)?
+        return .Type
+    }
+    if eat(mut p, .Colon)? {
+        let of = skip_shape(mut p, false)?
+        if shape == .Type && of == .Param { fail unexpected(p) }
+        shape = both(shape, of)
+    }
+    shape
+}
+
+/// Skips type parameters, parameters and what they return, as a function without a body has them.
+priv fn skip_signature(mut p: Parser) fails { SyntaxError } {
+    if at_open_angle(p) { skip_type_params(mut p)? }
+    expect(mut p, .LParen, "(")?
+    skip_params(mut p)?
+    if eat(mut p, .Colon)? { skip_return(mut p)? }
+}
+
+priv const PARAM_WORDS: [str; 5] = ["public", "private", "protected", "readonly", "override"]
+
+/// The words TypeScript puts before a class member. `declare` and `abstract` say that nothing is left of it.
+@derive(Copy)
+priv struct MemberWords { is_static: bool, is_readonly: bool, erases: bool }
+
+/// Reads the words before a member, `static` included, as long as they do not name it.
+priv fn member_words(mut p: Parser) -> MemberWords fails { SyntaxError } {
+    let m = MemberWords { is_static: false, is_readonly: false, erases: false }
+    while p.tok.kind == .Ident && !p.tok.escaped {
+        let next = peek_token(mut p)?
+        if ends_name(next) { break }
+        if at_word(p, N_STATIC) {
+            m.is_static = true
+        } else {
+            if next.nl || next.kind == .LBrace { break }
+            if is_any_text(p, p.tok, ["declare", "abstract"]) { m.erases = true }
+            else if at_text(p, "readonly") { m.is_readonly = true }
+            else if !is_any_text(p, p.tok, PARAM_WORDS) && !at_text(p, "accessor") { break }
+        }
+        advance(mut p)?
+    }
+    m
+}
+
+/// Whether `[key: T]` starts here, the type of every other member.
+priv fn index_ahead(mut p: Parser) -> bool fails { SyntaxError } {
+    if p.tok.kind != .LBracket || peek_token(mut p)?.kind != .Ident { return false }
+    token_ahead(mut p, 2)?.kind == .Colon
+}
+
+/// Skips a class member that has no value, from after its `words`.
+priv fn skip_class_member(mut p: Parser, words: MemberWords) fails { SyntaxError } {
+    if index_ahead(mut p)? {
+        let _ = skip_member(mut p)?
+        return semicolon(mut p)?
+    }
+    let _ = parse_modifiers(mut p)?
+    let from = p.tok.start
+    if p.tok.kind == .Hash { let _ = private_name(mut p)? } else { let _ = parse_key(mut p)? }
+    if p.tok.kind is .Question | .Not { advance(mut p)? }
+    if p.tok.kind == .LParen || at_open_angle(p) {
+        skip_signature(mut p)?
+        if p.tok.kind == .LBrace { fail error_at(from, "A member that is only declared cannot have a body") }
+    } else {
+        let is_typed = p.tok.kind == .Colon
+        skip_annotation(mut p)?
+        skip_ambient_value(mut p, !is_typed && words.is_readonly)?
+    }
+    semicolon(mut p)?
+}
+
+/// Skips the value of something only declared, which a constant without a type may have in place of one.
+priv fn skip_ambient_value(mut p: Parser, may_have: bool) fails { SyntaxError } {
+    if p.tok.kind != .Assign { return }
+    advance(mut p)?
+    if !may_have { fail error_at(p.tok.start, "What is only declared cannot have an initializer") }
+    let _ = parse_assign(mut p)?
+}
+
+/// Skips the `implements A, B` of a class.
+priv fn skip_implements(mut p: Parser) fails { SyntaxError } {
+    if !at_text(p, "implements") { return }
+    advance(mut p)?
+    skip_type_list(mut p)?
+}
+
+// Expressions.
+
+/// Skips the type arguments that start here, if that is what they are, and gives whether it did. As in
+/// TypeScript, what follows them decides.
+priv fn try_type_args(mut p: Parser) -> bool {
+    let here = mark_place(p)
+    p.types.trying = true
+    let read = (try skip_type_args(mut p)) is .Ok(_)
+    p.types.trying = false
+    while p.types.open.try_pop() is .Some(at) { p.types.args.insert(at, 0) }
+    if read && follows_type_args(p) { return true }
+    go_back(mut p, here)
+    false
+}
+
+/// Skips the type parameters of an `async` arrow, if that is what starts here, and gives whether it did.
+priv fn try_type_params(mut p: Parser) -> bool {
+    let here = mark_place(p)
+    if (try skip_type_params(mut p)) is .Ok(_) && p.tok.kind == .LParen { return true }
+    go_back(mut p, here)
+    false
+}
+
+/// Whether the current token can follow type arguments, rather than be an operand of their `>`.
+priv fn follows_type_args(p: Parser) -> bool {
+    // The `>` may be the start of an operator.
+    let next = peek_at(p.lx, p.last_end.to_u64())
+    if next == '=' || next == '>' { return false }
+    match p.tok.kind {
+        .LParen | .TemplateChunk { .. } => true
+        .Lt | .Gt | .Plus | .Minus | .Ge | .Shr | .UShr | .ShrAssign | .UShrAssign => false
+        .In => p.tok.nl || !p.ctx.no_in
+        .Ident => p.tok.nl || is_any_text(p, p.tok, CASTS)
+
+        // These start an operand.
+        .This | .Super | .Null | .True | .False | .Num | .BigInt | .Str | .LBracket | .LBrace | .Function | .Class | .New | .SlashAssign | .Import | .Not | .BitNot
+        | .Delete | .Typeof | .Void | .Inc | .Dec | .Hash => p.tok.nl
+        _ => true
+    }
+}
+
+/// Reads `<T>x`, an assertion, or `<T>(x) => y`, an arrow with type parameters.
+priv fn parse_angle(mut p: Parser) -> ExprId fails { SyntaxError } {
+    let pos = p.tok.start
+    enter(mut p)?
+    let can_be_arrow = p.types.start == pos
+    let is_middle = p.types.middle == pos
+    open_angle(mut p)?
+    let next = peek_token(mut p)?
+    let is_arrow = if p.tok.kind == .Const { next.kind == .Ident } else { p.tok.kind == .Ident && (next.kind is .Extends | .Comma | .Assign) }
+    if is_arrow {
+        skip_param_list(mut p)?
+    } else {
+        if !eat(mut p, .Const)? { skip_type(mut p, false)? }
+        close_angle(mut p)?
+    }
+    if is_middle { p.types.middle = p.tok.start }
+    if can_be_arrow { p.types.start = p.tok.start }
+    let is_group = p.tok.kind == .LParen
+    let e = parse_unary(mut p)?
+    p.depth -= 1
+    if is_group && p.exprs[e.at] is .ArrowParams(_) { return e }
+    if is_arrow || p.tok.kind == .Arrow { fail unexpected(p) }
+    note_cast(mut p, e, pos)
+    e
+}
+
+/// Remembers that a type is asserted of `e` at `pos`, up to the last token.
+priv fn note_cast(mut p: Parser, e: ExprId, pos: u32) {
+    p.types.casts.insert(e.at, pos)
+    p.types.cast_end = p.last_end
+}
+
+priv const CASTS: [str; 2] = ["as", "satisfies"]
+
+/// Skips an `as T` or `satisfies T` after `e`, where operators must bind tighter than `above`, and gives whether
+/// there was one.
+priv fn skip_cast(mut p: Parser, e: ExprId, above: u32) -> bool fails { SyntaxError } {
+    let (level, _) = infix_of(.In) ?? (0, .Binary(.In))
+    if level <= above || p.tok.nl || !is_any_text(p, p.tok, CASTS) { return false }
+    let pos = p.tok.start
+    advance(mut p)?
+    if !eat(mut p, .Const)? { skip_type(mut p, false)? }
+    note_cast(mut p, e, pos)
+    true
+}
+
+/// Skips what an arrow's parameter may have after its name, the last of `list`, and reads its default. Unless an
+/// arrow follows, `cover` says what is wrong.
+priv fn finish_param(mut p: Parser, mut list: Vec<ExprId>) fails { SyntaxError } {
+    let last = list.len() - 1
+    if !p.ts || !(p.tok.kind is .Question | .Colon) || p.exprs[list[last].at] is .Assign { .. } { return }
+    let at = p.tok.start
+    let _ = eat(mut p, .Question)?
+    skip_annotation(mut p)?
+    if eat(mut p, .Assign)? {
+        let value = parse_assign(mut p)?
+        let target = list[last]
+        list[last] = add_expr(mut p, p.expr_pos[target.at], .Assign { op: .Plain, target, value })
+    }
+    if p.cover is .None { p.cover = .Some(at) }
+}
+
+/// The parser before an arrow was tried.
+priv struct Attempt {
+    at: Place
+    ctx: Context
+    labels: Vec<Label>
+    cover: Option<u32>
+    waits: Option<u32>
+    named_await: Option<u32>
+    uses: Option<bool>
+    middle: u32
+    exprs: u64
+    stmts: u64
+    funcs: u64
+    classes: u64
+}
+
+/// Whether the parentheses just read, which hold `list`, are an arrow's parameters, with the `: T` that stands
+/// here as what it returns. If so the `=>` is the current token then, and otherwise nothing has changed.
+///
+/// `middle` says that the arrow, which starts at `pos`, would be between a `?` and its `:`. The colon here may be
+/// that one, so there has to be another after the body.
+priv fn skip_arrow_return(mut p: Parser, list: Vec<ExprId>, pos: u32, is_async: bool, middle: bool) -> bool fails { SyntaxError } {
+    for x in list {
+        let e = if p.exprs[x.at] is .Spread(inner) { inner } else { x }
+        if (try check_element(p, e, true)) is .Err(_) { return false }
+    }
+    let known: Option<bool> = if middle { p.types.arrows.get_cloned(pos) } else { .Some(true) }
+    if known is .Some(k) && !k { return false }
+    let here = mark_place(p)
+    if !((try skip_colon_return(mut p)) is .Ok(_)) || p.tok.kind != .Arrow || p.tok.nl {
+        go_back(mut p, here)
+        return false
+    }
+    if known is .Some(_) { return true }
+    let works = try_arrow(mut p, list, pos, is_async)
+
+    // An attempt around this one stops here too, rather than read it all again.
+    if p.types.again > 65_536 + 4 * p.lx.src.len() { fail error_at(pos, "Too many arrow functions with return types are nested in conditional expressions") }
+    p.types.arrows.insert(pos, works)
+    if !works { go_back(mut p, here) }
+    works
+}
+
+priv fn skip_colon_return(mut p: Parser) fails { SyntaxError } {
+    advance(mut p)?
+    skip_return(mut p)?
+}
+
+/// How many levels of nesting an attempt counts for, as it puts that much more on the native stack.
+priv const ATTEMPT_LEVELS: u32 = 6
+
+/// Whether an arrow whose `=>` is the current token reads to its end with a colon after it. Nothing of it stays.
+priv fn try_arrow(mut p: Parser, list: Vec<ExprId>, pos: u32, is_async: bool) -> bool {
+    let from = Attempt {
+        at: mark_place(p), ctx: p.ctx, labels: p.labels.clone(), cover: p.cover, waits: p.waits, named_await: p.named_await, uses: p.uses, middle: p.types.middle
+        exprs: p.exprs.len(), stmts: p.stmts.len(), funcs: p.funcs.len(), classes: p.classes.len()
+    }
+    p.cover = .None
+    p.types.middle = pos
+    p.depth += ATTEMPT_LEVELS
+    let works = (try parse_arrow(mut p, list.clone(), is_async, pos)) is .Ok(_) && p.tok.kind == .Colon
+    p.types.again += p.lx.pos - std.num.min(from.at.at, p.lx.pos)
+    for id in from.exprs..p.exprs.len() {
+        let _ = p.rest_commas.remove(id.to_u32())
+        let _ = p.types.casts.remove(id.to_u32())
+    }
+    p.exprs.truncate(from.exprs)
+    p.expr_pos.truncate(from.exprs)
+    p.stmts.truncate(from.stmts)
+    p.stmt_pos.truncate(from.stmts)
+    p.funcs.truncate(from.funcs)
+    p.classes.truncate(from.classes)
+    p.ctx = from.ctx
+    p.cover = from.cover
+    p.waits = from.waits
+    p.named_await = from.named_await
+    p.uses = from.uses
+    p.types.middle = from.middle
+    p.types.signature = false
+    p.types.erased = .None
+    go_back(mut p, from.at)
+    p.labels = from.labels.clone()
+    works
+}
+
+/// Skips a `!`, which says that `e` is not null.
+priv fn skip_non_null(mut p: Parser, e: ExprId) fails { SyntaxError } {
+    p.types.casts.insert(e.at, p.tok.start)
+    advance(mut p)?
+}
+
+// Statements.
+
+/// What a statement that was only about types leaves: nothing, so the one before it may still give the result.
+priv fn erased(mut p: Parser, pos: u32) -> StmtId {
+    let s = add_stmt(mut p, pos, .Empty)
+    p.types.erased = .Some(s)
+    s
+}
+
+/// Whether the function just read has no body, as an overload has none.
+priv fn was_signature(mut p: Parser) -> bool {
+    let was = p.types.signature
+    p.types.signature = false
+    was
+}
+
+priv const HAS_VALUES: str = "TypeScript namespaces with runtime values are not supported"
+priv const IMPORT_EQUALS: str = "TypeScript 'import =' declarations are not supported"
+priv const EXPORT_EQUALS: str = "TypeScript 'export =' declarations are not supported"
+priv const ENUMS: str = "TypeScript enums are not supported. Use a plain object instead."
+priv const PARAM_PROPERTIES: str = "TypeScript parameter properties are not supported. Declare and assign the field in the constructor instead."
+
+/// Whether a declaration that only TypeScript has starts here. Its word is an ordinary name everywhere else.
+priv fn type_statement_ahead(mut p: Parser) -> bool fails { SyntaxError } {
+    if !is_any_text(p, p.tok, ["type", "interface", "namespace", "module", "abstract", "declare"]) { return false }
+    let next = peek_token(mut p)?
+    if next.nl { return false }
+    if at_text(p, "abstract") { return next.kind == .Class }
+    if at_text(p, "module") && next.kind == .Str { return true }
+    if !at_text(p, "declare") { return next.kind == .Ident }
+    (next.kind is .Var | .Const | .Function | .Class | .Enum) || is_any_text(p, next, ["let", "type", "interface", "abstract", "namespace", "module", "global", "async"])
+}
+
+/// Reads the declaration [[type_statement_ahead]] found. All but a class leave nothing.
+priv fn parse_type_statement(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
+    if at_text(p, "abstract") {
+        advance(mut p)?
+        let c = parse_class(mut p, true)?
+        return add_stmt(mut p, pos, .Class(c))
+    }
+    if at_text(p, "declare") {
+        advance(mut p)?
+        skip_ambient(mut p)?
+    } else if at_text(p, "type") {
+        skip_alias(mut p)?
+    } else if at_text(p, "interface") {
+        skip_interface(mut p)?
+    } else {
+        skip_namespace(mut p, pos)?
+    }
+    erased(mut p, pos)
+}
+
+/// Skips `type T<U> = V` from its first word.
+priv fn skip_alias(mut p: Parser) fails { SyntaxError } {
+    advance(mut p)?
+    skip_name(mut p)?
+    if at_open_angle(p) { skip_type_params(mut p)? }
+    expect(mut p, .Assign, "=")?
+    skip_type(mut p, false)?
+    semicolon(mut p)?
+}
+
+/// Skips `interface I<T> extends A { }` from its first word.
+priv fn skip_interface(mut p: Parser) fails { SyntaxError } {
+    advance(mut p)?
+    skip_name(mut p)?
+    if at_open_angle(p) { skip_type_params(mut p)? }
+    if eat(mut p, .Extends)? { skip_type_list(mut p)? }
+    if p.tok.kind != .LBrace || skip_members(mut p)? == .Param { fail unexpected(p) }
+}
+
+/// Skips `A.B` after `namespace`.
+priv fn skip_dotted(mut p: Parser) fails { SyntaxError } {
+    skip_name(mut p)?
+    while eat(mut p, .Dot)? { skip_name(mut p)? }
+}
+
+/// Skips a namespace, from its first word, that holds nothing but types. The outermost starts at `pos`.
+priv fn skip_namespace(mut p: Parser, pos: u32) fails { SyntaxError } {
+    advance(mut p)?
+    if p.tok.kind == .Str { fail error_at(pos, HAS_VALUES) }
+    skip_dotted(mut p)?
+    skip_type_block(mut p, pos)?
+}
+
+priv fn skip_type_block(mut p: Parser, pos: u32) fails { SyntaxError } {
+    enter(mut p)?
+    expect(mut p, .LBrace, "{")?
+    while p.tok.kind != .RBrace {
+        if eat(mut p, .Semi)? { continue }
+        let _ = eat(mut p, .Export)?
+        let declares = at_text(p, "declare") && !peek_token(mut p)?.nl
+        if declares { advance(mut p)? }
+        let next = peek_token(mut p)?
+        if p.tok.kind == .Const && next.kind == .Enum {
+            advance(mut p)?
+            skip_enum(mut p)?
+        } else if p.tok.kind == .Import && is_text(p, next, "type") {
+            advance(mut p)?
+            if !skip_type_import(mut p)? { fail error_at(pos, HAS_VALUES) }
+        } else if at_text(p, "type") && next.kind == .Ident {
+            skip_alias(mut p)?
+        } else if at_text(p, "interface") && next.kind == .Ident {
+            skip_interface(mut p)?
+        } else if is_any_text(p, p.tok, ["namespace", "module"]) && next.kind == .Ident {
+            skip_namespace(mut p, pos)?
+        } else if declares && (at_text(p, "global") || at_text(p, "module") && next.kind == .Str) {
+            advance(mut p)?
+            let _ = eat(mut p, .Str)?
+            skip_type_block(mut p, pos)?
+        } else {
+            fail error_at(pos, HAS_VALUES)
+        }
+    }
+    p.depth -= 1
+    advance(mut p)?
+}
+
+/// Skips an enum from its keyword.
+priv fn skip_enum(mut p: Parser) fails { SyntaxError } {
+    advance(mut p)?
+    skip_name(mut p)?
+    expect(mut p, .LBrace, "{")?
+    while p.tok.kind != .RBrace {
+        let _ = parse_key(mut p)?
+        if eat(mut p, .Assign)? { let _ = parse_assign(mut p)? }
+        if p.tok.kind != .RBrace { expect(mut p, .Comma, ",")? }
+    }
+    advance(mut p)?
+}
+
+/// Skips a declaration after `declare`, or in a block that has it: something that exists elsewhere.
+priv fn skip_ambient(mut p: Parser) fails { SyntaxError } {
+    let _ = eat_text(mut p, "abstract")?
+    if at_word(p, N_ASYNC) { advance(mut p)? }
+    match p.tok.kind {
+        .Var | .Const => return skip_ambient_variables(mut p)?
+        .Enum => return skip_enum(mut p)?
+        .Function => return skip_ambient_function(mut p)?
+        .Class => return skip_ambient_class(mut p)?
+        _ => {}
+    }
+    if at_word(p, N_LET) { return skip_ambient_variables(mut p)? }
+    if at_text(p, "type") { return skip_alias(mut p)? }
+    if at_text(p, "interface") { return skip_interface(mut p)? }
+    if eat_text(mut p, "global")? { return skip_ambient_block(mut p)? }
+    if !eat_text(mut p, "namespace")? && !eat_text(mut p, "module")? { fail error_at(p.tok.start, "Statements are not allowed in ambient contexts") }
+    if p.tok.kind != .Str {
+        skip_dotted(mut p)?
+    } else {
+        advance(mut p)?
+        if p.tok.kind != .LBrace { return semicolon(mut p)? }
+    }
+    skip_ambient_block(mut p)?
+}
+
+/// Reads the word `word`, if it is there.
+priv fn eat_text(mut p: Parser, word: str) -> bool fails { SyntaxError } {
+    if !at_text(p, word) { return false }
+    advance(mut p)?
+    true
+}
+
+priv fn skip_ambient_variables(mut p: Parser) fails { SyntaxError } {
+    let is_const = p.tok.kind == .Const
+    advance(mut p)?
+    if is_const && p.tok.kind == .Enum { return skip_enum(mut p)? }
+    while true {
+        let _ = parse_binding(mut p)?
+        let is_typed = p.tok.kind == .Colon
+        skip_annotation(mut p)?
+        skip_ambient_value(mut p, is_const && !is_typed)?
+        if !eat(mut p, .Comma)? { break }
+    }
+    semicolon(mut p)?
+}
+
+priv fn skip_ambient_function(mut p: Parser) fails { SyntaxError } {
+    advance(mut p)?
+    let _ = eat(mut p, .Star)?
+    if p.tok.kind == .Ident { advance(mut p)? }
+    skip_signature(mut p)?
+    if p.tok.kind == .LBrace { fail error_at(p.tok.start, "An implementation cannot be declared in ambient contexts") }
+    semicolon(mut p)?
+}
+
+priv fn skip_ambient_class(mut p: Parser) fails { SyntaxError } {
+    advance(mut p)?
+    if p.tok.kind == .Ident && !at_text(p, "implements") { advance(mut p)? }
+    if at_open_angle(p) { skip_type_params(mut p)? }
+    if eat(mut p, .Extends)? { skip_type(mut p, false)? }
+    skip_implements(mut p)?
+    enter(mut p)?
+    expect(mut p, .LBrace, "{")?
+    while p.tok.kind != .RBrace {
+        if eat(mut p, .Semi)? { continue }
+        let words = member_words(mut p)?
+        skip_class_member(mut p, words)?
+    }
+    p.depth -= 1
+    advance(mut p)?
+}
+
+priv fn skip_ambient_block(mut p: Parser) fails { SyntaxError } {
+    enter(mut p)?
+    expect(mut p, .LBrace, "{")?
+    while p.tok.kind != .RBrace {
+        if eat(mut p, .Import)? { skip_ambient_import(mut p)? } else if eat(mut p, .Export)? { skip_ambient_export(mut p)? } else { skip_ambient(mut p)? }
+    }
+    p.depth -= 1
+    advance(mut p)?
+}
+
+/// Skips an export of something declared, from after its keyword.
+priv fn skip_ambient_export(mut p: Parser) fails { SyntaxError } {
+    if eat(mut p, .Import)? { return skip_ambient_import(mut p)? }
+    if eat_text(mut p, "as")? { return skip_global_name(mut p)? }
+    let next = peek_token(mut p)?
+    if at_text(p, "type") && (next.kind is .LBrace | .Star) { advance(mut p)? }
+    if p.tok.kind is .LBrace | .Star { return skip_export_names(mut p)? }
+    let is_default = eat(mut p, .Default)?
+    let is_named = (p.tok.kind is .Function | .Class) || is_any_text(p, p.tok, ["async", "abstract", "interface"])
+    if eat(mut p, .Assign)? || is_default && !is_named {
+        let _ = parse_assign(mut p)?
+        return semicolon(mut p)?
+    }
+    skip_ambient(mut p)?
+}
+
+/// Skips an import of something declared, from after its keyword.
+priv fn skip_ambient_import(mut p: Parser) fails { SyntaxError } {
+    if skip_type_import(mut p)? { return }
+    if p.tok.kind != .Str {
+        if p.tok.kind == .Ident {
+            advance(mut p)?
+            if p.tok.kind == .Assign { return skip_import_equals(mut p)? }
+            let _ = eat(mut p, .Comma)?
+        }
+        if p.tok.kind is .LBrace | .Star { skip_names(mut p)? }
+        if !eat_text(mut p, "from")? { fail unexpected(p) }
+    }
+    let _ = module_source(mut p)?
+    semicolon(mut p)?
+}
+
+// Imports and exports.
+
+/// Skips `= require("m")` or `= A.B`.
+priv fn skip_import_equals(mut p: Parser) fails { SyntaxError } {
+    advance(mut p)?
+    if eat_text(mut p, "require")? {
+        expect(mut p, .LParen, "(")?
+        let _ = string_token(mut p, "a module name")?
+        expect(mut p, .RParen, ")")?
+    } else {
+        skip_dotted(mut p)?
+    }
+    semicolon(mut p)?
+}
+
+/// Skips `* as a`, or `{ a, b as c }`.
+priv fn skip_names(mut p: Parser) fails { SyntaxError } {
+    if eat(mut p, .Star)? {
+        if eat_text(mut p, "as")? { let _ = export_name(mut p)? }
+        return
+    }
+    expect(mut p, .LBrace, "{")?
+    while p.tok.kind != .RBrace {
+        if !skip_type_name(mut p)? { skip_renamed(mut p)? }
+        if p.tok.kind != .RBrace { expect(mut p, .Comma, ",")? }
+    }
+    advance(mut p)?
+}
+
+priv fn skip_renamed(mut p: Parser) fails { SyntaxError } {
+    let _ = export_name(mut p)?
+    if eat_text(mut p, "as")? { let _ = export_name(mut p)? }
+}
+
+/// Skips `type a as b` in the braces of an import or export, if it is there, and gives whether it was. The
+/// words `type` and `as` may also be the names.
+priv fn skip_type_name(mut p: Parser) -> bool fails { SyntaxError } {
+    if !p.ts || !at_text(p, "type") { return false }
+    let first = peek_token(mut p)?
+    if first.kind is .Comma | .RBrace { return false }
+    if is_text(p, first, "as") {
+        let second = token_ahead(mut p, 2)?
+        if !(second.kind is .Comma | .RBrace) {
+            // `type as as` renames `type`, and `type as as b` a type called `as`.
+            if !is_text(p, second, "as") || (token_ahead(mut p, 3)?.kind is .Comma | .RBrace) { return false }
+        }
+    }
+    advance(mut p)?
+    skip_renamed(mut p)?
+    true
+}
+
+/// Skips the rest of an `import type` from its `type`, if that is what stands here, and gives whether it was.
+priv fn skip_type_import(mut p: Parser) -> bool fails { SyntaxError } {
+    if !at_text(p, "type") { return false }
+    let next = peek_token(mut p)?
+    if !(next.kind is .Ident | .LBrace | .Star) { return false }
+
+    // `import type from "m"` has a default import called `type`.
+    if is_text(p, next, "from") && token_ahead(mut p, 2)?.kind == .Str { return false }
+    advance(mut p)?
+    if p.tok.kind == .Ident {
+        advance(mut p)?
+        if p.tok.kind == .Assign {
+            skip_import_equals(mut p)?
+            return true
+        }
+    } else {
+        skip_names(mut p)?
+    }
+    if !eat_text(mut p, "from")? { fail unexpected(p) }
+    let _ = module_source(mut p)?
+    semicolon(mut p)?
+    true
+}
+
+/// Skips `{ a, b } from "m"` or `* from "m"` after an `export`.
+priv fn skip_export_names(mut p: Parser) fails { SyntaxError } {
+    let is_all = p.tok.kind == .Star
+    skip_names(mut p)?
+    if eat_text(mut p, "from")? { let _ = module_source(mut p)? } else if is_all { fail unexpected(p) }
+    semicolon(mut p)?
+}
+
+/// Skips `namespace A` after `export as`, the name a script would see the module by.
+priv fn skip_global_name(mut p: Parser) fails { SyntaxError } {
+    if !eat_text(mut p, "namespace")? { fail unexpected(p) }
+    skip_name(mut p)?
+    semicolon(mut p)?
+}
+
+/// Skips an export of nothing but types, from after its keyword at `pos`, and gives whether it was one.
+priv fn skip_type_export(mut p: Parser, pos: u32) -> bool fails { SyntaxError } {
+    let at = p.tok.start
+    let next = peek_token(mut p)?
+    if p.tok.kind == .Assign { fail error_at(pos, EXPORT_EQUALS) }
+    if p.tok.kind == .Import { fail error_at(at, IMPORT_EQUALS) }
+    if p.tok.kind == .Enum || p.tok.kind == .Const && next.kind == .Enum { fail error_at(at, ENUMS) }
+    if at_text(p, "as") && is_text(p, next, "namespace") {
+        advance(mut p)?
+        skip_global_name(mut p)?
+        return true
+    }
+    if at_text(p, "type") && (next.kind is .LBrace | .Star) {
+        advance(mut p)?
+        skip_export_names(mut p)?
+        return true
+    }
+    if p.tok.kind == .LBrace {
+        let here = mark_place(p)
+        advance(mut p)?
+        let only_types = p.tok.kind != .RBrace
+        while p.tok.kind != .RBrace && only_types {
+            only_types = skip_type_name(mut p)?
+            if only_types && p.tok.kind != .RBrace { expect(mut p, .Comma, ",")? }
+        }
+        go_back(mut p, here)
+        if only_types { skip_export_names(mut p)? }
+        return only_types
+    }
+    if p.tok.kind == .Default && is_text(p, next, "interface") {
+        let after = token_ahead(mut p, 2)?
+        if after.kind != .Ident { return false }
+        advance(mut p)?
+        skip_interface(mut p)?
+        return true
+    }
+    if at_text(p, "abstract") || !type_statement_ahead(mut p)? { return false }
+    let _ = parse_type_statement(mut p, at)?
+    true
+}
+
+/// Refuses the words that would make a field of a constructor's parameter, and skips a `this`, which only has a type.
+/// Gives whether it skipped one.
+priv fn skip_this_param(mut p: Parser) -> bool fails { SyntaxError } {
+    if p.tok.kind != .This {
+        if is_any_text(p, p.tok, PARAM_WORDS) && (peek_token(mut p)?.kind is .Ident | .LBrace | .LBracket) { fail error_at(p.tok.start, PARAM_PROPERTIES) }
+        return false
+    }
+    advance(mut p)?
+    skip_annotation(mut p)?
+    if p.tok.kind != .RParen { expect(mut p, .Comma, ",")? }
+    true
+}

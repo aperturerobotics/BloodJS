@@ -72,18 +72,18 @@ priv struct Gen {
 priv const SOURCE_STACK: u64 = 8192
 
 /// Compiles `src` as a program body, an async function of its own, within `stack` bytes of native stack.
-pub fn compile(src: str, stack: u64) -> Module fails { SyntaxError } { compile_as(src, stack, .Program, NO_BASES)? }
+pub fn compile(src: str, stack: u64) -> Module fails { SyntaxError } { compile_as(src, stack, .Program, NO_BASES, false)? }
 
 /// Compiles `src` as a turn of a session, to join code whose tables end at `from`. What it declares at its top
-/// outlives it: see [[SymKind]] and `vm/scope.blood`.
-priv fn compile_turn(src: str, stack: u64, from: Bases) -> Module fails { SyntaxError } { compile_as(src, stack, .Turn, from)? }
+/// outlives it: see [[SymKind]] and `vm/scope.blood`. `ts` reads it as TypeScript.
+priv fn compile_turn(src: str, stack: u64, from: Bases, ts: bool) -> Module fails { SyntaxError } { compile_as(src, stack, .Turn, from, ts)? }
 
 /// Compiles `src` as a module, to join code whose tables end at `from`.
-priv fn compile_module(src: str, stack: u64, from: Bases) -> Module fails { SyntaxError } { compile_as(src, stack, .Module, from)? }
+priv fn compile_module(src: str, stack: u64, from: Bases, ts: bool) -> Module fails { SyntaxError } { compile_as(src, stack, .Module, from, ts)? }
 
-priv fn compile_as(src: str, stack: u64, kind: SourceKind, from: Bases) -> Module fails { SyntaxError } {
+priv fn compile_as(src: str, stack: u64, kind: SourceKind, from: Bases, ts: bool) -> Module fails { SyntaxError } {
     let nesting = std.num.min(stack / SOURCE_STACK, MAX_NESTING.to_u64()).to_u32()
-    let ast = parse_as(src, nesting, kind == .Module)?
+    let ast = parse_as(src, nesting, kind == .Module, ts)?
     let res = resolve(ast, nesting, kind)?
     let g = Gen {
         out: Module { links: [], exports: [], foreign: [], stars: [], cells: res.cells.len().to_u32(), protos: [], names: [], consts: [], templates: [], ics: 0, entry: 0 }

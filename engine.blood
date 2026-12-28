@@ -18,7 +18,7 @@ pub enum Ending {
 
 /// Runs `source` as the body of an async function in a fresh machine.
 pub fn run_source(source: str, move limits: Limits) -> Ending needs { Host } {
-    let module = match try compile(source, limits.stack) {
+    let module = match try compile_as(source, limits.stack, .Program, NO_BASES, limits.typescript) {
         .Ok(m) => m
         .Err(e) => return rejected(source, e)
     }

@@ -322,12 +322,20 @@ priv fn find_modules(mut vm: Vm, mut code: Code, first: Visit, mut order: Vec<u3
     }
 }
 
+/// Whether the file or module `name` is TypeScript: what its extension says, or `otherwise` when that names neither
+/// language.
+pub fn is_typescript(name: str, otherwise: bool) -> bool {
+    for end in [".ts", ".mts", ".cts"] { if name.ends_with(end) { return true } }
+    for end in [".js", ".mjs", ".cjs"] { if name.ends_with(end) { return false } }
+    otherwise
+}
+
 /// Compiles the module `name` and adds it to the machine.
 priv fn add_module(mut vm: Vm, mut code: Code, full: str) -> u32 needs { Host } fails { Fault } {
     let .Some(source) = Host.load(full) else { fail throw_error(mut vm, code, .Error, "Cannot import \"$full\": the host has no source for it.") }
     if source.len() > MAX_STRING { fail too_long(mut vm, code) }
     spend(mut vm.heap, source.len() / 16)
-    let module = match try compile_module(source, vm.limits.stack, bases(vm, code)) {
+    let module = match try compile_module(source, vm.limits.stack, bases(vm, code), is_typescript(full, vm.limits.typescript)) {
         .Ok(m) => m
         .Err(e) => {
             let (line, column) = line_col(source, e.pos)

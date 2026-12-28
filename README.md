@@ -40,6 +40,7 @@ Features:
 - **Host functions.** Define named JS functions that route calls into your Blood `js.Host` layer, and
   answer at once or later through a promise.
 - **ES modules.** Supply module source from your host, with live bindings, cycles, and `import()`.
+- **TypeScript.** Run it without a build step. The parser skips the types and does not check them.
 - **Timers and `fetch`.** Turn them on for a session and back them with your own event loop.
 - **Snapshots.** Save a session as bytes and restore it later across runs.
 - **Broad standard library.** Built-ins cover ECMAScript, `Intl`, URLs, `Blob`, events, Web Crypto
@@ -68,7 +69,8 @@ blood build bloodjs.main --release --lto=full -o bloodjs
 `bloodjs --eval CODE` (or `-e CODE`) runs code from the command line. Both exit with status 1 when
 the script throws, fails to parse, or hits a limit. **The CLI sets no step or time limit by
 default**, so an infinite loop runs until you stop it. Pass `--steps COUNT`, `--memory BYTES`, or
-`--timeout MILLISECONDS` to cap a run.
+`--timeout MILLISECONDS` to cap a run. A file that ends in `.ts`, `.mts`, or `.cts` runs as TypeScript, and
+`--typescript` reads any source that way.
 
 ### Embedding
 
@@ -247,12 +249,31 @@ fn load(_name: str) -> Option<str> { .Some("export const readFile = path => glob
 
 `resolve` turns a specifier into the module's full name. `from` is the name of the importing module, or
 empty for a program. `load` returns the source for a full name, and the engine loads each name once per
-session. When `resolve` returns `.None`, the engine looks among its built-in modules, such as `url`. This
-works for `js.run_source` too.
+session. When `resolve` returns `.None`, the engine looks among its built-in modules, such as `url`,
+`util`, and `buffer`. This works for `js.run_source` too.
 
 Modules support every form of `export` and `import`, including `export * from`, cycles, and top-level
 `await`. If one is missing, or lacks an export that another names, none of the modules loaded with it run.
 Only a module may export: a program returns its result.
+
+### TypeScript
+
+Source is plain JavaScript unless you ask for TypeScript:
+
+```blood
+let end = js.run_source("const add = (a: number, b: number): number => a + b; add(1, 2)", js.Limits { typescript: true })
+```
+
+The engine skips the types while it parses. It does not check them, and they cost nothing at run time. Errors
+keep the line numbers of your source.
+
+A host module is TypeScript when its full name ends in `.ts`, `.mts`, or `.cts`, and JavaScript when it ends
+in `.js`, `.mjs`, or `.cjs`. Any other module is read like the code you run. Mark the types you import
+with `import type` or `import { type A }`, because an unmarked name must be a value the module exports.
+
+BloodJS accepts only syntax it can erase. Enums, namespaces that hold values, constructor parameter
+properties, decorators, `import x = require(…)`, and `export =` are syntax errors. An `accessor` field becomes an
+ordinary field.
 
 ### Snapshots
 
@@ -291,8 +312,8 @@ Set `steps` or `timeout` for any script you do not trust. The VM checks `timeout
 
 BloodJS is in active development, and its public API may still change. The compiler, bytecode VM,
 garbage collector, standard library, persistent sessions, sync and async host functions, host-supplied
-ES modules, timer and `fetch` hooks, isolate snapshots, and `bloodjs` CLI work today. Planned work
-includes TypeScript and broader `Intl` coverage.
+ES modules, TypeScript syntax, timer and `fetch` hooks, isolate snapshots, and `bloodjs` CLI work today.
+Planned work includes broader `Intl` coverage.
 
 ## Architecture
 
@@ -353,9 +374,6 @@ Built-ins include:
   `Blob`, `File`, `FormData`, `EventTarget`, `AbortController`, `performance`, `crypto`,
   `TextEncoder`, `TextDecoder`, `ReadableStream`, `WritableStream`, `TransformStream`,
   `BroadcastChannel`, `MessageChannel`, `structuredClone`, `console`, and `Buffer`.
-
-BloodJS does not support TypeScript. An `import` finds the modules your host supplies and built-in ones
-such as `url`, `util`, and `buffer`.
 
 ## Development
 

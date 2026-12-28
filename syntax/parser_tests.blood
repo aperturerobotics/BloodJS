@@ -68,4 +68,5 @@ test "line_col counts code points after each kind of line" {
 
     // Parser syntax error reports accurate line and column with preallocated arenas.
     assert eval("const a = 1;\nconst b = 2;\nconst = 3;", Limits { steps: .Some(100_000) }) == "3:7 Unexpected token '='"
+    assert eval("async\n(b) => b", Limits { steps: .Some(100_000) }) == "2:5 Unexpected token '=>'"
 }

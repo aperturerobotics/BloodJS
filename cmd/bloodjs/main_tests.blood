@@ -18,3 +18,9 @@ test "a case's own limits line wins over the command line" {
     // A line that names no timeout leaves the command line's in place.
     assert case_limits("// limits: steps=9\nreturn 1", js.Limits { timeout: .Some(50.0) }).timeout == .Some(50.0)
 }
+
+test "a case says when it is TypeScript" {
+    assert case_limits("// lang: typescript\nlet a: 1", js.Limits {}).typescript
+    assert !case_limits("// TypeScript\nlet a", js.Limits {}).typescript
+    assert case_limits("let a", js.Limits { typescript: true }).typescript
+}

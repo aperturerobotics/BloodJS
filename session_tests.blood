@@ -33,6 +33,15 @@ test "turns share what they declare" {
     turns([("import { TextEncoder as T } from 'util'", "null"), ("new T().encode('ab').length", "2"), ("T = 1", "threw TypeError: Cannot assign to constant 'T'.")])
 }
 
+test "each turn says whether it is TypeScript" {
+    let s = Session.new()
+    let ts = Limits { typescript: true }
+    assert turn(mut s, "const id = <T,>(x: T): T => x; interface A { n: number } let a: A = { n: 1 }", ts) == "null"
+    assert turn(mut s, "id(a).n", Limits {}) == "1"
+    assert turn(mut s, "id<number>(a.n as number)", Limits { typescript: true }) == "1"
+    assert turn(mut s, "a as any", Limits {}) == "1:2 Expected a semicolon or an implicit semicolon after a statement, but found none"
+}
+
 test "a name declared again is a new binding" {
     turns([("let x = 1; const g = () => x", "null"), ("let x = 2", "null"), ("[g(), x]", "[1,2]"), ("const x = 3", "null"), ("x = 4", "threw TypeError: Cannot assign to constant 'x'."), ("let x = 5; x = 6; x", "6")])
     turns([("let x = 1", "null"), ("let x = 2; let x = 3", "1:16 Identifier 'x' has already been declared"), ("x", "1")])

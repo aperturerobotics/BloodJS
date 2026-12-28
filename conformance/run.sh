@@ -20,7 +20,7 @@ export bin dir LC_ALL=C
 # Prints the case's name after pass, place, reject, fail, or skip for a case that needs what BloodJS does not have.
 one() {
 	local js=$dir/$1.js
-	if head -5 "$js" | grep -qE '^// (lang: typescript|host: fixture|clock:|global )'; then
+	if head -5 "$js" | grep -qE '^// (host: fixture|clock:|global )'; then
 		echo "skip $1"
 		return
 	fi

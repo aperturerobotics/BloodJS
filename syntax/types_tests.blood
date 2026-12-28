@@ -1,0 +1,253 @@
+/// Tests for reading TypeScript. What each program gives is what V8 gives for the JavaScript under its types.
+namespace js
+
+/// Checks what `source` gives as TypeScript, then again collecting garbage at every chance.
+priv fn typed(source: str, want: str) needs { std.test.Asserts } {
+    for stress in [false, true] {
+        let got = eval(source, Limits { typescript: true, function_constructors: true, steps: .Some(1_000_000), stress })
+        std.test.assert_eq("$source gave $got", got, want)
+    }
+}
+
+test "types on what is declared leave only the values" {
+    typed(r#"let a: number = 1, b: string | undefined, c!: () => void; const d: [x: number, y?: string, ...rest: boolean[]] = [2]; var e: { f: 1 } = { f: 1 }; return [a, typeof b, typeof c, d, e.f]"#, r#"[1,"undefined","undefined",[2],1]"#)
+    typed(r#"const { x, y: [z] }: { x: number; y: number[] } = { x: 1, y: [2] }; const [p, ...q]: number[] = [3, 4, 5]; return [x, z, p, q]"#, r#"[1,2,3,[4,5]]"#)
+    typed(r#"for (let i: number = 0, n: number = 2; i < n; i++) b += i; var b: any; return isNaN(b)"#, r#"true"#)
+    typed(r#"try { throw 7 } catch (e: unknown) { return e }"#, r#"7"#)
+    typed(r#"try { throw { m: 8 } } catch ({ m }: any) { return m }"#, r#"8"#)
+    typed(r#"let A: Array<Array<number>>= [[1]]; let B: Map<string, Set<number>>= new Map(); return [A[0][0], B.size]"#, r#"[1,0]"#)
+    typed(r#"var type = 1, declare = 2, namespace = 3, module = 4, abstract = 5, as = 6, satisfies = 7, readonly = 8, infer = 9, is = 10, keyof = 11, asserts = 12, unique = 13, out = 14, override = 15, global = 16, accessor = 17; type
+as; let any = type + declare + as; return [any, abstract, namespace < module, module / 2, { type, declare, as }]"#, r#"[9,5,true,2,{"type":1,"declare":2,"as":6}]"#)
+}
+
+test "parameters and results" {
+    typed(r#"function f(a: number, b?: string, { c, d }: { c: number; d?: number } = { c: 3 }, [e]: number[] = [4], ...r: number[]): (number | undefined)[] { return [a, b ? 1 : 0, c, d, e, r.length] } return f(1)"#, r#"[1,0,3,null,4,0]"#)
+    typed(r#"function f(this: { v: number }, n: number) { return this.v + n } return [f.call({ v: 1 }, 2), f.length]"#, r#"[3,1]"#)
+    typed(r#"function ok(x: unknown): x is string { return typeof x === 'string' } function must(x: any): asserts x is string {} function just(x: any): asserts x {} const g = (x: any): x is number => x === 1; must(1); just(1); return [ok('a'), g(1)]"#, r#"[true,true]"#)
+    typed(r#"const o = { m(a: number): number { return a }, get g(): number { return 2 }, set g(v: number) {}, async n<T>(a: T): Promise<T> { return a }, *i(): Iterable<number> { yield 4 }, async: <T,>(a: T) => a, [('k' as string)]<T>(): number { return 6 } }; return [o.m(1), o.g, await o.n(3), [...o.i()], o.async(5), o.k()]"#, r#"[1,2,3,[4],5,6]"#)
+    typed(r#"function over(a: number): number; function over(a: string): string
+function over(a: any) { return a } async function late(): Promise<void>
+async function late() { return 2 } return [over(1), await late()]"#, r#"[1,2]"#)
+    typed(r#"const f = function <const T extends readonly unknown[], U = T>(a: T, b?: U): T { return a }; const g = async function* named<T>(a: T): AsyncGenerator<T> { yield a }; return [f([1]), (await g(2).next()).value]"#, r#"[[1],2]"#)
+}
+
+test "arrows with types" {
+    typed(r#"const f = (a: number, b?: number, c: number = 3, ...d: number[]): number => a + (b ?? 0) + c + d.length; return [f(1), f(1, 2, 4, 5)]"#, r#"[4,8]"#)
+    typed(r#"const f = <T,>(x: T): T => x, g = <T extends object, U = T>(x: T, y?: U) => x, h = <T>(x: T) => x, i = <const T,>(x: T): readonly T[] => [x]; return [f(1), g({ a: 2 }), h(3), i(4)]"#, r#"[1,{"a":2},3,[4]]"#)
+    typed(r#"const f = async (x: number): Promise<number> => x, g = async <T,>(x: T, y?: T): Promise<T> => x, h = async <T>(x: T) => x, i = async ({ a }: { a: number } = { a: 4 }, ...r: number[]) => a; return [await f(1), await g(2), await h(3), await i()]"#, r#"[1,2,3,4]"#)
+    typed(r#"const f = (): { a: number } => ({ a: 1 }), g = ({ a, b = 2 }: { a: number; b?: number }): number[] => [a, b], h = ([a]: [number]): (() => number) => () => a, i = (a?, b?: number) => a; return [f(), g({ a: 1 }), h([5])(), i(6)]"#, r#"[{"a":1},[1,2],5,6]"#)
+    typed(r#"const a = 1, c = 2, e = 5; const r = a ? (c) : e; const s = a ? (c): number => c + 1 : e; const t = a ? (c) : (e) => e; const u = a ? (c ? (e) : c) : e; const v = !a ? (c) : (c): number => 9; return [r, s(7), t, u, v(0)]"#, r#"[2,8,2,5,9]"#)
+    typed(r#"const a = 1, b = 2, c = 3; const f = a ? (b) : c => 4; const g = a ? (b, c) => (b) : 4; const h = a ? async (b): Promise<number> => (b) : 4; const i = a ? b - (c) : c => 1; const j = a ? x => (x) : 4; return [f, g(5), await h(6), i, j(7)]"#, r#"[2,5,6,-1,7]"#)
+    typed(r#"const a = 1, d = 2; const f = a ? (b: number) => (b) : d; const g = a ? (b): any => { return b ? (b) : d } : d; const h = a ? { k: (b): number => b } : d; const i = [a ? (d) : d]; return [f(3), g(4), h.k(5), i]"#, r#"[3,4,5,[2]]"#)
+    typed(r#"switch (1) { case (1): return [2].map((x): number => x) }"#, r#"[2]"#)
+}
+
+test "an arrow that turns out to be none leaves nothing behind" {
+    typed(r#"const a = 1, b = 2, x = 3, q: any = 0, f = (v: any) => v; const g = !a ? (b) : T => f((x!)); return g(0)"#, r#"3"#)
+    typed(r#"let y: any; const a = 0, b = 1, c = 2, x = [5, 6]; const g = a ? (b, c) : T => [...y] = [...x,]; g(0); return y"#, r#"[5,6]"#)
+    typed(r#"const a = 1, b = 2, q = 0; const g: any = a ? (x = q ? 1 : 2) => (b) : c => 4; return g()"#, r#"2"#)
+    typed(r#"const a = 0, b = 2, async: any = (x: any) => x; const g: any = a ? async
+<T>(b) : c => 4; return g()"#, r#"4"#)
+}
+
+test "assertions leave the expression" {
+    typed(r#"const a: any = { b: { c: 1 }, f(x: number) { return x + this.b.c } }; return [a!.b!.c!, a.b as any, (a as any).b.c, (a.b.c satisfies number) + 1, a!.f!(1), a?.b!.c, a.zz?.b!.c.d, a!['b']]"#, r#"[1,{"c":1},1,2,2,1,null,{"c":1}]"#)
+    typed(r#"let x: any = 1; (x as number) = 2; x! += 3; (x)!++; (x as any)++; [x as any, x!] = [x + 1, x + 2]; ({ a: x as any } = { a: x * 2 }); return x"#, r#"18"#)
+    typed(r#"const o = { a: 1 } as const; const n = 1 as number + 2 as any as number, s = typeof 1 as string, l = 1 as any < 2, m = 'a' in o as boolean; return [o, n, s, l, m, 2 + 3 as number * 2 === 8]"#, r#"[{"a":1},3,"number",true,true,false]"#)
+    typed(r#"const x = <any>1, y = <number>(x) + 1, z = <const>['a'], w = <T,>(v: T) => v, v = <{ a: number }>{ a: 1 }, u = <any>-1 as number; return [x, y, z, w(3), v, u, <string>typeof x]"#, r#"[1,2,["a"],3,{"a":1},-1,"number"]"#)
+    typed(r#"const f = function () {} as any, g = (() => 1)!, h = class {} satisfies any; return [f.name, g.name, h.name]"#, r#"["f","g","h"]"#)
+    typed(r#"const as = 1, satisfies = 2; const y = as as any, z = satisfies satisfies number
+as
+return [y, z, as]"#, r#"[1,2,1]"#)
+    typed(r#"const a = 1
+const b = a
+!function () {}()
+let n = 5; const c = n! /2/ 1; const d = n!! ; return [b, c, d, n !== 5, n != 5]"#, r#"[1,2.5,5,false,false]"#)
+}
+
+test "a less-than sign compares unless a type list must be there" {
+    typed(r#"const a = 1, b = 2, c = 3; return [a < b, a < b > c, a < b || c > a, a < c, (a < b) > (c as any), a < b === true, a<b>= 1]"#, r#"[true,false,true,true,false,true,true]"#)
+    typed(r#"const f = <T,>(...x: T[]) => x.length, T = 1, a = 5, b = 6, c = 7; return [f<any>(1), f<number, string>(1, 2 as any), f(a < b, c > a), f<Array<Array<number>>>(), f(a < b, b >> 1), f<{ a: 1 }>(), f<() => void>(1)]"#, r#"[1,2,2,0,2,0,1]"#)
+    typed(r#"class P<T> { v: any; constructor(v?: T) { this.v = v } } const N: any = { P }; return [new P<number>(1).v, new P<string>, new N.P<Array<number>>(2).v, new (P<number>)(3).v].map(x => x ?? 0).length"#, r#"4"#)
+    typed(r#"const t = (s: TemplateStringsArray, ...v: any[]) => s.join('|') + v; const x: any = { t }; return [t<string>`a${1}b`, x.t<Map<string, number>>`c`, x?.t<any>(['d'])]"#, r#"["a|b1","c","d"]"#)
+    typed(r#"const f = (x: any) => x, o: any = { f, g: null }; const inst = f<string>; return [inst(1), o.f?.<number>(2), o.g?.<number>(2) ?? 3, o?.f<any>(4), f<<T>(x: T) => T>(5)]"#, r#"[1,2,3,4,5]"#)
+    typed(r#"const f: any = (x: any) => 'called', T = 2, x = 3; const g = f<number>
+const h = [f<T>, f<T>(x)]; return h.length"#, r#"2"#)
+    typed(r#"const x = 1, y: any = 2; let n = 0; for (let i = 0; i<x; i++) n++; if (n<y&&y>x) n += 10; return [n, x<<1, 9>>1, 9>>>1, x<y]"#, r#"[11,2,4,4,true]"#)
+    typed(r#"const a: any = (x: number) => x, b = 2, c = 3; return [a < b, c > (4)]"#, r#"[4]"#)
+    typed(r#"const f: any = () => 1, x = 1; return [f < x > x, f < x > -x, f < x > !x, f<x> (), f < x >= x, f<x>
+, f < x ? 2 : 3]"#, r#"[false,true,false,1,false,null,3]"#)
+}
+
+test "type declarations leave nothing" {
+    typed(r#"type A = 1; type B<T> = T extends (infer U extends string)[] ? U : never
+interface C<T = any> extends D<T>, E.F { a: 1, b?(): void; readonly [k: string]: any
+new (x: number): C; <T>(x: T): T; get g(): number; set g(v) } interface D<T> {} return 1"#, r#"1"#)
+    typed(r#"declare const a: number, b; declare let c: string; declare var d; declare function f(x: number): void; declare async function g(); declare class H<T> extends I implements J { private x: number; static y?: 1; constructor(public z: number); m(): void; get w(): 1; [k: string]: any; #p; static readonly q = 1 } declare enum K { A = 1, B } declare const enum L {} return [typeof a, typeof f, typeof H, typeof K]"#, r#"["undefined","undefined","undefined","undefined"]"#)
+    typed(r#"declare namespace N.M { const x: number; export function f(): void; namespace O { type T = 1 } export = x; export { y } } declare module 'm' { import a from 'b'; import c = require('d'); export default a; export * from 'e' } declare module 'n'; declare global { interface Window { a: 1 } var b: any } return typeof N"#, r#""undefined""#)
+    typed(r#"namespace T { export type A = 1; interface B {} export namespace C { type D = 2 } } module U {} return typeof T"#, r#""undefined""#)
+    typed(r#"if (true) { type A = 1; interface B {} declare let c: any } return 2"#, r#"2"#)
+}
+
+test "every form of type is skipped" {
+    typed(r#"let a: ((x: number, y?: string, ...z: any[]) => void) | null | undefined, b: new () => void, c: abstract new <T>(x: T) => T, d: (((string))), e: typeof a.b.c<string>, f: typeof import('m', { with: { a: 'b' } }), g: import('m').A.B<number>, h: this, i: -1 | 1n | 'a' | true | void | null, j: unique symbol, k: keyof typeof a, l: readonly string[][], m: A['b'][number]; return 1"#, r#"1"#)
+    typed(r#"let a: { [K in keyof T as `get${K & string}`]?: T[K] }, b: { -readonly [K in 'a']-?: 1 }, c: { +readonly [K in 'a']+?: 1 }, d: { readonly: 1, get: 2, set?: 3, get(): 4, new: 5; 'q': 6; 7: 8, [Symbol.iterator](): any; ['x']: 9 }, e: `a${string}b${number | `c${1}`}`; return 1"#, r#"1"#)
+    typed(r#"let a: T extends U ? X : Y extends Z ? 1 : 2, b: T extends (x: infer A) => infer R ? [A, R] : never, c: T extends infer U extends string ? U : never, d: T extends (infer U extends number ? 1 : 0) ? 1 : 0, e: (<V>() => V extends T ? 1 : 2) extends <V>() => V extends U ? 1 : 2 ? true : false; return 1"#, r#"1"#)
+    typed(r#"let a: | 'x' | 'y', b: & A & B, c: ({ a, b: [c] }: any, [d, , e]: any, ...{ f }: any) => void, d: ({ a }) => void, e: ([a, b]) => void, f: (a) => a is string, g: (this: any) => asserts this, h: [a: 1, b?: 2, ...c: 3[]], i: [1?, ...any], j: { a: 1 }[], k: [function?: 1]; return 1"#, r#"1"#)
+    typed(r#"let a: string
+[1].map(x => x); let b: Foo
+<any>2; return typeof a"#, r#""undefined""#)
+}
+
+test "classes keep what runs" {
+    typed(r#"class A<T> { x: number = 1; y?: string; z!: T; static s: number = 2; private p = 3; protected readonly q: number = 4; public static readonly t = 5; override o = 6; #h: number = 7; h(): number { return this.#h } } const a: any = new A<number>(); return [Object.keys(a), a.x, A.s, a.p, a.q, A.t, a.o, a.h()]"#, r#"[["x","y","z","p","q","o"],1,2,3,4,5,6,7]"#)
+    typed(r#"abstract class A { abstract a: number; abstract m(): void; abstract get g(): number; protected abstract readonly b: string; static abstract; n() { return 1 } declare d: number; declare static e; [k: string]: any; static [k: string]: any } class B extends A { m() {} } return [new B().n(), Object.keys(new B()), 'e' in A, 'abstract' in A]"#, r#"[1,[],false,true]"#)
+    typed(r#"class A { constructor(a: number); constructor(a: string); constructor(a: any) { this.v = a } v: any; m(): void; m(a?: number): number; m(a?: any) { return a } static s?(): void; static s() { return 3 } o?() { return 4 } } return [new A(1).v, new A(1).m(2), (A as any).s(), new A(1).o!()]"#, r#"[1,2,3,4]"#)
+    typed(r#"interface I {} interface J<T> {} class B<T> { constructor(public_: T) {} } class A extends B<number> implements I, J<string> { } class C implements I {} const D = class implements I {}, E = class F<T> extends (B as any)<T> {}; return [new A(1) instanceof B, C.name, D.name, E.name]"#, r#"[true,"C","D","F"]"#)
+    typed(r#"class A { public; private = 1; readonly; declare = 2; static static = 3; abstract; get; set = 4; async: number = 5; get get(): number { return 6 } static readonly() { return 7 } public
+foo = 8; type = 9; override() { return 10 } } const a: any = new A(); return [Object.keys(a), (A as any).static, A.readonly(), a.foo, a.override()]"#, r#"[["public","private","readonly","declare","abstract","get","set","async","foo","type"],3,7,8,10]"#)
+    typed(r#"class A { static #n: number = 0; static { this.#n = 1 as number } static get n(): number { return A.#n } async *g<T>(x: T): AsyncGenerator<T> { yield x } static async f<T>(x: T): Promise<T> { return x } ['c' + 1]<T>(x: T): T { return x } } return [A.n, (await new A().g(2).next()).value, await A.f(3), (new A() as any).c1(4)]"#, r#"[1,2,3,4]"#)
+}
+
+test "what TypeScript would have to compile is refused, and so is what is not TypeScript" {
+    for x in [
+        (r#"enum E { A }"#, r#"1:1 TypeScript enums are not supported. Use a plain object instead."#)
+        (r#"const enum E { A }"#, r#"1:1 TypeScript enums are not supported. Use a plain object instead."#)
+        (r#"{ enum E { A } }"#, r#"1:3 TypeScript enums are not supported. Use a plain object instead."#)
+        (r#"namespace N { export const x = 1 }"#, r#"1:1 TypeScript namespaces with runtime values are not supported"#)
+        (r#"namespace N { declare const x: number }"#, r#"1:1 TypeScript namespaces with runtime values are not supported"#)
+        (r#"module 'm' {}"#, r#"1:1 TypeScript namespaces with runtime values are not supported"#)
+        (r#"import fs = require('fs')"#, r#"1:1 TypeScript 'import =' declarations are not supported"#)
+        (r#"import a = b.c"#, r#"1:1 TypeScript 'import =' declarations are not supported"#)
+        (r#"export = 1"#, r#"1:1 TypeScript 'export =' declarations are not supported"#)
+        (r#"export import a = require('b')"#, r#"1:8 TypeScript 'import =' declarations are not supported"#)
+        (r#"class A { constructor(public x: number) {} }"#, r#"1:23 TypeScript parameter properties are not supported. Declare and assign the field in the constructor instead."#)
+        (r#"class A { constructor(readonly { a }) {} }"#, r#"1:23 TypeScript parameter properties are not supported. Declare and assign the field in the constructor instead."#)
+        (r#"@d class A {}"#, r#"1:1 Decorators are not supported"#)
+        (r#"class A { @d m() {} }"#, r#"1:11 Decorators are not supported"#)
+        (r#"class A { abstract m() {} }"#, r#"1:20 A member that is only declared cannot have a body"#)
+        (r#"class A { declare x = 1 }"#, r#"1:23 What is only declared cannot have an initializer"#)
+        (r#"abstract class A { abstract x: number = 1 }"#, r#"1:41 What is only declared cannot have an initializer"#)
+        (r#"class A { get x(): number }"#, r#"1:27 Expected `{` but found `}`"#)
+        (r#"class A { x!() {} }"#, r#"1:13 Unexpected token '('"#)
+        (r#"declare function f() {}"#, r#"1:22 An implementation cannot be declared in ambient contexts"#)
+        (r#"declare let x = 1"#, r#"1:17 What is only declared cannot have an initializer"#)
+        (r#"declare namespace N { f() }"#, r#"1:23 Statements are not allowed in ambient contexts"#)
+        (r#"declare class A { m() {} }"#, r#"1:19 A member that is only declared cannot have a body"#)
+        (r#"const a: number"#, r#"1:16 Missing initializer in const declaration"#)
+        (r#"let a! = 1"#, r#"1:8 Unexpected token '='"#)
+        (r#"let x: = 1"#, r#"1:8 Unexpected token '='"#)
+        (r#"let x: number | = 1"#, r#"1:17 Unexpected token '='"#)
+        (r#"let x: typeof 1"#, r#"1:15 Unexpected token '1'"#)
+        (r#"let x: ({ ...a })"#, r#"1:18 Expected `=>` but found `EOF`"#)
+        (r#"let x: [a, , b]"#, r#"1:16 Unexpected end of input"#)
+        (r#"let x: () =>"#, r#"1:13 Unexpected end of input"#)
+        (r#"type A = T extends U ? 1"#, r#"1:25 Expected `:` but found `EOF`"#)
+        (r#"type A"#, r#"1:7 Expected `=` but found `EOF`"#)
+        (r#"interface A"#, r#"1:12 Unexpected end of input"#)
+        (r#"(a: number)"#, r#"1:3 Unexpected token ':'"#)
+        (r#"(a?)"#, r#"1:3 Unexpected token '?'"#)
+        (r#"(a, b: c)"#, r#"1:6 Unexpected token ':'"#)
+        (r#"(a?: b) + 1"#, r#"1:3 Unexpected token '?'"#)
+        (r#"f(a: b)"#, r#"1:4 Expected `,` but found `:`"#)
+        (r#"async (a: b)"#, r#"1:9 Unexpected token ':'"#)
+        (r#"[a: b]"#, r#"1:3 Expected `,` but found `:`"#)
+        (r#"({ a: b: c })"#, r#"1:8 Expected `,` but found `:`"#)
+        (r#"async <T extends U>(a)"#, r#"1:23 Unexpected end of input"#)
+        (r#"<T,>(a)"#, r#"1:8 Unexpected end of input"#)
+        (r#"(x as any) => 1"#, r#"1:4 A type cannot be asserted of what is being declared"#)
+        (r#"([x!]) => 1"#, r#"1:4 A type cannot be asserted of what is being declared"#)
+        (r#"let [a as b] = c"#, r#"1:8 A type cannot be asserted of what is being declared"#)
+        (r#"x as any = 1"#, r#"1:10 Unexpected token '='"#)
+        (r#"<any>x = 1"#, r#"1:8 Unexpected token '='"#)
+        (r#"f<T> => 1"#, r#"1:2 A type cannot be asserted of what is being declared"#)
+        (r#"a?.<T>b"#, r#"1:7 Unexpected keyword 'b'"#)
+        (r#"a<b,>(c)"#, r#"1:5 Unexpected token '>'"#)
+        (r#"f<>()"#, r#"1:3 Unexpected token '>'"#)
+        (r#"new f<>()"#, r#"1:7 Unexpected token '>'"#)
+        (r#"x as"#, r#"1:5 Unexpected end of input"#)
+        (r#"x satisfies"#, r#"1:12 Unexpected end of input"#)
+        (r#"if (a) type B = 1"#, r#"1:8 Lexical declaration cannot appear in a single-statement context"#)
+        (r#"if (a) interface B {}"#, r#"1:8 Lexical declaration cannot appear in a single-statement context"#)
+        (r#"export { type A, b }"#, r#"1:1 Exports aren't available. Return the result instead."#)
+        (r#"import type { a } from 'm' b"#, r#"1:27 Expected a semicolon or an implicit semicolon after a statement, but found none"#)
+        (r#"let x: A<B"#, r#"1:11 Unexpected end of input"#)
+        (r#"function f<T(a) {}"#, r#"1:13 Unexpected token '('"#)
+        (r#"async
+<T>(b) => b"#, r#"2:8 Unexpected token '=>'"#)
+        (r#"a ? async
+<T>(b) : c => d : e"#, r#"2:16 Expected a semicolon or an implicit semicolon after a statement, but found none"#)
+    ] {
+        typed(x.0, x.1)
+    }
+}
+
+test "TypeScript is only read when asked for" {
+    for x in [
+        ("let a: number = 1", "1:6 Expected a semicolon or an implicit semicolon after a statement, but found none")
+        ("return 1 as number", "1:9 Expected a semicolon or an implicit semicolon after a statement, but found none")
+        ("type A = 1", "1:5 Expected a semicolon or an implicit semicolon after a statement, but found none")
+        ("return a!", "1:9 Expected a semicolon or an implicit semicolon after a statement, but found none")
+        ("return <any>1", "1:8 Unexpected token '<'")
+        ("class A { x: number }", "1:12 Expected a semicolon or an implicit semicolon after a statement, but found none")
+        ("(a?) => a", "1:4 Unexpected token ')'")
+    ] {
+        check(x.0, x.1)
+    }
+
+    // The same text is a comparison in one language and a call in the other.
+    let source = "const f = (...x) => x.length, T = 1, a = 2, b = 3; return [f(a < b, b > (a)), f<T>(a)]"
+    check(source, "[2,false]")
+    typed(source, "threw TypeError: a is not a function.")
+    typed(source.replace("a < b, b > (a)", "f < T > (a)"), "[1,1]")
+}
+
+test "types do not move what is around them" {
+    typed(r#"interface A {
+    a: number
+}
+type B<T> =
+    | T
+    | A
+function f<
+    T,
+>(
+    this: any,
+    a: T,
+): never {
+    throw new Error('x' as
+        string)
+}
+let e: any; try { f<
+    number>(1) } catch (x) { e = x } return e.stack"#, r#""Error: x\n    at f (<program>:13:11)\n    at <program>:16:19""#)
+    let want = r#""TypeError: Cannot read properties of undefined (reading 'c').\n    at <program>:3:5""#
+    typed("const a: any = 1\nlet s: any; try {\n    a.b!\n        .c as any } catch (e) { s = e.stack } return s", want)
+    check("const a      = 1\nlet s     ; try {\n    a.b \n        .c        } catch (e) { s = e.stack } return s", want)
+    typed("function f(a: number): number { return a } return f.toString()", r#""function f(a: number): number { return a }""#)
+}
+
+test "the last statement that runs gives the result" {
+    typed("1 + 1\ntype A = 1\ninterface B {}\ndeclare const c: number", "2")
+    typed("import type { A } from 'nowhere'; import { type B, type C as D } from 'nowhere'; import type E, * as F from 'nowhere'", "1:95 Unexpected token ','")
+    typed("5; import type { A } from 'nowhere'; import { type B, type C as D } from 'nowhere'; import type E from 'nowhere'; import type * as F from 'nowhere'; import type G = require('nowhere'); export type { A }; export type { H } from 'nowhere'; export type * from 'nowhere'; export { type B }; export as namespace I; export interface J {} export type K = 1; export declare const l: 1", "5")
+    typed("5;; type A = 1", "null")
+}
+
+test "hostile nesting ends soon and within the stack" {
+    let deep = 3000u64
+    for x in [("type A = ", "("), ("type A = ", "["), ("type A = ", "{ a: "), ("type A = ", "keyof "), ("type A = ", "a extends b ? "), ("type A = ", r#"`${"#), ("type A = ", "A<"), ("a", "<a"), ("a", "<[a"), ("", "<a>"), ("namespace A { ", "namespace A { ")] {
+        let got = eval("${x.0}${x.1.repeat(deep)}", Limits { typescript: true })
+        std.test.assert_eq("${x.0}${x.1} gave $got", got.ends_with("Code is nested too deeply"), true)
+    }
+    typed("type A = ${"(".repeat(900)}b${")".repeat(900)}; return 1", "1")
+    typed("type A = ${"{ a: ".repeat(900)}b${"}".repeat(900)}; return 1", "1")
+    typed("type A = b${" | b".repeat(20_000)}; return 1", "1")
+
+    // Each colon may end a conditional or start a type, and only the end of the source tells which.
+    typed("const a = 0, b = 1, d = 2; const f = a${" ? (b) : c => a".repeat(60)}; return typeof f", r#""function""#)
+    typed("const a = 1, b = 1, e = 2; const f = ${"a ? (b) : c => ".repeat(60)}b${" : e".repeat(60)}; return typeof f", r#""function""#)
+    for times in [100u64, 450, 3000] {
+        let got = eval("const a = 1; const f = a${" ? (b) : c => a".repeat(times)}", Limits { typescript: true })
+        std.test.assert_eq("$times arrows gave $got", got == "null" || got.ends_with("nested in conditional expressions") || got.ends_with("nested too deeply"), true)
+    }
+}

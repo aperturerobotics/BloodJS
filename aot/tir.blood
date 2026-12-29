@@ -13,6 +13,7 @@ pub struct TirTypeId { pub at: u32 }
 pub struct TirExprId { pub at: u32 }
 
 /// Static type assigned to a TIR local, field, parameter, or expression.
+@derive(Copy)
 pub enum TirType {
     /// Dynamic JavaScript value (`js.Value` fallback).
     Dyn

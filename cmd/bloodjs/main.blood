@@ -136,7 +136,7 @@ priv fn run_aot(source: str, out_dir: str, pkg_name: str, is_module: bool, wasm_
     let opts = js.EmitOptions { package_name: pkg_name.clone(), script_export, emit_main: !wasm_cdylib }
     let manifest = js.emit_package_manifest(tir, opts)
     let code = js.emit_blood(tir, opts)
-    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    if (try std.sys.Fs.make_dir_all(out_dir)) is .Err(_) {}
     let mb: [u8] = manifest
     if !((try std.sys.Fs.write("$out_dir/package.blood", mb.to_vec())) is .Ok(_)) {
         std.sys.Stdio.eprintln("bloodjs: cannot write $out_dir/package.blood")

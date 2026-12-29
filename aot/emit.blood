@@ -77,8 +77,14 @@ pub fn emit_blood(m: TirModule, opts: EmitOptions) -> str {
         e.indent += 1
         for imp in m.imports {
             let pstrs: Vec<str> = []
-            for p in imp.params { pstrs.push("${p.name}: ${blood_type(e, m, p.ty)}") }
-            let ret = if imp.ret == T_VOID { "" } else { " -> ${blood_type(e, m, imp.ret)}" }
+            for p in imp.params {
+                if p.ty == T_BYTES {
+                    pstrs.push("@ptr mut ${p.name}: [u8], ${p.name}_len: u32")
+                } else {
+                    pstrs.push("${p.name}: ${blood_type(e, m, p.ty)}")
+                }
+            }
+            let ret = if imp.ret == T_VOID { "" } else if imp.ret == T_F64 && imp.params.len() == 1 && imp.params[0].ty == T_BYTES { " -> u32" } else { " -> ${blood_type(e, m, imp.ret)}" }
             emit_line(mut e, "fn ${imp.name}(${join_strs(pstrs, ", ")})$ret = \"${imp.name}\";")
         }
         e.indent -= 1
@@ -476,8 +482,17 @@ priv fn emit_expr(mut e: Emitter, m: TirModule, ex_id: TirExprId) -> str {
         .ImportCall { import_id, args } => {
             let imp = m.imports[import_id]
             let parts: Vec<str> = []
-            for a in args { parts.push(emit_expr(mut e, m, a)) }
-            "(provide { HostImports } { HostImports.${imp.name}(${join_strs(parts, ", ")}) })"
+            let bytes_ret_u32 = imp.ret == T_F64 && imp.params.len() == 1 && imp.params[0].ty == T_BYTES
+            for i in 0..args.len() {
+                let a = emit_expr(mut e, m, args[i])
+                if i < imp.params.len() && imp.params[i].ty == T_BYTES {
+                    parts.push("mut $a, ($a).len().to_u32()")
+                } else {
+                    parts.push(a)
+                }
+            }
+            let call = "(provide { HostImports } { HostImports.${imp.name}(${join_strs(parts, ", ")}) })"
+            if bytes_ret_u32 { "($call).to_f64()" } else { call }
         }
         .MethodCall { obj, func_id, args } => {
             let f = m.funcs[func_id]

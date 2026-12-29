@@ -72,7 +72,7 @@ pub fn AotRuntime.unbox_bool(rt: AotRuntime, v: Value) -> bool {
 }
 
 /// Unboxes a [[Value]] to a UTF-8 `str`.
-pub fn AotRuntime.unbox_str(mut rt: AotRuntime, v: Value) -> str needs { Host } {
+pub fn AotRuntime.unbox_str(mut rt: AotRuntime, v: Value) -> str {
     if v is .Str(s) {
         flatten(mut rt.vm.heap, s)
         return text_of(rt.vm.heap, s).to_utf8()
@@ -103,12 +103,12 @@ pub fn AotRuntime.get_prop(mut rt: AotRuntime, obj: Value, prop: str) -> Value n
 pub fn AotRuntime.set_prop(mut rt: AotRuntime, obj: Value, prop: str, val: Value) needs { Host } {
     let .Object(o) = obj else { return }
     let key = name(mut rt.vm.heap, prop)
-    let _ = try set(mut rt.vm, rt.code, o, key, val)
+    if (try set(mut rt.vm, rt.code, o, key, val)) is .Err(_) {}
     rt.collect_if_stress()
 }
 
 /// Dynamic JavaScript addition (`a + b`) with numeric fast-path and string concatenation fallback.
-pub fn AotRuntime.dyn_add(mut rt: AotRuntime, a: Value, b: Value) -> Value needs { Host } {
+pub fn AotRuntime.dyn_add(mut rt: AotRuntime, a: Value, b: Value) -> Value {
     if a is .Num(x) {
         if b is .Num(y) { return .Num(x + y) }
     }
@@ -125,4 +125,20 @@ pub fn AotRuntime.dyn_strict_eq(mut rt: AotRuntime, a: Value, b: Value) -> bool 
 /// Dynamic `JSON.stringify(v)` using BloodJS's spec-compliant serializer.
 pub fn AotRuntime.dyn_json_stringify(mut rt: AotRuntime, v: Value) -> str needs { Host } {
     (try result_json(mut rt.vm, rt.code, v)).ok() ?? "null"
+}
+
+/// Links and executes a precompiled [[Module]] (from [[pack_module]]) without parsing at runtime.
+pub fn AotRuntime.run_packed(mut rt: AotRuntime, bytes: [u8]) -> Ending needs { Host } {
+    let module_opt: Option<Module> = try unpack_module(bytes)
+    let .Some(module) = module_opt else {
+        return .Threw { name: "Error", text: "invalid precompiled bytecode" }
+    }
+    rt.code = link(mut rt.vm, move module, "<aot>")
+    rt.vm.turn = .Start
+    set_deadline(mut rt.vm)
+    let here = savepoint(rt.vm)
+    try { .Returned(advance_turn(mut rt.vm, mut rt.code)?) } catch {
+        Fault.Halt(k) => .Halted(k)
+        Fault.Throw(v) => threw(mut rt.vm, rt.code, caught(mut rt.vm, here, v))
+    }
 }

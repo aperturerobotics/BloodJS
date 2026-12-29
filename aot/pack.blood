@@ -1,0 +1,72 @@
+/// Compact binary serialization of a compiled BloodJS [[Module]] for ahead-of-time embedding.
+/// Allows hybrid AOT packages to execute dynamic JavaScript functions from precompiled bytecode
+/// without linking or running the parser or compiler at runtime.
+namespace js
+
+/// Serializes a compiled [[Module]] into a byte vector using Blood's `bind.Pack`.
+pub fn pack_module(m: Module) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(m.links, mut out.items)
+    bind.Pack.pack(m.exports.len().to_u32(), mut out.items)
+    for ex in m.exports {
+        bind.Pack.pack(ex.name, mut out.items)
+        bind.Pack.pack(ex.from, mut out.items)
+    }
+    bind.Pack.pack(m.foreign, mut out.items)
+    bind.Pack.pack(m.stars, mut out.items)
+    bind.Pack.pack(m.cells, mut out.items)
+    bind.Pack.pack(m.protos, mut out.items)
+    bind.Pack.pack(m.names, mut out.items)
+    bind.Pack.pack(m.consts.len().to_u32(), mut out.items)
+    for c in m.consts {
+        match c {
+            .Text(t) => {
+                bind.Pack.pack(0u8, mut out.items)
+                bind.Pack.pack(t, mut out.items)
+            }
+            .BigInt(b) => {
+                bind.Pack.pack(1u8, mut out.items)
+                bind.Pack.pack(b.to_str(), mut out.items)
+            }
+        }
+    }
+    bind.Pack.pack(m.templates, mut out.items)
+    bind.Pack.pack(m.ics, mut out.items)
+    bind.Pack.pack(m.entry, mut out.items)
+    out
+}
+
+/// Deserializes a [[Module]] previously written by [[pack_module]].
+pub fn unpack_module(bytes: [u8]) -> Module fails { std.Malformed, bind.TooLarge } {
+    let r = bind.reader_with_limit(bytes, bytes.len())?
+    let links: Vec<str> = bind.Pack.unpack(bytes, mut r)?
+    let exp_n: u32 = bind.Pack.unpack(bytes, mut r)?
+    let exports: Vec<Export> = Vec.with_capacity(exp_n.to_u64())
+    for _ in 0..exp_n {
+        let name: str = bind.Pack.unpack(bytes, mut r)?
+        let from: ExportFrom = bind.Pack.unpack(bytes, mut r)?
+        exports.push(Export { name, from })
+    }
+    let foreign: Vec<(u32, str)> = bind.Pack.unpack(bytes, mut r)?
+    let stars: Vec<u32> = bind.Pack.unpack(bytes, mut r)?
+    let cells: u32 = bind.Pack.unpack(bytes, mut r)?
+    let protos: Vec<Proto> = bind.Pack.unpack(bytes, mut r)?
+    let names: Vec<str> = bind.Pack.unpack(bytes, mut r)?
+    let const_n: u32 = bind.Pack.unpack(bytes, mut r)?
+    let consts: Vec<Const> = Vec.with_capacity(const_n.to_u64())
+    for _ in 0..const_n {
+        let tag: u8 = bind.Pack.unpack(bytes, mut r)?
+        if tag == 0 {
+            let t: Text = bind.Pack.unpack(bytes, mut r)?
+            consts.push(.Text(move t))
+        } else {
+            let s: str = bind.Pack.unpack(bytes, mut r)?
+            let b = std.bigint.BigInt.parse(s) ?? std.bigint.BigInt.zero()
+            consts.push(.BigInt(move b))
+        }
+    }
+    let templates: Vec<TemplateSite> = bind.Pack.unpack(bytes, mut r)?
+    let ics: u32 = bind.Pack.unpack(bytes, mut r)?
+    let entry: u32 = bind.Pack.unpack(bytes, mut r)?
+    Module { links, exports, foreign, stars, cells, protos, names, consts, templates, ics, entry }
+}

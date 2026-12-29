@@ -121,3 +121,46 @@ export function compute(x: number, y: number): number {
     std.test.assert_eq("emits extern service HostImports", code.contains("extern service HostImports"), true)
     std.test.assert_eq("emits @export(\"compute\")", code.contains("@export(\"compute\")"), true)
 }
+
+test "pack_module and AotRuntime.run_packed execute precompiled bytecode under Limits.stress" {
+    let src = r#"
+const obj = { a: 1, b: 2 };
+const keys = Object.keys(obj);
+const sum = keys.reduce((acc, k) => acc + obj[k], 0);
+return JSON.stringify({ sum, count: keys.length });
+"#
+    let module = compile(src, MAX_NESTING.to_u64() * 8192) catch { e => {
+        std.test.assert_eq("compile failed: ${e.message}", true, false)
+        return
+    } }
+    let packed = pack_module(module)
+    std.test.assert_eq("packed bytecode non-empty", packed.len() > 0, true)
+    provide { Host.Null } {
+        let rt = AotRuntime.new(Limits { stress: true })
+        let res = rt.run_packed(packed)
+        std.test.assert_eq("run_packed matches interpreter", res, .Returned("\"{\\\"sum\\\":3,\\\"count\\\":2}\""))
+    }
+}
+
+test "generic bytes-ABI host imports emit @ptr slice and length pairs" {
+    let src = r#"
+declare function host_send(data: Uint8Array): number;
+declare function host_recv(data: Uint8Array): void;
+function roundtrip(data: Uint8Array): Uint8Array {
+    const n = host_send(data);
+    const out = new Uint8Array(n);
+    host_recv(out);
+    return out;
+}
+"#
+    let ast = parse_typed(src, MAX_NESTING, true) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    let tir = lower_tir(ast)
+    std.test.assert_eq("2 bytes host imports", tir.imports.len(), 2)
+    std.test.assert_eq("zero dyn on bytes roundtrip", tir.dyn_count, 0)
+    let code = emit_blood(tir, EmitOptions { package_name: "bytes_abi", script_export: .None, emit_main: false })
+    std.test.assert_eq("emits @ptr mut data: [u8], data_len: u32", code.contains("@ptr mut data: [u8], data_len: u32"), true)
+    std.test.assert_eq("emits host_send u32 return", code.contains("fn host_send(@ptr mut data: [u8], data_len: u32) -> u32 = \"host_send\";"), true)
+}

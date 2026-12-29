@@ -322,6 +322,8 @@ pub struct Vm {
     priv threshold: u64
     /// major_threshold counts old-generation growth slots that trigger a full major collection.
     priv major_threshold: u64
+    /// last_old_debt records `Heap.old_debt` at the end of the previous minor or major collection.
+    priv last_old_debt: u64
     /// minor_ready records whether the startup heap has been tenured so minor collections are sound.
     priv minor_ready: bool
     /// The functions `JSON.stringify` and `join` are inside, to find cycles.
@@ -438,7 +440,8 @@ priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
         max_depth: levels_in(limits.stack)
         heap: move heap, aot_slots: [], aot_struct_specs: [], aot_struct_scratch: [], stack: [], frames: [], tries: [], pc: 0, ics: [], prop_cache: Vec.filled(PROP_CACHE_SIZE, NO_PROP_CACHE), roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, major_threshold: 1 << 18, minor_ready: false, visiting: [], iter_guard: NO_GUARD, species_guard: NO_SPECIES_GUARD, live: 0, far: no_far()
+        threshold: 1 << 18, major_threshold: 1 << 18, last_old_debt: 0, minor_ready: false, visiting: []
+        iter_guard: NO_GUARD, species_guard: NO_SPECIES_GUARD, live: 0, far: no_far()
         append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false
         tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
@@ -1197,11 +1200,22 @@ priv fn collect_minor(mut vm: Vm, code: Code) {
     }
     vm.heap.extra_roots = move keep_er
 
-    // Account old-gen growth from promoted slots and any unfreed non-nursery allocations.
+    // Drop cached sparse-array index runs if the cached young array was collected.
+    if vm.far.of is .Some(fo) {
+        if vm.heap.objs.slots[fo.slot].gen != fo.gen { vm.far = no_far() }
+    }
+
+    // Compute old-gen growth from promoted slots, direct old-container growth, and unfreed non-nursery debt.
     let accounted = freed + survived
     let net_growth = if debt_bytes > accounted { debt_bytes - accounted } else { 0 }
-    let growth = std.num.max(promoted, net_growth)
-    vm.heap.old_debt += growth / 16
+    let mutator_old_bytes = if vm.heap.old_debt > vm.last_old_debt { (vm.heap.old_debt - vm.last_old_debt) * 16 } else { 0 }
+    let direct_growth = promoted + mutator_old_bytes
+    let extra_untracked = if net_growth > direct_growth { net_growth - direct_growth } else { 0 }
+    let growth = direct_growth + extra_untracked
+
+    // Update old-gen debt watermark and live byte estimate.
+    vm.heap.old_debt += (promoted + extra_untracked) / 16
+    vm.last_old_debt = vm.heap.old_debt
     vm.live += growth
     if vm.live + survived > vm.base + vm.limits.memory { vm.live += survived }
 }
@@ -1310,13 +1324,16 @@ priv fn collect(mut vm: Vm, code: Code) {
     prune_ics(vm.heap, mut vm.ics)
     let hbytes = sweep(mut vm.heap, has_weak)
 
-    // Reset transient epoch and property caches, and update memory accounting and next collection threshold.
+    // Clear transient lookup caches invalidated by major collection.
     for i in 0..vm.prop_cache.len() { vm.prop_cache[i] = NO_PROP_CACHE }
     vm.iter_guard = NO_GUARD
     vm.species_guard = NO_SPECIES_GUARD
     vm.far = no_far()
+
+    // Update live memory accounting, enable minor GC, and compute the next collection threshold.
     let bytes = hbytes + vm_bytes(vm)
     vm.over = bytes > vm.base + vm.limits.memory
+    vm.last_old_debt = 0
     vm.minor_ready = true
     pace(mut vm, bytes)
 }
@@ -1348,8 +1365,13 @@ priv fn pace(mut vm: Vm, bytes: u64) {
     let room = if most > bytes { most - bytes } else { 0 }
     let grow_target = std.num.min(bytes * 2, room / 2)
     let major = std.num.max(std.num.min(MEMORY_SLACK, vm.limits.memory / 2), grow_target) / 16
+
+    // Use the nursery threshold only when minor collection is active without WeakRef or FinalizationRegistry fallback.
+    let use_minor = vm.minor_ready
+        && vm.heap.weak_refs.rows.len() == vm.heap.weak_refs.free.len()
+        && vm.heap.registries.rows.len() == vm.heap.registries.free.len()
     vm.major_threshold = major
-    vm.threshold = if vm.minor_ready { std.num.min(major, MINOR_BYTES / 16) } else { major }
+    vm.threshold = if use_minor { std.num.min(major, MINOR_BYTES / 16) } else { major }
 }
 
 /// Queues `j` to run once the current job ends.

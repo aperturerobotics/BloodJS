@@ -49,6 +49,7 @@ priv fn make_sparse(mut vm: Vm, o: ObjId) fails { Fault } {
 
 /// Turns sparse array `o` back into one that keeps its elements together; whether it could.
 priv fn make_dense(mut vm: Vm, o: ObjId) -> bool {
+    // Verify sparse array length and ensure every index property has default attributes.
     let row = vm.heap.objs.index(o)
     let .Sparse { length } = vm.heap.objs.slots[row].value.kind else { return true }
     if length.to_u64() > vm.limits.array || !has_room(vm, length.to_u64()) { return false }
@@ -57,15 +58,20 @@ priv fn make_dense(mut vm: Vm, o: ObjId) -> bool {
     for p in vm.heap.shapes[s].props {
         if key_index(p.key) is .Some(_) && p.flags != F_ALL { return false }
     }
+
+    // Materialize dense element vector from sparse index slots.
     spend(mut vm.heap, length.to_u64() / 2)
     grow(mut vm.heap, length.to_u64() * 16)
     let items: Vec<Value> = Vec.filled(length.to_u64(), .Hole)
     for at in 0..vm.heap.shapes[s].props.len() {
         if key_index(vm.heap.shapes[s].props[at].key) is .Some(i) { items[i] = vm.heap.objs.slots[row].value.slots[at] }
     }
+
+    // Strip index properties from shape and install the dense items vector.
     cut_props(mut vm.heap, o, 0)
     vm.far = no_far()
     wb_obj_row(mut vm.heap, row)
+    charge_old_obj(mut vm.heap, row, length.to_u64())
     vm.heap.objs.slots[row].value.items = move items
     vm.heap.objs.slots[row].value.kind = .Array
     true

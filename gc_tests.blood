@@ -4,7 +4,7 @@ namespace js
 test "generational write barriers preserve young references stored into old containers" {
     let want = r#"["obj-overwrite-1","100000000000000000000","obj-ic-add-2","obj-define-3","proto-4","arr-idx-5","arr-splice-7","arr-push-6","#
     want.push(r#""sparse-8","cell-9","cap-9","map-v1-10","map-v2-11","set-v-12","wm-oldk-13","wm-youngk-14",true,"priv-15","prom-16","gen-17"]"#)
-    check(r#"
+    let make_prog = r#"
         function churn(n) {
             let acc = 0
             for (let i = 0; i < n; i++) {
@@ -44,7 +44,7 @@ test "generational write barriers preserve young references stored into old cont
         const oldProtoTarget = {}
 
         // Trigger multiple minor collections so all containers above are promoted to old gen.
-        churn(8000)
+        churn(PRE_CHURN)
 
         // Mutate every old container with freshly allocated young objects, strings, and BigInts.
         oldObj.x = { tag: "obj-overwrite-" + 1, big: 100000000000000000000n }
@@ -67,14 +67,14 @@ test "generational write barriers preserve young references stored into old cont
         resolveOld({ tag: "prom-" + 16 })
 
         // Also insert unreachable young keys into old WeakMap/WeakSet to verify minor ephemeron pruning.
-        for (let i = 0; i < 200; i++) {
+        for (let i = 0; i < DEAD_WEAK; i++) {
             const dead = { d: i }
             oldWm.set(dead, { payload: "dead-" + i })
             oldWs.add(dead)
         }
 
         // Trigger several more minor GCs so any missing write barrier would sweep the young targets.
-        churn(12000)
+        churn(POST_CHURN)
 
         const resolved = await oldPromise
         const genDone = oldGen.next({ tag: "gen-" + 17 })
@@ -101,7 +101,11 @@ test "generational write barriers preserve young references stored into old cont
             resolved.tag,
             genDone.value.tag,
         ]
-    "#, want)
+    "#
+    let minor_prog = make_prog.replace("PRE_CHURN", "8000").replace("DEAD_WEAK", "200").replace("POST_CHURN", "12000")
+    assert eval(minor_prog, Limits {}) == want
+    let stress_prog = make_prog.replace("PRE_CHURN", "20").replace("DEAD_WEAK", "10").replace("POST_CHURN", "20")
+    assert eval(stress_prog, Limits { stress: true }) == want
 }
 
 test "minor GC reclaims short-lived garbage within tight memory limits and enforces growth limits" {
@@ -154,4 +158,226 @@ test "session snapshot round-trip preserves generational heap state" {
         for (let i = 0; i < 6000; i++) { const t = { i, s: "y" + i } }
         [old.fresh.label, old.arr[1].label, old.map.get("k").label]
     "#, Limits {}) == r#"["after-minor-1","arr-after-2","map-after-3"]"#
+}
+
+test "old container growth under young garbage churn enforces memory limits" {
+    // Growing an already-tenured array while allocating short-lived arrays must halt within the memory budget.
+    let arr_bypass = r#"
+        const oldArr = []
+        for (let i = 0; i < 6000; i++) { const t = { a: i, s: "p" + i } }
+        for (let i = 0; i < 200000; i++) {
+            const junk = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7]
+            oldArr.push(junk.length)
+        }
+        return oldArr.length
+    "#
+    assert eval(arr_bypass, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
+
+    // Growing a tenured Map while churning young garbage must also halt within the memory budget.
+    let map_bypass = r#"
+        const oldMap = new Map()
+        for (let i = 0; i < 6000; i++) { const t = { a: i, s: "p" + i } }
+        for (let i = 0; i < 50000; i++) {
+            const junk = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7]
+            oldMap.set(i, junk.length)
+        }
+        return oldMap.size
+    "#
+    assert eval(map_bypass, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
+
+    // Overwriting existing keys in a tenured Map and repeating setPrototypeOf on a young proto must stay bounded.
+    let bounded_updates = r#"
+        const oldMap = new Map([["k", 0]])
+        for (let i = 0; i < 6000; i++) { const t = { a: i } }
+        const youngProto = { p: 1 }
+        let acc = 0
+        for (let i = 0; i < 20000; i++) {
+            oldMap.set("k", i)
+            const tmp = {}
+            Object.setPrototypeOf(tmp, youngProto)
+            acc += tmp.p
+        }
+        return [oldMap.get("k"), acc]
+    "#
+    assert eval(bounded_updates, Limits { memory: 2 * 1024 * 1024 }) == "[19999,20000]"
+}
+
+test "WeakMap and WeakSet multi-hop ephemeron chains span old and young generations" {
+    let chain = r#"
+        function churn(n) {
+            let acc = 0
+            for (let i = 0; i < n; i++) {
+                const tmp = { a: i, s: "c" + i, arr: [i, i + 1] }
+                acc += tmp.a
+            }
+            return acc
+        }
+
+        // Promote two WeakMaps, a WeakSet, and one old key into old generation.
+        const oldWm1 = new WeakMap()
+        const oldWm2 = new WeakMap()
+        const oldWs = new WeakSet()
+        const oldK3 = { id: "old-k3" }
+        churn(8000)
+
+        // Build a 4-hop chain across old and young tables and age-0/age-1 nursery objects.
+        const rootK1 = { id: "k1" }
+        let youngWm3 = null;
+        (() => {
+            const k2 = { id: "k2" }
+            const k4 = { id: "k4" }
+            youngWm3 = new WeakMap()
+            oldWm1.set(rootK1, { next: k2, tag: "hop1" })
+            oldWm2.set(k2, { next: oldK3, tag: "hop2" })
+            youngWm3.set(oldK3, { next: k4, tag: "hop3" })
+            oldWm1.set(k4, { tag: "hop4", val: 4242 })
+            oldWs.add(k2)
+            oldWs.add(k4)
+        })()
+
+        // Run multiple 2-cycle minor GCs so age-0 objects age to GC_SURVIVED and then promote to old gen.
+        churn(4500)
+        // Add a fresh age-0 hop off the now age-1 tail before the second minor cycle.
+        const k5 = { id: "k5" }
+        const tail1 = oldWm1.get(rootK1)
+        const tail2 = oldWm2.get(tail1.next)
+        const tail3 = youngWm3.get(tail2.next)
+        oldWm2.set(tail3.next, { next: k5, tag: "hop5" })
+        oldWm1.set(k5, { tag: "hop6", val: 9999 })
+        churn(4500)
+        churn(6000)
+
+        const r1 = oldWm1.get(rootK1)
+        const r2 = oldWm2.get(r1.next)
+        const r3 = youngWm3.get(r2.next)
+        const r4 = oldWm1.get(r3.next)
+        const r5 = oldWm2.get(r3.next)
+        const r6 = oldWm1.get(r5.next)
+        return [r1.tag, r2.tag, r3.tag, r4.val, r5.tag, r6.val, oldWs.has(r1.next), oldWs.has(r3.next)]
+    "#
+    assert eval(chain, Limits {}) == r#"["hop1","hop2","hop3",4242,"hop5",9999,true,true]"#
+
+    // Unreachable 2-hop ephemeron cycles in old WeakMaps must be reclaimed under tight memory limits.
+    let dead_cycles = r#"
+        const wm1 = new WeakMap()
+        const wm2 = new WeakMap()
+        for (let i = 0; i < 4000; i++) { const t = { i } }
+        for (let i = 0; i < 6000; i++) {
+            const a = { i, pad: "a" + i }
+            const b = { i, pad: "b" + i }
+            wm1.set(a, { peer: b, data: [i, i + 1, i + 2] })
+            wm2.set(b, { peer: a, data: [i, i + 1, i + 2] })
+        }
+        const live = {}
+        wm1.set(live, 7)
+        return wm1.get(live)
+    "#
+    assert eval(dead_cycles, Limits { memory: 2 * 1024 * 1024 }) == "7"
+}
+
+test "WeakRef and FinalizationRegistry preserve semantics across generational churn and snapshots" {
+    // WeakRef kept-alive in current job, clearing in next job, and minor GC resumption after WeakRef dies.
+    let wr_prog = r#"
+        function churn(n) {
+            let acc = 0
+            for (let i = 0; i < n; i++) {
+                const t = { i, s: "w" + i }
+                acc += t.i
+            }
+            return acc
+        }
+        churn(6000)
+        const live = { name: "kept-live" }
+        let wrLive = new WeakRef(live)
+        let wrTemp
+        (() => {
+            const temp = { name: "temp-job" }
+            wrTemp = new WeakRef(temp)
+        })()
+        churn(4000)
+        const sameJobAlive = wrTemp.deref()?.name === "temp-job"
+        const liveBefore = wrLive.deref() === live
+        return Promise.resolve().then(() => {
+            churn(25000)
+            const nextJobCleared = wrTemp.deref() === undefined
+            const liveAfter = wrLive.deref() === live
+            // Drop both WeakRefs so minor GC can resume cleanly on subsequent churn.
+            wrLive = null
+            wrTemp = null
+            churn(25000)
+            return [sameJobAlive, liveBefore, nextJobCleared, liveAfter, live.name]
+        })
+    "#
+    assert eval(wr_prog, Limits {}) == r#"[true,true,true,true,"kept-live"]"#
+
+    // Old FinalizationRegistry holding young target, young heldValue, and young unregisterToken.
+    let fr_prog = r#"
+        function churn(n) {
+            for (let i = 0; i < n; i++) { const t = { i, s: "f" + i } }
+        }
+        const seen = []
+        let done
+        const finished = new Promise(r => { done = r })
+        const reg = new FinalizationRegistry(held => {
+            seen.push(held.label)
+            if (seen.length === 2) done(seen)
+        })
+        churn(6000)
+        const liveTok = { tok: "live" };
+        (() => {
+            const t1 = { id: 1 }
+            const t2 = { id: 2 }
+            const t3 = { id: 3 }
+            reg.register(t1, { label: "fired-1" })
+            reg.register(t2, { label: "cancelled" }, liveTok)
+            reg.register(t3, { label: "fired-self-tok" }, t3)
+        })()
+        const unregistered = reg.unregister(liveTok)
+        await null
+        churn(25000)
+        const res = await finished
+        return [unregistered, res]
+    "#
+    assert eval(fr_prog, Limits {}) == r#"[true,["fired-1","fired-self-tok"]]"#
+
+    // Snapshot save/restore preserves live WeakRef, cleared WeakRef, and queued FinalizationRegistry callbacks + unregister.
+    let s = Session.new()
+    assert !(turn(mut s, r#"
+        const log = []
+        const keptTarget = { v: 123 }
+        const wrKept = new WeakRef(keptTarget)
+        const wrDead = new WeakRef({ v: 999 })
+        const tokKeep = {}
+        const tokCancel = {}
+        const reg = new FinalizationRegistry(h => log.push(h.tag))
+        reg.register({ dead: 1 }, { tag: "saved-fired" }, tokKeep)
+        reg.register({ dead: 2 }, { tag: "saved-cancelled" }, tokCancel)
+        reg.register(keptTarget, { tag: "live-not-fired" }, tokKeep)
+        0
+    "#, Limits {}).starts_with("threw"))
+    let snap = s.save()
+    let .Some(restored) = (try Session.restore(snap)).ok() else { assert false; return }
+    assert restored.save() == snap
+    let out = turn(mut restored, r#"
+        const cancelled = reg.unregister(tokCancel);
+        await null;
+        [wrKept.deref() === keptTarget, wrDead.deref() === undefined, cancelled]
+    "#, Limits {})
+    assert out == "[true,true,true]"
+    assert turn(mut restored, "log", Limits {}) == r#"["saved-fired"]"#
+}
+
+test "young sparse array far-key cache stays clean across minor GC slot reuse" {
+    let prog = r#"
+        let sum = 0
+        for (let round = 0; round < 30; round++) {
+            const sparse = []
+            sparse[50000] = round
+            sparse[100000] = round + 1
+            sparse.forEach(v => { sum += v })
+            for (let i = 0; i < 500; i++) { const t = { i, s: "z" + i } }
+        }
+        return sum
+    "#
+    assert eval(prog, Limits {}) == "900"
 }

@@ -1254,6 +1254,7 @@ priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
             charge(mut vm.heap, 1)
             let pv = in_parts(v)
             wb_obj_val(mut vm.heap, row, pv)
+            charge_old_obj(mut vm.heap, row, 1)
             vm.heap.objs.slots[row].value.slots.push(pv)
             return true
         }
@@ -1695,6 +1696,7 @@ priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
                     } else if i == len && i < vm.limits.array && appends_plainly(mut vm, o) {
                         charge(mut vm.heap, 1)
                         wb_obj_val(mut vm.heap, row, v)
+                        charge_old_obj(mut vm.heap, row, 1)
                         vm.heap.objs.slots[row].value.items.push(v)
                         return
                     }

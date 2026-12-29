@@ -71,7 +71,9 @@ priv fn add_reaction(mut vm: Vm, p: ObjId, r: Reaction) {
     let state = vm.heap.promises.rows[row].state
     if state == .Pending {
         grow(mut vm.heap, REACTION_BYTES)
-        wb_obj_row(mut vm.heap, vm.heap.objs.index(p))
+        let prow = vm.heap.objs.index(p)
+        wb_obj_row(mut vm.heap, prow)
+        charge_old_obj(mut vm.heap, prow, REACTION_BYTES / 16)
         vm.heap.promises.rows[row].reactions.push(r)
     } else {
         add_job(mut vm, .React { with: r, state, value: vm.heap.promises.rows[row].value })
@@ -248,16 +250,22 @@ priv fn co_row(vm: Vm, co: ObjId) -> u32 {
 /// Moves the running frame into `co`.
 priv fn suspend(mut vm: Vm, co: ObjId, phase: Phase) {
     let row = co_row(vm, co)
-    wb_obj_row(mut vm.heap, vm.heap.objs.index(co))
+    let corow = vm.heap.objs.index(co)
+    wb_obj_row(mut vm.heap, corow)
     let n = vm.frames.len() - 1
     if vm.heap.coroutines.rows[row].frame is .None { vm.heap.coroutines.rows[row].frame = .Some(Frame { entry: false, co: .Some(co), ..vm.frames[n] }) }
     let at = vm.frames[n].base.to_u64() - 2
     let from = vm.frames[n].tries.to_u64()
     vm.frames.truncate(n)
 
-    // Its buffers are empty while it runs, and keep their room.
+    // Move stack operands into the coroutine buffer and account any capacity growth on tenured coroutines.
+    let prev_cap = vm.heap.coroutines.rows[row].stack.cap()
     append(mut vm.heap.coroutines.rows[row].stack, vm.stack.view_of()[at..])
+    let new_cap = vm.heap.coroutines.rows[row].stack.cap()
+    if new_cap > prev_cap { charge_old_obj(mut vm.heap, corow, new_cap - prev_cap) }
     vm.stack.truncate(at)
+
+    // Save active exception handlers, program counter, and suspended phase.
     for i in from..vm.tries.len() { vm.heap.coroutines.rows[row].tries.push(vm.tries[i]) }
     vm.tries.truncate(from)
     vm.heap.coroutines.rows[row].pc = vm.pc
@@ -441,11 +449,16 @@ priv fn end_step(mut vm: Vm, code: Code) {
 
 /// Queues a call of async generator `g`'s `next`, `throw` or `return`, giving its promise.
 priv fn async_gen_request(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Value) -> ObjId needs { Host } fails { Fault } {
+    // Allocate the result promise, record write barrier and old-gen growth, and enqueue the request.
     let to = new_promise(mut vm)
     let row = co_row(vm, g)
+    let grow_row = vm.heap.objs.index(g)
     grow(mut vm.heap, REACTION_BYTES)
-    wb_obj_row(mut vm.heap, vm.heap.objs.index(g))
+    wb_obj_row(mut vm.heap, grow_row)
+    charge_old_obj(mut vm.heap, grow_row, REACTION_BYTES / 16)
     vm.heap.coroutines.rows[row].queue.push_back(Request { how, value: v, to })
+
+    // Root the result promise and drain queued requests.
     let _ = hold_obj(mut vm, to)
     async_gen_drain(mut vm, code, g)?
     to

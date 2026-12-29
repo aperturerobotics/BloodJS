@@ -449,6 +449,7 @@ priv fn add_own(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value) -> bool fa
 
 /// Puts `v` at a hole or past the end of array `o`; whether the array may grow.
 priv fn add_elem(mut vm: Vm, o: ObjId, i: u64, v: Value) -> bool fails { Fault } {
+    // Write in place when `i` targets an existing slot, or reject growth on sealed/fixed-length arrays.
     let row = vm.heap.objs.index(o)
     let n = vm.heap.objs.slots[row].value.items.len()
     if i < n {
@@ -457,12 +458,15 @@ priv fn add_elem(mut vm: Vm, o: ObjId, i: u64, v: Value) -> bool fails { Fault }
         return true
     }
     if vm.heap.objs.slots[row].value.flags & (O_FIXED_LENGTH | O_SEALED) != 0 { return false }
+
+    // Switch to sparse representation for large gaps, else extend dense items with holes and append `v`.
     if i >= vm.limits.array || i - n > MAX_GAP || (i + 1) * 16 > vm.limits.memory {
         make_sparse(mut vm, o)?
         return add_far(mut vm, o, i.to_u32(), v)
     }
     if i > n { take_room(mut vm, i - n)? }
     charge(mut vm.heap, 1)
+    charge_old_obj(mut vm.heap, row, i - n + 1)
     for _ in n..i { vm.heap.objs.slots[row].value.items.push(.Hole) }
     wb_obj_val(mut vm.heap, row, v)
     vm.heap.objs.slots[row].value.items.push(v)
@@ -471,6 +475,7 @@ priv fn add_elem(mut vm: Vm, o: ObjId, i: u64, v: Value) -> bool fails { Fault }
 
 /// Sets array `o`'s length to `v`; whether that was allowed.
 priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { Host } fails { Fault } {
+    // Validate the new uint32 length and check mutability flags.
     let n = to_number(mut vm, code, v)?
     if n < 0.0 || n > 4294967295.0 || n.trunc() != n || n.is_nan() { fail range_error(mut vm, code, "Invalid array length") }
     let to = n.to_u64()
@@ -479,6 +484,8 @@ priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { H
     let have = if far is .Sparse { length } { length.to_u64() } else { vm.heap.objs.slots[row].value.items.len() }
     if to == have { return true }
     if vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_FIXED_LENGTH) != 0 { return false }
+
+    // Truncate dense or sparse arrays when shrinking.
     if to < have {
         if far is .Sparse { .. } { return cut_far(mut vm, o, to.to_u32()) }
 
@@ -492,12 +499,15 @@ priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { H
         vm.heap.objs.slots[row].value.items.truncate(end)
         return end == to
     }
+
+    // Extend sparse length directly or append holes to dense items after checking limits.
     check_length(mut vm, code, to)?
     if far is .Sparse { .. } {
         vm.heap.objs.slots[row].value.kind = .Sparse { length: to.to_u32() }
         return true
     }
     take_room(mut vm, to - have)?
+    charge_old_obj(mut vm.heap, row, to - have)
     for _ in have..to { vm.heap.objs.slots[row].value.items.push(.Hole) }
     true
 }
@@ -814,6 +824,7 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
                     spend(mut vm.heap, n)
                     charge(mut vm.heap, n)
                     wb_obj_row(mut vm.heap, orow)
+                    charge_old_obj(mut vm.heap, orow, n)
                     vm.heap.objs.slots[orow].value.shape = shape
                     vm.heap.objs.slots[orow].value.slots.reserve(n)
                     for i in 0..n {

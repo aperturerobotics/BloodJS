@@ -236,3 +236,32 @@ test "Array.prototype.slice consults prototype elements and getters on holes" {
         return [plainHole, withData, 1 in withData, withDataCall, withGetter, withGetterCall, getterHits]
     "#, r#"[true,[10,42,30],true,[10,42,30],[10,99,30],[10,99,30],2]"#)
 }
+
+test "Array.prototype.concat consults prototype elements on holes and flatMap meters dense returns" {
+    check(r#"
+        Array.prototype[1] = 42
+        let resData
+        try {
+            resData = [10, , 30].concat([40])
+        } finally {
+            delete Array.prototype[1]
+        }
+
+        let getterHits = 0
+        Object.defineProperty(Array.prototype, 1, {
+            configurable: true,
+            get() { getterHits++; return 77 }
+        })
+        let resGetter
+        try {
+            resGetter = [10, , 30].concat()
+        } finally {
+            delete Array.prototype[1]
+        }
+
+        return [resData, 1 in resData, resGetter, getterHits]
+    "#, r#"[[10,42,30,40],true,[10,77,30],1]"#)
+
+    let fm_steps = "const chunk = new Array(2000).fill(1); const outer = new Array(100).fill(0); return outer.flatMap(() => chunk).length"
+    assert eval(fm_steps, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+}

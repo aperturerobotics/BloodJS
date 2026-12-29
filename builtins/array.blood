@@ -320,13 +320,17 @@ priv fn array_from(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
 // Changing the receiver.
 
 priv fn array_push(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Fall back to element-by-element writes for sparse or exotic receivers.
     let o = this_array(mut vm, code, a, "push")?
     if kind_of(vm.heap, o) is .Sparse { .. } || !moves_plainly(mut vm, code, o)? { return push_far(mut vm, code, a, o)? }
+
+    // Append arguments directly onto the dense items buffer.
     let row = vm.heap.objs.index(o)
     let n = vm.heap.objs.slots[row].value.items.len()
     if n + a.count.to_u64() > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
     charge(mut vm.heap, a.count.to_u64())
     wb_obj_row(mut vm.heap, row)
+    charge_old_obj(mut vm.heap, row, a.count.to_u64())
     for i in 0..a.count { vm.heap.objs.slots[row].value.items.push(vm.stack[a.base + i]) }
     .Num((n + a.count.to_u64()).to_f64())
 }
@@ -374,6 +378,7 @@ priv fn array_unshift(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
         }
         charge(mut vm.heap, count + items.len() / 64)
         let n = items.len()
+        charge_old_obj(mut vm.heap, vm.heap.objs.index(o), count)
         put_items(mut vm, o, move items)
         return .Num(n.to_f64())
     }
@@ -537,6 +542,7 @@ priv fn array_splice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
         let items = take_items(mut vm, o)
         let removed = items.view_of()[from..from + count].to_vec()
         let next = spliced(items, from, count, with)
+        if total > n.to_u64() { charge_old_obj(mut vm.heap, vm.heap.objs.index(o), total - n.to_u64()) }
         put_items(mut vm, o, move next)
         return .Object(new_array(mut vm, move removed))
     }
@@ -555,6 +561,7 @@ priv fn splice_mutate(mut vm: Vm, code: Code, o: ObjId, n: u64, from: u64, count
         charge(mut vm.heap, with.len() + total / 64)
         let items = take_items(mut vm, o)
         let next = spliced(items, from, count, with)
+        if total > n { charge_old_obj(mut vm.heap, vm.heap.objs.index(o), total - n) }
         put_items(mut vm, o, move next)
         return
     }
@@ -728,11 +735,12 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
                 let n = length_of(mut vm, code, o)?
                 if n > vm.limits.array.to_f64() { fail range_error(mut vm, code, "Invalid array length") }
                 check_length(mut vm, code, n.to_u64() + vm.heap.objs.get(out).items.len())?
-                if kind_of(vm.heap, o) is .Array {
+                if kind_of(vm.heap, o) is .Array && !proto_has_indices(mut vm, code, o)? {
                     take_room(mut vm, n.to_u64())?
                     let items = vm.heap.objs.get(o).items.clone()
                     let row = vm.heap.objs.index(out)
                     wb_obj_row(mut vm.heap, row)
+                    charge_old_obj(mut vm.heap, row, items.len())
                     vm.heap.objs.slots[row].value.items.append_move(move items)
                     continue
                 }
@@ -740,6 +748,7 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
                     let start = vm.heap.objs.get(out).items.len()
                     let row = vm.heap.objs.index(out)
                     take_room(mut vm, n.to_u64())?
+                    charge_old_obj(mut vm.heap, row, n.to_u64())
                     vm.heap.objs.slots[row].value.items.append_move(Vec.filled(n.to_u64(), .Hole))
                     let k: u64 = 0
                     while visit(mut vm, o, mut k, n.to_u64(), false) is .Some(j) { copy_elem(mut vm, code, out, start + j, o, j)? }
@@ -922,6 +931,7 @@ priv fn array_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
                             if all_dense {
                                 check_length(mut vm, code, vm.heap.objs.get(out).items.len() + xlen)?
                                 vm.heap.debt += xlen
+                                spend(mut vm.heap, xlen)
                                 for xi in 0..xlen {
                                     let xv = vm.heap.objs.slots[xrow].value.items[xi]
                                     push_item(mut vm.heap, out, xv)

@@ -379,6 +379,18 @@ priv fn wb_map_row(mut h: Heap, row: u32, k: Value, v: Value) {
     }
 }
 
+/// charge_old_obj accounts `slots` of backing-store growth on a tenured object toward `Heap.old_debt`.
+@inline(always)
+priv fn charge_old_obj(mut h: Heap, row: u32, slots: u64) {
+    if h.objs.slots[row].gc & GC_OLD != 0 { h.old_debt += slots }
+}
+
+/// charge_old_map accounts `slots` of table growth on a tenured map/set row toward `Heap.old_debt`.
+@inline(always)
+priv fn charge_old_map(mut h: Heap, row: u32, slots: u64) {
+    if h.maps.rows[row].gc & MAP_OLD != 0 { h.old_debt += slots }
+}
+
 /// add_cell allocates a captured variable cell in the young generation.
 @inline
 priv fn add_cell(mut h: Heap, v: Value) -> CellId {
@@ -502,9 +514,9 @@ priv fn root_shape(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> u32 {
         have = h.shapes[have].sibling
     }
 
-    // Create and link a new root shape on `proto`, rooting a young prototype across minor GC.
+    // Create and link a new root shape on `proto`, rooting a young prototype once across minor GC.
     let s = add_shape(mut h, Shape { proto, shared: true, live: true, reads, sibling: first, ..std.Default.default() })
-    if h.objs.slots[at].gc & GC_OLD == 0 { h.extra_roots.push(p) }
+    if h.objs.slots[at].value.flags & O_PROTO == 0 && h.objs.slots[at].gc & GC_OLD == 0 { h.extra_roots.push(p) }
     h.objs.slots[at].value.root = s
     h.objs.slots[at].value.flags |= O_PROTO
     s
@@ -608,13 +620,18 @@ priv fn item(h: Heap, id: ObjId, i: u64) -> Value {
 @inline(always) priv fn push_item(mut h: Heap, id: ObjId, v: Value) {
     let at = h.objs.index(id)
     wb_obj_val(mut h, at, v)
+    charge_old_obj(mut h, at, 1)
     h.objs.slots[at].value.items.push(v)
 }
 
 priv fn set_items(mut h: Heap, id: ObjId, move items: Vec<Value>) {
+    // Charge allocation and old-gen growth, record write barrier, and swap the items buffer.
     let at = h.objs.index(id)
-    charge(mut h, items.len() / 4)
+    let old_len = h.objs.slots[at].value.items.len()
+    let new_len = items.len()
+    charge(mut h, new_len / 4)
     wb_obj_row(mut h, at)
+    if new_len > old_len { charge_old_obj(mut h, at, new_len - old_len) }
     h.objs.slots[at].value.items = move items
 }
 
@@ -633,8 +650,8 @@ priv fn set_proto(mut h: Heap, id: ObjId, proto: Option<ObjId>) {
     let at = h.objs.index(id)
     if proto is .Some(p) {
         let i = h.objs.index(p)
+        if h.objs.slots[i].value.flags & O_PROTO == 0 && h.objs.slots[i].gc & GC_OLD == 0 { h.extra_roots.push(p) }
         h.objs.slots[i].value.flags |= O_PROTO
-        if h.objs.slots[i].gc & GC_OLD == 0 { h.extra_roots.push(p) }
     }
     touch_proto(mut h, at)
     let s = h.objs.slots[at].value.shape
@@ -664,6 +681,7 @@ priv fn add_prop(mut h: Heap, id: ObjId, key: Key, v: Value, flags: Flags) {
     }
     touch_proto(mut h, at)
     wb_obj_val(mut h, at, v)
+    charge_old_obj(mut h, at, 1)
     h.objs.slots[at].value.slots.push(v)
 }
 

@@ -543,6 +543,7 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
                         charge(mut vm.heap, 1)
                         let v = vm.stack[base]
                         wb_obj_val(mut vm.heap, row, v)
+                        charge_old_obj(mut vm.heap, row, 1)
                         vm.heap.objs.slots[row].value.items.push(v)
                         return .Some(.Num((len + 1).to_f64()))
                     }

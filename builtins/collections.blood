@@ -264,7 +264,9 @@ priv fn table_put(mut vm: Vm, row: u32, k: Value, v: Value) {
     let i = ident(mut vm.heap, key)
     charge(mut vm.heap, 3)
     wb_map_row(mut vm.heap, row, key, v)
+    let prev_len = vm.heap.maps.rows[row].entries.len()
     map_put(mut vm.heap.maps.rows[row], i, key, v)
+    if vm.heap.maps.rows[row].entries.len() > prev_len { charge_old_map(mut vm.heap, row, 4) }
 }
 
 @inline(always)
@@ -735,8 +737,9 @@ priv fn check_weak_target(mut vm: Vm, code: Code, v: Value, what: str) fails { F
 priv fn add_to_kept_objects(mut vm: Vm, v: Value) {
     match v {
         .Object(o) => {
-            if vm.heap.objs.slots[o.slot].value.kept { return }
-            vm.heap.objs.slots[o.slot].value.kept = true
+            let at = vm.heap.objs.index(o)
+            if vm.heap.objs.slots[at].value.kept { return }
+            vm.heap.objs.slots[at].value.kept = true
         }
         .Symbol(s) => {
             if vm.heap.symbols[s.at].kept { return }

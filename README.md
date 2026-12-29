@@ -43,6 +43,9 @@ Features:
 - **TypeScript.** Run it without a build step. The parser skips the types and does not check them.
 - **Timers and `fetch`.** Turn them on for a session and back them with your own event loop.
 - **Snapshots.** Save a session as bytes and restore it later across runs.
+- **Ahead-of-time compilation.** Compile typed JavaScript or TypeScript to standalone Blood packages
+  and WebAssembly (`wasm32-unknown-unknown --emit cdylib`), falling back to precompiled bytecode for
+  dynamic code.
 - **Broad standard library.** Built-ins cover ECMAScript, `Intl`, URLs, `Blob`, events, Web Crypto
   digests and HMAC, streams, and Node's `Buffer`.
 - **Pure Blood engine.** The engine package has no C code and no external dependencies.
@@ -276,6 +279,43 @@ BloodJS accepts only syntax it can erase. Enums, namespaces that hold values, co
 properties, decorators, `import x = require(…)`, and `export =` are syntax errors. An `accessor` field becomes an
 ordinary field.
 
+### Ahead-of-time compilation (`bloodjs aot`)
+
+`bloodjs aot` compiles a JavaScript or TypeScript file into a standalone Blood package that you can
+build natively or to WebAssembly (`wasm32-unknown-unknown --emit cdylib`):
+
+```sh
+# Emit a native executable package
+bloodjs aot program.ts -o out_pkg --package my_prog
+cd out_pkg && blood build --release -o my_prog
+
+# Emit a standalone WebAssembly library or reactor
+bloodjs aot module.ts -o out_wasm --package my_mod --wasm-cdylib \
+  --import-module host --export-prefix app_
+blood build my_mod --target wasm32-unknown-unknown --emit cdylib --release --lto=full -o my_mod.wasm
+```
+
+BloodJS chooses between two code generation modes automatically:
+
+- **Typed mode.** When every type is known (from TypeScript annotations or local inference), `bloodjs
+  aot` emits plain Blood structs, unboxed numbers, and loops with no VM dependency. On `aot/sim_bench.ts`
+  (60,000 ticks), the resulting `wasm32-unknown-unknown` module is under 50 KB raw WASM.
+- **Hybrid mode.** When a program uses dynamic JavaScript features or declares a binary reactor ABI,
+  `bloodjs aot` precompiles the module to BloodJS bytecode ahead of time and links `js.AotRuntime`
+  with zero runtime parsing.
+
+For WebAssembly reactors (`--wasm-cdylib`):
+
+- `declare function foo(data: Uint8Array): number` and `declare function bar(data: Uint8Array): void`
+  become direct zero-copy WASM imports from `--import-module` (default `env`) routed through
+  `js.Host.call_bytes`.
+- `export function handle(size: number): Uint8Array` becomes a WASM `@export` prefixed by
+  `--export-prefix` returning `(ptr << 32) | len` in linear memory, paired with `_initialize` and
+  `memory`.
+
+Run `aot/check.sh` to verify the interpreter-vs-AOT differential checksum and the WASM size and speed
+ratchets.
+
 ### Snapshots
 
 ```blood
@@ -327,6 +367,7 @@ The engine is a single Blood package at the repository root, organized by direct
 | `snapshot.blood` | `Session.save` and `Session.restore` |
 | `syntax/` | lexer, parser, AST, text, and numbers |
 | `compile/` | scope resolution and bytecode generation |
+| `aot/` | typed IR, Blood/WASM emitter, `AotRuntime`, bytecode packing, and CI ratchets |
 | `vm/` | interpreter, `js.Limits`, calls, properties, coroutines, and jobs |
 | `heap/` | values, object shapes, and the garbage collector |
 | `builtins/` | standard library |

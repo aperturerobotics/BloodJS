@@ -237,8 +237,9 @@ export function on_msg(size: number): Uint8Array {
     } }
     let tir = lower_tir(ast)
     let opts = EmitOptions { package_name: "demo_reactor", script_export: .None, emit_main: false, import_module: .Some("myhost"), export_prefix: "demo_" }
-    let rc = emit_hybrid_reactor_c(tir, opts)
+    let rc = emit_hybrid_reactor_c(tir, [1u8, 2u8, 3u8], opts)
     std.test.assert_eq("reactor.c sets custom import_module", rc.contains("import_module(\"myhost\")"), true)
+    std.test.assert_eq("reactor.c embeds static bytecode", rc.contains("g_bloodjs_bytecode[3]"), true)
     let mf = emit_hybrid_manifest(tir, opts)
     std.test.assert_eq("manifest exports prefixed symbol", mf.contains("\"demo_on_msg\""), true)
 

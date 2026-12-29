@@ -428,3 +428,91 @@ export function on_msg(size: number): Uint8Array {
     std.test.assert_eq("emits bind_aot_kind with call_kind 1", code.contains("bind_aot_kind(\"readU16\", 0u32, 2u32, 0u8, 1u8)"), true)
     std.test.assert_eq("emits zero-copy [u8] slice param", code.contains("mut buf: [u8]"), true)
 }
+
+test "Stage 1 compile_to_blood_package emits pure typed Blood without Wasm reactor coupling" {
+    let src = r#"
+function fib(n: number): number {
+    if (n <= 1) return n;
+    return fib(n - 1) + fib(n - 2);
+}
+console.log(fib(10));
+"#
+    let pkg = compile_to_blood_package(src, false, BloodOptions { package_name: "fib_pkg" }) catch { e => {
+        std.test.assert_eq("compile_to_blood_package failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("package name", pkg.package_name, "fib_pkg")
+    std.test.assert_eq("typed mode", pkg.mode, .Typed)
+    std.test.assert_eq("zero dyn", pkg.dyn_count, 0)
+    std.test.assert_eq("manifest has main entry", pkg.manifest.contains("entry: \"fib_pkg.main\""), true)
+    std.test.assert_eq("manifest has no reactor.c", pkg.manifest.contains("reactor.c"), false)
+    std.test.assert_eq("source has namespace and main", pkg.source.contains("namespace fib_pkg") && pkg.source.contains("pub fn main()"), true)
+}
+
+test "Stage 1 compile_to_blood_package emits pure Blood hybrid package for dynamic JS without reactor.c" {
+    let src = r#"
+const obj = { a: 1, b: 2 };
+return Object.keys(obj).length;
+"#
+    let pkg = compile_to_blood_package(src, false, BloodOptions { package_name: "dyn_pkg" }) catch { e => {
+        std.test.assert_eq("compile_to_blood_package failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("hybrid mode", pkg.mode, .Hybrid)
+    std.test.assert_eq("manifest links js", pkg.manifest.contains("Dep { name: \"js\" }"), true)
+    std.test.assert_eq("manifest has no reactor.c", pkg.manifest.contains("reactor.c"), false)
+    std.test.assert_eq("source embeds inline bytecode", pkg.source.contains("priv fn bytecode() -> Vec<u8>"), true)
+    std.test.assert_eq("source has no ReactorBridge", pkg.source.contains("ReactorBridge"), false)
+}
+
+test "Stage 2 compile_to_wasm_package emits cdylib for typed script and reactor package for reactor ABI" {
+    let typed_src = "function add(a: number, b: number): number { return a + b; } add(1, 2);"
+    let typed_pkg = compile_to_wasm_package(typed_src, false, WasmOptions { package_name: "typed_wasm" }) catch { e => {
+        std.test.assert_eq("compile_to_wasm_package typed failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("typed wasm mode", typed_pkg.mode, .Typed)
+    std.test.assert_eq("typed wasm not reactor", typed_pkg.uses_reactor, false)
+    std.test.assert_eq("typed wasm no reactor_c", typed_pkg.reactor_c is .None, true)
+    std.test.assert_eq("typed wasm exports default run", typed_pkg.source.contains("@export(\"run\")"), true)
+    std.test.assert_eq("typed wasm has empty caps", typed_pkg.manifest.contains("caps: []"), true)
+
+    let reactor_src = r#"
+declare function host_call(data: Uint8Array): number;
+export function handle(size: number): Uint8Array {
+    const buf = new Uint8Array(size);
+    host_call(buf);
+    return buf;
+}
+"#
+    let reactor_pkg = compile_to_wasm_package(
+        reactor_src, true,
+        WasmOptions { package_name: "rx_wasm", import_module: .Some("modlock"), export_prefix: "modlock_" }
+    ) catch { e => {
+        std.test.assert_eq("compile_to_wasm_package reactor failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("reactor mode is hybrid", reactor_pkg.mode, .Hybrid)
+    std.test.assert_eq("reactor flag set", reactor_pkg.uses_reactor, true)
+    std.test.assert_eq("reactor manifest lists reactor.c", reactor_pkg.manifest.contains("reactor.c"), true)
+    std.test.assert_eq("reactor manifest exports prefixed handle", reactor_pkg.manifest.contains("\"modlock_handle\""), true)
+    std.test.assert_eq("reactor source exports prefixed handle", reactor_pkg.source.contains("@export(\"modlock_handle\")"), true)
+    let .Some(rc) = reactor_pkg.reactor_c else {
+        std.test.assert_eq("reactor_c present", true, false)
+        return
+    }
+    std.test.assert_eq("reactor.c uses modlock import_module", rc.contains("import_module(\"modlock\")"), true)
+}
+
+test "Stage 2 wasm_build_args builds exact blood build flags" {
+    let cfg = WasmBuildConfig {
+        blood_bin: "blood", target: "wasm32-unknown-unknown", emit: "cdylib"
+        release: true, opt: .Some("s"), lto: .Some("thin")
+    }
+    let args = wasm_build_args(.Some("my_pkg"), "/tmp/out.wasm", cfg)
+    let expected: Vec<str> = [
+        "build", "my_pkg", "--target", "wasm32-unknown-unknown"
+        "--emit", "cdylib", "--release", "--opt", "s", "--lto", "thin", "-o", "/tmp/out.wasm"
+    ]
+    std.test.assert_eq("wasm_build_args exact match", args, expected)
+}

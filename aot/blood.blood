@@ -1,0 +1,980 @@
+/// Stage 1 AOT emitter: lowers a target-agnostic [[TirModule]] (and optional precompiled
+/// bytecode) into a pure Blood package (`package.blood` + `<pkg>.blood`) with zero WebAssembly
+/// reactor or `cdylib` coupling.
+namespace js
+
+/// BloodEmitMode describes whether Stage 1 emitted pure typed Blood or hybrid bytecode+native Blood.
+@derive(Copy, Eq, Show)
+pub enum BloodEmitMode {
+    /// Typed emits plain Blood structs, unboxed numbers, and loops with no VM dependency.
+    Typed
+    /// Hybrid embeds precompiled bytecode and native Blood helpers linked against `js.AotRuntime`.
+    Hybrid
+}
+
+/// BloodOptions configures Stage 1 JS/TS-to-Blood package emission.
+pub struct BloodOptions {
+    /// package_name is the emitted Blood package and namespace name.
+    pub package_name: str = "aot_mod"
+    /// emit_main controls whether `pub fn main()` with `Stdio`/`Clock` capabilities is emitted.
+    pub emit_main: bool = true
+    /// script_export is an optional `@export` symbol for top-level script execution when `emit_main` is false.
+    pub script_export: Option<str> = .Some("run")
+    /// link_runtime forces linking `js` (`AotRuntime`) even when `TirModule.dyn_count == 0`.
+    pub link_runtime: bool = false
+}
+
+/// BloodPackage is the Stage 1 output artifact representing one self-contained Blood package.
+pub struct BloodPackage {
+    /// package_name is the Blood package and namespace name.
+    pub package_name: str
+    /// mode records whether the package was emitted in typed or hybrid mode.
+    pub mode: BloodEmitMode
+    /// manifest is the generated `package.blood` manifest text.
+    pub manifest: str
+    /// source is the generated `<package_name>.blood` source text.
+    pub source: str
+    /// structs_count is the number of lowered TIR structs.
+    pub structs_count: u64
+    /// imports_count is the number of ambient host imports.
+    pub imports_count: u64
+    /// funcs_count is the number of lowered TIR functions.
+    pub funcs_count: u64
+    /// native_count is the number of hybrid native-eligible functions discovered in TIR.
+    pub native_count: u64
+    /// dyn_count is the number of dynamic fallback expressions encountered during TIR lowering.
+    pub dyn_count: u64
+}
+
+/// needs_dyn_runtime returns whether `m` needs `js.AotRuntime` linked for `.Dyn` values.
+priv fn needs_dyn_runtime(m: TirModule, opts: BloodOptions) -> bool {
+    if opts.link_runtime || m.dyn_count > 0 { return true }
+    for f in m.funcs {
+        if f.ret == T_DYN { return true }
+        for p in f.params { if p.ty == T_DYN { return true } }
+    }
+    false
+}
+
+/// Emitter holds mutable state while accumulating generated Blood source lines.
+priv struct Emitter {
+    /// buf stores the emitted source lines.
+    priv buf: Vec<str>
+    /// indent is the current indentation depth in 4-space levels.
+    priv indent: u32
+    /// tmp_seq is the monotonic counter for unique temporary variable names.
+    priv tmp_seq: u32
+    /// uses_dyn is true when `js.AotRuntime` is linked for `.Dyn` values.
+    priv uses_dyn: bool
+}
+
+/// compile_to_blood_package runs Stage 1 end-to-end from JS/TS `source` to a pure [[BloodPackage]].
+pub fn compile_to_blood_package(source: str, is_module: bool, opts: BloodOptions) -> BloodPackage fails { SyntaxError } {
+    // Parse and lower the source into target-agnostic Typed IR.
+    let ast = parse_typed(source, MAX_NESTING, is_module)?
+    let tir = lower_tir(ast)
+
+    // Precompile bytecode only when hybrid mode is required.
+    let packed: Option<Vec<u8>> = if tir.dyn_count > 0 || opts.link_runtime {
+        let compiled = compile_ts(source, MAX_NESTING.to_u64() * 8192, is_module)?
+        .Some(pack_module(compiled))
+    } else {
+        .None
+    }
+    emit_blood_package(tir, packed, opts)
+}
+
+/// emit_blood_package lowers `m` (and optional `packed` bytecode) into a structured [[BloodPackage]].
+pub fn emit_blood_package(m: TirModule, packed: Option<Vec<u8>>, opts: BloodOptions) -> BloodPackage {
+    // Compute summary metrics for the emitted package.
+    let native_count = hybrid_native_funcs(m).len()
+    let use_hybrid = m.dyn_count > 0 || opts.link_runtime || packed is .Some(_)
+
+    // Emit either hybrid bytecode+native Blood or pure typed Blood.
+    if use_hybrid {
+        let bytes = packed ?? []
+        let manifest = emit_hybrid_blood_manifest(m, opts)
+        let source = emit_hybrid_blood_source(m, bytes, opts)
+        return BloodPackage {
+            package_name: opts.package_name.clone(), mode: .Hybrid, manifest, source
+            structs_count: m.structs.len(), imports_count: m.imports.len()
+            funcs_count: m.funcs.len(), native_count, dyn_count: m.dyn_count.to_u64()
+        }
+    }
+    let manifest = emit_blood_manifest(m, opts)
+    let source = emit_blood_source(m, opts)
+    BloodPackage {
+        package_name: opts.package_name.clone(), mode: .Typed, manifest, source
+        structs_count: m.structs.len(), imports_count: m.imports.len()
+        funcs_count: m.funcs.len(), native_count, dyn_count: m.dyn_count.to_u64()
+    }
+}
+
+/// emit_blood_manifest emits a `package.blood` manifest for a pure typed Blood package from `m` and `opts`.
+pub fn emit_blood_manifest(m: TirModule, opts: BloodOptions) -> str {
+    // Collect exported and imported FFI symbol names.
+    let syms: Vec<str> = []
+    if opts.script_export is .Some(se) && !opts.emit_main { syms.push("\"$se\"") }
+    for f in m.funcs {
+        if f.export_name is .Some(en) { syms.push("\"$en\"") }
+    }
+    for imp in m.imports {
+        syms.push("\"${imp.name}\"")
+    }
+
+    // Assemble manifest clauses for capabilities, entry point, runtime dependency, and FFI symbols.
+    let caps = if opts.emit_main { "[.Clock, .Stdio]" } else { "[]" }
+    let entry_line = if opts.emit_main { "    entry: \"${opts.package_name}.main\"\n" } else { "" }
+    let deps_line = if needs_dyn_runtime(m, opts) { "    deps: [Dep { name: \"js\" }]\n" } else { "" }
+    let ffi_line = if syms.len() > 0 {
+        let joined = join_strs(syms, ", ")
+        "    ffi: Ffi { symbols: [$joined] }\n"
+    } else {
+        ""
+    }
+    "Package {\n    name: \"${opts.package_name}\"\n    version: \"0.1.0\"\n${entry_line}${deps_line}    caps: $caps\n${ffi_line}}\n"
+}
+
+/// emit_blood_source emits pure typed Blood source code for `m` under `opts`.
+pub fn emit_blood_source(m: TirModule, opts: BloodOptions) -> str {
+    // Emit header and inline numeric/formatting helpers.
+    let uses_dyn = needs_dyn_runtime(m, opts)
+    let e = Emitter { buf: [], indent: 0, tmp_seq: 0, uses_dyn }
+    emit_line(mut e, "/// Generated by BloodJS AOT.")
+    emit_line(mut e, "namespace ${opts.package_name}")
+    emit_line(mut e, "")
+    emit_helpers(mut e, opts.emit_main)
+
+    // Emit generic extern service for ambient `declare function` host imports.
+    if m.imports.len() > 0 {
+        emit_host_imports_service(mut e, m)
+    }
+
+    // Emit structs, functions, and top-level script entrypoint.
+    for s in m.structs { emit_struct(mut e, m, s) }
+    for i in 0..m.funcs.len() { emit_func(mut e, m, i.to_u32()) }
+    emit_top_level(mut e, m, opts)
+    "${join_strs(e.buf, "\n")}\n"
+}
+
+/// emit_hybrid_blood_manifest emits a `package.blood` manifest for a non-reactor hybrid Blood package linking `js`.
+pub fn emit_hybrid_blood_manifest(m: TirModule, opts: BloodOptions) -> str {
+    // Format capabilities, optional main entry, and optional script export symbol.
+    let _ = m
+    let caps = if opts.emit_main { "[.Clock, .Stdio]" } else { "[]" }
+    let entry_line = if opts.emit_main { "    entry: \"${opts.package_name}.main\"\n" } else { "" }
+    let ffi_line = if opts.script_export is .Some(se) && !opts.emit_main {
+        "    ffi: Ffi { symbols: [\"$se\"] }\n"
+    } else {
+        ""
+    }
+    "Package {\n    name: \"${opts.package_name}\"\n    version: \"0.1.0\"\n${entry_line}    deps: [Dep { name: \"js\" }]\n    caps: $caps\n${ffi_line}}\n"
+}
+
+/// emit_hybrid_blood_source emits a pure Blood hybrid module embedding precompiled `packed` bytecode and native helpers.
+pub fn emit_hybrid_blood_source(m: TirModule, packed: [u8], opts: BloodOptions) -> str {
+    // Emit module header and native-eligible Blood helper functions.
+    let native_ids = hybrid_native_funcs(m)
+    let (native_fns, _, _, _) = emit_hybrid_native_helpers(m, native_ids)
+    let lines: Vec<str> = [
+        "/// Generated by BloodJS AOT (hybrid precompiled bytecode + ${native_ids.len()} native functions)."
+        "namespace ${opts.package_name}"
+        ""
+    ]
+    for l in native_fns { lines.push(l.clone()) }
+
+    // Embed packed bytecode in pure Blood array chunks.
+    emit_inline_bytecode_fn(mut lines, packed)
+
+    // Emit optional exported script runner and `pub fn main()`.
+    emit_hybrid_entrypoints(mut lines, opts)
+    "${join_strs(lines, "\n")}\n"
+}
+
+/// emit_inline_bytecode_fn appends a pure Blood `bytecode() -> Vec<u8>` function containing `packed`.
+priv fn emit_inline_bytecode_fn(mut lines: Vec<str>, packed: [u8]) {
+    // Emit chunked array literals to stay within compiler expression limits.
+    lines.push("priv fn bytecode() -> Vec<u8> {")
+    lines.push("    let out: Vec<u8> = Vec.with_capacity(${packed.len()})")
+    let chunk = ""
+    for i in 0..packed.len() {
+        let b = packed[i]
+        chunk = if chunk.len() == 0 { "    for x in [${b}u8" } else { "${chunk}, ${b}u8" }
+        if (i + 1) % 32 == 0 || i + 1 == packed.len() {
+            lines.push("${chunk}] { out.push(x) }")
+            chunk = ""
+        }
+    }
+    lines.push("    out")
+    lines.push("}")
+    lines.push("")
+}
+
+/// emit_hybrid_entrypoints appends the optional `@export` runner and `pub fn main()` for a hybrid Blood package.
+priv fn emit_hybrid_entrypoints(mut lines: Vec<str>, opts: BloodOptions) {
+    // Emit optional `@export` runner when `emit_main` is disabled.
+    if opts.script_export is .Some(se) && !opts.emit_main {
+        lines.push("@export(\"$se\")")
+        lines.push("pub fn $se() -> i64 {")
+        lines.push("    provide { js.Host.Null } {")
+        lines.push("        let rt = js.AotRuntime.new(js.Limits {})")
+        lines.push("        match rt.run_packed(bytecode()) { .Returned(s) => s.len().to_i64(), _ => -1 }")
+        lines.push("    }")
+        lines.push("}")
+    }
+
+    // Emit native CLI `main()` entrypoint when requested.
+    if opts.emit_main {
+        lines.push("pub fn main() needs { std.sys.Stdio } {")
+        lines.push("    provide { js.Host.Null } {")
+        lines.push("        let rt = js.AotRuntime.new(js.Limits {})")
+        lines.push("        match rt.run_packed(bytecode()) {")
+        lines.push("            .Returned(s) => std.sys.Stdio.write_out(\"$$s\\n\") ?? ()")
+        lines.push("            .Threw { text, .. } => std.sys.Stdio.eprintln(\"Uncaught $$text\")")
+        lines.push("            _ => {}")
+        lines.push("        }")
+        lines.push("    }")
+        lines.push("}")
+    }
+}
+
+/// emit_hybrid_native_helpers emits native Blood functions for `native_ids` and returns
+/// `(fn_lines, scalar_disp_lines, bytes_disp_lines, bind_lines)`.
+priv fn emit_hybrid_native_helpers(m: TirModule, native_ids: [u32]) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>) {
+    // Return empty vectors when no functions qualify for native lowering.
+    let fn_lines: Vec<str> = []
+    let disp_lines: Vec<str> = []
+    let bytes_disp_lines: Vec<str> = []
+    let bind_lines: Vec<str> = []
+    if native_ids.len() == 0 { return (fn_lines, disp_lines, bytes_disp_lines, bind_lines) }
+
+    // Emit helpers and each native-eligible function body.
+    let e = Emitter { buf: [], indent: 0, tmp_seq: 0, uses_dyn: false }
+    emit_helpers(mut e, false)
+    for idx in native_ids { emit_func(mut e, m, idx) }
+    for line in e.buf { fn_lines.push(line.clone()) }
+
+    // Build `Host.call_aot` / `Host.call_aot_bytes` dispatch arms and `rt.bind_aot_kind` registrations.
+    for slot in 0..native_ids.len() {
+        let (is_bytes0, disp, bind) = emit_native_dispatch_entry(m, native_ids[slot], slot.to_u32())
+        if is_bytes0 { bytes_disp_lines.push(disp) } else { disp_lines.push(disp) }
+        bind_lines.push(bind)
+    }
+    (fn_lines, disp_lines, bytes_disp_lines, bind_lines)
+}
+
+/// emit_native_dispatch_entry builds one `call_aot`/`call_aot_bytes` dispatch arm and `bind_aot_kind` call.
+priv fn emit_native_dispatch_entry(m: TirModule, func_idx: u32, slot: u32) -> (bool, str, str) {
+    // Unbox incoming arguments to each parameter's native TIR type, passing leading bytes as `mut buf`.
+    let f = m.funcs[func_idx]
+    let is_bytes0 = f.params.len() > 0 && f.params[0].ty == T_BYTES
+    let args: Vec<str> = []
+    for pi in 0..f.params.len() {
+        let pty = f.params[pi].ty
+        if pi == 0 && is_bytes0 {
+            args.push("mut buf")
+        } else {
+            let an = if is_bytes0 { "a${pi - 1}" } else { "a$pi" }
+            if pty == T_I32 { args.push("js_to_i32($an)") }
+            else if pty == T_BOOL { args.push("($an != 0.0)") }
+            else { args.push(an) }
+        }
+    }
+
+    // Box the native return value back to f64 and encode its return and call kind tags.
+    let call = "${f.blood_name}(${join_strs(args, ", ")})"
+    let ret_expr = if f.ret == T_VOID {
+        "{ $call; 0.0 }"
+    } else if f.ret == T_BOOL {
+        "if $call { 1.0 } else { 0.0 }"
+    } else if f.ret == T_I32 {
+        "($call).to_f64()"
+    } else {
+        call
+    }
+    let disp = "        if slot == ${slot}u32 { return $ret_expr }"
+    let rk = if f.ret == T_BOOL { 1u8 } else if f.ret == T_VOID { 2u8 } else if f.ret == T_I32 { 3u8 } else { 0u8 }
+    let ck = if is_bytes0 { 1u8 } else { 0u8 }
+    let bind = "    let _ = rt.bind_aot_kind(\"${f.name}\", ${slot}u32, ${f.params.len()}u32, ${rk}u8, ${ck}u8)"
+    (is_bytes0, disp, bind)
+}
+
+/// emit_host_imports_service emits the `HostImports` extern service for ambient `declare function` imports.
+priv fn emit_host_imports_service(mut e: Emitter, m: TirModule) {
+    // Open the extern service declaration.
+    emit_line(mut e, "priv shareable extern service HostImports {")
+    e.indent += 1
+
+    // Emit one extern method per declared host import.
+    for imp in m.imports {
+        let pstrs: Vec<str> = []
+        for p in imp.params {
+            if p.ty == T_BYTES {
+                pstrs.push("@ptr mut ${p.name}: [u8], ${p.name}_len: u32")
+            } else {
+                pstrs.push("${p.name}: ${blood_type(e, m, p.ty)}")
+            }
+        }
+        let is_bytes_ret = imp.ret == T_F64 && imp.params.len() == 1 && imp.params[0].ty == T_BYTES
+        let ret = if imp.ret == T_VOID { "" } else if is_bytes_ret { " -> u32" } else { " -> ${blood_type(e, m, imp.ret)}" }
+        emit_line(mut e, "fn ${imp.name}(${join_strs(pstrs, ", ")})$ret = \"${imp.name}\";")
+    }
+
+    // Close the extern service declaration.
+    e.indent -= 1
+    emit_line(mut e, "}")
+    emit_line(mut e, "")
+}
+
+/// emit_helpers emits inline numeric, formatting, clock, and logging helpers used by generated Blood code.
+priv fn emit_helpers(mut e: Emitter, emit_main: bool) {
+    // Emit numeric conversion and formatting helpers.
+    emit_line(mut e, "@inline priv fn js_round(x: f64) -> f64 { std.f64.floor(x + 0.5) }")
+    emit_line(mut e, "@inline priv fn js_to_i32(x: f64) -> i32 { x.to_i64().to_i32() }")
+    emit_line(mut e, "@inline priv fn js_to_u32(x: f64) -> u32 { x.to_i64().to_u32() }")
+    emit_line(mut e, "@inline priv fn js_map_key(x: f64) -> u64 { if x == 0.0 { 0u64 } else { x.to_bits() } }")
+    emit_line(mut e, "priv fn js_fmt_num(x: f64) -> str {")
+    emit_line(mut e, "    let i = x.to_i64()")
+    emit_line(mut e, "    if i.to_f64() == x { \"$$i\" } else { \"$$x\" }")
+    emit_line(mut e, "}")
+
+    // Emit fixed-precision decimal formatter `Number.prototype.toFixed`.
+    emit_line(mut e, "priv fn js_to_fixed(x: f64, digits: f64) -> str {")
+    emit_line(mut e, "    let d = digits.to_i32()")
+    emit_line(mut e, "    if d <= 0 { return \"$${std.f64.floor(x + 0.5).to_i64()}\" }")
+    emit_line(mut e, "    let scale: f64 = 1.0")
+    emit_line(mut e, "    for _ in 0..d.to_u64() { scale = scale * 10.0 }")
+    emit_line(mut e, "    let scaled = std.f64.floor(x * scale + 0.5).to_i64()")
+    emit_line(mut e, "    let iscale = scale.to_i64()")
+    emit_line(mut e, "    let whole = scaled / iscale")
+
+    // Finish `js_to_fixed` and emit host clock/log shims according to `emit_main`.
+    emit_line(mut e, "    let frac = scaled - whole * iscale")
+    emit_line(mut e, "    if frac < 0 { frac = -frac }")
+    emit_line(mut e, "    \"$$whole.$$frac\"")
+    emit_line(mut e, "}")
+    if !emit_main {
+        emit_line(mut e, "@inline priv fn js_now_ms() -> f64 { 0.0 }")
+        emit_line(mut e, "@inline priv fn js_log(_s: str) {}")
+    } else {
+        emit_line(mut e, "@inline priv fn js_now_ms() -> f64 needs { std.sys.Clock } { std.time.wall_ns().to_f64() / 1_000_000.0 }")
+        emit_line(mut e, "@inline priv fn js_log(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(\"$$s\\n\") ?? () }")
+    }
+    emit_line(mut e, "")
+}
+
+/// emit_struct emits one [[TirStruct]] declaration.
+priv fn emit_struct(mut e: Emitter, m: TirModule, s: TirStruct) {
+    // Emit optional `@derive(Copy)` and format all typed struct fields.
+    if s.is_copy { emit_line(mut e, "@derive(Copy)") }
+    let parts: Vec<str> = []
+    for f in s.fields {
+        parts.push("${f.name}: ${blood_type(e, m, f.ty)}")
+    }
+    let body = join_strs(parts, ", ")
+    emit_line(mut e, "priv struct ${s.blood_name} { $body }")
+    emit_line(mut e, "")
+}
+
+/// emit_func emits one [[TirFunc]] declaration.
+priv fn emit_func(mut e: Emitter, m: TirModule, idx: u32) {
+    // Assemble parameter list including optional runtime handle and receiver struct.
+    let f = m.funcs[idx]
+    let pstrs: Vec<str> = []
+    if e.uses_dyn && f.export_name is .None { pstrs.push("mut __rt: js.AotRuntime") }
+    if f.owner_struct is .Some(sid) { pstrs.push("this_v: ${m.structs[sid].blood_name}") }
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        let is_zero_copy_bytes = !e.uses_dyn && f.export_name is .None && pi == 0 && p.ty == T_BYTES
+        let bty = if is_zero_copy_bytes { "[u8]" } else { blood_type(e, m, p.ty) }
+        if p.is_mut || is_zero_copy_bytes { pstrs.push("mut ${p.name}: $bty") } else { pstrs.push("_p_${p.name}: $bty") }
+    }
+
+    // Emit function attributes and signature header.
+    let ps = join_strs(pstrs, ", ")
+    let ret = if f.ret == T_VOID { "" } else { " -> ${blood_type(e, m, f.ret)}" }
+    let needs_host = if e.uses_dyn && f.export_name is .None { " needs { js.Host }" } else { "" }
+    let vis = if f.export_name is .Some(_) { "pub" } else { "priv" }
+    if f.export_name is .Some(en) { emit_line(mut e, "@export(\"$en\")") }
+    emit_line(mut e, "@overflow(wrap)")
+    emit_line(mut e, "$vis fn ${f.blood_name}($ps)$ret$needs_host {")
+    e.indent += 1
+
+    // Emit root mark, local parameter copies, body statements, and root release.
+    if e.uses_dyn && f.export_name is .None { emit_line(mut e, "let __rm = __rt.root_mark()") }
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        let is_zero_copy_bytes = !e.uses_dyn && f.export_name is .None && pi == 0 && p.ty == T_BYTES
+        if !p.is_mut && !is_zero_copy_bytes { emit_line(mut e, "let ${p.name} = _p_${p.name}") }
+    }
+    for st in f.body { emit_stmt(mut e, m, st) }
+    if e.uses_dyn && f.export_name is .None && f.ret == T_VOID { emit_line(mut e, "__rt.root_release(__rm)") }
+    e.indent -= 1
+    emit_line(mut e, "}")
+    emit_line(mut e, "")
+}
+
+/// emit_top_level emits the top-level script body, optional `@export` runner, and optional `pub fn main()`.
+priv fn emit_top_level(mut e: Emitter, m: TirModule, opts: BloodOptions) {
+    // Emit `run_script()` with the required capability clauses.
+    let needs_clause = if opts.emit_main {
+        if e.uses_dyn { " needs { js.Host, std.sys.Clock, std.sys.Stdio }" } else { " needs { std.sys.Clock, std.sys.Stdio }" }
+    } else if e.uses_dyn {
+        " needs { js.Host }"
+    } else {
+        ""
+    }
+    emit_line(mut e, "@overflow(wrap)")
+    emit_line(mut e, "priv fn run_script()$needs_clause {")
+    e.indent += 1
+    if e.uses_dyn {
+        emit_line(mut e, "let __rt = js.AotRuntime.new(js.Limits {})")
+        emit_line(mut e, "let __rm = __rt.root_mark()")
+    }
+    for st in m.top_stmts { emit_stmt(mut e, m, st) }
+
+    // Close `run_script()` and emit optional `@export` runner.
+    if e.uses_dyn { emit_line(mut e, "__rt.root_release(__rm)") }
+    e.indent -= 1
+    emit_line(mut e, "}")
+    emit_line(mut e, "")
+    if opts.script_export is .Some(se) && !opts.emit_main {
+        emit_line(mut e, "@export(\"$se\")")
+        emit_line(mut e, "pub fn $se() -> i64 {")
+        if e.uses_dyn { emit_line(mut e, "    provide { js.Host.Null } { run_script() }") } else { emit_line(mut e, "    run_script()") }
+        emit_line(mut e, "    0")
+        emit_line(mut e, "}")
+        emit_line(mut e, "")
+    }
+
+    // Emit `pub fn main()` when targeting a native executable.
+    if opts.emit_main {
+        emit_line(mut e, "pub fn main() needs { std.sys.Clock, std.sys.Stdio } {")
+        if e.uses_dyn { emit_line(mut e, "    provide { js.Host.Null } { run_script() }") } else { emit_line(mut e, "    run_script()") }
+        emit_line(mut e, "}")
+    }
+}
+
+/// blood_type maps a [[TirTypeId]] to its Blood type syntax.
+priv fn blood_type(e: Emitter, m: TirModule, ty: TirTypeId) -> str {
+    match m.types[ty.at] {
+        .Void => "()"
+        .Bool => "bool"
+        .I32 => "i32"
+        .F64 => "f64"
+        .Str => "str"
+        .Bytes => "Vec<u8>"
+        .Struct(sid) => m.structs[sid].blood_name.clone()
+        .Array(et) => "Vec<${blood_type(e, m, et)}>"
+        .Map { key, val } => "Map<${map_key_blood_type(m, key)}, ${blood_type(e, m, val)}>"
+        .Dyn => if e.uses_dyn { "js.Value" } else { "f64" }
+    }
+}
+
+/// map_key_blood_type maps a `Map` key [[TirTypeId]] to a `Hash`/`Eq`-capable Blood key type.
+priv fn map_key_blood_type(m: TirModule, ty: TirTypeId) -> str {
+    match m.types[ty.at] {
+        .F64 => "u64"
+        .I32 => "i32"
+        .Str => "str"
+        _ => "u64"
+    }
+}
+
+/// emit_map_key wraps a key expression for `Map` lookup/insert when the JS key is `f64`.
+priv fn emit_map_key(mut e: Emitter, m: TirModule, key: TirExprId) -> str {
+    let ks = emit_expr(mut e, m, key)
+    if m.types[m.exprs[key.at].ty.at] is .F64 { "js_map_key($ks)" } else { ks }
+}
+
+/// emit_stmt emits one [[TirStmt]].
+priv fn emit_stmt(mut e: Emitter, m: TirModule, st: TirStmt) {
+    match st {
+        .Empty => {}
+        .Let { name, ty, init } => {
+            let bty = blood_type(e, m, ty)
+            let rhs = emit_expr(mut e, m, init)
+            emit_line(mut e, "let $name: $bty = $rhs")
+        }
+        .Expr(ex_id) => {
+            let s = emit_expr(mut e, m, ex_id)
+            let ex = m.exprs[ex_id.at]
+            if ex.ty == T_VOID || ex.kind is .Assign { .. } | .ArrayPush { .. } | .MapSet { .. } | .ConsoleLog(_) {
+                emit_line(mut e, s)
+            } else {
+                emit_line(mut e, "let _ = $s")
+            }
+        }
+        .Return(opt) => {
+            if opt is .Some(ex) {
+                let s = emit_expr(mut e, m, ex)
+                emit_line(mut e, "return $s")
+            } else {
+                emit_line(mut e, "return")
+            }
+        }
+        .Break => emit_line(mut e, "break")
+        .Continue => emit_line(mut e, "continue")
+        .Block(list) => {
+            emit_line(mut e, "{")
+            e.indent += 1
+            for s in list { emit_stmt(mut e, m, s) }
+            e.indent -= 1
+            emit_line(mut e, "}")
+        }
+        .Multi(list) => {
+            for s in list { emit_stmt(mut e, m, s) }
+        }
+        .If { cond, yes, no } => {
+            let cs = emit_cond_expr(mut e, m, cond)
+            emit_line(mut e, "if $cs {")
+            e.indent += 1
+            for s in yes { emit_stmt(mut e, m, s) }
+            e.indent -= 1
+            if no.len() > 0 {
+                emit_line(mut e, "} else {")
+                e.indent += 1
+                for s in no { emit_stmt(mut e, m, s) }
+                e.indent -= 1
+            }
+            emit_line(mut e, "}")
+        }
+        .While { cond, body } => {
+            let cs = emit_cond_expr(mut e, m, cond)
+            emit_line(mut e, "while $cs {")
+            e.indent += 1
+            for s in body { emit_stmt(mut e, m, s) }
+            e.indent -= 1
+            emit_line(mut e, "}")
+        }
+        .DoWhile { body, cond } => {
+            emit_line(mut e, "loop {")
+            e.indent += 1
+            for s in body { emit_stmt(mut e, m, s) }
+            let cs = emit_cond_expr(mut e, m, cond)
+            emit_line(mut e, "if !($cs) { break }")
+            e.indent -= 1
+            emit_line(mut e, "}")
+        }
+        .For { init, cond, update, body } => {
+            emit_line(mut e, "{")
+            e.indent += 1
+            for s in init { emit_stmt(mut e, m, s) }
+            let cs = if cond is .Some(c) { emit_cond_expr(mut e, m, c) } else { "true" }
+            emit_line(mut e, "while $cs {")
+            e.indent += 1
+            for s in body { emit_stmt(mut e, m, s) }
+            if update is .Some(u) {
+                let us = emit_expr(mut e, m, u)
+                if m.exprs[u.at].kind is .Assign { .. } { emit_line(mut e, us) } else { emit_line(mut e, "let _ = $us") }
+            }
+            e.indent -= 1
+            emit_line(mut e, "}")
+            e.indent -= 1
+            emit_line(mut e, "}")
+        }
+        .ForOfArray { item, arr, mutates_item, body, .. } => {
+            let idx_name = next_tmp(mut e, "fi")
+            let arr_s = emit_expr(mut e, m, arr)
+            emit_line(mut e, "for $idx_name in 0..($arr_s).len() {")
+            e.indent += 1
+            emit_line(mut e, "let $item = ($arr_s)[$idx_name]")
+            for s in body { emit_stmt(mut e, m, s) }
+            if mutates_item { emit_line(mut e, "($arr_s)[$idx_name] = $item") }
+            e.indent -= 1
+            emit_line(mut e, "}")
+        }
+        .ForOfMap { key_name, val_name, map, body, .. } => {
+            let ms = emit_expr(mut e, m, map)
+            let kv = next_tmp(mut e, "mk")
+            emit_line(mut e, "for $kv in ($ms).keys_view() {")
+            e.indent += 1
+            if key_name is .Some(kn) { emit_line(mut e, "let $kn = $kv") }
+            if val_name is .Some(vn) { emit_line(mut e, "let $vn = ($ms).get_cloned($kv) ?? 0.0") }
+            for s in body { emit_stmt(mut e, m, s) }
+            e.indent -= 1
+            emit_line(mut e, "}")
+        }
+    }
+}
+
+/// emit_cond_expr emits a boolean condition expression, converting numeric truthiness to `!= 0.0`.
+priv fn emit_cond_expr(mut e: Emitter, m: TirModule, ex_id: TirExprId) -> str {
+    let s = emit_expr(mut e, m, ex_id)
+    if m.types[m.exprs[ex_id.at].ty.at] is .Bool { s } else { "($s != 0.0)" }
+}
+
+/// emit_expr emits one [[TirExprId]] as a Blood expression string.
+priv fn emit_expr(mut e: Emitter, m: TirModule, ex_id: TirExprId) -> str {
+    match m.exprs[ex_id.at].kind {
+        .Num(n) => fmt_f64_lit(n)
+        .Int(i) => "$i"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Str(s) => quote_str(s)
+        .Var(v) => v.clone()
+        .This => "this_v"
+        .Unary { op, arg } => {
+            let a = emit_expr(mut e, m, arg)
+            match op {
+                .Neg => "(-($a))"
+                .Plus => "($a)"
+                .Not => {
+                    let aty = m.exprs[arg.at].ty
+                    if aty == T_F64 { "(($a) == 0.0 || ($a).is_nan())" }
+                    else if aty == T_I32 { "(($a) == 0i32)" }
+                    else { "(!($a))" }
+                }
+                .BitNot => "((~js_to_i32($a)).to_f64())"
+                _ => "($a)"
+            }
+        }
+        .Binary { op, left, right } => emit_binary(mut e, m, op, left, right)
+        .Logical { op, left, right } => {
+            if op == .Nullish {
+                if m.exprs[left.at].kind is .MapGet { map, key, .. } {
+                    let ms = emit_expr(mut e, m, map)
+                    let ks = emit_map_key(mut e, m, key)
+                    let rs = emit_expr(mut e, m, right)
+                    return "(($ms).get_cloned($ks) ?? $rs)"
+                }
+            }
+            let ls = emit_cond_expr(mut e, m, left)
+            let rs = emit_cond_expr(mut e, m, right)
+            if op == .And { "($ls && $rs)" } else { "($ls || $rs)" }
+        }
+        .Cond { cond, yes, no } => {
+            let cs = emit_cond_expr(mut e, m, cond)
+            let ys = emit_expr(mut e, m, yes)
+            let ns = emit_expr(mut e, m, no)
+            "(if $cs { $ys } else { $ns })"
+        }
+        .Update { inc, prefix, arg } => {
+            let target = emit_expr(mut e, m, arg)
+            let delta = if inc { "1.0" } else { "-1.0" }
+            if prefix {
+                "{ $target = $target + $delta; $target }"
+            } else {
+                let old = next_tmp(mut e, "old")
+                "{ let $old = $target; $target = $old + $delta; $old }"
+            }
+        }
+        .Assign { op, target, value } => emit_assign(mut e, m, op, target, value)
+        .NewStruct { struct_id, fields } => {
+            let sname = m.structs[struct_id].blood_name
+            let parts: Vec<str> = []
+            for fi in fields {
+                let vs = emit_expr(mut e, m, fi.value)
+                parts.push("${fi.name}: $vs")
+            }
+            let body = join_strs(parts, ", ")
+            "$sname { $body }"
+        }
+        .NewArray { items, .. } => {
+            let parts: Vec<str> = []
+            for it in items { parts.push(emit_expr(mut e, m, it)) }
+            "[${join_strs(parts, ", ")}]"
+        }
+        .NewBytes(len_e) => {
+            let ls = emit_expr(mut e, m, len_e)
+            "Vec.filled(($ls).to_u64(), 0u8)"
+        }
+        .NewMap { .. } => "Map.new()"
+        .FieldGet { obj, field, .. } => "(${emit_expr(mut e, m, obj)}).$field"
+        .IndexGet { obj, idx } => {
+            let os = emit_expr(mut e, m, obj)
+            let is = emit_expr(mut e, m, idx)
+            if m.types[m.exprs[obj.at].ty.at] is .Bytes {
+                "(($os)[($is).to_u64()].to_f64())"
+            } else {
+                "($os)[($is).to_u64()]"
+            }
+        }
+        .Len(obj) => "(${emit_expr(mut e, m, obj)}).len().to_f64()"
+        .Call { func_id, args } => {
+            let f = m.funcs[func_id]
+            let parts: Vec<str> = []
+            if e.uses_dyn && f.export_name is .None { parts.push("mut __rt") }
+            for i in 0..args.len() {
+                let a = emit_expr(mut e, m, args[i])
+                if i < f.params.len() && f.params[i].is_mut { parts.push("mut $a") } else { parts.push(a) }
+            }
+            "${f.blood_name}(${join_strs(parts, ", ")})"
+        }
+        .ImportCall { import_id, args } => {
+            let imp = m.imports[import_id]
+            let parts: Vec<str> = []
+            let bytes_ret_u32 = imp.ret == T_F64 && imp.params.len() == 1 && imp.params[0].ty == T_BYTES
+            for i in 0..args.len() {
+                let a = emit_expr(mut e, m, args[i])
+                if i < imp.params.len() && imp.params[i].ty == T_BYTES {
+                    parts.push("mut $a, ($a).len().to_u32()")
+                } else {
+                    parts.push(a)
+                }
+            }
+            let call = "(provide { HostImports } { HostImports.${imp.name}(${join_strs(parts, ", ")}) })"
+            if bytes_ret_u32 { "($call).to_f64()" } else { call }
+        }
+        .MethodCall { obj, func_id, args } => {
+            let f = m.funcs[func_id]
+            let parts: Vec<str> = []
+            if e.uses_dyn && f.export_name is .None { parts.push("mut __rt") }
+            parts.push(emit_expr(mut e, m, obj))
+            for i in 0..args.len() {
+                let a = emit_expr(mut e, m, args[i])
+                if i < f.params.len() && f.params[i].is_mut { parts.push("mut $a") } else { parts.push(a) }
+            }
+            "${f.blood_name}(${join_strs(parts, ", ")})"
+        }
+        .ArrayPush { arr, val } => {
+            let as_s = emit_expr(mut e, m, arr)
+            let vs = emit_expr(mut e, m, val)
+            "($as_s).push($vs)"
+        }
+        .ArrayFilter { arr, elem_ty, param, body } => {
+            let as_s = emit_expr(mut e, m, arr)
+            let res = next_tmp(mut e, "flt")
+            let bty = blood_type(e, m, elem_ty)
+            let idx = "__idx_$param"
+            let cond = emit_cond_expr(mut e, m, body)
+            "{ let $res: Vec<$bty> = []; for $idx in 0..($as_s).len() { let $param = ($as_s)[$idx]; if $cond { $res.push($param) } }; $res }"
+        }
+        .ArraySome { arr, param, body, .. } => {
+            let as_s = emit_expr(mut e, m, arr)
+            let res = next_tmp(mut e, "any")
+            let idx = "__idx_$param"
+            let cond = emit_cond_expr(mut e, m, body)
+            "{ let $res = false; for $idx in 0..($as_s).len() { let $param = ($as_s)[$idx]; if $cond { $res = true; break } }; $res }"
+        }
+        .ArrayMap { arr, out_ty, param, body, .. } => {
+            let as_s = emit_expr(mut e, m, arr)
+            let res = next_tmp(mut e, "mp")
+            let bty = blood_type(e, m, out_ty)
+            let idx = "__idx_$param"
+            let val = emit_expr(mut e, m, body)
+            "{ let $res: Vec<$bty> = []; for $idx in 0..($as_s).len() { let $param = ($as_s)[$idx]; $res.push($val) }; $res }"
+        }
+        .ArrayJoin { arr, sep } => {
+            let as_s = emit_expr(mut e, m, arr)
+            let ss = emit_expr(mut e, m, sep)
+            let res = next_tmp(mut e, "jn")
+            let idx = next_tmp(mut e, "ji")
+            let av = next_tmp(mut e, "ja")
+            let elem_fmt = if m.types[m.exprs[arr.at].ty.at] is .Array(et) {
+                if m.types[et.at] is .Str { "$av[$idx]" } else { "js_fmt_num($av[$idx])" }
+            } else {
+                "js_fmt_num($av[$idx])"
+            }
+            "{ let $av = $as_s; let $res = \"\"; for $idx in 0..$av.len() { if $idx > 0 { $res = \"$${$res}$${$ss}\" }; $res = \"$${$res}$${$elem_fmt}\" }; $res }"
+        }
+        .MapGet { map, key, .. } => {
+            let ms = emit_expr(mut e, m, map)
+            let ks = emit_map_key(mut e, m, key)
+            "(($ms).get_cloned($ks) ?? 0.0)"
+        }
+        .MapSet { map, key, val } => {
+            let ms = emit_expr(mut e, m, map)
+            let ks = emit_map_key(mut e, m, key)
+            let vs = emit_expr(mut e, m, val)
+            "($ms).insert($ks, $vs)"
+        }
+        .MathCall { name, args } => emit_math(mut e, m, name, args)
+        .JsonStringify(arg) => emit_json_stringify(mut e, m, arg)
+        .Template { quasis, parts } => {
+            let tmp = next_tmp(mut e, "tpl")
+            let stmts: Vec<str> = ["let $tmp = \"\""]
+            for i in 0..quasis.len() {
+                if quasis[i].len() > 0 {
+                    let q = quote_str(quasis[i])
+                    stmts.push("$tmp = \"$${$tmp}$${$q}\"")
+                }
+                if i < parts.len() {
+                    let ps = emit_expr(mut e, m, parts[i])
+                    let val = if m.types[m.exprs[parts[i].at].ty.at] is .Str { ps } else { "js_fmt_num($ps)" }
+                    stmts.push("$tmp = \"$${$tmp}$${$val}\"")
+                }
+            }
+            "{ ${join_strs(stmts, "; ")}; $tmp }"
+        }
+        .PerfNow => "js_now_ms()"
+        .ConsoleLog(args) => {
+            let tmp = next_tmp(mut e, "log")
+            let stmts: Vec<str> = ["let $tmp = \"\""]
+            for i in 0..args.len() {
+                if i > 0 { stmts.push("$tmp = \"$${$tmp} \"") }
+                let s = emit_expr(mut e, m, args[i])
+                let val = if m.types[m.exprs[args[i].at].ty.at] is .Str { s } else { "js_fmt_num($s)" }
+                stmts.push("$tmp = \"$${$tmp}$${$val}\"")
+            }
+            "{ ${join_strs(stmts, "; ")}; js_log($tmp) }"
+        }
+        .ToFixed { val, digits } => {
+            let vs = emit_expr(mut e, m, val)
+            let ds = emit_expr(mut e, m, digits)
+            "js_to_fixed($vs, $ds)"
+        }
+        .IdentityEq { left, right, is_ne } => {
+            let op = if is_ne { "!=" } else { "==" }
+            "(__idx_$left $op __idx_$right)"
+        }
+        .DynUnsupported(_) => if e.uses_dyn { "js.Value.Undefined" } else { "0.0f64" }
+    }
+}
+
+/// emit_binary emits a binary operator expression with ECMAScript bitwise 32-bit semantics.
+priv fn emit_binary(mut e: Emitter, m: TirModule, op: BinaryOp, left: TirExprId, right: TirExprId) -> str {
+    let ls = emit_expr(mut e, m, left)
+    let rs = emit_expr(mut e, m, right)
+    match op {
+        .Add => "($ls + $rs)"
+        .Sub => "($ls - $rs)"
+        .Mul => "($ls * $rs)"
+        .Div => "($ls / $rs)"
+        .Mod => "($ls % $rs)"
+        .Lt => "($ls < $rs)"
+        .Le => "($ls <= $rs)"
+        .Gt => "($ls > $rs)"
+        .Ge => "($ls >= $rs)"
+        .Eq | .StrictEq => "($ls == $rs)"
+        .Ne | .StrictNe => "($ls != $rs)"
+        .BitAnd => "((js_to_i32($ls) & js_to_i32($rs)).to_f64())"
+        .BitOr => "((js_to_i32($ls) | js_to_i32($rs)).to_f64())"
+        .BitXor => "((js_to_i32($ls) ^ js_to_i32($rs)).to_f64())"
+        .Shl => "((js_to_i32($ls) << (js_to_i32($rs) & 31)).to_f64())"
+        .Shr => "((js_to_i32($ls) >> (js_to_i32($rs) & 31)).to_f64())"
+        .UShr => "((js_to_u32($ls) >> (js_to_u32($rs) & 31)).to_f64())"
+        _ => "($ls + $rs)"
+    }
+}
+
+/// emit_assign emits an assignment expression, including `Uint8Array` index stores and compound bitwise assignments.
+priv fn emit_assign(mut e: Emitter, m: TirModule, op: AssignOp, target: TirExprId, value: TirExprId) -> str {
+    if m.exprs[target.at].kind is .IndexGet { obj, idx } {
+        if m.types[m.exprs[obj.at].ty.at] is .Bytes {
+            let os = emit_expr(mut e, m, obj)
+            let is = emit_expr(mut e, m, idx)
+            let vs = emit_expr(mut e, m, value)
+            return "($os)[($is).to_u64()] = (js_to_u32($vs) & 255).to_u8()"
+        }
+    }
+    let ts = emit_expr(mut e, m, target)
+    let vs = emit_expr(mut e, m, value)
+    match op {
+        .Plain => "$ts = $vs"
+        .Binary(.Add) => "$ts = $ts + $vs"
+        .Binary(.Sub) => "$ts = $ts - $vs"
+        .Binary(.Mul) => "$ts = $ts * $vs"
+        .Binary(.Div) => "$ts = $ts / $vs"
+        .Binary(.BitOr) => "$ts = (js_to_i32($ts) | js_to_i32($vs)).to_f64()"
+        .Binary(.BitAnd) => "$ts = (js_to_i32($ts) & js_to_i32($vs)).to_f64()"
+        .Binary(.BitXor) => "$ts = (js_to_i32($ts) ^ js_to_i32($vs)).to_f64()"
+        .Binary(.Shl) => "$ts = (js_to_i32($ts) << (js_to_i32($vs) & 31)).to_f64()"
+        .Binary(.Shr) => "$ts = (js_to_i32($ts) >> (js_to_i32($vs) & 31)).to_f64()"
+        .Binary(.UShr) => "$ts = (js_to_u32($ts) >> (js_to_u32($vs) & 31)).to_f64()"
+        _ => "$ts = $vs"
+    }
+}
+
+/// emit_math emits a `Math.<name>(args)` intrinsic call.
+priv fn emit_math(mut e: Emitter, m: TirModule, name: str, args: [TirExprId]) -> str {
+    if args.len() == 1 {
+        let a = emit_expr(mut e, m, args[0])
+        if name == "sqrt" { return "std.f64.sqrt($a)" }
+        if name == "sin" { return "std.f64.sin($a)" }
+        if name == "cos" { return "std.f64.cos($a)" }
+        if name == "tan" { return "std.f64.tan($a)" }
+        if name == "round" { return "js_round($a)" }
+        if name == "floor" { return "std.f64.floor($a)" }
+        if name == "ceil" { return "std.f64.ceil($a)" }
+        if name == "abs" { return "std.f64.abs($a)" }
+        if name == "trunc" { return "std.f64.trunc($a)" }
+        if name == "sign" { return "(if ($a) > 0.0 { 1.0 } else if ($a) < 0.0 { -1.0 } else { $a })" }
+        if name == "log" { return "std.f64.ln($a)" }
+        if name == "exp" { return "std.f64.exp($a)" }
+    }
+    if args.len() == 2 {
+        let a = emit_expr(mut e, m, args[0])
+        let b = emit_expr(mut e, m, args[1])
+        if name == "min" { return "std.f64.min($a, $b)" }
+        if name == "max" { return "std.f64.max($a, $b)" }
+        if name == "pow" { return "std.f64.pow($a, $b)" }
+        if name == "atan2" { return "std.f64.atan2($a, $b)" }
+        if name == "imul" { return "((js_to_i32($a) * js_to_i32($b)).to_f64())" }
+        if name == "hypot" { return "std.f64.sqrt(($a) * ($a) + ($b) * ($b))" }
+    }
+    "0.0"
+}
+
+/// emit_json_stringify emits inline JSON serialization for a typed struct or primitive.
+priv fn emit_json_stringify(mut e: Emitter, m: TirModule, arg: TirExprId) -> str {
+    if m.types[m.exprs[arg.at].ty.at] is .Struct(sid) {
+        let tmp = next_tmp(mut e, "jsn")
+        let out = next_tmp(mut e, "jout")
+        let av = emit_expr(mut e, m, arg)
+        let stmts: Vec<str> = ["let $tmp = $av", "let $out = \"{\""]
+        let fields = m.structs[sid].fields
+        for i in 0..fields.len() {
+            let comma = if i > 0 { "," } else { "" }
+            let fref = "$tmp.${fields[i].name}"
+            if m.types[fields[i].ty.at] is .Str {
+                stmts.push("$out = \"$${$out}$comma\\\"${fields[i].name}\\\":\\\"$${$fref}\\\"\"")
+            } else {
+                stmts.push("$out = \"$${$out}$comma\\\"${fields[i].name}\\\":$${js_fmt_num($fref)}\"")
+            }
+        }
+        stmts.push("$out = \"$${$out}}\"")
+        return "{ ${join_strs(stmts, "; ")}; $out }"
+    }
+    let s = emit_expr(mut e, m, arg)
+    if m.types[m.exprs[arg.at].ty.at] is .Str { "\"\\\"$${$s}\\\"\"" } else { "js_fmt_num($s)" }
+}
+
+/// fmt_f64_lit formats an `f64` literal with an explicit `f64` suffix.
+priv fn fmt_f64_lit(n: f64) -> str {
+    let s = "$n"
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") { "${s}.0f64" } else { "${s}f64" }
+}
+
+/// quote_str escapes and quotes a Blood string literal.
+priv fn quote_str(s: str) -> str {
+    let out = "\""
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' { out = "${out}\\\"" }
+        else if c == '\\' { out = "${out}\\\\" }
+        else if c == '$' { out = "${out}$$" }
+        else if c == '\n' { out = "${out}\\n" }
+        else if c == '\r' { out = "${out}\\r" }
+        else if c == '\t' { out = "${out}\\t" }
+        else { out = "${out}${s[i..i + 1]}" }
+    }
+    "${out}\""
+}
+
+/// next_tmp allocates a unique temporary identifier with prefix `p`.
+priv fn next_tmp(mut e: Emitter, p: str) -> str {
+    let id = e.tmp_seq
+    e.tmp_seq += 1
+    "__${p}_$id"
+}
+
+/// emit_line appends one indented line to `e.buf`.
+priv fn emit_line(mut e: Emitter, line: str) {
+    if line.len() == 0 {
+        e.buf.push("")
+        return
+    }
+    let pad = "    ".repeat(e.indent.to_u64())
+    e.buf.push("$pad$line")
+}
+
+/// join_strs joins `parts` with `sep`.
+priv fn join_strs(parts: [str], sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out = "${out}${sep}" }
+        out = "${out}${parts[i]}"
+    }
+    out
+}

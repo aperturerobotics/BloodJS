@@ -24,3 +24,60 @@ test "a case says when it is TypeScript" {
     assert !case_limits("// TypeScript\nlet a", js.Limits {}).typescript
     assert case_limits("let a", js.Limits { typescript: true }).typescript
 }
+
+test "parse_aot_args parses Stage 1 blood subcommand" {
+    let .Ok(parsed) = parse_aot_args(["blood", "app.ts", "-o", "out_pkg", "--package", "my_app", "--no-main"]) else {
+        std.test.assert_eq("parse_aot_args blood succeeded", true, false)
+        return
+    }
+    std.test.assert_eq("subcmd is Blood", parsed.subcmd, .Blood)
+    std.test.assert_eq("input file", parsed.input, "app.ts")
+    std.test.assert_eq("out_path", parsed.out_path, .Some("out_pkg"))
+    std.test.assert_eq("pkg_name", parsed.pkg_name, .Some("my_app"))
+    std.test.assert_eq("emit_main disabled", parsed.emit_main, false)
+}
+
+test "parse_aot_args parses Stage 2 wasm subcommand and build options" {
+    let .Ok(parsed) = parse_aot_args([
+        "wasm", "pkg_dir", "-o", "out.wasm", "--package", "my_mod", "--workspace", "/repo"
+        "--blood-bin", "/usr/local/bin/blood", "--target", "wasm32-unknown-unknown"
+        "--opt", "s", "--lto", "thin", "--keep-blood", "stage_dir"
+    ]) else {
+        std.test.assert_eq("parse_aot_args wasm succeeded", true, false)
+        return
+    }
+    std.test.assert_eq("subcmd is Wasm", parsed.subcmd, .Wasm)
+    std.test.assert_eq("input dir", parsed.input, "pkg_dir")
+    std.test.assert_eq("out_path", parsed.out_path, .Some("out.wasm"))
+    std.test.assert_eq("pkg_name", parsed.pkg_name, .Some("my_mod"))
+    std.test.assert_eq("workspace_dir", parsed.workspace_dir, .Some("/repo"))
+    std.test.assert_eq("blood_bin", parsed.build_cfg.blood_bin, "/usr/local/bin/blood")
+    std.test.assert_eq("opt", parsed.build_cfg.opt, .Some("s"))
+    std.test.assert_eq("lto", parsed.build_cfg.lto, .Some("thin"))
+    std.test.assert_eq("keep_blood_dir", parsed.keep_blood_dir, .Some("stage_dir"))
+}
+
+test "parse_aot_args preserves legacy --wasm-cdylib flags" {
+    let .Ok(parsed) = parse_aot_args([
+        "entry.ts", "-o", "pkg_dir", "--package", "demo"
+        "--wasm-cdylib", "--import-module", "modlock", "--export-prefix", "modlock_"
+    ]) else {
+        std.test.assert_eq("parse_aot_args legacy succeeded", true, false)
+        return
+    }
+    std.test.assert_eq("subcmd is Legacy", parsed.subcmd, .Legacy)
+    std.test.assert_eq("wasm_cdylib enabled", parsed.wasm_cdylib, true)
+    std.test.assert_eq("import_module", parsed.import_module, .Some("modlock"))
+    std.test.assert_eq("export_prefix", parsed.export_prefix, "modlock_")
+}
+
+test "parse_manifest_package_name extracts package name from package.blood" {
+    let mf = "Package {\n    name: \"sim_bench_wasm\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
+    std.test.assert_eq("extracted package name", parse_manifest_package_name(mf), .Some("sim_bench_wasm"))
+}
+
+test "resolve_output_path anchors relative non-existent paths to cwd" {
+    std.test.assert_eq("relative path joined with cwd", resolve_output_path("out.wasm", "/tmp/work"), "/tmp/work/out.wasm")
+    std.test.assert_eq("nested relative path joined with cwd", resolve_output_path("dist/mod.wasm", "/tmp/work"), "/tmp/work/dist/mod.wasm")
+    std.test.assert_eq("absolute path preserved", resolve_output_path("/opt/out.wasm", "/tmp/work"), "/opt/out.wasm")
+}

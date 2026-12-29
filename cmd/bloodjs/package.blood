@@ -6,5 +6,5 @@ Package {
     deps: [Dep { name: "js" }]
     // `std.os.Libc` asks the kernel for a deeper stack.
     ffi: Ffi {}
-    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
 }

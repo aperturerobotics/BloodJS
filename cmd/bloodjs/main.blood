@@ -112,15 +112,26 @@ priv fn sleep_until(target_ns: u64) needs { std.sys.Clock } {
 }
 
 /// main parses CLI flags and dispatches to AOT codegen, conformance `--case` mode, or session execution.
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    // Initialize execution flags and limits.
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    // Dispatch the `aot` subcommand directly to the staged AOT CLI handler.
+    if std.sys.Env.arg(0) == .Some("aot") {
+        let aot_args: Vec<str> = []
+        let k: u64 = 1
+        while std.sys.Env.arg(k) is .Some(arg) {
+            aot_args.push(arg)
+            k += 1
+        }
+        return run_aot_cli(aot_args)
+    }
+
+    // Initialize execution flags and resource limits.
     let is_case = false
     let inline: Option<str> = .None
     let file = ""
     let limits = js.Limits {}
     let typescript = false
 
-    // Initialize AOT codegen flags and detect the leading `aot` subcommand.
+    // Initialize legacy `--aot` flag state.
     let aot_out: Option<str> = .None
     let aot_pkg = "aot_mod"
     let aot_module = false
@@ -128,10 +139,6 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
     let aot_export_prefix = ""
     let wasm_cdylib = false
     let i: u64 = 0
-    if std.sys.Env.arg(0) == .Some("aot") {
-        i = 1
-        aot_out = .Some("out")
-    }
 
     // Parse command-line flags and positional file argument.
     while std.sys.Env.arg(i) is .Some(a) {
@@ -226,80 +233,18 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
     let stack = std.os.raise_stack_limit(STACK)
     if stack > 0 { limits.stack = std.num.min(stack, STACK) }
     if aot_out is .Some(dir) {
-        let is_mod = aot_module || source.contains("export ") || source.contains("import ")
-        return run_aot(source, dir, aot_pkg, is_mod, wasm_cdylib, aot_import_mod, aot_export_prefix)
+        let aot_args = AotCliArgs {
+            subcmd: .Legacy, input: file, out_path: .Some(dir.clone()), pkg_name: .Some(aot_pkg)
+            is_module: aot_module, wasm_cdylib, import_module: aot_import_mod
+            export_prefix: aot_export_prefix
+        }
+        return run_aot_legacy(aot_args, dir)
     }
     if is_case {
         provide { HostStd } { run_case(source, move limits) }
     } else {
         run(source, entry_dir, move limits)
     }
-}
-
-/// run_aot compiles `source` through BloodJS's Typed IR and writes a generic Blood package into `out_dir`.
-priv fn run_aot(
-    source: str, out_dir: str, pkg_name: str, is_module: bool, wasm_cdylib: bool
-    import_module: Option<str>, export_prefix: str
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    // Parse and lower `source` into Typed IR and build emission options.
-    let ast = js.parse_typed(source, js.MAX_NESTING, is_module) catch { e => {
-        let (line, col) = js.line_col(source, e.pos)
-        std.sys.Stdio.eprintln("$line:$col: ${e.message}")
-        return 1
-    } }
-    let tir = js.lower_tir(ast)
-    let has_exports = false
-    for f in tir.funcs { if f.export_name is .Some(_) { has_exports = true } }
-    let script_export: Option<str> = if has_exports && wasm_cdylib { .None } else { .Some("run") }
-    let opts = js.EmitOptions {
-        package_name: pkg_name.clone(), script_export, emit_main: !wasm_cdylib
-        import_module: import_module.clone(), export_prefix: export_prefix.clone()
-    }
-
-    // Emit either hybrid bytecode+typed output or pure typed Blood output.
-    let manifest = ""
-    let code = ""
-    let reactor_c: Option<str> = .None
-    let mode = "typed"
-    if tir.dyn_count > 0 || (wasm_cdylib && js.has_reactor_abi(tir)) {
-        mode = "hybrid"
-        let compiled = js.compile_ts(source, js.MAX_NESTING.to_u64() * 8192, is_module) catch { e => {
-            let (line, col) = js.line_col(source, e.pos)
-            std.sys.Stdio.eprintln("$line:$col: ${e.message}")
-            return 1
-        } }
-        let packed = js.pack_module(compiled)
-        manifest = js.emit_hybrid_manifest(tir, opts)
-        code = js.emit_hybrid_blood(tir, packed, opts)
-        if wasm_cdylib && js.has_reactor_abi(tir) {
-            reactor_c = .Some(js.emit_hybrid_reactor_c(tir, packed, opts))
-        }
-    } else {
-        manifest = js.emit_package_manifest(tir, opts)
-        code = js.emit_blood(tir, opts)
-    }
-
-    // Write manifest, generated Blood source, and optional reactor C shim to `out_dir`.
-    if (try std.sys.Fs.make_dir_all(out_dir)) is .Err(_) {}
-    let mb: [u8] = manifest
-    if !((try std.sys.Fs.write("$out_dir/package.blood", mb.to_vec())) is .Ok(_)) {
-        std.sys.Stdio.eprintln("bloodjs: cannot write $out_dir/package.blood")
-        return 1
-    }
-    let cb: [u8] = code
-    if !((try std.sys.Fs.write("$out_dir/$pkg_name.blood", cb.to_vec())) is .Ok(_)) {
-        std.sys.Stdio.eprintln("bloodjs: cannot write $out_dir/$pkg_name.blood")
-        return 1
-    }
-    if reactor_c is .Some(rc) {
-        let rcb: [u8] = rc
-        if !((try std.sys.Fs.write("$out_dir/reactor.c", rcb.to_vec())) is .Ok(_)) {
-            std.sys.Stdio.eprintln("bloodjs: cannot write $out_dir/reactor.c")
-            return 1
-        }
-    }
-    std.sys.Stdio.eprintln("bloodjs aot ($mode): structs=${tir.structs.len()} imports=${tir.imports.len()} funcs=${tir.funcs.len()} native=${js.hybrid_native_funcs(tir).len()} dyn=${tir.dyn_count} -> $out_dir")
-    0
 }
 
 /// turn_limits constructs a per-turn `js.Limits` preserving configured caps and remaining wall-clock timeout.

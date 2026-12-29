@@ -281,19 +281,31 @@ ordinary field.
 
 ### Ahead-of-time compilation (`bloodjs aot`)
 
-`bloodjs aot` compiles a JavaScript or TypeScript file into a standalone Blood package that you can
-build natively or to WebAssembly (`wasm32-unknown-unknown --emit cdylib`):
+`bloodjs aot` compiles JavaScript or TypeScript in two modular stages:
+
+1. **Stage 1 (`aot/blood.blood`, `bloodjs aot blood`):** JS/TS -> pure Blood package (`package.blood` + `<pkg>.blood`), with zero WebAssembly coupling.
+2. **Stage 2 (`aot/wasm.blood`, `bloodjs aot wasm`):** Blood package (or JS/TS source) -> WebAssembly (`wasm32-unknown-unknown --emit cdylib`), adding reactor ABI packaging (`reactor.c`) when needed and invoking `blood build`.
 
 ```sh
-# Emit a native executable package
-bloodjs aot program.ts -o out_pkg --package my_prog
+# Stage 1 only: emit a standalone Blood package (for native builds or inspection)
+bloodjs aot blood program.ts -o out_pkg --package my_prog
 cd out_pkg && blood build --release -o my_prog
 
-# Emit a standalone WebAssembly library or reactor
+# Stage 2 only: compile an existing Blood package to WebAssembly
+bloodjs aot wasm out_pkg -o my_mod.wasm --opt s --lto thin
+
+# Composed Stage 1 -> Stage 2: compile JS/TS directly to WebAssembly
+bloodjs aot wasm module.ts -o my_mod.wasm --package my_mod \
+  --import-module host --export-prefix app_ --keep-blood out_wasm
+
+# Backwards-compatible legacy form: emit a Wasm-ready Blood package directory
 bloodjs aot module.ts -o out_wasm --package my_mod --wasm-cdylib \
   --import-module host --export-prefix app_
 blood build my_mod --target wasm32-unknown-unknown --emit cdylib --release --lto=full -o my_mod.wasm
 ```
+
+From Blood code, call `js.compile_to_blood_package` / `js.emit_blood_package` for Stage 1 and
+`js.compile_to_wasm_package` / `js.emit_wasm_package` / `js.wasm_build_args` for Stage 2.
 
 BloodJS chooses between two code generation modes automatically:
 

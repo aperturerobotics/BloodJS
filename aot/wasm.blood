@@ -1,0 +1,446 @@
+/// Stage 2 AOT target packaging: WebAssembly reactor ABI detection, `reactor.c` C bridge
+/// emission, Wasm `cdylib` package assembly, and `blood build` target configuration.
+namespace js
+
+/// WasmOptions configures Stage 2 WebAssembly target packaging from a [[TirModule]].
+pub struct WasmOptions {
+    /// package_name is the Blood package and namespace name.
+    pub package_name: str = "aot_mod"
+    /// script_export is an optional exported WASM symbol for top-level script execution.
+    pub script_export: Option<str> = .None
+    /// import_module is the WASM host import module name (defaults to `"env"`) for ambient imports.
+    pub import_module: Option<str> = .None
+    /// export_prefix is prepended to exported WASM reactor function names.
+    pub export_prefix: str = ""
+    /// link_runtime forces linking `js` (`AotRuntime`) even when `TirModule.dyn_count == 0`.
+    pub link_runtime: bool = false
+}
+
+/// WasmBuildConfig configures the `blood build` invocation that compiles a Blood package to WebAssembly.
+pub struct WasmBuildConfig {
+    /// blood_bin is the Blood compiler executable path or name.
+    pub blood_bin: str = "blood"
+    /// target is the LLVM target triple passed to `--target`.
+    pub target: str = "wasm32-unknown-unknown"
+    /// emit is the output artifact kind passed to `--emit`.
+    pub emit: str = "cdylib"
+    /// release enables `--release` optimization mode.
+    pub release: bool = true
+    /// opt is an optional optimization level passed to `--opt` (for example `"s"` or `"z"`).
+    pub opt: Option<str> = .None
+    /// lto is an optional LTO mode passed to `--lto` (for example `"full"` or `"thin"`).
+    pub lto: Option<str> = .Some("full")
+}
+
+/// WasmPackage is the Stage 2 output artifact ready to be compiled to WebAssembly with `blood build`.
+pub struct WasmPackage {
+    /// package_name is the Blood package and namespace name.
+    pub package_name: str
+    /// mode records whether the package uses typed or hybrid code generation.
+    pub mode: BloodEmitMode
+    /// uses_reactor is true when the package emits the stateful WASM reactor ABI and `reactor.c`.
+    pub uses_reactor: bool
+    /// manifest is the generated `package.blood` manifest text.
+    pub manifest: str
+    /// source is the generated `<package_name>.blood` source text.
+    pub source: str
+    /// reactor_c is the generated `reactor.c` C bridge when `uses_reactor` is true.
+    pub reactor_c: Option<str>
+    /// structs_count is the number of lowered TIR structs.
+    pub structs_count: u64
+    /// imports_count is the number of ambient host imports.
+    pub imports_count: u64
+    /// funcs_count is the number of lowered TIR functions.
+    pub funcs_count: u64
+    /// native_count is the number of hybrid native-eligible functions discovered in TIR.
+    pub native_count: u64
+    /// dyn_count is the number of dynamic fallback expressions encountered during TIR lowering.
+    pub dyn_count: u64
+}
+
+/// has_reactor_abi returns whether `m` declares ambient host imports or exported bytes-returning reactor functions.
+pub fn has_reactor_abi(m: TirModule) -> bool {
+    if m.imports.len() > 0 { return true }
+    for f in m.funcs { if f.export_name is .Some(_) && f.ret == T_BYTES { return true } }
+    false
+}
+
+/// wasm_build_args constructs the `blood` CLI argument list for compiling a Blood package to WebAssembly.
+pub fn wasm_build_args(package_name: Option<str>, out_path: str, cfg: WasmBuildConfig) -> Vec<str> {
+    // Start with `build` and optional package selector.
+    let args: Vec<str> = ["build"]
+    if package_name is .Some(pkg) && pkg.len() > 0 { args.push(pkg.clone()) }
+
+    // Append target, emit mode, and release flags.
+    args.push("--target")
+    args.push(cfg.target.clone())
+    args.push("--emit")
+    args.push(cfg.emit.clone())
+    if cfg.release { args.push("--release") }
+
+    // Append optional optimization, LTO, and output path flags.
+    if cfg.opt is .Some(o) && o.len() > 0 {
+        args.push("--opt")
+        args.push(o.clone())
+    }
+    if cfg.lto is .Some(l) && l.len() > 0 {
+        args.push("--lto")
+        args.push(l.clone())
+    }
+    args.push("-o")
+    args.push(out_path.clone())
+    args
+}
+
+/// has_explicit_exports returns whether `m` declares any `export function`.
+priv fn has_explicit_exports(m: TirModule) -> bool {
+    for f in m.funcs { if f.export_name is .Some(_) { return true } }
+    false
+}
+
+/// compile_to_wasm_package runs Stage 1 + Stage 2 packaging from JS/TS `source` to a [[WasmPackage]].
+pub fn compile_to_wasm_package(source: str, is_module: bool, opts: WasmOptions) -> WasmPackage fails { SyntaxError } {
+    // Parse and lower the source into target-agnostic Typed IR.
+    let ast = parse_typed(source, MAX_NESTING, is_module)?
+    let tir = lower_tir(ast)
+
+    // Default to exporting `"run"` for scripts that declare neither ES exports nor a reactor ABI.
+    let eff_opts = opts
+    if eff_opts.script_export is .None && !has_explicit_exports(tir) && !has_reactor_abi(tir) {
+        eff_opts.script_export = .Some("run")
+    }
+
+    // Precompile bytecode when dynamic fallbacks or the reactor ABI require hybrid execution.
+    let packed: Option<Vec<u8>> = if tir.dyn_count > 0 || eff_opts.link_runtime || has_reactor_abi(tir) {
+        let compiled = compile_ts(source, MAX_NESTING.to_u64() * 8192, is_module)?
+        .Some(pack_module(compiled))
+    } else {
+        .None
+    }
+    emit_wasm_package(tir, packed, eff_opts)
+}
+
+/// emit_wasm_package lowers `m` (and optional `packed` bytecode) into a WebAssembly-ready [[WasmPackage]].
+pub fn emit_wasm_package(m: TirModule, packed: Option<Vec<u8>>, opts: WasmOptions) -> WasmPackage {
+    // Emit the stateful WASM reactor package when `m` uses the binary reactor ABI.
+    if has_reactor_abi(m) {
+        let bytes = packed ?? []
+        let manifest = emit_wasm_reactor_manifest(m, opts)
+        let source = emit_wasm_reactor_blood(m, bytes, opts)
+        let reactor_c = emit_wasm_reactor_c(m, bytes, opts)
+        return WasmPackage {
+            package_name: opts.package_name.clone(), mode: .Hybrid, uses_reactor: true
+            manifest, source, reactor_c: .Some(reactor_c)
+            structs_count: m.structs.len(), imports_count: m.imports.len()
+            funcs_count: m.funcs.len(), native_count: hybrid_native_funcs(m).len()
+            dyn_count: m.dyn_count.to_u64()
+        }
+    }
+
+    // Otherwise delegate directly to Stage 1 with `emit_main: false` for a plain WASM cdylib.
+    let blood_opts = BloodOptions {
+        package_name: opts.package_name.clone(), emit_main: false
+        script_export: opts.script_export.clone(), link_runtime: opts.link_runtime
+    }
+    let pkg = emit_blood_package(m, packed, blood_opts)
+    WasmPackage {
+        package_name: pkg.package_name, mode: pkg.mode, uses_reactor: false
+        manifest: pkg.manifest, source: pkg.source, reactor_c: .None
+        structs_count: pkg.structs_count, imports_count: pkg.imports_count
+        funcs_count: pkg.funcs_count, native_count: pkg.native_count
+        dyn_count: pkg.dyn_count
+    }
+}
+
+/// emit_wasm_reactor_c emits the `reactor.c` C bridge for a stateful WASM reactor with static bytecode and imports.
+pub fn emit_wasm_reactor_c(m: TirModule, packed: [u8], opts: WasmOptions) -> str {
+    // Emit reactor handle storage, linear-memory address helper, and WASI clock/random shims.
+    let mod_name = opts.import_module ?? "env"
+    let lines: Vec<str> = [
+        "/* Generated by BloodJS AOT (generic WASM reactor bridge). */"
+        "#include <stdint.h>"
+        "static uint64_t g_reactor_handle = 0;"
+        "uint64_t bloodjs_reactor_get(void) { return g_reactor_handle; }"
+        "void bloodjs_reactor_set(uint64_t h) { g_reactor_handle = h; }"
+        "uint32_t bloodjs_bytes_addr(const uint8_t *p) { return (uint32_t)(uintptr_t)p; }"
+        "#ifdef __wasm__"
+        "__attribute__((import_module(\"wasi_snapshot_preview1\"), import_name(\"clock_time_get\")))"
+        "extern uint32_t __wasi_clock_time_get(uint32_t id, uint64_t precision, uint64_t *time);"
+        "__attribute__((import_module(\"wasi_snapshot_preview1\"), import_name(\"random_get\")))"
+        "extern uint32_t __wasi_random_get(uint8_t *buf, uint32_t len);"
+        "double bloodjs_now_ms(void) {"
+        "    uint64_t ns = 0;"
+        "    if (__wasi_clock_time_get(0u, 1000000ULL, &ns) != 0u) return 0.0;"
+        "    return (double)(ns / 1000000ULL);"
+        "}"
+        "uint32_t bloodjs_random_bytes(uint8_t *buf, uint32_t len) {"
+        "    return __wasi_random_get(buf, len) == 0u ? 1u : 0u;"
+        "}"
+        "#else"
+        "double bloodjs_now_ms(void) { return 0.0; }"
+        "uint32_t bloodjs_random_bytes(uint8_t *buf, uint32_t len) { (void)buf; (void)len; return 0u; }"
+        "#endif"
+        ""
+        "static const uint8_t g_bloodjs_bytecode[${packed.len()}] = {"
+    ]
+
+    // Emit the static packed bytecode byte array and copy accessor.
+    emit_reactor_c_bytecode(mut lines, packed)
+
+    // Emit WASM import_module/import_name wrappers for every declared ambient host import.
+    emit_reactor_c_imports(mut lines, m, mod_name)
+    "${join_strs(lines, "\n")}\n"
+}
+
+/// emit_reactor_c_bytecode appends the `g_bloodjs_bytecode` array body and copy functions to `lines`.
+priv fn emit_reactor_c_bytecode(mut lines: Vec<str>, packed: [u8]) {
+    // Emit 32 bytes per line for readability.
+    let chunk = ""
+    for i in 0..packed.len() {
+        let b = packed[i]
+        chunk = if chunk.len() == 0 { "    $b" } else { "$chunk,$b" }
+        if (i + 1) % 32 == 0 || i + 1 == packed.len() {
+            let tail = if i + 1 == packed.len() { "" } else { "," }
+            lines.push("$chunk$tail")
+            chunk = ""
+        }
+    }
+
+    // Close the static array and emit length/copy helpers.
+    lines.push("};")
+    lines.push("uint32_t bloodjs_bytecode_len(void) { return ${packed.len()}u; }")
+    lines.push("void bloodjs_bytecode_copy(uint8_t *dst, uint32_t n) {")
+    lines.push("    for (uint32_t i = 0; i < n; i++) dst[i] = g_bloodjs_bytecode[i];")
+    lines.push("}")
+    lines.push("")
+}
+
+/// emit_reactor_c_imports appends WASM import trampolines for each ambient import in `m`.
+priv fn emit_reactor_c_imports(mut lines: Vec<str>, m: TirModule, mod_name: str) {
+    for imp in m.imports {
+        let is_void = imp.ret == T_VOID
+        let ret_ty = if is_void { "void" } else { "uint32_t" }
+        lines.push("#ifdef __wasm__")
+        lines.push("__attribute__((import_module(\"$mod_name\"), import_name(\"${imp.name}\")))")
+        lines.push("extern $ret_ty __wasm_imp_${imp.name}(uint8_t *p, uint32_t n);")
+        if is_void {
+            lines.push("void bloodjs_imp_${imp.name}(uint8_t *p, uint32_t n) { __wasm_imp_${imp.name}(p, n); }")
+            lines.push("#else")
+            lines.push("void bloodjs_imp_${imp.name}(uint8_t *p, uint32_t n) { (void)p; (void)n; }")
+        } else {
+            lines.push("uint32_t bloodjs_imp_${imp.name}(uint8_t *p, uint32_t n) { return __wasm_imp_${imp.name}(p, n); }")
+            lines.push("#else")
+            lines.push("uint32_t bloodjs_imp_${imp.name}(uint8_t *p, uint32_t n) { (void)p; (void)n; return 0; }")
+        }
+        lines.push("#endif")
+    }
+}
+
+/// emit_wasm_reactor_manifest emits the `package.blood` manifest for a stateful WASM reactor package.
+pub fn emit_wasm_reactor_manifest(m: TirModule, opts: WasmOptions) -> str {
+    // Collect built-in reactor bridge symbols, ambient imports, and prefixed exports.
+    let syms: Vec<str> = [
+        "\"_initialize\""
+        "\"bloodjs_reactor_get\""
+        "\"bloodjs_reactor_set\""
+        "\"bloodjs_bytes_addr\""
+        "\"bloodjs_now_ms\""
+        "\"bloodjs_random_bytes\""
+        "\"bloodjs_bytecode_len\""
+        "\"bloodjs_bytecode_copy\""
+    ]
+    for imp in m.imports { syms.push("\"bloodjs_imp_${imp.name}\"") }
+    for f in m.funcs {
+        if f.export_name is .Some(en) { syms.push("\"${opts.export_prefix}$en\"") }
+    }
+    let joined = join_strs(syms, ", ")
+    let header = "Package {\n    name: \"${opts.package_name}\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"js\" }]\n    caps: []\n"
+    "${header}    ffi: Ffi {\n        symbols: [$joined]\n        common: Link { c_sources: [\"reactor.c\"] }\n    }\n}\n"
+}
+
+/// emit_wasm_reactor_blood emits the Blood wrapper module for a stateful WASM reactor linking `reactor.c` and `js`.
+pub fn emit_wasm_reactor_blood(m: TirModule, packed: [u8], opts: WasmOptions) -> str {
+    // Emit header and native-eligible Blood functions for hybrid dispatch.
+    let _ = packed
+    let native_ids = hybrid_native_funcs(m)
+    let (native_fns, native_disp, native_bytes_disp, native_binds) = emit_hybrid_native_helpers(m, native_ids)
+    let lines: Vec<str> = [
+        "/// Generated by BloodJS AOT (hybrid precompiled bytecode + ${native_ids.len()} native functions)."
+        "namespace ${opts.package_name}"
+        ""
+    ]
+    for l in native_fns { lines.push(l.clone()) }
+
+    // Emit reactor state struct, extern C bridge, bytecode loader, and host layer.
+    emit_reactor_state_and_bridge(mut lines, m)
+    emit_reactor_host_layer(mut lines, m, native_disp, native_bytes_disp)
+
+    // Emit lazy initializer, `_initialize`, and each prefixed WASM export.
+    emit_reactor_init_and_exports(mut lines, m, native_binds, opts.export_prefix)
+    "${join_strs(lines, "\n")}\n"
+}
+
+/// emit_reactor_state_and_bridge appends `ReactorState`, `ReactorBridge`, and `bytecode()` to `lines`.
+priv fn emit_reactor_state_and_bridge(mut lines: Vec<str>, m: TirModule) {
+    // Emit `ReactorState` caching `AotRuntime`, reply buffer, and exported JS function handles.
+    lines.push("priv struct ReactorState {")
+    lines.push("    rt: js.AotRuntime")
+    lines.push("    reply: Vec<u8>")
+    for f in m.funcs {
+        if f.export_name is .Some(en) { lines.push("    fn_$en: js.Value") }
+    }
+    lines.push("}")
+    lines.push("")
+
+    // Emit `ReactorBridge` extern declarations matching `reactor.c`.
+    lines.push("priv shareable extern service ReactorBridge {")
+    lines.push("    fn reactor_get() -> u64 = \"bloodjs_reactor_get\";")
+    lines.push("    fn reactor_set(h: u64) = \"bloodjs_reactor_set\";")
+    lines.push("    fn bytes_addr(@ptr data: [u8]) -> u32 = \"bloodjs_bytes_addr\";")
+    lines.push("    fn now_ms() -> f64 = \"bloodjs_now_ms\";")
+    lines.push("    fn random_bytes(@ptr mut buf: [u8], len: u32) -> u32 = \"bloodjs_random_bytes\";")
+    lines.push("    fn bytecode_len() -> u32 = \"bloodjs_bytecode_len\";")
+    lines.push("    fn bytecode_copy(@ptr mut dst: [u8], len: u32) = \"bloodjs_bytecode_copy\";")
+
+    // Emit import bindings and close `ReactorBridge`.
+    for imp in m.imports {
+        let ret = if imp.ret == T_VOID { "" } else { " -> u32" }
+        lines.push("    fn imp_${imp.name}(@ptr mut data: [u8], len: u32)$ret = \"bloodjs_imp_${imp.name}\";")
+    }
+    lines.push("}")
+    lines.push("")
+
+    // Emit the `bytecode()` copy helper.
+    lines.push("priv fn bytecode() -> Vec<u8> needs { ReactorBridge } {")
+    lines.push("    let n = ReactorBridge.bytecode_len().to_u64()")
+    lines.push("    let out: Vec<u8> = Vec.with_capacity(n)")
+    lines.push("    for _ in 0..n { out.push(0u8) }")
+    lines.push("    ReactorBridge.bytecode_copy(mut out, n.to_u32())")
+    lines.push("    out")
+    lines.push("}")
+    lines.push("")
+}
+
+/// emit_reactor_host_layer appends the `ReactorHost` implementation of `js.Host` to `lines`.
+priv fn emit_reactor_host_layer(mut lines: Vec<str>, m: TirModule, native_disp: [str], native_bytes_disp: [str]) {
+    // Emit clock and random methods backed by WASI via `ReactorBridge`.
+    lines.push("priv layer ReactorHost: js.Host needs { ReactorBridge } {")
+    lines.push("    fn log(_line: str) {}")
+    lines.push("    fn now_ms() -> f64 { ReactorBridge.now_ms() }")
+    lines.push("    fn random() -> f64 {")
+    lines.push("        let buf: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]")
+    lines.push("        if ReactorBridge.random_bytes(mut buf, 7u32) == 0u32 { return 0.5 }")
+    lines.push("        let x: u64 = 0u64")
+    lines.push("        for b in buf { x = (x << 8u64) | b.to_u64() }")
+
+    // Emit random_bytes and zero-copy `call_bytes` import routing.
+    lines.push("        (x >> 3u64).to_f64() / 9_007_199_254_740_992.0")
+    lines.push("    }")
+    lines.push("    fn random_bytes(n: u64) -> Option<Vec<u8>> {")
+    lines.push("        let out: Vec<u8> = Vec.with_capacity(n)")
+    lines.push("        for _ in 0..n { out.push(0u8) }")
+    lines.push("        if ReactorBridge.random_bytes(mut out, n.to_u32()) == 0u32 { return .None }")
+    lines.push("        .Some(out)")
+    lines.push("    }")
+
+    // Emit `call`, `call_bytes`, and optional native `call_aot` dispatch.
+    lines.push("    fn call(_name: str, _args: str) -> js.Reply { .Nothing }")
+    lines.push("    fn call_bytes(name: str, mut data: [u8]) -> u32 {")
+    for imp in m.imports {
+        if imp.ret == T_VOID {
+            lines.push("        if name == \"${imp.name}\" { ReactorBridge.imp_${imp.name}(mut data, data.len().to_u32()); return 0u32 }")
+        } else {
+            lines.push("        if name == \"${imp.name}\" { return ReactorBridge.imp_${imp.name}(mut data, data.len().to_u32()) }")
+        }
+    }
+    lines.push("        0u32")
+    lines.push("    }")
+
+    // Emit native scalar and zero-copy bytes AOT dispatch overrides when present.
+    if native_disp.len() > 0 {
+        lines.push("    fn call_aot(slot: u32, _argc: u32, a0: f64, a1: f64, a2: f64, a3: f64) -> f64 {")
+        for dl in native_disp { lines.push(dl.clone()) }
+        lines.push("        0.0")
+        lines.push("    }")
+    }
+    if native_bytes_disp.len() > 0 {
+        lines.push("    fn call_aot_bytes(slot: u32, mut buf: [u8], _argc: u32, a0: f64, a1: f64) -> f64 {")
+        for bdl in native_bytes_disp { lines.push(bdl.clone()) }
+        lines.push("        0.0")
+        lines.push("    }")
+    }
+    lines.push("}")
+    lines.push("")
+}
+
+/// emit_reactor_init_and_exports appends `ensure_reactor`, `_initialize`, and exported reactor entrypoints.
+priv fn emit_reactor_init_and_exports(mut lines: Vec<str>, m: TirModule, native_binds: [str], export_prefix: str) {
+    // Emit `ensure_reactor()` that initializes `AotRuntime`, binds native helpers, and caches exports.
+    lines.push("priv fn ensure_reactor() -> u64 needs { ReactorBridge } {")
+    lines.push("    let h = ReactorBridge.reactor_get()")
+    lines.push("    if h != 0u64 { return h }")
+    lines.push("    let rt = js.AotRuntime.new(js.Limits {})")
+    for imp in m.imports { lines.push("    rt.define_bytes_fn(\"${imp.name}\", ${imp.params.len()}u8)") }
+    lines.push("    provide { ReactorHost } {")
+    lines.push("        let _ = rt.run_packed(bytecode())")
+    lines.push("    }")
+
+    // Bind native AOT slots, box `ReactorState`, and emit `_initialize`.
+    for bl in native_binds { lines.push(bl.clone()) }
+    let init_fields: Vec<str> = ["rt: move rt", "reply: []"]
+    for f in m.funcs {
+        if f.export_name is .Some(en) {
+            lines.push("    let fn_$en = provide { ReactorHost } { rt.lookup_global(\"$en\") }")
+            init_fields.push("fn_$en")
+        }
+    }
+    lines.push("    let nh = std.hot.box_new<ReactorState>(ReactorState { ${join_strs(init_fields, ", ")} })")
+    lines.push("    ReactorBridge.reactor_set(nh)")
+    lines.push("    nh")
+    lines.push("}")
+    lines.push("")
+
+    // Emit `_initialize` and one prefixed `@export` wrapper per exported function.
+    lines.push("@export(\"_initialize\")")
+    lines.push("pub fn bloodjs_initialize() {")
+    lines.push("    provide { ReactorBridge } { let _ = ensure_reactor() }")
+    lines.push("}")
+    lines.push("")
+    for f in m.funcs {
+        if f.export_name is .Some(en) {
+            emit_reactor_export_fn(mut lines, en, "${export_prefix}$en")
+        }
+    }
+}
+
+/// emit_reactor_export_fn appends one `@export` WASM reactor function returning `(ptr << 32) | len`.
+priv fn emit_reactor_export_fn(mut lines: Vec<str>, en: str, sym: str) {
+    // Take the boxed `ReactorState`, invoke the cached JS export, and release per-call GC roots.
+    lines.push("@export(\"$sym\")")
+    lines.push("pub fn bloodjs_export_$en(size: u32) -> u64 {")
+    lines.push("    provide { ReactorBridge } {")
+    lines.push("        let h = ensure_reactor()")
+    lines.push("        let .Some(s) = std.hot.try_box_take<ReactorState>(h) else { return 0u64 }")
+    lines.push("        defer { std.hot.box_put<ReactorState>(h, move s) }")
+    lines.push("        let mark = s.rt.root_mark()")
+    lines.push("        provide { ReactorHost } {")
+
+    // Read the returned Uint8Array into the reusable reply buffer.
+    lines.push("            let res = s.rt.call_value(s.fn_$en, [.Num(size.to_f64())])")
+    lines.push("            if res is .Some(rv) {")
+    lines.push("                if !s.rt.read_bytes_into(rv, mut s.reply) { s.reply.clear() }")
+    lines.push("            } else {")
+    lines.push("                s.reply.clear()")
+    lines.push("            }")
+    lines.push("        }")
+
+    // Release per-call GC roots and return the packed linear-memory slice descriptor.
+    lines.push("        s.rt.root_release(mark)")
+    lines.push("        let n = s.reply.len().to_u32()")
+    lines.push("        if n == 0u32 { return 0u64 }")
+    lines.push("        let addr = ReactorBridge.bytes_addr(s.reply)")
+    lines.push("        (addr.to_u64() << 32u64) | n.to_u64()")
+    lines.push("    }")
+    lines.push("}")
+    lines.push("")
+}

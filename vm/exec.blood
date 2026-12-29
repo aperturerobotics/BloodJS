@@ -334,19 +334,9 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     let n = vm.stack.len()
                     if vm.stack[n - 2] is .Num(x) {
                         if vm.stack[n - 1] is .Num(y) {
-                            if b == .Eq {
-                                let _ = pop(mut vm)
-                                vm.stack[n - 2] = .Bool(x == y)
-                                continue
-                            }
-                            if b == .Ne {
-                                let _ = pop(mut vm)
-                                vm.stack[n - 2] = .Bool(x != y)
-                                continue
-                            }
                             if !(b is .In | .InstanceOf) {
                                 let _ = pop(mut vm)
-                                vm.stack[n - 2] = .Num(num_op(b, x, y))
+                                vm.stack[n - 2] = num_result(b, x, y)
                                 continue
                             }
                         }
@@ -1031,7 +1021,7 @@ priv fn move_value(mut vm: Vm, from: u64, to: u64) {
     }
 }
 
-/// `x op y` for any operator but `in` and `instanceof`.
+/// num_result computes `x op y` inline for numeric arithmetic, bitwise, shift, and comparison operators.
 @inline(always)
 priv fn num_result(op: BinaryOp, x: f64, y: f64) -> Value {
     match op {
@@ -1040,9 +1030,18 @@ priv fn num_result(op: BinaryOp, x: f64, y: f64) -> Value {
         .Mul => .Num(x * y)
         .Div => .Num(x / y)
         .Mod => .Num(num_rem(x, y))
-        .BitAnd => .Num((to_int32(x) & to_int32(y)).to_f64())
-        .BitOr => .Num((to_int32(x) | to_int32(y)).to_f64())
-        .BitXor => .Num((to_int32(x) ^ to_int32(y)).to_f64())
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {
+            let a = to_int32(x)
+            let b = to_int32(y)
+            match op {
+                .BitAnd => .Num((a & b).to_f64())
+                .BitOr => .Num((a | b).to_f64())
+                .BitXor => .Num((a ^ b).to_f64())
+                .Shl => .Num((a.to_u32() << (b.to_u32() & 31)).to_i32().to_f64())
+                .Shr => .Num((a >> (b.to_u32() & 31).to_i32()).to_f64())
+                _ => .Num((a.to_u32() >> (b.to_u32() & 31)).to_f64())
+            }
+        }
         .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe | .Eq | .Ne => .Bool(num_test(op, x, y))
         _ => .Num(num_op(op, x, y))
     }
@@ -1157,10 +1156,42 @@ priv fn bit_not_slow(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     set_top(mut vm, r)
 }
 
-/// Joins the top `n` values as strings, converting each in place.
+/// join_parts joins the top `n` values as strings, writing primitive numbers directly into the builder when short.
 priv fn join_parts(mut vm: Vm, code: Code, n: u64) needs { Host } fails { Fault } {
-    // Convert all `n` operands to strings in place and handle trivial 1-part or empty-side 2-part concats.
+    // Fast-path short primitive template literals without allocating intermediate heap strings for numbers.
     let at = vm.stack.len() - n
+    if n >= 2 {
+        let est: u64 = 0
+        let all_prim = for i in at..at + n {
+            match vm.stack[i] {
+                .Str(s) => est += str_len(vm.heap, s)
+                .Num(_) => est += 24
+                .Bool(_) => est += 5
+                .Null => est += 4
+                .Undefined | .Hole => est += 9
+                _ => break false
+            }
+            if est >= 256 { break false }
+        } else { true }
+        if all_prim {
+            let out = TextBuilder.new()
+            for i in at..at + n {
+                match vm.stack[i] {
+                    .Str(s) => out.push_text(flat_text(mut vm, s))
+                    .Num(x) => out.push_number(x)
+                    .Bool(b) => out.push_str(if b { "true" } else { "false" })
+                    .Null => out.push_str("null")
+                    _ => out.push_str("undefined")
+                }
+            }
+            let r = add_str(mut vm.heap, out.finish())
+            vm.stack.truncate(at)
+            push(mut vm, .Str(r))
+            return
+        }
+    }
+
+    // Convert all `n` operands to strings in place and handle trivial 1-part or empty-side 2-part concats.
     for i in at..at + n {
         let v = vm.stack[i]
         if !(v is .Str(_)) { vm.stack[i] = .Str(to_str(mut vm, code, v)?) }
@@ -1330,11 +1361,10 @@ priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: 
         if pe.shape == shape && pe.key == key.bits {
             if pe.slot < IC_SENTINEL {
                 let prev = vm.ics[ic]
-                if prev.shape != 0 && prev.shape != shape && prev.to == 0 {
+                if prev.shape == 0 {
+                    vm.ics[ic] = Ic { shape, to: 0, slot: pe.slot, epoch: 0, holder: .None, shape2: 0, slot2: 0 }
+                } else if prev.shape != shape && prev.to == 0 && prev.shape2 == 0 {
                     vm.ics[ic] = Ic { shape: prev.shape, to: 0, slot: prev.slot, epoch: prev.epoch, holder: prev.holder, shape2: shape, slot2: pe.slot }
-                } else {
-                    let (s2, sl2): (u32, u32) = if prev.shape2 != 0 && prev.shape2 != shape && prev.slot2 < IC_SENTINEL { (prev.shape2, prev.slot2) } else { (0, 0) }
-                    vm.ics[ic] = Ic { shape, to: 0, slot: pe.slot, epoch: 0, holder: .None, shape2: s2, slot2: sl2 }
                 }
                 return vm.heap.objs.slots[row].value.slots[pe.slot]
             }
@@ -1430,12 +1460,31 @@ priv fn typed_getter_plain(mut vm: Vm, code: Code, o: ObjId, key: Key, want: Nat
     false
 }
 
-/// Replaces the object on top of the stack by its property.
+/// get_prop_slow resolves an inline-cache miss on top of the stack, fast-pathing polymorphic plain-object hits in `prop_cache`.
 @inline(never)
 priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } fails { Fault } {
-    // Dispatch object, string, and primitive property reads, populating inline caches where sound.
+    // Fast-path polymorphic 3+ shape plain-object reads directly from `Vm.prop_cache` without IC thrashing.
     let v = peek(vm, 0)
     let key = code_name(vm, code, name)
+    if v is .Object(o) && vm.ics[ic].shape2 != 0 {
+        let row = vm.heap.objs.index(o)
+        if vm.heap.objs.slots[row].value.kind is .Plain && vm.heap.objs.slots[row].value.flags & O_LAZY == 0 {
+            let shape = vm.heap.objs.slots[row].value.shape
+            let pe = vm.prop_cache[prop_cache_index(shape, key)]
+            if pe.shape == shape && pe.key == key.bits {
+                if pe.slot < IC_SENTINEL {
+                    set_top(mut vm, vm.heap.objs.slots[row].value.slots[pe.slot])
+                    return
+                }
+                if pe.slot == IC_MISSING && pe.epoch == vm.heap.epoch {
+                    set_top(mut vm, .Undefined)
+                    return
+                }
+            }
+        }
+    }
+
+    // Dispatch object, string, and primitive property reads, populating inline caches where sound.
     let r = match v {
         .Object(o) => {
             if key == K_LENGTH {
@@ -1894,13 +1943,19 @@ priv fn template_object(mut vm: Vm, code: Code, at: u32) -> ObjId {
 
 // Leaving frames.
 
-/// Returns the top of the stack from the running frame; whether that was an entry frame.
+/// leave_frame returns the top of the stack from the running frame and reports whether it was an entry frame.
 @inline(always)
 priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
     let n = vm.frames.len() - 1
     let at = vm.frames[n].proto
     let to = vm.frames[n].base.to_u64() - 2
-    if proto_is_async(vm, code, at) || proto_is_generator(vm, code, at) || !(vm.frames[n].new_target is .Undefined) {
+    let special = if is_dyn(at) {
+        let di = at & DYN_MASK
+        vm.dyn_code.protos[di].is_async || vm.dyn_code.protos[di].is_generator
+    } else {
+        code.protos[at].is_async || code.protos[at].is_generator
+    }
+    if special || !(vm.frames[n].new_target is .Undefined) {
         return leave_frame_special(mut vm, code, n, at, to)?
     }
     let entry = vm.frames[n].entry

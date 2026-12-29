@@ -305,8 +305,8 @@ pub fn TextBuilder.push_scalar(mut b: TextBuilder, c: u32) {
     b.push_unit((0xdc00 + (v & 0x3ff)).to_u16())
 }
 
-/// Appends `s`, which is known to be ASCII.
-@inline
+/// push_ascii appends ASCII string `s` to `b`.
+@inline(always)
 priv fn push_ascii(mut b: TextBuilder, s: str) {
     if !b.is_wide {
         b.ascii.push(s)
@@ -316,10 +316,12 @@ priv fn push_ascii(mut b: TextBuilder, s: str) {
     for x in bytes { b.wide.push(x.to_u16()) }
 }
 
-/// Appends number `x` as JavaScript writes it.
+/// TextBuilder.push_number appends number `x` as JavaScript formats it.
+@inline
 pub fn TextBuilder.push_number(mut b: TextBuilder, x: f64) { if b.is_wide { push_ascii(mut b, num_to_str(x)) } else { push_num(mut b.ascii, x) } }
 
-/// Appends UTF-8 `s`.
+/// TextBuilder.push_str appends UTF-8 `s`.
+@inline
 pub fn TextBuilder.push_str(mut b: TextBuilder, s: str) {
     if is_ascii(s) {
         push_ascii(mut b, s)
@@ -329,6 +331,8 @@ pub fn TextBuilder.push_str(mut b: TextBuilder, s: str) {
     std.utf16.utf8_to_utf16_into(s, mut b.wide)
 }
 
+/// TextBuilder.push_text appends `t` to `b`.
+@inline
 pub fn TextBuilder.push_text(mut b: TextBuilder, t: Text) {
     match t {
         .Ascii(s) => push_ascii(mut b, s)
@@ -339,7 +343,8 @@ pub fn TextBuilder.push_text(mut b: TextBuilder, t: Text) {
     }
 }
 
-/// Appends units `from..to` of `t`.
+/// TextBuilder.push_range appends units `from..to` of `t`.
+@inline
 pub fn TextBuilder.push_range(mut b: TextBuilder, t: Text, from: u64, to: u64) {
     match t {
         .Ascii(s) => push_ascii(mut b, s[from..to])

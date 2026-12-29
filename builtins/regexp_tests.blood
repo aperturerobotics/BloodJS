@@ -52,3 +52,57 @@ test "Symbol.search reads exec once and restores lastIndex before result.index" 
         return [execGets, out, events];
     "#, r#"[1,2,["set:0","exec:abc","set:99","set:7","index:last=7"]]"#)
 }
+
+test "RegExp ASCII prefix scan, pure literal, and global match/replace fast paths" {
+    check(r#"
+        const text = "user_1@example.org ERR user_42@example.org ERR";
+        const reEmail = /user_(\d+)@example\.org/g;
+        const ids = [];
+        let m;
+        while ((m = reEmail.exec(text)) !== null) ids.push(m[1] + "@" + m.index);
+        const lit = /ERR/g;
+        const repPlain = text.replace(lit, "WARN");
+        const repSub = text.replace(/user_(\d+)/g, "[$1:$&]");
+        const matched = text.match(/user_\d+/g);
+        const sticky = /user_(\d+)/y;
+        sticky.lastIndex = 23;
+        const sm = sticky.exec(text);
+        const emptyG = "ab".replace(/(?:)/g, "-");
+        const want = JSON.stringify([
+            ["1@0", "42@23"],
+            0,
+            "user_1@example.org WARN user_42@example.org WARN",
+            "[1:user_1]@example.org ERR [42:user_42]@example.org ERR",
+            ["user_1", "user_42"],
+            "42",
+            "-a-b-"
+        ]);
+        const got = JSON.stringify([ids, lit.lastIndex, repPlain, repSub, matched, sm ? sm[1] : null, emptyG]);
+        return got === want;
+    "#, r#"true"#)
+}
+
+test "RegExp global fast paths require internal g flag when flags property is overridden" {
+    // Non-global RegExp with overridden flags="g" must execute builtin exec at index 0 per spec rather than advancing.
+    assert eval(
+        r#"const re = /a/; Object.defineProperty(re, "flags", { value: "g" }); return "aaa".match(re)"#,
+        Limits { steps: .Some(10_000) }
+    ) == "halted HaltKind.Steps"
+
+    assert eval(
+        r#"const re = /a/; Object.defineProperty(re, "flags", { value: "g" }); return "aaa".replace(re, "b")"#,
+        Limits { steps: .Some(10_000) }
+    ) == "halted HaltKind.Steps"
+
+    check(r#"
+        const re = /a/;
+        Object.defineProperty(re, "flags", { value: "g" });
+        const noMatch = "bbb".match(re);
+        const noRep = "bbb".replace(re, "x");
+        const sticky = /a/y;
+        Object.defineProperty(sticky, "flags", { value: "g" });
+        const stickyMatch = "aab".match(sticky);
+        const stickyRep = "aab".replace(sticky, "x");
+        return [noMatch, noRep, stickyMatch, stickyRep];
+    "#, r#"[null,"bbb",["a","a"],"xxb"]"#)
+}

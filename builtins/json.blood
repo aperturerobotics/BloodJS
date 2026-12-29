@@ -16,8 +16,25 @@ priv const JSON_DEPTH: u64 = 2000
 
 priv struct Reader { text: Text, at: u64 }
 
-/// A container being filled, with the key its next value goes under.
-@derive(Copy) priv struct Open { value: ObjId, is_array: bool, key: Key, record: Option<ObjId> }
+/// Open tracks a JSON container being filled, its next key, and any predicted transition shape.
+@derive(Copy) priv struct Open {
+    /// value is the array or object currently being populated.
+    value: ObjId
+    /// is_array records whether `value` is a JSON array.
+    is_array: bool
+    /// key is the property key for the next object field.
+    key: Key
+    /// next_shape caches the verified target shape id predicted by `guess_key`, or zero.
+    next_shape: u32
+    /// record holds the optional reviver source-record mirror container.
+    record: Option<ObjId>
+}
+
+/// JSON_POW10 stores exact IEEE 754 powers of ten `10^0..10^15` for fast exact decimal division.
+priv const JSON_POW10: [f64; 16] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+]
 
 priv fn json_parse(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let s = arg_str(mut vm, code, a, 0)?
@@ -61,7 +78,21 @@ priv fn json_raw_json(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     .Object(o)
 }
 
+/// json_space skips JSON whitespace in `r` using a tight ASCII byte scan when `r.text` is ASCII.
+@inline
 priv fn json_space(mut r: Reader) {
+    if r.text is .Ascii(s) {
+        let b: [u8] = s
+        let p = r.at
+        let n = b.len()
+        while p < n {
+            let c = b[p]
+            if c != ' ' && c != '\n' && c != '\r' && c != '\t' { break }
+            p += 1
+        }
+        r.at = p
+        return
+    }
     while r.at < r.text.len() {
         let u = r.text.unit(r.at)
         if !is_json_space(u) { return }
@@ -74,9 +105,15 @@ priv fn json_error(mut vm: Vm, code: Code, r: Reader) -> Fault {
     throw_error(mut vm, code, .SyntaxError, "JSON.parse received invalid JSON: JSON Parse error: ${json_mistake(r.text)}")
 }
 
-/// Reads one value. When `records`, a record of what was read comes with it, for [[revive]]: an array of a
-/// scalar's source and the scalar, or of an object and the records of what is in it, by key.
+/// parse_json reads one JSON value (and optional reviver record) from `r`.
 priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader, records: bool) -> (Value, Value) needs { Host } fails { Fault } {
+    // Fast-path ASCII JSON without per-character `Text` enum dispatch when no reviver records are requested.
+    if !records && r.text is .Ascii(src) {
+        let v = parse_json_ascii(mut vm, code, src, mut r)?
+        return (v, .Undefined)
+    }
+
+    // General UTF-16 / reviver-record JSON parser loop.
     let open: Vec<Open> = []
     while true {
         // Read a value, or open a container and read its first.
@@ -95,9 +132,9 @@ priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader, records: bool) -> (Val
             if r.at < r.text.len() && r.text.unit(r.at) == end {
                 r.at += 1
             } else {
-                let key = if u == '{' { json_key(mut vm, code, mut r, o)? } else { K_EMPTY }
+                let (key, next_shape) = if u == '{' { json_key(mut vm, code, mut r, o)? } else { (K_EMPTY, 0u32) }
                 let within: Option<ObjId> = if !records { .None } else if u == '[' { .Some(new_array(mut vm, [])) } else { .Some(add_obj(mut vm.heap, .None, .Plain)) }
-                open.push(Open { value: o, is_array: u == '[', key, record: within })
+                open.push(Open { value: o, is_array: u == '[', key, next_shape, record: within })
                 continue
             }
         } else {
@@ -119,8 +156,8 @@ priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader, records: bool) -> (Val
             }
             let o = open[n - 1].value
             charge(mut vm.heap, 1)
-            put_json(mut vm, code, open[n - 1], o, v)?
-            if open[n - 1].record is .Some(within) { put_json(mut vm, code, open[n - 1], within, record)? }
+            put_json(mut vm, code, open[n - 1], o, v, true)?
+            if open[n - 1].record is .Some(within) { put_json(mut vm, code, open[n - 1], within, record, false)? }
             if r.at >= r.text.len() { fail json_error(mut vm, code, r) }
             let c = r.text.unit(r.at)
             let is_array = open[n - 1].is_array
@@ -128,7 +165,9 @@ priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader, records: bool) -> (Val
                 r.at += 1
                 if !is_array {
                     json_space(mut r)
-                    open[n - 1].key = json_key(mut vm, code, mut r, o)?
+                    let (nk, ns) = json_key(mut vm, code, mut r, o)?
+                    open[n - 1].key = nk
+                    open[n - 1].next_shape = ns
                 }
                 break
             }
@@ -142,14 +181,167 @@ priv fn parse_json(mut vm: Vm, code: Code, mut r: Reader, records: bool) -> (Val
     (.Undefined, .Undefined)
 }
 
-/// Puts `v` in `into`, a container open as `p` or its record.
-priv fn put_json(mut vm: Vm, code: Code, p: Open, into: ObjId, v: Value) needs { Host } fails { Fault } {
+/// parse_json_ascii parses an ASCII JSON document without reviver records or per-byte `Text` enum dispatch.
+priv fn parse_json_ascii(mut vm: Vm, code: Code, src: str, mut r: Reader) -> Value needs { Host } fails { Fault } {
+    // Walk nested objects and arrays directly over ASCII slice `b` with a local cursor.
+    let b: [u8] = src
+    let nlen = b.len()
+    let open: Vec<Open> = []
+    while true {
+        let p = r.at
+        while p < nlen {
+            let ws = b[p]
+            if ws != ' ' && ws != '\n' && ws != '\r' && ws != '\t' { break }
+            p += 1
+        }
+        r.at = p
+        if p >= nlen { fail json_error(mut vm, code, r) }
+        let u = b[p]
+        let v: Value = .Undefined
+        if u == '{' || u == '[' {
+            if open.len() >= JSON_DEPTH { fail range_error(mut vm, code, "Maximum call stack size exceeded") }
+            p += 1
+            while p < nlen {
+                let ws = b[p]
+                if ws != ' ' && ws != '\n' && ws != '\r' && ws != '\t' { break }
+                p += 1
+            }
+            r.at = p
+            let o = if u == '[' { new_array(mut vm, []) } else { new_object(mut vm) }
+            v = .Object(o)
+            let end: u8 = if u == '[' { ']' } else { '}' }
+            if p < nlen && b[p] == end {
+                r.at = p + 1
+            } else {
+                let (key, next_shape) = if u == '{' { json_key_ascii(mut vm, code, src, b, mut r, o)? } else { (K_EMPTY, 0u32) }
+                open.push(Open { value: o, is_array: u == '[', key, next_shape, record: .None })
+                continue
+            }
+        } else {
+            v = json_scalar(mut vm, code, mut r)?
+        }
+
+        // Store the completed value into its enclosing container and close any finishing containers.
+        while true {
+            let n = open.len()
+            let sp = r.at
+            while sp < nlen {
+                let ws = b[sp]
+                if ws != ' ' && ws != '\n' && ws != '\r' && ws != '\t' { break }
+                sp += 1
+            }
+            r.at = sp
+            if n == 0 {
+                if sp < nlen { fail json_error(mut vm, code, r) }
+                return v
+            }
+            let o = open[n - 1].value
+            charge(mut vm.heap, 1)
+            put_json(mut vm, code, open[n - 1], o, v, true)?
+            if sp >= nlen { fail json_error(mut vm, code, r) }
+            let c = b[sp]
+            let is_array = open[n - 1].is_array
+            if c == ',' {
+                sp += 1
+                r.at = sp
+                if !is_array {
+                    while sp < nlen {
+                        let ws = b[sp]
+                        if ws != ' ' && ws != '\n' && ws != '\r' && ws != '\t' { break }
+                        sp += 1
+                    }
+                    r.at = sp
+                    let (nk, ns) = json_key_ascii(mut vm, code, src, b, mut r, o)?
+                    open[n - 1].key = nk
+                    open[n - 1].next_shape = ns
+                }
+                break
+            }
+            if c != (if is_array { ']' } else { '}' }) { fail json_error(mut vm, code, r) }
+            r.at = sp + 1
+            v = .Object(o)
+            let _ = open.try_pop()
+        }
+    }
+    .Undefined
+}
+
+/// json_key_ascii reads `"key" :` directly from ASCII byte slice `b`, predicting shape transitions from `o`.
+@inline
+priv fn json_key_ascii(mut vm: Vm, code: Code, src: str, b: [u8], mut r: Reader, o: ObjId) -> (Key, u32) fails { Fault } {
+    // Verify opening quote and try predicting the key and target shape from `o`'s recent transitions.
+    let nlen = b.len()
+    let p = r.at
+    if p >= nlen || b[p] != '"' { fail json_error(mut vm, code, r) }
+    let (k, next_shape): (Key, u32) = if guess_key_bytes(vm.heap, b, p, o) is .Some((g, to)) {
+        p += str_len(vm.heap, key_str(g)) + 2
+        r.at = p
+        (g, to)
+    } else {
+        let from = p + 1
+        let i = from
+        while i < nlen && b[i] >= 32 && b[i] != '"' && b[i] != '\\' { i += 1 }
+        if i < nlen && b[i] == '"' {
+            p = i + 1
+            r.at = p
+            (text_key(mut vm.heap, .Ascii(src[from..i].clone())), 0)
+        } else {
+            let t = json_string(mut vm, code, mut r)?
+            p = r.at
+            (text_key(mut vm.heap, t), 0)
+        }
+    }
+
+    // Consume optional whitespace and the separating colon.
+    while p < nlen {
+        let ws = b[p]
+        if ws != ' ' && ws != '\n' && ws != '\r' && ws != '\t' { break }
+        p += 1
+    }
+    if p >= nlen || b[p] != ':' {
+        r.at = p
+        fail json_error(mut vm, code, r)
+    }
+    r.at = p + 1
+    (k, next_shape)
+}
+
+/// guess_key_bytes predicts the quoted key and target shape at offset `pos` in ASCII slice `text` from `o`'s recent transitions.
+@inline
+priv fn guess_key_bytes(h: Heap, text: [u8], pos: u64, o: ObjId) -> Option<(Key, u32)> {
+    let from = h.objs.get(o).shape
+    let shared = h.shapes[from].shared
+    let steps: [Transition] = h.shapes[from].next
+    for i in 0..std.num.min(steps.len(), STEPS_TRIED) {
+        let t = steps[steps.len() - 1 - i]
+        let k = t.key
+        if !is_name(k) { continue }
+        let .Ascii(name) = text_of(h, key_str(k)) else { continue }
+        if quotes(text[pos + 1..], name) {
+            let to = if shared && t.flags == F_ALL && key_index(k) is .None { t.to } else { 0u32 }
+            return .Some((k, to))
+        }
+    }
+    .None
+}
+
+/// put_json stores `v` in `into`, taking the predicted shape transition from `guess_key` when available.
+@inline
+priv fn put_json(mut vm: Vm, code: Code, p: Open, into: ObjId, v: Value, use_hint: bool) needs { Host } fails { Fault } {
     if p.is_array {
         check_length(mut vm, code, vm.heap.objs.get(into).items.len() + 1)?
         push_item(mut vm.heap, into, v)
         return
     }
     let at = vm.heap.objs.index(into)
+    if use_hint && p.next_shape != 0 {
+        charge(mut vm.heap, 1)
+        vm.heap.objs.slots[at].value.shape = p.next_shape
+        wb_obj_val(mut vm.heap, at, v)
+        charge_old_obj(mut vm.heap, at, 1)
+        vm.heap.objs.slots[at].value.slots.push(v)
+        return
+    }
     let from = vm.heap.objs.slots[at].value.shape
     if vm.heap.shapes[from].shared && key_index(p.key) is .None {
         // Taking a step that adds the key also tells that the object does not have it.
@@ -178,33 +370,39 @@ priv fn known_step(h: Heap, from: u32, key: Key) -> Option<u32> {
     .None
 }
 
-/// Reads `"key" :` in object `o`.
-priv fn json_key(mut vm: Vm, code: Code, mut r: Reader, o: ObjId) -> Key fails { Fault } {
+/// json_key reads `"key" :` in object `o`, returning the key and any predicted next shape id.
+@inline
+priv fn json_key(mut vm: Vm, code: Code, mut r: Reader, o: ObjId) -> (Key, u32) fails { Fault } {
     if r.at >= r.text.len() || r.text.unit(r.at) != '"' { fail json_error(mut vm, code, r) }
-    let k = if guess_key(vm.heap, r, o) is .Some(g) {
+    let (k, next_shape): (Key, u32) = if guess_key(vm.heap, r, o) is .Some((g, to)) {
         r.at += str_len(vm.heap, key_str(g)) + 2
-        g
+        (g, to)
     } else {
         let t = json_string(mut vm, code, mut r)?
-        text_key(mut vm.heap, t)
+        (text_key(mut vm.heap, t), 0)
     }
     json_space(mut r)
     if r.at >= r.text.len() || r.text.unit(r.at) != ':' { fail json_error(mut vm, code, r) }
     r.at += 1
-    k
+    (k, next_shape)
 }
 
-/// The name in quotes at `r.at`, when an object that had the keys of `o` got it next. Records in a list have the
-/// same keys, so this mostly saves looking the name up.
-priv fn guess_key(h: Heap, r: Reader, o: ObjId) -> Option<Key> {
+/// guess_key predicts the next quoted key and target shape from `o`'s recent shape transitions.
+priv fn guess_key(h: Heap, r: Reader, o: ObjId) -> Option<(Key, u32)> {
     let .Ascii(s) = r.text else { return .None }
     let text: [u8] = s
-    let steps: [Transition] = h.shapes[h.objs.get(o).shape].next
+    let from = h.objs.get(o).shape
+    let shared = h.shapes[from].shared
+    let steps: [Transition] = h.shapes[from].next
     for i in 0..std.num.min(steps.len(), STEPS_TRIED) {
-        let k = steps[steps.len() - 1 - i].key
+        let t = steps[steps.len() - 1 - i]
+        let k = t.key
         if !is_name(k) { continue }
         let .Ascii(name) = text_of(h, key_str(k)) else { continue }
-        if quotes(text[r.at + 1..], name) { return .Some(k) }
+        if quotes(text[r.at + 1..], name) {
+            let to = if shared && t.flags == F_ALL && key_index(k) is .None { t.to } else { 0u32 }
+            return .Some((k, to))
+        }
     }
     .None
 }
@@ -219,7 +417,93 @@ priv fn quotes(text: [u8], name: [u8]) -> bool {
     true
 }
 
+/// json_scalar parses a JSON string, boolean, null, or number value from `r`.
 priv fn json_scalar(mut vm: Vm, code: Code, mut r: Reader) -> Value fails { Fault } {
+    // Fast path for ASCII JSON inputs avoiding per-unit enum dispatch and temporary string slices.
+    if r.text is .Ascii(s) {
+        let b: [u8] = s
+        let n = b.len()
+        let p = r.at
+        let c = b[p]
+        if c == '"' {
+            let from = p + 1
+            let i = from
+            while i < n && b[i] >= 32 && b[i] != '"' && b[i] != '\\' { i += 1 }
+            if i < n && b[i] == '"' {
+                r.at = i + 1
+                if i == from { return word(K_EMPTY) }
+                if i == from + 1 { return .Str(vm.heap.units[b[from]]) }
+                return .Str(add_str(mut vm.heap, .Ascii(s[from..i].clone())))
+            }
+            let t = json_string(mut vm, code, mut r)?
+            return text_value(mut vm, move t)
+        }
+        if c == 't' && p + 4 <= n && b[p + 1] == 'r' && b[p + 2] == 'u' && b[p + 3] == 'e' {
+            r.at = p + 4
+            return .Bool(true)
+        }
+        if c == 'f' && p + 5 <= n && b[p + 1] == 'a' && b[p + 2] == 'l' && b[p + 3] == 's' && b[p + 4] == 'e' {
+            r.at = p + 5
+            return .Bool(false)
+        }
+        if c == 'n' && p + 4 <= n && b[p + 1] == 'u' && b[p + 2] == 'l' && b[p + 3] == 'l' {
+            r.at = p + 4
+            return .Null
+        }
+        let neg = c == '-'
+        if neg { p += 1 }
+        if p >= n || b[p] < '0' || b[p] > '9' {
+            r.at = p
+            fail json_error(mut vm, code, r)
+        }
+        let digits_start = p
+        let whole: u64 = 0
+        let total_digits: u64 = 0
+        if b[p] == '0' {
+            p += 1
+            total_digits = 1
+        } else {
+            while p < n && b[p] >= '0' && b[p] <= '9' {
+                if total_digits < 15 { whole = whole * 10 + (b[p] - '0').to_u64() }
+                total_digits += 1
+                p += 1
+            }
+        }
+        let frac_digits: u64 = 0
+        let has_exp = false
+        if p < n && b[p] == '.' {
+            p += 1
+            if p >= n || b[p] < '0' || b[p] > '9' {
+                r.at = p
+                fail json_error(mut vm, code, r)
+            }
+            while p < n && b[p] >= '0' && b[p] <= '9' {
+                if total_digits < 15 { whole = whole * 10 + (b[p] - '0').to_u64() }
+                total_digits += 1
+                frac_digits += 1
+                p += 1
+            }
+        }
+        if p < n && (b[p] == 'e' || b[p] == 'E') {
+            has_exp = true
+            p += 1
+            if p < n && (b[p] == '+' || b[p] == '-') { p += 1 }
+            if p >= n || b[p] < '0' || b[p] > '9' {
+                r.at = p
+                fail json_error(mut vm, code, r)
+            }
+            while p < n && b[p] >= '0' && b[p] <= '9' { p += 1 }
+        }
+        r.at = p
+        if !has_exp && total_digits <= 15 && frac_digits <= 15 {
+            let x = if frac_digits == 0 { whole.to_f64() } else { whole.to_f64() / JSON_POW10[frac_digits] }
+            return .Num(if neg { -x } else { x })
+        }
+        let parsed = std.num.parse_f64_bytes(b[digits_start..p]) ?? std.f64.NAN
+        return .Num(if neg { -parsed } else { parsed })
+    }
+
+    // General UTF-16 scalar path.
     let u = r.text.unit(r.at)
     if u == '"' {
         let t = json_string(mut vm, code, mut r)?
@@ -243,7 +527,6 @@ priv fn json_scalar(mut vm: Vm, code: Code, mut r: Reader) -> Value fails { Faul
         }
     }
     if r.at - digits <= 15 && (r.at == n || !(r.text.unit(r.at) is '.' | 'e' | 'E')) {
-        // So few digits are a whole number exactly.
         let x = whole.to_f64()
         return .Num(if u == '-' { -x } else { x })
     }
@@ -451,8 +734,8 @@ priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     made_text(mut vm, code, w.out.finish())?
 }
 
-/// Whether `v` is an array or plain object that neither has nor inherits `toJSON`. What the usual prototypes
-/// have is looked up once for each epoch of the heap, which moves on when their keys change.
+/// lacks_to_json reports whether `v` is an array or plain object that neither has nor inherits `toJSON`.
+@inline
 priv fn lacks_to_json(mut vm: Vm, code: Code, v: Value) -> bool {
     let .Object(o) = v else { return false }
     let row = vm.heap.objs.index(o)
@@ -599,58 +882,85 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
 
 /// write_plain_verified serializes an object already proven by `plain_shape_direct` to be a bounded cycle-free plain tree without re-checking children.
 priv fn write_plain_verified(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Host } fails { Fault } {
-    // Walk enumerable shape slots directly; no JS can run while writing this verified plain tree.
+    // Charge fuel once for the object's properties and walk enumerable shape slots directly.
     let row = vm.heap.objs.index(o)
     let shape = vm.heap.objs.slots[row].value.shape
     let count = vm.heap.shapes[shape].props.len()
+    spend(mut vm.heap, count)
+    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     let any = false
     let has_gap = !w.gap.is_empty()
-    w.out.push_unit('{')
+    if !w.out.is_wide { w.out.ascii.push_byte('{') } else { w.out.push_unit('{') }
 
     // Emit each present property value inline, recursing directly into verified nested plain objects and primitive arrays.
     for i in 0..count {
-        tick(mut vm, code)?
         let prop = vm.heap.shapes[shape].props[i]
         if !has(prop.flags, ENUMERABLE) { continue }
         let v = vm.heap.objs.slots[row].value.slots[i]
         if v is .Undefined | .Symbol(_) | .Hole { continue }
-        if any { w.out.push_unit(',') }
+        if any {
+            if !w.out.is_wide { w.out.ascii.push_byte(',') } else { w.out.push_unit(',') }
+        }
         if has_gap { new_line(mut w) }
         push_quoted(mut w.out, text_of(vm.heap, key_str(prop.key)))
-        w.out.push_unit(':')
+        if !w.out.is_wide { w.out.ascii.push_byte(':') } else { w.out.push_unit(':') }
         if has_gap { w.out.push_unit(' ') }
         any = true
         match v {
-            .Null => w.out.push_str("null")
-            .Bool(b) => w.out.push_str(if b { "true" } else { "false" })
-            .Num(n) => if n.is_finite() { w.out.push_number(n) } else { w.out.push_str("null") }
+            .Null => if !w.out.is_wide { w.out.ascii.push("null") } else { w.out.push_str("null") }
+            .Bool(b) => {
+                let lit = if b { "true" } else { "false" }
+                if !w.out.is_wide { w.out.ascii.push(lit) } else { w.out.push_str(lit) }
+            }
+            .Num(n) => {
+                if n.is_finite() {
+                    if !w.out.is_wide { push_num(mut w.out.ascii, n) } else { w.out.push_number(n) }
+                } else if !w.out.is_wide {
+                    w.out.ascii.push("null")
+                } else {
+                    w.out.push_str("null")
+                }
+            }
             .Str(s) => push_quoted(mut w.out, flat_text(mut vm, s))
             .Object(child) => {
                 let crow = vm.heap.objs.index(child)
                 if vm.heap.objs.slots[crow].value.kind is .Array {
                     w.indent += 1
-                    w.out.push_unit('[')
+                    if !w.out.is_wide { w.out.ascii.push_byte('[') } else { w.out.push_unit('[') }
                     let alen = vm.heap.objs.slots[crow].value.items.len()
                     for ai in 0..alen {
-                        if ai > 0 { w.out.push_unit(',') }
+                        if ai > 0 {
+                            if !w.out.is_wide { w.out.ascii.push_byte(',') } else { w.out.push_unit(',') }
+                        }
                         if has_gap { new_line(mut w) }
                         match vm.heap.objs.slots[crow].value.items[ai] {
-                            .Undefined | .Null | .Hole => w.out.push_str("null")
-                            .Bool(b) => w.out.push_str(if b { "true" } else { "false" })
-                            .Num(n) => if n.is_finite() { w.out.push_number(n) } else { w.out.push_str("null") }
+                            .Undefined | .Null | .Hole => if !w.out.is_wide { w.out.ascii.push("null") } else { w.out.push_str("null") }
+                            .Bool(b) => {
+                                let lit = if b { "true" } else { "false" }
+                                if !w.out.is_wide { w.out.ascii.push(lit) } else { w.out.push_str(lit) }
+                            }
+                            .Num(n) => {
+                                if n.is_finite() {
+                                    if !w.out.is_wide { push_num(mut w.out.ascii, n) } else { w.out.push_number(n) }
+                                } else if !w.out.is_wide {
+                                    w.out.ascii.push("null")
+                                } else {
+                                    w.out.push_str("null")
+                                }
+                            }
                             .Str(s) => push_quoted(mut w.out, flat_text(mut vm, s))
-                            _ => w.out.push_str("null")
+                            _ => if !w.out.is_wide { w.out.ascii.push("null") } else { w.out.push_str("null") }
                         }
                     }
                     w.indent -= 1
                     if alen > 0 && has_gap { new_line(mut w) }
-                    w.out.push_unit(']')
+                    if !w.out.is_wide { w.out.ascii.push_byte(']') } else { w.out.push_unit(']') }
                 } else {
                     w.indent += 1
                     write_plain_verified(mut vm, code, mut w, child)?
                 }
             }
-            _ => w.out.push_str("null")
+            _ => if !w.out.is_wide { w.out.ascii.push("null") } else { w.out.push_str("null") }
         }
         if w.out.len() > MAX_STRING { fail too_long(mut vm, code) }
     }
@@ -658,12 +968,27 @@ priv fn write_plain_verified(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) ne
     // Close the object with matching indentation.
     w.indent -= 1
     if any && has_gap { new_line(mut w) }
-    w.out.push_unit('}')
+    if !w.out.is_wide { w.out.ascii.push_byte('}') } else { w.out.push_unit('}') }
 }
 
-/// Appends `t` as a JSON string.
+/// push_quoted appends `t` as a quoted and escaped JSON string.
+@inline
 priv fn push_quoted(mut out: TextBuilder, t: Text) {
-    // Fast path for unescaped ASCII strings, which cover almost all JSON object keys and tokens.
+    // Fast path for unescaped ASCII strings directly into `out.ascii`.
+    if !out.is_wide && t is .Ascii(s) {
+        let b: [u8] = s
+        let blen = b.len()
+        let i: u64 = 0
+        while i < blen && b[i] >= 32 && b[i] != '"' && b[i] != '\\' { i += 1 }
+        if i >= blen {
+            out.ascii.push_byte('"')
+            out.ascii.push(s)
+            out.ascii.push_byte('"')
+            return
+        }
+    }
+
+    // Fast path for unescaped strings when `out` is already wide or `t` is wide.
     let n = t.len()
     let first = plain_end(t, 0)
     if first >= n {

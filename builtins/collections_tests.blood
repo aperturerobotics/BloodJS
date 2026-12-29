@@ -152,3 +152,36 @@ test "fast native Map, Set, Math.round, BigInt, Number, and Array.isArray edge c
         ]
     "#, r#"[true,false,[["a",1],["c",3]],["a","c"],[1,3],0,[10,20],true,true,0,true,true,true,"42","0","RangeError","RangeError",42,true,false,true,false]"#)
 }
+
+test "Map and Set backward-shift deletion preserves insertion order, lookups, and iteration" {
+    check(r#"
+        const m = new Map();
+        const s = new Set();
+        for (let r = 0; r < 6; r++) {
+            for (let i = 0; i < 64; i++) {
+                const k = "k" + i;
+                m.set(k, i + r);
+                s.add(i);
+            }
+            for (let i = 0; i < 48; i += 2) {
+                if (!m.delete("k" + i)) throw new Error("missing map key " + i);
+                if (!s.delete(i)) throw new Error("missing set key " + i);
+            }
+            for (let i = 0; i < 64; i++) {
+                const want = i >= 48 || (i & 1) === 1;
+                if (m.has("k" + i) !== want) throw new Error("map has mismatch " + i);
+                if (s.has(i) !== want) throw new Error("set has mismatch " + i);
+            }
+        }
+        const seen = [];
+        for (const v of s) {
+            seen.push(v);
+            if (v === 1) s.delete(3);
+            if (v === 5) s.add(100);
+        }
+        const had100 = seen.includes(100);
+        const skipped3 = !seen.includes(3);
+        s.clear();
+        return [m.size, s.size, had100, skipped3, m.get("k63")];
+    "#, r#"[40,0,true,true,68]"#)
+}

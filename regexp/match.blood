@@ -25,12 +25,189 @@ priv fn blank_matcher() -> Matcher { Matcher { saves: [], counters: [], log: [],
 
 @derive(Copy, Eq) priv enum MatchEnd { Yes, No, Exhausted }
 
-/// Matches `r` at exactly `at`. On success `m.saves` holds each group's bounds.
+/// match_at matches `r` at exactly `at`, dispatching to the ASCII fast path when `t` is `.Ascii`.
 priv fn match_at(r: Regex, t: Text, at: u64, mut m: Matcher) -> MatchEnd {
+    // Reset matcher scratch buffers and dispatch to ASCII or general UTF-16 execution.
     refill(mut m.saves, r.groups.to_u64() * 2, UNSET)
     refill(mut m.counters, r.counters.to_u64(), 0)
     m.log.clear()
+    if t is .Ascii(s) { return run_match_ascii(r, s, 0, at.to_u32(), mut m) }
     run_match(r, t, 0, at.to_u32(), mut m)
+}
+
+/// match_at_ascii_after matches `r` on ASCII bytes `b` starting after a pre-verified literal prefix of `plen` bytes at `at`.
+priv fn match_at_ascii_after(r: Regex, b: [u8], at: u64, plen: u64, start_pc: u32, mut m: Matcher) -> MatchEnd {
+    // Reset matcher buffers, record group 0 start, charge skipped prefix fuel, and resume at `start_pc`.
+    refill(mut m.saves, r.groups.to_u64() * 2, UNSET)
+    refill(mut m.counters, r.counters.to_u64(), 0)
+    m.log.clear()
+    m.saves[0] = at.to_u32()
+    m.fuel -= (plen + 1).to_i64()
+    run_match_ascii(r, b, start_pc, (at + plen).to_u32(), mut m)
+}
+
+/// is_word_ascii reports whether the byte before `at`, or at `at`, in ASCII slice `b` is a word character.
+@inline(always)
+priv fn is_word_ascii(b: [u8], at: u32, n: u32, before: bool) -> bool {
+    if (before && at == 0) || (!before && at >= n) { return false }
+    let c = b[if before { (at - 1).to_u64() } else { at.to_u64() }]
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// run_match_ascii executes `r` directly on ASCII byte slice `b` without `Text` enum dispatch or UTF-16 decoding.
+priv fn run_match_ascii(r: Regex, b: [u8], start: u32, from: u32, mut m: Matcher) -> MatchEnd {
+    // Initialize bytecode cursor, byte position, and backtracking log floor.
+    let floor = m.log.len()
+    let n = b.len().to_u32()
+    let pc = start
+    let at = from
+
+    // Step regex bytecode instructions until `.Matched`, fuel exhaustion, or backtracking failure.
+    while true {
+        m.fuel -= 1
+        if m.fuel < 0 { return .Exhausted }
+        let ok = true
+        match r.insts[pc] {
+            .Char { c, back, fold } => {
+                if !back {
+                    if at < n {
+                        let x = b[at].to_u32()
+                        ok = if !fold { x == c } else { fold_case(x, r.unicode) == c }
+                        at += 1
+                    } else {
+                        ok = false
+                    }
+                } else if at > 0 {
+                    at -= 1
+                    let x = b[at].to_u32()
+                    ok = if !fold { x == c } else { fold_case(x, r.unicode) == c }
+                } else {
+                    ok = false
+                }
+            }
+            .Any { all, back } => {
+                if !back {
+                    if at < n {
+                        let x = b[at]
+                        ok = all || (x != 10 && x != 13)
+                        at += 1
+                    } else {
+                        ok = false
+                    }
+                } else if at > 0 {
+                    at -= 1
+                    let x = b[at]
+                    ok = all || (x != 10 && x != 13)
+                } else {
+                    ok = false
+                }
+            }
+            .Set { at: s, back, fold } => {
+                if !back {
+                    if at < n {
+                        let x = b[at].to_u32()
+                        let k = if fold { fold_case(x, r.unicode) } else { x }
+                        ok = (if k < 128 { r.sets[s].low[k] } else { in_ranges(r.sets[s].ranges, k) }) != r.sets[s].not
+                        at += 1
+                    } else {
+                        ok = false
+                    }
+                } else if at > 0 {
+                    at -= 1
+                    let x = b[at].to_u32()
+                    let k = if fold { fold_case(x, r.unicode) } else { x }
+                    ok = (if k < 128 { r.sets[s].low[k] } else { in_ranges(r.sets[s].ranges, k) }) != r.sets[s].not
+                } else {
+                    ok = false
+                }
+            }
+            .Split { first, second } => {
+                m.log.push(.Branch { pc: second, at })
+                pc = first
+                continue
+            }
+            .Jump(to) => {
+                pc = to
+                continue
+            }
+            .Save(slot) => {
+                if m.saves[slot] != at {
+                    m.log.push(.Save { slot, old: m.saves[slot] })
+                    m.saves[slot] = at
+                }
+            }
+            .Forget { from: a, to: bv } => {
+                for g in a * 2..bv * 2 { set_save(mut m, g, UNSET) }
+            }
+            .Start => { ok = at == 0 }
+            .End => { ok = at == n }
+            .LineStart => { ok = at == 0 || b[(at - 1).to_u64()] == 10 || b[(at - 1).to_u64()] == 13 }
+            .LineEnd => { ok = at == n || b[at.to_u64()] == 10 || b[at.to_u64()] == 13 }
+            .Word { is, fold: _ } => { ok = (is_word_ascii(b, at, n, true) != is_word_ascii(b, at, n, false)) == is }
+            .Ref { group, back, fold } => {
+                let a = m.saves[group * 2]
+                let bv = m.saves[group * 2 + 1]
+                if a != UNSET && bv != UNSET {
+                    let len = bv - a
+                    if (back && at < len) || (!back && at + len > n) { ok = false } else {
+                        let p = if back { at - len } else { at }
+                        for i in 0..len {
+                            m.fuel -= 1
+                            if m.fuel < 0 { return .Exhausted }
+                            let x = b[(a + i).to_u64()].to_u32()
+                            let y = b[(p + i).to_u64()].to_u32()
+                            if x != y && !(fold && fold_case(x, r.unicode) == fold_case(y, r.unicode)) {
+                                ok = false
+                                break
+                            }
+                        }
+                        at = if back { p } else { p + len }
+                    }
+                }
+            }
+            .Look { not, next, .. } => {
+                let height = m.log.len()
+                match run_match_ascii(r, b, pc + 1, at, mut m) {
+                    .Exhausted => return .Exhausted
+                    .Yes => {
+                        if not {
+                            while back_up(mut m, height) is .Some(_) {}
+                            ok = false
+                        } else {
+                            keep_saves(mut m, height)
+                        }
+                    }
+                    .No => { ok = not }
+                }
+                if ok {
+                    pc = next
+                    continue
+                }
+            }
+            .Set0(reg) => set_counter(mut m, reg, 0)
+            .Count(reg) => {
+                let v = m.counters[reg] + 1
+                set_counter(mut m, reg, v)
+            }
+            .IfBelow { reg, n: k, to } => {
+                if m.counters[reg] < k {
+                    pc = to
+                    continue
+                }
+            }
+            .Mark(reg) => set_counter(mut m, reg, at)
+            .Moved(reg) => { ok = m.counters[reg] != at }
+            .Matched => return .Yes
+        }
+        if ok {
+            pc += 1
+            continue
+        }
+        let .Some((p, a)) = back_up(mut m, floor) else { return .No }
+        pc = p
+        at = a
+    }
+    .No
 }
 
 /// Makes `v` hold `n` times `x`, in the room it has.

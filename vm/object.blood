@@ -787,9 +787,45 @@ priv fn enumerable_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> needs { Ho
     out
 }
 
-/// Copies the own enumerable properties of `v` to `o`, except those in `skip`.
+/// copy_props copies the own enumerable properties of `v` to `o`, except those in `skip`.
 priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) needs { Host } fails { Fault } {
+    // Fast-path plain-object spread `{ ...o }` into an empty object without rooting or `to_object` overhead.
     if is_nullish(v) { return }
+    if skip.is_empty() && v is .Object(from) {
+        let row = vm.heap.objs.index(from)
+        if vm.heap.objs.slots[row].value.kind is .Plain && vm.heap.objs.slots[row].value.flags & O_LAZY == 0 {
+            let shape = vm.heap.objs.slots[row].value.shape
+            if vm.heap.shapes[shape].shared && !vm.heap.shapes[shape].indexed && vm.heap.shapes[shape].proto == .Some(vm.realm.object) {
+                let orow = vm.heap.objs.index(o)
+                if vm.heap.objs.slots[orow].value.shape == vm.realm.object_shape
+                    && vm.heap.objs.slots[orow].value.slots.is_empty()
+                    && vm.heap.objs.slots[orow].value.flags & O_EXTENSIBLE != 0
+                    && vm.heap.objs.slots[orow].value.flags & O_PROTO == 0
+                {
+                    let n = vm.heap.shapes[shape].props.len()
+                    let all_plain = for i in 0..n {
+                        let p = vm.heap.shapes[shape].props[i]
+                        if p.flags != F_ALL || is_private(p.key) { break false }
+                    } else { true }
+                    if all_plain {
+                        spend(mut vm.heap, n)
+                        charge(mut vm.heap, n)
+                        wb_obj_row(mut vm.heap, orow)
+                        charge_old_obj(mut vm.heap, orow, n)
+                        vm.heap.objs.slots[orow].value.shape = shape
+                        if vm.heap.objs.slots[orow].value.slots.cap() < n { vm.heap.objs.slots[orow].value.slots.reserve(n) }
+                        for i in 0..n {
+                            let x = vm.heap.objs.slots[row].value.slots[i]
+                            vm.heap.objs.slots[orow].value.slots.push(x)
+                        }
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    // Root target and source objects and build an optional skip set for large exclusions.
     let floor = vm.roots.len()
     let _ = hold_obj(mut vm, o)
     let from = to_object(mut vm, code, v)?
@@ -803,38 +839,13 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
         }
         .Some(set)
     } else { .None }
+
+    // Walk shared non-indexed plain objects directly when no accessors exist.
     let row = vm.heap.objs.index(from)
     if vm.heap.objs.slots[row].value.kind is .Plain && vm.heap.objs.slots[row].value.flags & O_LAZY == 0 {
         let shape = vm.heap.objs.slots[row].value.shape
         if vm.heap.shapes[shape].shared && !vm.heap.shapes[shape].indexed {
             let n = vm.heap.shapes[shape].props.len()
-            let all_plain = for i in 0..n {
-                let p = vm.heap.shapes[shape].props[i]
-                if p.flags != F_ALL || is_private(p.key) { break false }
-            } else {
-                true
-            }
-            if all_plain && skip.is_empty() && vm.heap.shapes[shape].proto == .Some(vm.realm.object) {
-                let orow = vm.heap.objs.index(o)
-                if vm.heap.objs.slots[orow].value.shape == vm.realm.object_shape
-                    && vm.heap.objs.slots[orow].value.slots.is_empty()
-                    && vm.heap.objs.slots[orow].value.flags & O_EXTENSIBLE != 0
-                    && vm.heap.objs.slots[orow].value.flags & O_PROTO == 0
-                {
-                    spend(mut vm.heap, n)
-                    charge(mut vm.heap, n)
-                    wb_obj_row(mut vm.heap, orow)
-                    charge_old_obj(mut vm.heap, orow, n)
-                    vm.heap.objs.slots[orow].value.shape = shape
-                    vm.heap.objs.slots[orow].value.slots.reserve(n)
-                    for i in 0..n {
-                        let x = vm.heap.objs.slots[row].value.slots[i]
-                        vm.heap.objs.slots[orow].value.slots.push(x)
-                    }
-                    vm.roots.truncate(floor)
-                    return
-                }
-            }
             let no_accessor = for i in 0..n {
                 tick(mut vm, code)?
                 if has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) { break false }
@@ -854,6 +865,8 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
             }
         }
     }
+
+    // Fall back to full `own_keys` + `get_own` traversal for proxies, accessors, and exotic objects.
     let keys = own_keys(mut vm, code, from)?
     for k in keys {
         tick(mut vm, code)?

@@ -87,6 +87,8 @@ priv const ROPE_MIN: u64 = 32
 /// The longest string, in units.
 pub const MAX_STRING: u64 = 16_777_216
 
+/// add_str allocates a flat string in the young generation.
+@inline
 priv fn add_str(mut h: Heap, move t: Text) -> StrId {
     charge(mut h, 1 + t.len() / 16)
     grow(mut h, STR_BYTES)
@@ -160,7 +162,8 @@ priv fn concat(mut h: Heap, a: StrId, b: StrId) -> StrId {
     add_str(mut h, out.finish())
 }
 
-/// The string of one code unit.
+/// unit_str returns the cached ASCII string for code units below 128 or allocates a 1-unit wide string.
+@inline
 priv fn unit_str(mut h: Heap, u: u16) -> StrId {
     if u < 128 { return h.units[u] }
     add_str(mut h, .Wide([u]))

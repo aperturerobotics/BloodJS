@@ -143,3 +143,29 @@ test "new promises chain and count towards memory" {
         Limits { steps: .Some(1_000_000), memory: 256 * 1024 }
     ) == "halted HaltKind.Memory"
 }
+
+test "Promise.resolve and await observe writable Promise.prototype.constructor overwrite after guard warm" {
+    check(r#"
+        const origCtor = Promise.prototype.constructor;
+        const origThen = Promise.prototype.then;
+        let thenCalls = 0;
+        Promise.prototype.then = function (ok, err) {
+            thenCalls++;
+            return origThen.call(this, ok, err);
+        };
+        try {
+            const p = Promise.resolve(42);
+            const warmSame = Promise.resolve(p) === p;
+            const warmVal = await p;
+            const warmThen = thenCalls;
+            Promise.prototype.constructor = function Fake() {};
+            const p2 = Promise.resolve(p);
+            const afterDiff = p2 !== p;
+            const afterVal = await p;
+            return [warmSame, warmVal, warmThen, afterDiff, afterVal, thenCalls >= 2];
+        } finally {
+            Promise.prototype.constructor = origCtor;
+            Promise.prototype.then = origThen;
+        }
+    "#, r#"[true,42,0,true,42,true]"#)
+}

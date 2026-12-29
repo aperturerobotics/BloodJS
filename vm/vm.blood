@@ -331,6 +331,8 @@ pub struct Vm {
     priv iter_guard: IterGuard
     /// species_guard caches the untouched `Array[Symbol.species]` slots for the current epoch.
     priv species_guard: SpeciesGuard
+    /// promise_ctor_guard caches the `Promise.prototype.constructor` slot for the current epoch.
+    priv promise_ctor_guard: PromiseCtorGuard
     /// What the last collection left, in bytes.
     priv live: u64
     priv far: FarKeys
@@ -441,7 +443,7 @@ priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
         heap: move heap, aot_slots: [], aot_struct_specs: [], aot_struct_scratch: [], stack: [], frames: [], tries: [], pc: 0, ics: [], prop_cache: Vec.filled(PROP_CACHE_SIZE, NO_PROP_CACHE), roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
         threshold: 1 << 18, major_threshold: 1 << 18, last_old_debt: 0, minor_ready: false, visiting: []
-        iter_guard: NO_GUARD, species_guard: NO_SPECIES_GUARD, live: 0, far: no_far()
+        iter_guard: NO_GUARD, species_guard: NO_SPECIES_GUARD, promise_ctor_guard: NO_PROMISE_CTOR_GUARD, live: 0, far: no_far()
         append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false
         tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
@@ -1328,6 +1330,7 @@ priv fn collect(mut vm: Vm, code: Code) {
     for i in 0..vm.prop_cache.len() { vm.prop_cache[i] = NO_PROP_CACHE }
     vm.iter_guard = NO_GUARD
     vm.species_guard = NO_SPECIES_GUARD
+    vm.promise_ctor_guard = NO_PROMISE_CTOR_GUARD
     vm.far = no_far()
 
     // Update live memory accounting, enable minor GC, and compute the next collection threshold.

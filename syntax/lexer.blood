@@ -207,39 +207,77 @@ priv fn is_id_part(c: u32) -> bool {
     std.text.is_alphanumeric(ch) || (c >= 0x300 && c <= 0x36f)
 }
 
-/// Skips whitespace and comments; whether a line terminator was among them.
+/// LEX_ID_CONT marks ASCII identifier-continuation bytes (`A-Z`, `a-z`, `0-9`, `$`, `_`).
+priv const LEX_ID_CONT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// skip_trivia advances past whitespace and comments, returning whether a line terminator was crossed.
 priv fn skip_trivia(mut lx: Lexer) -> bool fails { SyntaxError } {
+    // Scan ASCII spaces, newlines, and comments with a register-local cursor.
+    let src = lx.src
+    let len = src.len()
+    let p = lx.pos
     let nl = false
-    while lx.pos < lx.src.len() {
-        let c = lx.src[lx.pos]
+    while p < len {
+        let c = src[p]
+        if c > ' ' && c < 0x80 && c != '/' && c != '#' { break }
         if c == ' ' || c == '\t' || c == 0x0b || c == 0x0c {
-            lx.pos += 1
+            p += 1
         } else if c == '\n' || c == '\r' {
             nl = true
-            lx.pos += 1
-        } else if c == '/' && peek_at(lx, lx.pos + 1) == '/' {
-            while lx.pos < lx.src.len() && !is_line_end(lx.src, lx.pos) { lx.pos += 1 }
-        } else if c == '/' && peek_at(lx, lx.pos + 1) == '*' {
-            let from = lx.pos
-            lx.pos += 2
-            while true {
-                if lx.pos + 1 >= lx.src.len() { fail lex_error(from, "Unterminated multiline comment") }
-                if lx.src[lx.pos] == '*' && lx.src[lx.pos + 1] == '/' { break }
-                if is_line_end(lx.src, lx.pos) { nl = true }
-                lx.pos += 1
+            p += 1
+        } else if c == '/' {
+            let next = if p + 1 < len { src[p + 1] } else { 0u8 }
+            if next == '/' {
+                p += 2
+                while p < len && !is_line_end(src, p) { p += 1 }
+            } else if next == '*' {
+                let from = p
+                p += 2
+                while true {
+                    if p + 1 >= len {
+                        lx.pos = p
+                        fail lex_error(from, "Unterminated multiline comment")
+                    }
+                    if src[p] == '*' && src[p + 1] == '/' { break }
+                    if is_line_end(src, p) { nl = true }
+                    p += 1
+                }
+                p += 2
+            } else {
+                break
             }
-            lx.pos += 2
-        } else if c == '#' && lx.pos == 0 && peek_at(lx, 1) == '!' {
-            while lx.pos < lx.src.len() && !is_line_end(lx.src, lx.pos) { lx.pos += 1 }
-        } else if c < 0x80 {
-            break
+        } else if c == '#' {
+            if p == 0 && len > 1 && src[1] == '!' {
+                p += 2
+                while p < len && !is_line_end(src, p) { p += 1 }
+            } else {
+                break
+            }
         } else {
-            let (s, n) = scalar_at(lx.src, lx.pos)
+            let (s, n) = scalar_at(src, p)
             if !is_js_space(s) { break }
             if s == 0x2028 || s == 0x2029 { nl = true }
-            lx.pos += n
+            p += n
         }
     }
+    lx.pos = p
     nl
 }
 
@@ -255,8 +293,9 @@ priv fn add_text(mut lx: Lexer, move t: Text) -> TextId {
     TextId { at: (lx.texts.len() - 1).to_u32() }
 }
 
-/// The next token. A `/` is read as division; the parser calls [[lex_regex]] where an operand may start.
+/// next_token reads the next token, leaving `/` as division until the parser invokes `lex_regex`.
 priv fn next_token(mut lx: Lexer) -> Token fails { SyntaxError } {
+    // Skip leading trivia and return Eof immediately at the end of the source slice.
     let nl = skip_trivia(mut lx)?
     let start = lx.pos
     let t = Token { kind: .Eof, start: start.to_u32(), end: 0, nl, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
@@ -285,22 +324,26 @@ priv fn next_token(mut lx: Lexer) -> Token fails { SyntaxError } {
 @inline
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
+/// lex_word scans an identifier or keyword using an ASCII lookup table before falling back to Unicode/escapes.
 priv fn lex_word(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
+    // Advance across ASCII identifier continuation bytes with a local cursor.
+    let src = lx.src
+    let len = src.len()
     let from = lx.pos
-    while lx.pos < lx.src.len() {
-        let c = lx.src[lx.pos]
-        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' || is_digit(c) { lx.pos += 1 } else { break }
-    }
-    let next = peek_at(lx, lx.pos)
+    let p = from
+    while p < len && LEX_ID_CONT[src[p]] != 0 { p += 1 }
+    lx.pos = p
+    let next = if p < len { src[p] } else { 0u8 }
+
+    // Intern pure ASCII words directly from the source slice, else decode escapes or non-ASCII characters.
     if next != '\\' && next < 0x80 {
-        if find_name_bytes(lx.names, lx.src[from..lx.pos]) is .Some(id) {
+        if find_name_bytes(lx.names, src[from..p]) is .Some(id) {
             t.name = id
         } else {
-            let s = std.text.from_utf8_slice(lx.src[from..lx.pos]) ?? ""
+            let s = std.text.from_utf8_slice(src[from..p]) ?? ""
             t.name = add_name_owned(mut lx.names, move s)
         }
     } else {
-        // An escape or a letter past ASCII: decode the whole word.
         lx.pos = from
         let s = ""
         while lx.pos < lx.src.len() {
@@ -324,6 +367,8 @@ priv fn lex_word(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
         if s.is_empty() { fail lex_error(from, "Invalid Character `${std.text.from_scalar(scalar_at(lx.src, from).0)}`") }
         t.name = intern_name(mut lx.names, s)
     }
+
+    // Map reserved words to keyword tokens unless escaped.
     let at = t.name.at.to_u64()
     t.kind = if at < KEYWORD_TOKS.len() && !t.escaped { KEYWORD_TOKS[at] } else { .Ident }
 }
@@ -600,6 +645,7 @@ priv fn take(mut lx: Lexer, n: u64, k: Tok) -> Tok {
     k
 }
 
+/// lex_punct scans an operator or delimiter starting with byte `c`.
 @inline
 priv fn lex_punct(mut lx: Lexer, c: u8) -> Tok fails { SyntaxError } {
     let a = peek_at(lx, lx.pos + 1)

@@ -294,29 +294,61 @@ priv fn callee_name(vm: Vm, code: Code) -> str {
 @cold
 priv fn too_deep(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "Maximum call stack size exceeded") }
 
-/// Lays out the frame of a program function over its arguments.
+/// push_frame lays out the frame of a program function over its arguments.
 @inline(always)
 @overflow(wrap)
 priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_target: Value) needs { Host } fails { Fault } {
-    // Charge one step and read frame layout metadata without cloning the `Proto`.
+    // Charge one step and delegate dynamic `eval`/`Function` prototypes out of line.
     tick(mut vm, code)?
-    let dyn_p = is_dyn(proto)
-    let slots: u64 = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].slots.to_u64() } else { code.protos[proto].slots.to_u64() }
+    if is_dyn(proto) {
+        push_frame_dyn(mut vm, code, proto, row, argc, new_target)?
+        return
+    }
+    let slots = code.protos[proto].slots.to_u64()
     if vm.frames.len() >= MAX_FRAMES || vm.stack.len() + slots > MAX_STACK { fail too_deep(mut vm, code) }
     let base = vm.stack.len() - argc
-    let params: u64 = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].params.to_u64() } else { code.protos[proto].params.to_u64() }
-    let has_extra = if dyn_p {
-        vm.dyn_code.protos[proto & DYN_MASK].arguments is .Some(_) || vm.dyn_code.protos[proto & DYN_MASK].rest is .Some(_)
-    } else {
-        code.protos[proto].arguments is .Some(_) || code.protos[proto].rest is .Some(_)
-    }
+    let params = code.protos[proto].params.to_u64()
 
     // Populate parameter, captured-cell, and local slots on the operand stack.
-    if !has_extra {
+    if code.protos[proto].arguments is .None && code.protos[proto].rest is .None {
         if argc != params {
             if argc > params { cut_stack(mut vm, base + params) } else { for _ in argc..params { vm.stack.push(.Undefined) } }
         }
-        let caps: u64 = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].captures.len() } else { code.protos[proto].captures.len() }
+        let caps = code.protos[proto].captures.len()
+        if caps > 0 {
+            for i in 0..caps { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
+        }
+        if params + caps < slots {
+            for _ in params + caps..slots { vm.stack.push(.Undefined) }
+        }
+    } else {
+        push_frame_extra(mut vm, code, proto, row, base, argc)
+    }
+
+    // Save caller `pc` and push the new call frame.
+    let n = vm.frames.len()
+    if n > 0 { vm.frames[n - 1].pc = vm.pc }
+    vm.frames.push(Frame { proto, pc: 0, base: base.to_u32(), tries: vm.tries.len().to_u32(), new_target, co: .None, entry: false })
+    vm.pc = 0
+}
+
+/// push_frame_dyn lays out a frame for a dynamically compiled `eval`/`Function` prototype.
+@inline(never)
+@overflow(wrap)
+priv fn push_frame_dyn(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_target: Value) fails { Fault } {
+    // Validate frame and stack bounds from `vm.dyn_code`.
+    let di = proto & DYN_MASK
+    let slots = vm.dyn_code.protos[di].slots.to_u64()
+    if vm.frames.len() >= MAX_FRAMES || vm.stack.len() + slots > MAX_STACK { fail too_deep(mut vm, code) }
+    let base = vm.stack.len() - argc
+    let params = vm.dyn_code.protos[di].params.to_u64()
+
+    // Populate parameter, captured-cell, and local slots on the operand stack.
+    if vm.dyn_code.protos[di].arguments is .None && vm.dyn_code.protos[di].rest is .None {
+        if argc != params {
+            if argc > params { cut_stack(mut vm, base + params) } else { for _ in argc..params { vm.stack.push(.Undefined) } }
+        }
+        let caps = vm.dyn_code.protos[di].captures.len()
         if caps > 0 {
             for i in 0..caps { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
         }
@@ -501,10 +533,34 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
                 return .Some(.Bool(table_delete(mut vm, row, k)))
             }
         }
+        .SetDelete => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Set(row) {
+                let k: Value = if argc > 0 { vm.stack[base] } else { .Undefined }
+                return .Some(.Bool(table_delete(mut vm, row, k)))
+            }
+        }
         .MapClearAll => {
             if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Map(row) {
                 map_clear(mut vm.heap.maps.rows[row])
                 return .Some(.Undefined)
+            }
+        }
+        .SetClear => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Set(row) {
+                map_clear(mut vm.heap.maps.rows[row])
+                return .Some(.Undefined)
+            }
+        }
+        .PromiseResolve => {
+            if is_same_obj(vm.stack[base - 1], vm.realm.promise_ctor) {
+                let x: Value = if argc > 0 { vm.stack[base] } else { .Undefined }
+                if !(x is .Object(_)) {
+                    let row = vm.heap.promises.add(PromiseData { state: .Fulfilled, value: x, reactions: [], handled: false })
+                    return .Some(.Object(add_shaped(mut vm.heap, vm.realm.promise_shape, .Promise(row))))
+                }
+                if x is .Object(o) && kind_of(vm.heap, o) is .Promise(_) && vm.heap.objs.get(o).shape == vm.realm.promise_shape && promise_ctor_pristine(mut vm) {
+                    return .Some(x)
+                }
             }
         }
         .MapValues | .MapEntries | .MapKeys => {
@@ -1330,7 +1386,13 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
             if pk != .DerivedConstructor {
                 let usual = vm.realm.object
                 let proto = target_proto(mut vm, code, target, usual)?
-                let o = add_obj(mut vm.heap, .Some(proto), .Plain)
+                let prow = vm.heap.objs.index(proto)
+                let root = vm.heap.objs.slots[prow].value.root
+                let o = if root != 0 && vm.heap.shapes[root].reads == .Plain {
+                    add_shaped(mut vm.heap, root, .Plain)
+                } else {
+                    add_obj(mut vm.heap, .Some(proto), .Plain)
+                }
                 vm.stack[at + 1] = .Object(o)
                 if !vm.heap.objs.get(f).items.is_empty() { init_fields(mut vm, code, o, f)? }
             }
@@ -1354,10 +1416,17 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
     }
 }
 
-/// The prototype for what `target` constructs: its own `prototype`, or `other` when that is no object.
+/// target_proto returns the prototype object for what `target` constructs, or `other` when not an object.
+@inline
 priv fn target_proto(mut vm: Vm, code: Code, target: Value, other: ObjId) -> ObjId needs { Host } fails { Fault } {
     let .Object(t) = target else { return other }
-    if !obj_has(vm.heap, t, O_LAZY) && kind_of(vm.heap, t) is .Function(_) {
+    let row = vm.heap.objs.index(t)
+    if vm.heap.objs.slots[row].value.flags & O_LAZY == 0 && vm.heap.objs.slots[row].value.kind is .Function(_) {
+        let shape = vm.heap.objs.slots[row].value.shape
+        if vm.heap.shapes[shape].props.len() > 2 && vm.heap.shapes[shape].props[2].key == K_PROTOTYPE && !has(vm.heap.shapes[shape].props[2].flags, ACCESSOR) {
+            let pv = vm.heap.objs.slots[row].value.slots[2]
+            return if pv is .Object(p) { p } else { other }
+        }
         if find_own_data(vm, t, K_PROTOTYPE) is .Some(pv) {
             return if pv is .Object(p) { p } else { other }
         }

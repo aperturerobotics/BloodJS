@@ -396,12 +396,42 @@ priv fn string_split(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
 }
 
 
-/// Searches for m in s starting at from, charging fuel proportional to scanned units and prefix comparisons.
+/// find_metered searches for `m` in `s` starting at `from`, charging fuel proportional to scanned units.
 priv fn find_metered(mut vm: Vm, code: Code, s: StrId, m: StrId, from: u64) -> Option<u64> needs { Host } fails { Fault } {
+    // Handle empty needle and out-of-range starts immediately.
     let n = str_len(vm.heap, s)
     let k = str_len(vm.heap, m)
     if k == 0 { return .Some(from) }
     if from + k > n { return .None }
+
+    // Fast path for single-byte ASCII delimiters with exact chunked fuel accounting.
+    if k == 1 && text_of(vm.heap, s) is .Ascii(_) && text_of(vm.heap, m) is .Ascii(_) {
+        let b0: u8 = if text_of(vm.heap, m) is .Ascii(ps) { ps.byte(0) } else { 0 }
+        let pos = from
+        while pos < n {
+            let chunk_end = std.num.min(n, pos + 16384)
+            let found_pos: Option<u64> = .None
+            let scanned: u64 = 0
+            if text_of(vm.heap, s) is .Ascii(hs) {
+                let hb: [u8] = hs
+                let p = pos
+                while p < chunk_end && hb[p] != b0 { p += 1 }
+                if p < chunk_end {
+                    found_pos = .Some(p)
+                    scanned = p - pos + 1
+                } else {
+                    scanned = chunk_end - pos
+                }
+            }
+            spend(mut vm.heap, scanned / 16)
+            if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+            if found_pos is .Some(at) { return .Some(at) }
+            pos = chunk_end
+        }
+        return .None
+    }
+
+    // General UTF-16 path with bounded per-chunk fuel checks.
     let hay = text_of(vm.heap, s)
     let pat = text_of(vm.heap, m)
     let first = pat.unit(0)

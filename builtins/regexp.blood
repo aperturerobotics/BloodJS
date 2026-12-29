@@ -93,9 +93,70 @@ priv fn this_regexp(mut vm: Vm, code: Code, a: Args, name: str) -> (ObjId, u32) 
 
 // Searching.
 
-/// Searches `s`, which must be flat, for regexp `row` from `from`, at `from` alone when `sticky`. Gives
-/// the bounds of each group, with [[UNSET]] for one that took no part.
+/// PrefixPlan describes a leading ASCII literal prefix extracted from a compiled [[Regex]].
+@derive(Copy)
+priv struct PrefixPlan {
+    /// bytes holds up to 16 consecutive leading case-sensitive ASCII literal bytes.
+    bytes: [u8; 16]
+    /// len is the number of valid prefix bytes in `bytes`.
+    len: u8
+    /// pure_literal reports whether the entire regex matches exactly `bytes[0..len]` with one capture group.
+    pure_literal: bool
+    /// skip_pc is the bytecode PC right after `Save(0)` and `len` literal `.Char` ops, or zero if not skippable.
+    skip_pc: u32
+}
+
+/// extract_prefix inspects leading instructions of `r` for a multi-byte ASCII literal prefix or pure literal.
+priv fn extract_prefix(r: Regex) -> PrefixPlan {
+    // Collect up to 16 consecutive leading forward case-sensitive ASCII `.Char` instructions.
+    let bytes: [u8; 16] = [0; 16]
+    let len: u64 = 0
+    let i: u64 = 0
+    let saw_char = false
+    let only_save0 = r.insts.len() > 0 && r.insts[0] is .Save(0)
+    while i < r.insts.len() {
+        match r.insts[i] {
+            .Save(slot) if !saw_char => {
+                if i > 0 || slot != 0 { only_save0 = false }
+                i += 1
+            }
+            .Char { c, back, fold } if !back && !fold && c < 128 => {
+                saw_char = true
+                if len < 16 {
+                    bytes[len] = c.to_u8()
+                    len += 1
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+
+    // Check whether the remaining instructions are only trailing `.Save` and `.Matched` for a pure literal.
+    let pure_literal = len > 0 && r.groups == 1
+    if pure_literal {
+        let j = i
+        while j < r.insts.len() {
+            match r.insts[j] {
+                .Save(_) => { j += 1 }
+                .Matched => break
+                _ => {
+                    pure_literal = false
+                    break
+                }
+            }
+        }
+        if j >= r.insts.len() { pure_literal = false }
+    }
+    let skip_pc: u32 = if only_save0 && len > 0 { i.to_u32() } else { 0 }
+    PrefixPlan { bytes, len: len.to_u8(), pure_literal, skip_pc }
+}
+
+/// search_regexp searches flat string `s` for regexp `row` from `from`, returning group bounds or `.None`.
 priv fn search_regexp(mut vm: Vm, code: Code, row: u32, s: StrId, from: u64, sticky: bool) -> Option<Vec<u32>> needs { Host } fails { Fault } {
+    // Take the reusable matcher and inspect the compiled regex prefix plan.
     let m = std.mem.replace(mut vm.matcher, blank_matcher())
     m.fuel = MATCH_FUEL
     let t = text_of(vm.heap, s)
@@ -104,35 +165,43 @@ priv fn search_regexp(mut vm: Vm, code: Code, row: u32, s: StrId, from: u64, sti
     let at = from
     let n = t.len()
     let r = vm.heap.regexps.rows[row].program
+    let plan = extract_prefix(r)
 
-    // When every match starts at index zero or with one known character, skip directly to it.
-    let first = first_unit(r)
-    if first != .StartOnly || at == 0 {
-        while at <= n {
-            if !sticky {
-                match first {
-                    .Exact(u) => {
-                        if m.fuel <= 0 { out_of_time = true; break }
-                        let start_at = at
-                        let scan_end = std.num.min(n, at + m.fuel.to_u64())
-                        while at < scan_end && t.unit(at) != u { at += 1 }
-                        m.fuel -= (at - start_at).to_i64()
-                        if at < n && t.unit(at) != u { out_of_time = true; break }
-                        if at >= n { break }
-                    }
-                    .AsciiFold(lower) => {
-                        if m.fuel <= 0 { out_of_time = true; break }
-                        let start_at = at
-                        let scan_end = std.num.min(n, at + m.fuel.to_u64())
-                        while at < scan_end && (t.unit(at) | 32) != lower { at += 1 }
-                        m.fuel -= (at - start_at).to_i64()
-                        if at < n && (t.unit(at) | 32) != lower { out_of_time = true; break }
-                        if at >= n { break }
-                    }
-                    _ => {}
+    // Fast ASCII multi-byte literal prefix scan (and direct pure-literal match without `run_match`).
+    if t is .Ascii(raw) && !sticky && plan.len > 0 {
+        let b: [u8] = raw
+        let plen = plan.len.to_u64()
+        let b0 = plan.bytes[0]
+        while at + plen <= n {
+            if m.fuel <= 0 { out_of_time = true; break }
+            let start_at = at
+            let limit = std.num.min(n - plen + 1, at + m.fuel.to_u64())
+            while at < limit {
+                if b[at] == b0 {
+                    let ok = for k in 1..plen {
+                        if b[at + k] != plan.bytes[k] { break false }
+                    } else { true }
+                    if ok { break }
                 }
+                at += 1
             }
-            let end = match_at(r, t, at, mut m)
+            m.fuel -= (at - start_at).to_i64()
+            if at >= limit {
+                if at < n - plen + 1 { out_of_time = true }
+                break
+            }
+            if plan.pure_literal {
+                refill(mut m.saves, 2, UNSET)
+                m.saves[0] = at.to_u32()
+                m.saves[1] = (at + plen).to_u32()
+                found = true
+                break
+            }
+            let end = if plan.skip_pc != 0 {
+                match_at_ascii_after(r, b, at, plen, plan.skip_pc, mut m)
+            } else {
+                match_at(r, t, at, mut m)
+            }
             if end == .Yes {
                 found = true
                 break
@@ -141,17 +210,56 @@ priv fn search_regexp(mut vm: Vm, code: Code, row: u32, s: StrId, from: u64, sti
                 out_of_time = true
                 break
             }
-            if sticky || first == .StartOnly { break }
-            at += if r.unicode && at < n { scalar_units(t.scalar(at)) } else { 1 }
+            at += 1
+        }
+    } else {
+        // General search loop using single-unit prefix skip when available.
+        let first = first_unit(r)
+        if first != .StartOnly || at == 0 {
+            while at <= n {
+                if !sticky {
+                    match first {
+                        .Exact(u) => {
+                            if m.fuel <= 0 { out_of_time = true; break }
+                            let start_at = at
+                            let scan_end = std.num.min(n, at + m.fuel.to_u64())
+                            while at < scan_end && t.unit(at) != u { at += 1 }
+                            m.fuel -= (at - start_at).to_i64()
+                            if at < n && t.unit(at) != u { out_of_time = true; break }
+                            if at >= n { break }
+                        }
+                        .AsciiFold(lower) => {
+                            if m.fuel <= 0 { out_of_time = true; break }
+                            let start_at = at
+                            let scan_end = std.num.min(n, at + m.fuel.to_u64())
+                            while at < scan_end && (t.unit(at) | 32) != lower { at += 1 }
+                            m.fuel -= (at - start_at).to_i64()
+                            if at < n && (t.unit(at) | 32) != lower { out_of_time = true; break }
+                            if at >= n { break }
+                        }
+                        _ => {}
+                    }
+                }
+                let end = match_at(r, t, at, mut m)
+                if end == .Yes {
+                    found = true
+                    break
+                }
+                if end == .Exhausted {
+                    out_of_time = true
+                    break
+                }
+                if sticky || first == .StartOnly { break }
+                at += if r.unicode && at < n { scalar_units(t.scalar(at)) } else { 1 }
+            }
         }
     }
+
+    // Charge proportional VM fuel, check timeout, and recycle the matcher buffers.
     vm.heap.fuel -= (MATCH_FUEL - m.fuel) / 64
     if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     if out_of_time { fail .Halt(.Timeout) }
     let bounds: Option<Vec<u32>> = if found { .Some(m.saves.clone()) } else { .None }
-
-    // The next search takes over the room, unless this one had so many groups or loops, or backed up so much, that it
-    // would hold a lot.
     if m.log.cap() <= ROOM_KEPT && m.saves.cap() <= ROOM_KEPT && m.counters.cap() <= ROOM_KEPT { vm.matcher = move m }
     bounds
 }
@@ -272,20 +380,25 @@ priv fn found_of(vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Found fails { Fau
     f
 }
 
-/// The array `exec` gives for a match.
+/// match_array builds the JS result array returned by `RegExp.prototype.exec`.
 priv fn match_array(mut vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Value fails { Fault } {
-    let items: Vec<Value> = []
+    // Extract capture group slices without redundant clones.
+    let ngroups = bounds.len() / 2
+    let items: Vec<Value> = Vec.with_capacity(ngroups)
     let size: u64 = 0
-    for g in 0..bounds.len() / 2 {
+    for g in 0..ngroups {
         count_text(vm, mut size, group_len(bounds, g))?
         let t = group_text(vm, s, bounds, g)
-        items.push(match t { .Some(x) => hold(mut vm, text_value(mut vm, x.clone())), .None => .Undefined })
+        items.push(match t { .Some(x) => hold(mut vm, text_value(mut vm, move x)), .None => .Undefined })
     }
+
+    // Attach `index`, `input`, and optional `groups` / `indices` properties.
     let o = hold_obj(mut vm, new_array(mut vm, move items))
     add_prop(mut vm.heap, o, K_INDEX, .Num(bounds[0].to_f64()), F_ALL)
     add_prop(mut vm.heap, o, K_INPUT, .Str(s), F_ALL)
     let groups: Value = .Undefined
-    let pairs = named_groups(vm.heap.regexps.rows[row].program, bounds)
+    let has_names = !vm.heap.regexps.rows[row].program.names.is_empty()
+    let pairs: Vec<(Text, u32)> = if has_names { named_groups(vm.heap.regexps.rows[row].program, bounds) } else { [] }
     if !pairs.is_empty() {
         let g = add_obj(mut vm.heap, .None, .Plain)
         for p in pairs {
@@ -297,8 +410,8 @@ priv fn match_array(mut vm: Vm, row: u32, s: StrId, bounds: [u32]) -> Value fail
     }
     add_prop(mut vm.heap, o, K_GROUPS, groups, F_ALL)
     if has_letter(vm.heap.regexps.rows[row].flags, 'd') {
-        let spans: Vec<Value> = []
-        for g in 0..bounds.len() / 2 {
+        let spans: Vec<Value> = Vec.with_capacity(ngroups)
+        for g in 0..ngroups {
             if bounds[g * 2] == UNSET || bounds[g * 2 + 1] == UNSET {
                 spans.push(.Undefined)
             } else {
@@ -431,7 +544,9 @@ priv fn step_past(mut vm: Vm, code: Code, o: ObjId, s: StrId, unicode: bool) nee
     set(mut vm, code, o, K_LAST_INDEX, .Num(at + by.to_f64()))?
 }
 
+/// reg_exp_match implements `RegExp.prototype[Symbol.match]`, hoisting `plain_exec` out of global scan loops.
 priv fn reg_exp_match(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Handle non-global matches directly via `exec_value`.
     let o = this_searcher(mut vm, code, a, "[Symbol.match]")?
     let s = arg_str(mut vm, code, a, 0)?
     let flags = flags_of(mut vm, code, o)?
@@ -439,6 +554,34 @@ priv fn reg_exp_match(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     let unicode = flags.contains("u") || flags.contains("v")
     set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))?
     let out = hold_obj(mut vm, new_array(mut vm, []))
+
+    // Fast path for unmodified global RegExp instances: scan directly without repeated `get(K_EXEC)` lookups.
+    if plain_exec(mut vm, code, o)? is .Some(row) && has_letter(vm.heap.regexps.rows[row].flags, 'g') {
+        let sticky = has_letter(vm.heap.regexps.rows[row].flags, 'y')
+        flatten(mut vm.heap, s)
+        let slen = str_len(vm.heap, s)
+        let pos: u64 = 0
+        let any = false
+        while pos <= slen {
+            tick(mut vm, code)?
+            let .Some(b) = search_regexp(mut vm, code, row, s, pos, sticky)? else { break }
+            any = true
+            let from = b[0].to_u64()
+            let to = b[1].to_u64()
+            let v = text_value(mut vm, text_of(vm.heap, s).slice(from, to))
+            append_item(mut vm, code, out, v)?
+            if from == to {
+                let by = if unicode && to < slen { scalar_units(text_of(vm.heap, s).scalar(to)) } else { 1 }
+                pos = to + by
+            } else {
+                pos = to
+            }
+        }
+        set_last_index(mut vm, code, o, 0.0)?
+        return if any { .Object(out) } else { .Null }
+    }
+
+    // Generic path for custom `exec` overrides.
     let any = false
     while exec_found(mut vm, code, o, s)? is .Some(f) {
         any = true
@@ -488,7 +631,9 @@ priv fn step_regexp(mut vm: Vm, code: Code, it: ObjId) -> Option<Value> needs { 
     .Some(v)
 }
 
+/// reg_exp_replace implements `RegExp.prototype[Symbol.replace]`, fast-pathing global string replacements on unmodified RegExps.
 priv fn reg_exp_replace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Resolve receiver, input string, replacement form, and flags.
     let o = this_searcher(mut vm, code, a, "[Symbol.replace]")?
     let s = arg_str(mut vm, code, a, 0)?
     let with = arg(vm, a, 1)
@@ -499,6 +644,51 @@ priv fn reg_exp_replace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
     let all = flags.contains("g")
     let unicode = flags.contains("u") || flags.contains("v")
     if all { set(mut vm, code, o, K_LAST_INDEX, .Num(0.0))? }
+
+    // Fast single-pass replacement when global, non-callable, and using the unmodified intrinsic `exec`.
+    if all && !calls && plain_exec(mut vm, code, o)? is .Some(row) && has_letter(vm.heap.regexps.rows[row].flags, 'g') {
+        let sticky = has_letter(vm.heap.regexps.rows[row].flags, 'y')
+        let plain_tpl = template.find(.Ascii("$"), 0) is .None
+        flatten(mut vm.heap, s)
+        let slen = str_len(vm.heap, s)
+        let pos: u64 = 0
+        let copy_from: u64 = 0
+        let any = false
+        let match_count: u64 = 0
+        let size: u64 = 0
+        let out = TextBuilder.new()
+        while pos <= slen {
+            tick(mut vm, code)?
+            let .Some(b) = search_regexp(mut vm, code, row, s, pos, sticky)? else { break }
+            any = true
+            match_count += 1
+            check_length(mut vm, code, match_count)?
+            for g in 1..b.len() / 2 { count_text(vm, mut size, group_len(b, g))? }
+            let mfrom = b[0].to_u64()
+            let mto = b[1].to_u64()
+            out.push_range(text_of(vm.heap, s), copy_from, mfrom)
+            if plain_tpl {
+                out.push_text(template)
+            } else {
+                let f = found_of(vm, row, s, b)?
+                expand(mut out, template, text_of(vm.heap, s), mfrom, mto, f.groups, f.names)
+            }
+            if out.len() > MAX_STRING { fail text_refused(mut vm, code, out.len()) }
+            copy_from = mto
+            if mfrom == mto {
+                let by = if unicode && mto < slen { scalar_units(text_of(vm.heap, s).scalar(mto)) } else { 1 }
+                pos = mto + by
+            } else {
+                pos = mto
+            }
+        }
+        set_last_index(mut vm, code, o, 0.0)?
+        if !any { return .Str(s) }
+        out.push_range(text_of(vm.heap, s), copy_from, slen)
+        return made_text(mut vm, code, out.finish())?
+    }
+
+    // Collect all matches first for non-global, callback, or overridden-`exec` replacements.
     let found: Vec<Found> = []
     let size: u64 = 0
     while exec_found(mut vm, code, o, s)? is .Some(f) {
@@ -511,6 +701,8 @@ priv fn reg_exp_replace(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
         if blank { step_past(mut vm, code, o, s, unicode)? }
     }
     if found.is_empty() { return .Str(s) }
+
+    // Materialize the output string by interleaving unmatched slices and expanded replacements.
     flatten(mut vm.heap, s)
     let out = TextBuilder.new()
     let from: u64 = 0

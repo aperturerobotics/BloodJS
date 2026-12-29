@@ -44,15 +44,24 @@ priv fn bigint_ident(mut h: Heap, b: BigId) -> Ident {
     Ident { kind: 6, bits: name_key(intern(mut h, t)).bits }
 }
 
-/// The identity of `v` as a key. Strings and wide bigints are interned, so that equal ones match.
-@inline
+/// ident_eq compares two [[Ident]] values inline to avoid out-of-line derived `Eq` calls in hash probe loops.
+@inline(always)
+priv fn ident_eq(a: Ident, b: Ident) -> bool { a.bits == b.bits && a.kind == b.kind }
+
+/// ident returns the key identity of `v`, interning strings and wide bigints so equal values match.
+@inline(always)
 priv fn ident(mut h: Heap, v: Value) -> Ident {
     match v {
         .Undefined | .Hole => Ident { kind: 0, bits: 0 }
         .Null => Ident { kind: 1, bits: 0 }
         .Bool(b) => Ident { kind: 2, bits: if b { 1 } else { 0 } }
         .Num(n) => Ident { kind: 3, bits: if n == 0.0 { 0 } else if n.is_nan() { 1 } else { n.to_bits() } }
-        .Str(s) => Ident { kind: 4, bits: name_key(atom_of(mut h, s)).bits }
+        .Str(s) => {
+            if h.strs.slots[h.strs.index(s)].value.atom is .Some(a) {
+                return Ident { kind: 4, bits: name_key(a).bits }
+            }
+            Ident { kind: 4, bits: name_key(atom_of(mut h, s)).bits }
+        }
         .Symbol(s) => Ident { kind: 5, bits: s.at.to_u64() }
         .BigInt(b) => bigint_ident(mut h, b)
         .Object(o) => Ident { kind: 7, bits: o.gen.to_u64() << 32 | o.slot.to_u64() }
@@ -96,7 +105,7 @@ priv fn ident_hash(i: Ident) -> u64 {
     x ^ (x >> 29)
 }
 
-/// Where the live entry for `i` is.
+/// map_find returns the live entry index for `i`. `m.table` holds only live entries via backward-shift deletion.
 @inline(always)
 priv fn map_find(m: MapData, i: Ident) -> Option<u64> {
     if m.table.is_empty() { return .None }
@@ -104,26 +113,30 @@ priv fn map_find(m: MapData, i: Ident) -> Option<u64> {
     let at = ident_hash(i) & mask
     while m.table[at] != 0 {
         let e = m.table[at].to_u64() - 1
-        if m.entries[e].live && m.entries[e].id == i { return .Some(e) }
+        if ident_eq(m.entries[e].id, i) { return .Some(e) }
         at = (at + 1) & mask
     }
     .None
 }
 
-/// Sets the entry for `i`, keeping an existing key's place.
+/// map_put sets the entry for `i`, keeping an existing key's insertion order.
+@inline
 priv fn map_put(mut m: MapData, i: Ident, key: Value, value: Value) {
+    // Probe the live-only table for an existing key or an empty slot.
     if !m.table.is_empty() {
         let mask = m.table.len() - 1
         let at = ident_hash(i) & mask
         while m.table[at] != 0 {
             let e = m.table[at].to_u64() - 1
-            if m.entries[e].live && m.entries[e].id == i {
+            if ident_eq(m.entries[e].id, i) {
                 m.entries[e].value = value
                 return
             }
             at = (at + 1) & mask
         }
-        if (m.entries.len() + 1) * 2 <= m.table.len() {
+
+        // Insert directly while table load stays at or below 50% and dead entry tail stays bounded.
+        if (m.live + 1) * 2 <= m.table.len() && (m.open != 0 || m.entries.len() < m.table.len()) {
             let idx = m.entries.len()
             m.entries.push(Entry { id: i, key, value, live: true })
             m.live += 1
@@ -131,12 +144,16 @@ priv fn map_put(mut m: MapData, i: Ident, key: Value, value: Value) {
             return
         }
     }
+
+    // Grow or compact before appending the new entry.
     map_grow(mut m)
     m.entries.push(Entry { id: i, key, value, live: true })
     m.live += 1
     map_place(mut m, m.entries.len() - 1)
 }
 
+/// map_place inserts live entry `e` into `m.table`.
+@inline
 priv fn map_place(mut m: MapData, e: u64) {
     let mask = m.table.len() - 1
     let at = ident_hash(m.entries[e].id) & mask
@@ -144,22 +161,62 @@ priv fn map_place(mut m: MapData, e: u64) {
     m.table[at] = e.to_u32() + 1
 }
 
-/// Rebuilds the table with room to grow, dropping removed entries when no iterator is open.
+/// map_grow rebuilds `m.table` for live entries, compacting dead `entries` when no iterator is open.
+@inline(never)
 priv fn map_grow(mut m: MapData) {
     if m.open == 0 && m.live < m.entries.len() { m.entries.retain { e => e.live } }
     let size: u64 = 8
-    while size < (m.entries.len() + 1) * 4 { size *= 2 }
+    while size < (m.live + 1) * 4 { size *= 2 }
     m.table = Vec.filled(size, 0)
-    for e in 0..m.entries.len() { map_place(mut m, e) }
+    for e in 0..m.entries.len() {
+        if m.entries[e].live { map_place(mut m, e) }
+    }
 }
 
-/// Removes the entry for `i`; whether there was one.
+/// map_remove removes the entry for `i` using backward-shift deletion so zero tombstones accumulate.
+@inline
+@overflow(wrap)
 priv fn map_remove(mut m: MapData, i: Ident) -> bool {
-    let .Some(at) = map_find(m, i) else { return false }
-    m.entries[at].live = false
-    m.entries[at].key = .Undefined
-    m.entries[at].value = .Undefined
+    // Locate `i` in `m.table` without an extra lookup pass.
+    if m.table.is_empty() { return false }
+    let mask = m.table.len() - 1
+    let at = ident_hash(i) & mask
+    let found_e: u64 = 0
+    while true {
+        let raw = m.table[at]
+        if raw == 0 { return false }
+        let e = raw.to_u64() - 1
+        if ident_eq(m.entries[e].id, i) {
+            found_e = e
+            break
+        }
+        at = (at + 1) & mask
+    }
+
+    // Mark the entry dead and pop it immediately when it sits at the tail with no open iterator.
+    m.entries[found_e].live = false
+    m.entries[found_e].key = .Undefined
+    m.entries[found_e].value = .Undefined
     m.live -= 1
+    if m.open == 0 && found_e + 1 == m.entries.len() {
+        let _ = m.entries.try_pop()
+    }
+
+    // Close the gap in `m.table` by shifting subsequent displaced entries backward toward their home slots.
+    let hole = at
+    let cur = (hole + 1) & mask
+    while m.table[cur] != 0 {
+        let entry_idx = m.table[cur].to_u64() - 1
+        let home = ident_hash(m.entries[entry_idx].id) & mask
+        if ((hole - home) & mask) < ((cur - home) & mask) {
+            m.table[hole] = m.table[cur]
+            hole = cur
+        }
+        cur = (cur + 1) & mask
+    }
+    m.table[hole] = 0
+
+    // Compact `entries` if dead slots exceed 75% and no iterator is active.
     if m.open == 0 && m.entries.len() > 32 && m.live * 4 < m.entries.len() { map_grow(mut m) }
     true
 }

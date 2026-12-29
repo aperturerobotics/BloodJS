@@ -14,15 +14,42 @@ priv fn promise_row(vm: Vm, v: Value) -> Option<u32> {
     if kind_of(vm.heap, o) is .Promise(row) { .Some(row) } else { .None }
 }
 
-/// Settles `p` and queues what was waiting for it.
+/// PromiseCtorGuard caches the verified data-property slot of `Promise.prototype.constructor` for the current epoch.
+@derive(Copy)
+priv struct PromiseCtorGuard { epoch: u32, slot: u32 }
+
+priv const NO_PROMISE_CTOR_GUARD: PromiseCtorGuard = PromiseCtorGuard { epoch: 0, slot: 0 }
+
+/// refresh_promise_ctor_guard locates the non-accessor `Promise.prototype.constructor` slot for the current epoch.
+@inline(never)
+priv fn refresh_promise_ctor_guard(mut vm: Vm) {
+    vm.promise_ctor_guard = NO_PROMISE_CTOR_GUARD
+    let shape = vm.heap.objs.get(vm.realm.promise).shape
+    let .Some(i) = shape_find(vm.heap.shapes[shape], K_CONSTRUCTOR) else { return }
+    if has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) { return }
+    vm.promise_ctor_guard = PromiseCtorGuard { epoch: vm.heap.epoch, slot: i }
+}
+
+/// promise_ctor_pristine reports whether `Promise.prototype.constructor` still holds `vm.realm.promise_ctor`.
+@inline
+priv fn promise_ctor_pristine(mut vm: Vm) -> bool {
+    if vm.promise_ctor_guard.epoch != vm.heap.epoch { refresh_promise_ctor_guard(mut vm) }
+    let g = vm.promise_ctor_guard
+    if g.epoch == 0 { return false }
+    is_same_obj(slot_value(vm, vm.realm.promise, g.slot), vm.realm.promise_ctor)
+}
+
+/// settle settles `p` and queues reactions waiting on it.
 priv fn settle(mut vm: Vm, p: ObjId, state: Settled, v: Value) {
     let .Some(row) = promise_row(vm, .Object(p)) else { return }
     if vm.heap.promises.rows[row].state != .Pending { return }
     vm.heap.promises.rows[row].state = state
     wb_obj_val(mut vm.heap, vm.heap.objs.index(p), v)
     vm.heap.promises.rows[row].value = v
-    let waiting = std.mem.take(mut vm.heap.promises.rows[row].reactions)
-    for r in waiting { add_job(mut vm, .React { with: r, state, value: v }) }
+    if !vm.heap.promises.rows[row].reactions.is_empty() {
+        let waiting = std.mem.take(mut vm.heap.promises.rows[row].reactions)
+        for r in waiting { add_job(mut vm, .React { with: r, state, value: v }) }
+    }
 }
 
 priv fn reject_promise(mut vm: Vm, p: ObjId, v: Value) { settle(mut vm, p, .Rejected, v) }
@@ -48,10 +75,12 @@ priv fn resolve_promise(mut vm: Vm, code: Code, p: ObjId, v: Value) needs { Host
     if is_callable(vm, then) { add_job(mut vm, .Adopt { to: p, from: o, then }) } else { settle(mut vm, p, .Fulfilled, v) }
 }
 
-/// PromiseResolve: `v` itself when it is a promise, else one resolved with it.
+/// promise_of implements PromiseResolve: `v` itself when it is an intrinsic promise, else one resolved with it.
 priv fn promise_of(mut vm: Vm, code: Code, v: Value) -> ObjId needs { Host } fails { Fault } {
     if v is .Object(o) {
-        if kind_of(vm.heap, o) is .Promise(_) {
+        let row = vm.heap.objs.index(o)
+        if vm.heap.objs.slots[row].value.kind is .Promise(_) {
+            if vm.heap.objs.slots[row].value.shape == vm.realm.promise_shape && promise_ctor_pristine(mut vm) { return o }
             let usual = vm.realm.promise_ctor
             if is_same_obj(get(mut vm, code, v, o, K_CONSTRUCTOR)?, usual) { return o }
         }
@@ -144,10 +173,10 @@ priv fn clear_kept_objects(mut vm: Vm) {
     vm.kept_objects.clear()
 }
 
-/// Runs jobs until `until` settles, or none are left.
+/// run_jobs drains the microtask and pending-finalizer queues until `until` settles or none remain.
 priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fails { Fault } {
     // End of the preceding script/evaluation job: ClearKeptObjects.
-    clear_kept_objects(mut vm)
+    if !vm.kept_objects.is_empty() { clear_kept_objects(mut vm) }
     while true {
         if until is .Some(p) {
             if promise_row(vm, .Object(p)) is .Some(row) {
@@ -168,13 +197,13 @@ priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fa
                     .Err(.Throw(_)) => {}
                     .Err(f) => {
                         vm.roots.truncate(floor)
-                        clear_kept_objects(mut vm)
+                        if !vm.kept_objects.is_empty() { clear_kept_objects(mut vm) }
                         fail f
                     }
                 }
             }
             vm.roots.truncate(floor)
-            clear_kept_objects(mut vm)
+            if !vm.kept_objects.is_empty() { clear_kept_objects(mut vm) }
             continue
         }
 
@@ -184,7 +213,7 @@ priv fn run_jobs(mut vm: Vm, code: Code, until: Option<ObjId>) needs { Host } fa
         let floor = vm.roots.len()
         run_job(mut vm, code, j)?
         vm.roots.truncate(floor)
-        clear_kept_objects(mut vm)
+        if !vm.kept_objects.is_empty() { clear_kept_objects(mut vm) }
     }
 }
 
@@ -333,7 +362,12 @@ priv fn wake_row(mut vm: Vm, code: Code, row: u32, f: Frame, how: Resume, v: Val
 
     // Bulk-restore saved operands and active handlers onto the VM stack.
     let base = vm.stack.len() + 2
-    vm.stack.append_copy(vm.heap.coroutines.rows[row].stack)
+    let scnt = vm.heap.coroutines.rows[row].stack.len()
+    if scnt <= 8 {
+        for i in 0..scnt { vm.stack.push(vm.heap.coroutines.rows[row].stack[i]) }
+    } else {
+        vm.stack.append_copy(vm.heap.coroutines.rows[row].stack)
+    }
     vm.heap.coroutines.rows[row].stack.clear()
     let tries = vm.tries.len()
     if !vm.heap.coroutines.rows[row].tries.is_empty() {
@@ -348,7 +382,8 @@ priv fn wake_row(mut vm: Vm, code: Code, row: u32, f: Frame, how: Resume, v: Val
     if fresh { return .None }
 
     // Deliver the resumed value or exception according to the suspended instruction.
-    match proto_op(vm, code, f.proto, pc - 1) {
+    let prev_op = if is_dyn(f.proto) { vm.dyn_code.protos[f.proto & DYN_MASK].ops[pc - 1] } else { code.protos[f.proto].ops[pc - 1] }
+    match prev_op {
         .DelegateYield(slot) => {
             vm.stack[base + slot.to_u64() + 2] = .Num(match how { .Next => 0.0, .Throw => 1.0, .Return => 2.0 })
             push(mut vm, v)
@@ -365,10 +400,32 @@ priv fn wake_row(mut vm: Vm, code: Code, row: u32, f: Frame, how: Resume, v: Val
     .None
 }
 
-/// Suspends the running function until the value on top of the stack settles; whether that left an
-/// entry frame. The first time, the function's caller gets its promise.
+/// await_value suspends the running async frame until the top operand settles, returning whether an entry frame exited.
 priv fn await_value(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
+    // Fast-path non-object primitives directly to a fulfilled await reaction without allocating an internal promise.
     let v = peek(vm, 0)
+    if !(v is .Object(_)) {
+        let n = vm.frames.len() - 1
+        let f = vm.frames[n]
+        let result: Value = .Undefined
+        let co = match f.co {
+            .Some(c) => c
+            .None => {
+                let promise = new_promise(mut vm)
+                grow(mut vm.heap, frame_bytes(vm, f))
+                let row = vm.heap.coroutines.add(Coroutine { promise: .Some(promise), ..std.Default.default() })
+                result = .Object(promise)
+                add_obj(mut vm.heap, .None, .Coroutine(row))
+            }
+        }
+        let _ = pop(mut vm)
+        suspend(mut vm, co, .Running)
+        add_job(mut vm, .React { with: .Await(co), state: .Fulfilled, value: v })
+        push(mut vm, result)
+        return f.entry
+    }
+
+    // Resolve objects/promises through `promise_of` and register the coroutine reaction.
     let p = promise_of(mut vm, code, v)?
     set_top(mut vm, .Object(p))
     let n = vm.frames.len() - 1
@@ -444,7 +501,7 @@ priv fn gen_resume(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Value) -> (
 // call, which is no entry frame, and the generator's `Yield` or `Return` goes back to the instruction after.
 // Meanwhile the iterator's slot is undefined, as an iterator that throws is done, and the generator is an operand.
 
-/// Enters the generator in slot `at`; whether there is one that can go on.
+/// enter_step enters the generator in slot `at` directly from `IterNext`, reporting whether it resumed.
 priv fn enter_step(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fails { Fault } {
     let .Object(g) = vm.stack[at] else { return false }
     let .Generator(row) = kind_of(vm.heap, g) else { return false }
@@ -456,12 +513,15 @@ priv fn enter_step(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fails
     true
 }
 
-/// Gives `v`, which the generator on top yielded, to the loop that stepped it.
+/// yield_step delivers yielded value `v` directly to the caller's `IterNext` loop slot.
 priv fn yield_step(mut vm: Vm, code: Code, v: Value) {
     let f = vm.frames.len() - 1
-    if proto_op(vm, code, vm.frames[f].proto, vm.pc - 1) is .IterNext { slot, .. } {
-        move_value(mut vm, vm.stack.len() - 1, (vm.frames[f].base + slot).to_u64())
-        set_top(mut vm, v)
+    let pid = vm.frames[f].proto
+    let op = if is_dyn(pid) { vm.dyn_code.protos[pid & DYN_MASK].ops[vm.pc - 1] } else { code.protos[pid].ops[vm.pc - 1] }
+    if op is .IterNext { slot, .. } {
+        let top_s = vm.stack.len() - 1
+        vm.stack[vm.frames[f].base + slot] = vm.stack[top_s]
+        vm.stack[top_s] = v
     }
 }
 

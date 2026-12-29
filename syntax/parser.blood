@@ -183,11 +183,14 @@ priv fn parse_dynamic_function(params_src: str, body_src: str, is_async: bool, i
     no_waits(pp, open)?
 
     // Validate `body_src` standalone as function body statements ending at EOF.
+    let body_expr_cap = std.num.min(body_src.len() / 8, 65536)
+    let body_stmt_cap = std.num.min(body_src.len() / 24, 16384)
     let bp = Parser {
         lx: Lexer { src: body_src, pos: 0, names: new_names(), texts: [] }
         tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
         last_end: 0, ctx: Context { is_async, is_generator, new_target: true }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
-        exprs: [], expr_pos: [], stmts: [], stmt_pos: []
+        exprs: Vec.with_capacity(body_expr_cap), expr_pos: Vec.with_capacity(body_expr_cap)
+        stmts: Vec.with_capacity(body_stmt_cap), stmt_pos: Vec.with_capacity(body_stmt_cap)
         funcs: [], classes: [], is_module: false, no_return: false, no_import: true, exports: [], stars: [], ts: false, types: new_types(false)
     }
     let _ = parse_program(mut bp)?
@@ -195,8 +198,8 @@ priv fn parse_dynamic_function(params_src: str, body_src: str, is_async: bool, i
     // Parse the canonical ES262 source so `Function.prototype.toString` and stack frames carry exact offsets.
     let prefix = if is_async { if is_generator { "async function*" } else { "async function" } } else if is_generator { "function*" } else { "function" }
     let canonical = "$prefix anonymous($params_src\n) {\n$body_src\n}"
-    let expr_cap = std.num.min(canonical.len() / 8, 4096)
-    let stmt_cap = std.num.min(canonical.len() / 24, 1024)
+    let expr_cap = std.num.min(canonical.len() / 8, 65536)
+    let stmt_cap = std.num.min(canonical.len() / 24, 16384)
     let p = Parser {
         lx: Lexer { src: canonical.clone(), pos: 0, names: new_names(), texts: [] }
         tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
@@ -231,23 +234,27 @@ priv fn parse_program(mut p: Parser) -> Vec<StmtId> fails { SyntaxError } {
     body
 }
 
+/// add_expr appends expression `e` at source offset `pos` and returns its [[ExprId]].
 priv fn add_expr(mut p: Parser, pos: u32, move e: Expr) -> ExprId {
     p.exprs.push(move e)
     p.expr_pos.push(pos)
     ExprId { at: (p.exprs.len() - 1).to_u32() }
 }
 
+/// add_stmt appends statement `s` at source offset `pos` and returns its [[StmtId]].
 priv fn add_stmt(mut p: Parser, pos: u32, move s: Stmt) -> StmtId {
     p.stmts.push(move s)
     p.stmt_pos.push(pos)
     StmtId { at: (p.stmts.len() - 1).to_u32() }
 }
 
+/// add_func appends function `f` and returns its [[FuncId]].
 priv fn add_func(mut p: Parser, move f: Func) -> FuncId {
     p.funcs.push(move f)
     FuncId { at: (p.funcs.len() - 1).to_u32() }
 }
 
+/// advance records `last_end` and reads the next token into `p.tok`.
 priv fn advance(mut p: Parser) fails { SyntaxError } {
     p.last_end = p.tok.end
     p.tok = next_token(mut p.lx)?
@@ -287,6 +294,7 @@ priv fn expect(mut p: Parser, k: Tok, what: str) fails { SyntaxError } {
     advance(mut p)?
 }
 
+/// eat consumes token kind `k` and returns `true` when it matches the current token.
 priv fn eat(mut p: Parser, k: Tok) -> bool fails { SyntaxError } {
     if p.tok.kind != k { return false }
     advance(mut p)?

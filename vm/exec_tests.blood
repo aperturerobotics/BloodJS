@@ -91,3 +91,26 @@ test "inline cache invalidates stale IC_MISSING entries across prototype mutatio
         return [pre1 === undefined, missB1 === undefined, post1, missB2 === undefined, post2, hitB3, hitB3After, post3, missB4 === undefined, post4]
     "#, r#"[true,true,11,true,22,30,30,33,true,44]"#)
 }
+
+test "polymorphic property reads, primitive template concat, and primitive await fast paths" {
+    check(r#"
+        const readA = (o) => o.a;
+        const objs = [
+            { a: 1 },
+            { x: 0, a: 2 },
+            { y: 0, z: 0, a: 3 },
+            { w: 0, a: 4, q: 0 }
+        ];
+        let sum = 0;
+        for (let r = 0; r < 5; r++) {
+            for (const o of objs) sum += readA(o);
+        }
+        const tpl = `n=${42},b=${true},u=${undefined},z=${null},f=${1.5}`;
+        const asyncRes = await (async () => {
+            const p1 = await Promise.resolve(10);
+            const p2 = await (p1 + 5);
+            return p2 * 2;
+        })();
+        return [sum, tpl, asyncRes];
+    "#, r#"[50,"n=42,b=true,u=undefined,z=null,f=1.5",30]"#)
+}

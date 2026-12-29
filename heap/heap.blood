@@ -314,7 +314,7 @@ pub fn Heap.new() -> Heap {
 }
 
 /// Counts an allocation of `n` slots.
-@inline
+@inline(always)
 priv fn charge(mut h: Heap, n: u64) {
     h.debt += n
     h.fuel -= n.to_i64()
@@ -322,11 +322,11 @@ priv fn charge(mut h: Heap, n: u64) {
 
 /// Counts `bytes` that something in the heap takes beyond its slot, so that the collector runs in time to
 /// see them. Unlike [[charge]] it is no work.
-@inline
+@inline(always)
 priv fn grow(mut h: Heap, bytes: u64) { h.debt += bytes / 16 }
 
 /// Spends `n` steps on work a built-in does without allocating.
-@inline
+@inline(always)
 priv fn spend(mut h: Heap, n: u64) { h.fuel -= n.to_i64() }
 
 // Shapes.
@@ -452,7 +452,7 @@ priv fn renumber_shape(mut h: Heap, at: u32) {
 }
 
 /// Notes that the keys of the object at `at` changed, if any cache could have relied on them.
-@inline
+@inline(always)
 priv fn touch_proto(mut h: Heap, at: u32) {
     if h.objs.slots[at].value.flags & O_PROTO != 0 { h.epoch += 1 }
 }
@@ -464,7 +464,7 @@ priv fn add_obj(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> ObjId {
     add_shaped(mut h, shape, kind)
 }
 
-@inline
+@inline(always)
 priv fn add_shaped(mut h: Heap, shape: u32, kind: Kind) -> ObjId {
     charge(mut h, 3)
     grow(mut h, OBJ_BYTES + own_bytes(kind) - 48)
@@ -483,14 +483,14 @@ priv fn add_shaped(mut h: Heap, shape: u32, kind: Kind) -> ObjId {
     ObjId.of(at, 1)
 }
 
-@inline priv fn kind_of(h: Heap, id: ObjId) -> Kind { h.objs.get(id).kind }
+@inline(always) priv fn kind_of(h: Heap, id: ObjId) -> Kind { h.objs.get(id).kind }
 
-@inline priv fn proto_of(h: Heap, id: ObjId) -> Option<ObjId> { h.shapes[h.objs.get(id).shape].proto }
+@inline(always) priv fn proto_of(h: Heap, id: ObjId) -> Option<ObjId> { h.shapes[h.objs.get(id).shape].proto }
 
-@inline priv fn obj_has(h: Heap, id: ObjId, flag: u8) -> bool { h.objs.get(id).flags & flag != 0 }
+@inline(always) priv fn obj_has(h: Heap, id: ObjId, flag: u8) -> bool { h.objs.get(id).flags & flag != 0 }
 
 /// The `i`th of an object's `items`, or undefined past the end.
-@inline
+@inline(always)
 priv fn item(h: Heap, id: ObjId, i: u64) -> Value {
     let o = h.objs.get(id)
     if i < o.items.len() { o.items[i] } else { .Undefined }
@@ -506,7 +506,7 @@ priv fn item(h: Heap, id: ObjId, i: u64) -> Value {
     h.objs.slots[at].value.items[i] = v
 }
 
-@inline priv fn push_item(mut h: Heap, id: ObjId, v: Value) {
+@inline(always) priv fn push_item(mut h: Heap, id: ObjId, v: Value) {
     let at = h.objs.index(id)
     h.objs.slots[at].value.items.push(v)
 }

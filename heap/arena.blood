@@ -59,7 +59,7 @@ pub struct Arena<I, T> {
 pub fn Arena.new<I, T>() -> Arena<I, T> { Arena<I, T> { slots: [], free: [] } }
 
 /// Slots in use.
-@inline
+@inline(always)
 pub fn Arena.live<I, T>(a: Arena<I, T>) -> u64 { a.slots.len() - a.free.len() }
 
 @inline
@@ -93,7 +93,7 @@ pub fn Arena.get<I: HeapId, T>(a: Arena<I, T>, id: I) -> view T from { a } {
 }
 
 /// Marks `id` for the sweep; whether it was not marked before.
-@inline
+@inline(always)
 priv fn arena_mark<I: HeapId, T>(mut a: Arena<I, T>, id: I) -> bool {
     let at = a.index(id)
     if a.slots[at].marked { return false }
@@ -102,7 +102,7 @@ priv fn arena_mark<I: HeapId, T>(mut a: Arena<I, T>, id: I) -> bool {
 }
 
 /// Whether the slot at `at` is in use and was not marked, so a sweep would free it.
-@inline
+@inline(always)
 priv fn arena_is_dead<I, T>(a: Arena<I, T>, at: u64) -> bool { a.slots[at].gen & 1 == 1 && !a.slots[at].marked }
 
 /// Frees every slot not marked since the last sweep and clears the marks.

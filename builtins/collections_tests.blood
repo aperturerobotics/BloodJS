@@ -58,3 +58,54 @@ test "groupBy, Promise.withResolvers and ArrayBuffer slices" {
     return [await promise, g, m.get(1), m.get(2), dv.getUint16(0, false), u2]"#,
     r#"[42,{"odd":[1,3],"even":[2,4]},["a","c"],["bb"],2580,[20,30]]"#)
 }
+
+test "new Set preserves prototype elements on holey array inputs" {
+    check(r#"
+        Array.prototype[0] = "fromProto"
+        try {
+            return [...new Set([, 2])]
+        } finally {
+            delete Array.prototype[0]
+        }
+    "#, r#"["fromProto",2]"#)
+}
+
+test "Map Set WeakMap WeakSet constructors reject mismatched prototype adders" {
+    check(r#"
+        const errName = f => { try { f(); return "ok" } catch (e) { return e.name } }
+        const origWmSet = WeakMap.prototype.set
+        const origWsAdd = WeakSet.prototype.add
+        const origSetAdd = Set.prototype.add
+        const origMapSet = Map.prototype.set
+        try {
+            WeakMap.prototype.set = origMapSet
+            WeakSet.prototype.add = origSetAdd
+            Set.prototype.add = origMapSet
+            Map.prototype.set = origSetAdd
+            return [
+                errName(() => new WeakMap([[1, 2]])),
+                errName(() => new WeakSet([1])),
+                errName(() => new Set([1])),
+                errName(() => new Map([[1, 2]])),
+            ]
+        } finally {
+            WeakMap.prototype.set = origWmSet
+            WeakSet.prototype.add = origWsAdd
+            Set.prototype.add = origSetAdd
+            Map.prototype.set = origMapSet
+        }
+    "#, r#"["TypeError","TypeError","TypeError","TypeError"]"#)
+}
+
+test "new Set and new Map plain array fast paths enforce step and memory limits" {
+    let set_steps = "const a = new Array(20000).fill(0); for (let i = 0; i < 10; i++) new Set(a); return 1"
+    assert eval(set_steps, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let map_steps = "const p = [1, 2]; const a = new Array(20000).fill(p); for (let i = 0; i < 10; i++) new Map(a); return 1"
+    assert eval(map_steps, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
+
+    let set_mem_arr = "const a = []; for (let i = 0; i < 40000; i++) a.push(i); return a.length"
+    assert eval(set_mem_arr, Limits { memory: 1024 * 1024 }) == "40000"
+    let set_mem = "const a = []; for (let i = 0; i < 40000; i++) a.push(i); const s = new Set(a); return s.size"
+    assert eval(set_mem, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
+}

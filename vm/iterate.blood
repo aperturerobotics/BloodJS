@@ -115,7 +115,7 @@ priv fn iter_next(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host
             if n < vm.heap.objs.slots[row].value.items.len() {
                 let v = vm.heap.objs.slots[row].value.items[n]
                 vm.stack[at + 1] = .Num(i + 1.0)
-                return .Some(if v is .Hole { .Undefined } else { v })
+                return .Some(if v is .Hole { get_index(mut vm, code, o, n)? } else { v })
             }
             if vm.heap.objs.slots[row].value.kind is .Sparse { .. } { return next_far(mut vm, code, at, o, i)? }
             vm.stack[at] = .Undefined
@@ -135,7 +135,7 @@ priv fn push_next(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fails 
             if n < vm.heap.objs.slots[row].value.items.len() {
                 vm.stack[at + 1] = .Num(i + 1.0)
                 let v = vm.heap.objs.slots[row].value.items[n]
-                push(mut vm, if v is .Hole { .Undefined } else { v })
+                push(mut vm, if v is .Hole { get_index(mut vm, code, o, n)? } else { v })
                 return true
             }
         }

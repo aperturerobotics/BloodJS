@@ -3,6 +3,7 @@
 namespace js
 
 priv fn install_array(mut vm: Vm) {
+    // Register Array.prototype methods and cache intrinsic helper handles.
     let p = vm.realm.array
     methods(mut vm, p, [
         ("at", 1, .ArrayAt), ("concat", 1, .ArrayConcat), ("copyWithin", 2, .ArrayCopyWithin), ("entries", 0, .ArrayEntries)
@@ -20,14 +21,53 @@ priv fn install_array(mut vm: Vm) {
     vm.realm.array_values = find_data(vm, p, k) ?? .Undefined
     vm.realm.array_to_string = find_data(vm, p, K_TO_STRING) ?? .Undefined
     add_prop(mut vm.heap, p, S_ITERATOR, vm.realm.array_values, F_HIDDEN)
+
+    // Install the Array constructor, mark it as an epoch-watched prototype, and cache `[Symbol.species]`.
     let f = constructor(mut vm, "Array", 1, .ArrayConstructor, p)
     vm.realm.array_ctor = .Object(f)
     getter(mut vm, f, S_SPECIES, "[Symbol.species]", .ReturnThis)
+    let f_at = vm.heap.objs.index(f)
+    vm.heap.objs.slots[f_at].value.flags |= O_PROTO
+    if shape_find(vm.heap.shapes[vm.heap.objs.slots[f_at].value.shape], S_SPECIES) is .Some(sp_slot) {
+        vm.realm.array_species_pair = vm.heap.objs.slots[f_at].value.slots[sp_slot]
+    }
     methods(mut vm, f, [("isArray", 1, .ArrayIsArray), ("of", 0, .ArrayOf), ("from", 1, .ArrayFrom), ("fromAsync", 1, .ArrayFromAsync)])
+}
+
+/// refresh_species_guard locates `Array.prototype.constructor` and `Array[Symbol.species]` slots for the current epoch.
+@inline(never)
+priv fn refresh_species_guard(mut vm: Vm) {
+    // Reset guard until both intrinsic slots are confirmed unmodified.
+    vm.species_guard = NO_SPECIES_GUARD
+    let .Object(ac) = vm.realm.array_ctor else { return }
+    let arr_s = vm.heap.objs.get(vm.realm.array).shape
+    let .Some(ci) = shape_find(vm.heap.shapes[arr_s], K_CONSTRUCTOR) else { return }
+    if has(vm.heap.shapes[arr_s].props[ci].flags, ACCESSOR) { return }
+
+    // Verify `%Array%[Symbol.species]` is still an accessor property on the constructor.
+    let ac_s = vm.heap.objs.get(ac).shape
+    let .Some(si) = shape_find(vm.heap.shapes[ac_s], S_SPECIES) else { return }
+    if !has(vm.heap.shapes[ac_s].props[si].flags, ACCESSOR) { return }
+    vm.species_guard = SpeciesGuard { epoch: vm.heap.epoch, ctor_slot: ci, species_slot: si }
+}
+
+/// array_species_plain reports whether intrinsic `Array.prototype.constructor` and `Array[Symbol.species]` are untouched.
+@inline
+priv fn array_species_plain(mut vm: Vm) -> bool {
+    // Refresh cached slot indices if the prototype epoch changed, then verify both slots match the intrinsics.
+    if vm.species_guard.epoch != vm.heap.epoch { refresh_species_guard(mut vm) }
+    let g = vm.species_guard
+    if g.epoch == 0 { return false }
+    let .Object(ac) = vm.realm.array_ctor else { return false }
+    is_same_obj(slot_value(vm, vm.realm.array, g.ctor_slot), vm.realm.array_ctor)
+        && is_same_obj(slot_value(vm, ac, g.species_slot), vm.realm.array_species_pair)
 }
 
 /// array_species returns the custom species constructor for `o` per ECMAScript `ArraySpeciesCreate`, or `.None` when the output should be a plain `Array`.
 priv fn array_species(mut vm: Vm, code: Code, o: ObjId) -> Option<Value> needs { Host } fails { Fault } {
+    // Fast path for plain arrays with untouched `Array.prototype.constructor` and `Array[Symbol.species]`.
+    if vm.heap.objs.get(o).shape == vm.realm.array_shape && array_species_plain(mut vm) { return .None }
+
     // Non-arrays always use the intrinsic `Array` constructor without consulting `.constructor`.
     if !is_array(vm, .Object(o)) { return .None }
     let c = get(mut vm, code, .Object(o), o, K_CONSTRUCTOR)?
@@ -131,7 +171,7 @@ priv fn moves_plainly(mut vm: Vm, code: Code, o: ObjId) -> bool needs { Host } f
 }
 
 /// Whether array `o` takes and loses elements freely.
-@inline
+@inline(always)
 priv fn is_open(vm: Vm, o: ObjId) -> bool { vm.heap.objs.get(o).flags & (O_EXTENSIBLE | O_FROZEN | O_SEALED | O_FIXED_LENGTH) == O_EXTENSIBLE }
 
 priv fn delete_elem(mut vm: Vm, code: Code, o: ObjId, i: u64) needs { Host } fails { Fault } {
@@ -817,7 +857,7 @@ priv fn array_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
             tick(mut vm, code)?
             if !has_index(mut vm, code, o, i)? { continue }
             let v = get_index(mut vm, code, o, i)?
-            let r = call(mut vm, code, f, arg(vm, a, 1), [v, .Num(i.to_f64()), .Object(o)])?
+            let r = call3(mut vm, code, f, arg(vm, a, 1), v, .Num(i.to_f64()), .Object(o))?
             if is_array(vm, r) && r is .Object(x) {
                 flatten_into_species(mut vm, code, out, x, .None, 0.0, mut at)?
             } else {
@@ -831,12 +871,59 @@ priv fn array_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
 
     // Build a plain array when the species is the intrinsic `Array`.
     let out = hold_obj(mut vm, new_array(mut vm, []))
+    let this_arg = arg(vm, a, 1)
     let k: u64 = 0
-    while visit(mut vm, o, mut k, n, false) is .Some(i) {
+    while k < n {
+        if kind_of(vm.heap, o) is .Array {
+            let row = vm.heap.objs.index(o)
+            if k < vm.heap.objs.slots[row].value.items.len() {
+                let v = vm.heap.objs.slots[row].value.items[k]
+                if !(v is .Hole) {
+                    let r = call3(mut vm, code, f, this_arg, v, .Num(k.to_f64()), .Object(o))?
+                    if r is .Object(x) && kind_of(vm.heap, x) is .Array {
+                        let xrow = vm.heap.objs.index(x)
+                        let xlen = vm.heap.objs.slots[xrow].value.items.len()
+                        if xlen == 1 {
+                            let xv = vm.heap.objs.slots[xrow].value.items[0]
+                            if !(xv is .Hole) {
+                                check_length(mut vm, code, vm.heap.objs.get(out).items.len() + 1)?
+                                vm.heap.debt += 1
+                                push_item(mut vm.heap, out, xv)
+                            } else {
+                                flatten_into(mut vm, code, out, x, 0.0)?
+                            }
+                        } else if xlen > 1 {
+                            let all_dense = for xi in 0..xlen {
+                                if vm.heap.objs.slots[xrow].value.items[xi] is .Hole { break false }
+                            } else {
+                                true
+                            }
+                            if all_dense {
+                                check_length(mut vm, code, vm.heap.objs.get(out).items.len() + xlen)?
+                                vm.heap.debt += xlen
+                                for xi in 0..xlen {
+                                    let xv = vm.heap.objs.slots[xrow].value.items[xi]
+                                    push_item(mut vm.heap, out, xv)
+                                }
+                            } else {
+                                flatten_into(mut vm, code, out, x, 0.0)?
+                            }
+                        }
+                    } else if is_array(vm, r) && r is .Object(x) {
+                        flatten_into(mut vm, code, out, x, 0.0)?
+                    } else {
+                        append_item(mut vm, code, out, r)?
+                    }
+                    k += 1
+                    continue
+                }
+            }
+        }
+        let i = visit(mut vm, o, mut k, n, false) ?? break
         tick(mut vm, code)?
         if !has_index(mut vm, code, o, i)? { continue }
         let v = get_index(mut vm, code, o, i)?
-        let r = call(mut vm, code, f, arg(vm, a, 1), [v, .Num(i.to_f64()), .Object(o)])?
+        let r = call3(mut vm, code, f, this_arg, v, .Num(i.to_f64()), .Object(o))?
         if is_array(vm, r) && r is .Object(x) { flatten_into(mut vm, code, out, x, 0.0)? } else { append_item(mut vm, code, out, r)? }
     }
     .Object(out)
@@ -867,7 +954,7 @@ priv fn search(mut vm: Vm, code: Code, a: Args, how: Search, name: str) -> Value
         let v = get_index(mut vm, code, o, i)?
         let floor = vm.roots.len()
         let _ = hold(mut vm, v)
-        let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+        let r = call3(mut vm, code, f, this, v, .Num(i.to_f64()), .Object(o))?
         vm.roots.truncate(floor)
         let yes = truthy(vm, r)
         match how {
@@ -902,7 +989,7 @@ priv fn array_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
         tick(mut vm, code)?
         if !has_index(mut vm, code, o, i)? { continue }
         let v = get_index(mut vm, code, o, i)?
-        let _ = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+        let _ = call3(mut vm, code, f, this, v, .Num(i.to_f64()), .Object(o))?
     }
     .Undefined
 }
@@ -923,7 +1010,7 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
             tick(mut vm, code)?
             if has_index(mut vm, code, o, i)? {
                 let v = get_index(mut vm, code, o, i)?
-                let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+                let r = call3(mut vm, code, f, this, v, .Num(i.to_f64()), .Object(o))?
                 put_species_elem(mut vm, code, out, i, r)?
             }
         }
@@ -949,7 +1036,7 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
             if i < vm.heap.objs.slots[row].value.items.len() {
                 let v = vm.heap.objs.slots[row].value.items[i]
                 if !(v is .Hole) {
-                    let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+                    let r = call3(mut vm, code, f, this, v, .Num(i.to_f64()), .Object(o))?
                     vm.heap.debt += 1
                     push_item(mut vm.heap, out, r)
                     continue
@@ -959,7 +1046,7 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
         let r: Value = .Hole
         if has_index(mut vm, code, o, i)? {
             let v = get_index(mut vm, code, o, i)?
-            r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+            r = call3(mut vm, code, f, this, v, .Num(i.to_f64()), .Object(o))?
         } else {
             tick(mut vm, code)?
         }
@@ -988,7 +1075,7 @@ priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
             let v = get_index(mut vm, code, o, i)?
             let floor = vm.roots.len()
             let _ = hold(mut vm, v)
-            let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+            let r = call3(mut vm, code, f, this, v, .Num(i.to_f64()), .Object(o))?
             if truthy(vm, r) {
                 put_species_elem(mut vm, code, out, to, v)?
                 to += 1
@@ -1009,7 +1096,7 @@ priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
                 if !(v is .Hole) {
                     let floor = vm.roots.len()
                     let _ = hold(mut vm, v)
-                    let r = call(mut vm, code, f, this, [v, .Num(k.to_f64()), .Object(o)])?
+                    let r = call3(mut vm, code, f, this, v, .Num(k.to_f64()), .Object(o))?
                     release(mut vm, floor)
                     if truthy(vm, r) {
                         check_length(mut vm, code, vm.heap.objs.get(out).items.len() + 1)?
@@ -1027,7 +1114,7 @@ priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
         let v = get_index(mut vm, code, o, i)?
         let floor = vm.roots.len()
         let _ = hold(mut vm, v)
-        let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+        let r = call3(mut vm, code, f, this, v, .Num(i.to_f64()), .Object(o))?
         release(mut vm, floor)
         if truthy(vm, r) {
             append_item(mut vm, code, out, v)?
@@ -1058,7 +1145,7 @@ priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value ne
                 let v = vm.heap.objs.slots[row].value.items[k]
                 if !(v is .Hole) {
                     let _ = hold(mut vm, acc)
-                    acc = call(mut vm, code, f, .Undefined, [acc, v, .Num(k.to_f64()), .Object(o)])?
+                    acc = call4(mut vm, code, f, .Undefined, acc, v, .Num(k.to_f64()), .Object(o))?
                     release(mut vm, floor)
                     k += 1
                     continue
@@ -1070,7 +1157,7 @@ priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value ne
         tick(mut vm, code)?
         if has_index(mut vm, code, o, i)? {
             let v = get_index(mut vm, code, o, i)?
-            acc = call(mut vm, code, f, .Undefined, [acc, v, .Num(i.to_f64()), .Object(o)])?
+            acc = call4(mut vm, code, f, .Undefined, acc, v, .Num(i.to_f64()), .Object(o))?
         }
         release(mut vm, floor)
     }
@@ -1092,7 +1179,7 @@ priv fn array_at(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails 
 }
 
 /// Reads a non-hole dense array item directly, returning None on holes, out-of-range indices, or non-arrays.
-@inline
+@inline(always)
 priv fn dense_item(vm: Vm, o: ObjId, i: u64) -> Option<Value> {
     let row = vm.heap.objs.index(o)
     if vm.heap.objs.slots[row].value.kind is .Array && i < vm.heap.objs.slots[row].value.items.len() {
@@ -1238,7 +1325,7 @@ priv fn in_order(mut vm: Vm, code: Code, f: Value, a: Value, b: Value) -> bool n
     if a is .Undefined { return b is .Undefined }
     if b is .Undefined { return true }
     if f is .Undefined { return text_in_order(mut vm, code, to_str(mut vm, code, a)?, to_str(mut vm, code, b)?)? }
-    let r = call(mut vm, code, f, .Undefined, [a, b])?
+    let r = call2(mut vm, code, f, .Undefined, a, b)?
     if r is .Num(n) { return !(n > 0.0) }
     !(to_number(mut vm, code, r)? > 0.0)
 }

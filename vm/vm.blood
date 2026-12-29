@@ -185,6 +185,15 @@ priv struct Frame {
 @derive(Copy, bind.Pack)
 priv struct Handler { at: u32, height: u32 }
 
+/// IC_MISSING marks a negative inline cache hit for a property absent on both the object and its prototype chain.
+priv const IC_MISSING: u32 = 0xffff_ffff
+/// IC_ARRAY_LEN marks a cached dense `Array.length` read.
+priv const IC_ARRAY_LEN: u32 = 0xffff_fffe
+/// IC_TYPED_LEN marks an epoch-guarded `TypedArray.prototype.length` read.
+priv const IC_TYPED_LEN: u32 = 0xffff_fffd
+/// IC_SENTINEL is the lowest special inline-cache slot tag.
+priv const IC_SENTINEL: u32 = 0xffff_fffd
+
 /// What an inline cache remembers about the last object its instruction saw.
 @derive(Copy)
 priv struct Ic {
@@ -193,13 +202,31 @@ priv struct Ic {
     /// The shape after a write that adds the property, or zero.
     to: u32
     slot: u32
-    /// The heap epoch a hit on `holder` or an addition is good for.
+    /// The heap epoch a hit on `holder`, an addition, or a sentinel cache is good for.
     epoch: u32
     /// The prototype that has the property, when the object does not.
     holder: Option<ObjId>
+    /// shape2 is a second cached own-data shape for 2-entry polymorphic access, or zero.
+    shape2: u32
+    /// slot2 is the property slot index corresponding to `shape2`.
+    slot2: u32
 }
 
-priv const NO_IC: Ic = Ic { shape: 0, to: 0, slot: 0, epoch: 0, holder: .None }
+priv const NO_IC: Ic = Ic { shape: 0, to: 0, slot: 0, epoch: 0, holder: .None, shape2: 0, slot2: 0 }
+
+/// SpeciesGuard caches the slot indices of `Array.prototype.constructor` and `Array[Symbol.species]` for one heap epoch.
+@derive(Copy)
+priv struct SpeciesGuard {
+    /// epoch is the heap epoch for which `ctor_slot` and `species_slot` were verified, or zero.
+    epoch: u32
+    /// ctor_slot is the `constructor` slot on `Array.prototype`.
+    ctor_slot: u32
+    /// species_slot is the `[Symbol.species]` slot on `%Array%`.
+    species_slot: u32
+}
+
+/// NO_SPECIES_GUARD is an uninitialized or invalidated [[SpeciesGuard]].
+priv const NO_SPECIES_GUARD: SpeciesGuard = SpeciesGuard { epoch: 0, ctor_slot: 0, species_slot: 0 }
 
 /// Work that waits for the current job to end.
 @derive(Copy)
@@ -260,6 +287,8 @@ pub struct Vm {
     /// The functions `JSON.stringify` and `join` are inside, to find cycles.
     priv visiting: Vec<ObjId>
     priv iter_guard: IterGuard
+    /// species_guard caches the untouched `Array[Symbol.species]` slots for the current epoch.
+    priv species_guard: SpeciesGuard
     /// What the last collection left, in bytes.
     priv live: u64
     priv far: FarKeys
@@ -369,7 +398,9 @@ priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
         max_depth: levels_in(limits.stack)
         heap: move heap, aot_slots: [], aot_struct_specs: [], aot_struct_scratch: [], stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: no_far(), append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
+        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, species_guard: NO_SPECIES_GUARD, live: 0, far: no_far()
+        append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false
+        tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
         scope: Map.new(), staged: [], code_bytes: 0, code_mark: CODE_SLACK
         dyn_code: blank_code(), dyn_templates: [], line_starts: Map.new(), line_starts_bytes: 0
@@ -406,53 +437,53 @@ priv const DYN_BIT: u32 = 0x8000_0000
 priv const DYN_MASK: u32 = 0x7fff_ffff
 
 /// is_dyn reports whether `id` points into `vm.dyn_code`.
-@inline
+@inline(always)
 priv fn is_dyn(id: u32) -> bool { id & DYN_BIT != 0 }
 
 /// code_name reads interned key `id` from `code` or `vm.dyn_code`.
-@inline
+@inline(always)
 priv fn code_name(vm: Vm, code: Code, id: u32) -> Key {
     if is_dyn(id) { vm.dyn_code.names[id & DYN_MASK] } else { code.names[id] }
 }
 
 /// code_const reads constant `id` from `code` or `vm.dyn_code`.
-@inline
+@inline(always)
 priv fn code_const(vm: Vm, code: Code, id: u32) -> Value {
     if is_dyn(id) { vm.dyn_code.consts[id & DYN_MASK] } else { code.consts[id] }
 }
 
 /// proto_kind reads the `FuncKind` of compiled prototype `id`.
-@inline
+@inline(always)
 priv fn proto_kind(vm: Vm, code: Code, id: u32) -> FuncKind {
     if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].kind } else { code.protos[id].kind }
 }
 
 /// proto_unit reads the unit id (tagged with [[DYN_BIT]] if dynamic) of compiled prototype `id`.
-@inline
+@inline(always)
 priv fn proto_unit(vm: Vm, code: Code, id: u32) -> u32 {
     if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].unit } else { code.protos[id].unit }
 }
 
 /// proto_name reads the name index of compiled prototype `id`.
-@inline
+@inline(always)
 priv fn proto_name(vm: Vm, code: Code, id: u32) -> u32 {
     if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].name } else { code.protos[id].name }
 }
 
 /// proto_is_async reports whether compiled prototype `id` is async.
-@inline
+@inline(always)
 priv fn proto_is_async(vm: Vm, code: Code, id: u32) -> bool {
     if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].is_async } else { code.protos[id].is_async }
 }
 
 /// proto_is_generator reports whether compiled prototype `id` is a generator.
-@inline
+@inline(always)
 priv fn proto_is_generator(vm: Vm, code: Code, id: u32) -> bool {
     if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].is_generator } else { code.protos[id].is_generator }
 }
 
 /// proto_slots reads the frame slot count of compiled prototype `id`.
-@inline
+@inline(always)
 priv fn proto_slots(vm: Vm, code: Code, id: u32) -> u32 {
     if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].slots } else { code.protos[id].slots }
 }
@@ -562,7 +593,7 @@ priv fn add_unit(mut vm: Vm, mut code: Code, move module: Module, unit_name: str
 priv fn push(mut vm: Vm, v: Value) { vm.stack.push(v) }
 
 /// Adds `more` to the end of `v`.
-@inline
+@inline(always)
 priv fn append(mut v: Vec<Value>, more: [Value]) {
     for x in more { v.push(x) }
 }
@@ -599,17 +630,17 @@ priv fn set_top(mut vm: Vm, v: Value) {
     vm.stack[i] = v
 }
 
-@inline
-priv fn drop_values(mut vm: Vm, n: u64) { vm.stack.truncate(vm.stack.len() - n) }
+@inline(always)
+priv fn drop_values(mut vm: Vm, n: u64) { cut_stack(mut vm, vm.stack.len() - n) }
 
 /// Keeps `v` alive until the running built-in returns, or the running instruction is over.
-@inline
+@inline(always)
 priv fn hold(mut vm: Vm, v: Value) -> Value {
     if v is .Object(_) | .Str(_) | .BigInt(_) | .Symbol(_) { vm.roots.push(v) }
     v
 }
 
-@inline
+@inline(always)
 priv fn hold_obj(mut vm: Vm, o: ObjId) -> ObjId {
     vm.roots.push(.Object(o))
     o
@@ -647,13 +678,29 @@ priv fn caught(mut vm: Vm, p: Savepoint, thrown: Value) -> Value {
 
 // Making values.
 
-@inline
+@inline(always)
 priv fn new_object(mut vm: Vm) -> ObjId { add_shaped(mut vm.heap, vm.realm.object_shape, .Plain) }
 
-@inline
+@inline(always)
 priv fn new_array(mut vm: Vm, move items: Vec<Value>) -> ObjId {
     let a = add_shaped(mut vm.heap, vm.realm.array_shape, .Array)
-    set_items(mut vm.heap, a, move items)
+    if !items.is_empty() {
+        set_items(mut vm.heap, a, move items)
+    }
+    a
+}
+
+/// new_array_from_stack creates a plain array filled from `vm.stack[at..]`, reusing recycled `items` capacity.
+@inline
+priv fn new_array_from_stack(mut vm: Vm, at: u64) -> ObjId {
+    // Allocate or recycle an array object and copy operands directly into its `items` buffer.
+    let n = vm.stack.len() - at
+    let a = add_shaped(mut vm.heap, vm.realm.array_shape, .Array)
+    if n == 0 { return a }
+    charge(mut vm.heap, n / 4)
+    let row = vm.heap.objs.index(a)
+    vm.heap.objs.slots[row].value.items.reserve(n)
+    for i in at..vm.stack.len() { vm.heap.objs.slots[row].value.items.push(vm.stack[i]) }
     a
 }
 
@@ -1048,13 +1095,17 @@ priv fn check_heap(mut vm: Vm, code: Code) fails { Fault } {
 /// Frees everything out of reach.
 @inline(never)
 priv fn collect(mut vm: Vm, code: Code) {
-    let m = Marker { gray: [], ropes: [], weak_tables: [], marked_objs: [], marked_syms: [], tracking: false }
+    // Seed the marker worklist from the stack, roots, and static/dynamic code tables.
+    let gray_cap = std.num.min(vm.heap.objs.live() / 4, 8192)
+    let m = Marker { gray: Vec.with_capacity(gray_cap), ropes: [], weak_tables: [], marked_objs: [], marked_syms: [], tracking: false }
     mark_all(mut vm.heap, mut m, vm.stack)
     mark_all(mut vm.heap, mut m, vm.roots)
     mark_all(mut vm.heap, mut m, code.consts)
     for k in code.names { mark_key(mut vm.heap, mut m, k) }
     for u in code.units { for x in u.foreign { mark_key(mut vm.heap, mut m, x.key) } }
     mark_all(mut vm.heap, mut m, vm.dyn_code.consts)
+
+    // Mark active call frames, cached templates, jobs, and kept objects.
     for k in vm.dyn_code.names { mark_key(mut vm.heap, mut m, k) }
     for f in vm.frames {
         mark(mut vm.heap, mut m, f.new_target)
@@ -1067,6 +1118,8 @@ priv fn collect(mut vm: Vm, code: Code) {
         if vm.jobs.get(i) is .Some(j) { mark_job(mut vm.heap, mut m, j) }
     }
     mark_all(mut vm.heap, mut m, vm.kept_objects)
+
+    // Mark session scope bindings, active turn state, modules, imports, and pending host waiters.
     vm.scope.for_each { (_k: u64, b: Binding) -> () => mark_binding(mut vm.heap, mut m, b) }
     for b in vm.staged { mark_binding(mut vm.heap, mut m, b) }
     match vm.turn {
@@ -1082,6 +1135,8 @@ priv fn collect(mut vm: Vm, code: Code) {
             .Interval { callback, .. } => mark_obj(mut vm.heap, mut m, callback)
         }
     }
+
+    // Mark pending finalizers and realm roots, drain the worklist, prune dead ICs, and sweep.
     for i in vm.heap.pending_finalizer_head..vm.heap.pending_finalizers.len() {
         if !vm.heap.pending_finalizers[i].live { continue }
         mark_obj(mut vm.heap, mut m, vm.heap.pending_finalizers[i].registry)
@@ -1089,11 +1144,15 @@ priv fn collect(mut vm: Vm, code: Code) {
     }
     mark_realm(mut vm.heap, mut m, vm.realm)
     mark_drain(mut vm.heap, mut m)
-    sweep(mut vm.heap)
-    for c in mut vm.ics { c = NO_IC }
+    let has_weak = !m.weak_tables.is_empty()
+    prune_ics(vm.heap, mut vm.ics)
+    let hbytes = sweep(mut vm.heap, has_weak)
+
+    // Reset transient epoch caches and update memory accounting and next collection threshold.
     vm.iter_guard = NO_GUARD
+    vm.species_guard = NO_SPECIES_GUARD
     vm.far = no_far()
-    let bytes = heap_bytes(vm.heap) + vm_bytes(vm)
+    let bytes = hbytes + vm_bytes(vm)
     vm.over = bytes > vm.base + vm.limits.memory
     pace(mut vm, bytes)
 }
@@ -1117,10 +1176,12 @@ priv const MEMORY_SLACK: u64 = 1 << 22
 /// Sets how much a machine that holds `bytes` may allocate before the next collection: as much again, but
 /// no more than what the limit leaves and [[MEMORY_SLACK]], or a program near it could go far beyond.
 priv fn pace(mut vm: Vm, bytes: u64) {
+    // Allow up to 2x live bytes before the next collection, capped by half the remaining memory headroom.
     vm.live = bytes
     let most = vm.base + vm.limits.memory
     let room = if most > bytes { most - bytes } else { 0 }
-    vm.threshold = std.num.max(std.num.min(MEMORY_SLACK, vm.limits.memory / 2), std.num.min(bytes, room)) / 16
+    let grow_target = std.num.min(bytes * 2, room / 2)
+    vm.threshold = std.num.max(std.num.min(MEMORY_SLACK, vm.limits.memory / 2), grow_target) / 16
 }
 
 /// Queues `j` to run once the current job ends.

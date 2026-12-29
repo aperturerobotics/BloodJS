@@ -109,7 +109,7 @@ priv fn add_missing(mut h: Heap, o: ObjId, key: Key, v: Value, flags: Flags) {
     if shape_find(h.shapes[h.objs.get(o).shape], key) is .None { add_prop(mut h, o, key, v, flags) }
 }
 
-@inline
+@inline(always)
 priv fn slot_value(vm: Vm, o: ObjId, at: u32) -> Value { vm.heap.objs.get(o).slots[at] }
 
 /// The length of an array or `String` object.
@@ -598,6 +598,7 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
             set_flags(mut vm.heap, o, at, next)
             let row = vm.heap.objs.index(o)
             vm.heap.objs.slots[row].value.slots[at] = v
+            if accessor { touch_proto(mut vm.heap, row) }
             return true
         }
         .Elem(i) => {
@@ -793,6 +794,31 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
         let shape = vm.heap.objs.slots[row].value.shape
         if vm.heap.shapes[shape].shared && !vm.heap.shapes[shape].indexed {
             let n = vm.heap.shapes[shape].props.len()
+            let all_plain = for i in 0..n {
+                let p = vm.heap.shapes[shape].props[i]
+                if p.flags != F_ALL || is_private(p.key) { break false }
+            } else {
+                true
+            }
+            if all_plain && skip.is_empty() && vm.heap.shapes[shape].proto == .Some(vm.realm.object) {
+                let orow = vm.heap.objs.index(o)
+                if vm.heap.objs.slots[orow].value.shape == vm.realm.object_shape
+                    && vm.heap.objs.slots[orow].value.slots.is_empty()
+                    && vm.heap.objs.slots[orow].value.flags & O_EXTENSIBLE != 0
+                    && vm.heap.objs.slots[orow].value.flags & O_PROTO == 0
+                {
+                    spend(mut vm.heap, n)
+                    charge(mut vm.heap, n)
+                    vm.heap.objs.slots[orow].value.shape = shape
+                    vm.heap.objs.slots[orow].value.slots.reserve(n)
+                    for i in 0..n {
+                        let x = vm.heap.objs.slots[row].value.slots[i]
+                        vm.heap.objs.slots[orow].value.slots.push(x)
+                    }
+                    vm.roots.truncate(floor)
+                    return
+                }
+            }
             let no_accessor = for i in 0..n {
                 tick(mut vm, code)?
                 if has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) { break false }

@@ -3,7 +3,7 @@ namespace js
 
 @derive(Copy, Eq) priv enum Hint { Default, Number, String }
 
-@inline
+@inline(always)
 priv fn truthy(vm: Vm, v: Value) -> bool {
     match v {
         .Bool(b) => b
@@ -15,7 +15,7 @@ priv fn truthy(vm: Vm, v: Value) -> bool {
     }
 }
 
-@inline priv fn is_nullish(v: Value) -> bool { v is .Undefined | .Null | .Hole }
+@inline(always) priv fn is_nullish(v: Value) -> bool { v is .Undefined | .Null | .Hole }
 
 priv fn is_callable(vm: Vm, v: Value) -> bool {
     let .Object(o) = v else { return false }
@@ -378,9 +378,33 @@ priv fn big_cmp_text(mut vm: Vm, x: BigId, t: Text) -> Option<Ordering> {
     }
 }
 
+/// try_read_small_big parses a plain 1..=18-digit ASCII decimal integer without cloning `t`.
+priv fn try_read_small_big(t: Text) -> Option<std.bigint.BigInt> {
+    // Reject non-ASCII or oversized strings and parse any optional leading sign.
+    let .Ascii(raw) = t else { return .None }
+    let rb: [u8] = raw
+    if rb.len() < 1 || rb.len() > 18 { return .None }
+    let neg = rb[0] == '-'
+    let start_i: u64 = if neg || rb[0] == '+' { 1 } else { 0 }
+    if start_i >= rb.len() { return .None }
+
+    // Accumulate base-10 digits in a single `u64` and wrap as a signed `BigInt`.
+    let acc: u64 = 0
+    for k in start_i..rb.len() {
+        let c = rb[k]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10 + (c - '0').to_u64()
+    }
+    .Some(if neg { std.bigint.BigInt.from_u64(acc).neg() } else { std.bigint.BigInt.from_u64(acc) })
+}
+
 /// Reads `t` as an integer. Parsing takes time that grows with the square of the length, so digits for more
 /// bits than a bigint may have are only counted.
 priv fn read_big(mut vm: Vm, t: Text) -> BigText {
+    // Fast path for plain ASCII decimal integers up to 18 digits (no whitespace, fits cleanly in u64/i64).
+    if try_read_small_big(t) is .Some(bi) { return .Int(bi) }
+
+    // General path: trim ECMAScript whitespace, handle 0x/0o/0b prefixes, and parse arbitrarily wide decimals.
     let start = t.skip_space(0)
     let end = t.skip_space_back(start)
     if start >= end { return .Int(std.bigint.BigInt.zero()) }
@@ -700,6 +724,11 @@ priv fn spend_digits(mut h: Heap, b: BigId) {
 
 /// The decimal digits of `b`.
 priv fn big_text(mut vm: Vm, b: BigId) -> str {
+    let x = big_of(vm.heap, b)
+    if x.bit_len() <= 64 {
+        if !x.is_neg() { return "${x.to_u64_wrapping()}" }
+        return "-${x.neg().to_u64_wrapping()}"
+    }
     spend_digits(mut vm.heap, b)
     big_of(vm.heap, b).to_str()
 }

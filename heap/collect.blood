@@ -12,7 +12,7 @@ priv struct Marker {
     tracking: bool
 }
 
-@inline
+@inline(always)
 priv fn mark(mut h: Heap, mut m: Marker, v: Value) {
     match v {
         .Str(s) => mark_str(mut h, mut m, s)
@@ -24,7 +24,7 @@ priv fn mark(mut h: Heap, mut m: Marker, v: Value) {
     }
 }
 
-@inline
+@inline(always)
 priv fn mark_sym(mut h: Heap, mut m: Marker, s: SymbolId) {
     if !h.symbols[s.at].marked {
         h.symbols[s.at].marked = true
@@ -32,7 +32,7 @@ priv fn mark_sym(mut h: Heap, mut m: Marker, s: SymbolId) {
     }
 }
 
-@inline
+@inline(always)
 priv fn mark_obj(mut h: Heap, mut m: Marker, o: ObjId) {
     if arena_mark(mut h.objs, o) {
         m.gray.push(o)
@@ -40,10 +40,12 @@ priv fn mark_obj(mut h: Heap, mut m: Marker, o: ObjId) {
     }
 }
 
+@inline(always)
 priv fn mark_maybe(mut h: Heap, mut m: Marker, o: Option<ObjId>) {
     if o is .Some(x) { mark_obj(mut h, mut m, x) }
 }
 
+@inline
 priv fn mark_cell(mut h: Heap, mut m: Marker, c: CellId) {
     if arena_mark(mut h.cells, c) {
         // A cell never holds a cell, so this goes one deep.
@@ -52,6 +54,7 @@ priv fn mark_cell(mut h: Heap, mut m: Marker, c: CellId) {
     }
 }
 
+@inline(always)
 priv fn mark_str(mut h: Heap, mut m: Marker, s: StrId) {
     if !arena_mark(mut h.strs, s) { return }
     let at = s.slot
@@ -59,6 +62,7 @@ priv fn mark_str(mut h: Heap, mut m: Marker, s: StrId) {
     if h.strs.slots[at].value.body is .Rope { .. } { m.ropes.push(s) }
 }
 
+@inline(always)
 priv fn mark_key(mut h: Heap, mut m: Marker, k: Key) {
     if is_name(k) {
         let _ = arena_mark(mut h.strs, key_str(k))
@@ -230,37 +234,77 @@ priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
     }
 }
 
-/// Frees what was not marked. The engine's own names and one-unit strings always stay.
-priv fn sweep(mut h: Heap) {
+/// prune_ics invalidates only inline-cache entries whose shapes or prototype holders were not marked live.
+priv fn prune_ics(h: Heap, mut ics: Vec<Ic>) {
+    // Keep entries whose referenced shapes and prototype holders survived the mark phase.
+    for c in mut ics {
+        if c.shape == 0 && c.shape2 == 0 { continue }
+        let p_alive = c.shape != 0 && h.shapes[c.shape].live && h.shapes[c.shape].marked
+            && (c.to == 0 || (h.shapes[c.to].live && h.shapes[c.to].marked))
+        if p_alive {
+            if c.holder is .Some(ho) {
+                if h.objs.slots[ho.slot].gen != ho.gen || !h.objs.slots[ho.slot].marked { p_alive = false }
+            }
+        }
+        let s2_alive = c.shape2 != 0 && h.shapes[c.shape2].live && h.shapes[c.shape2].marked
+        if !p_alive {
+            if s2_alive {
+                c = Ic { shape: c.shape2, to: 0, slot: c.slot2, epoch: 0, holder: .None, shape2: 0, slot2: 0 }
+            } else {
+                c = NO_IC
+            }
+        } else if !s2_alive && c.shape2 != 0 {
+            c.shape2 = 0
+            c.slot2 = 0
+        }
+    }
+}
+
+/// Frees what was not marked and returns the estimated live heap bytes. The engine's own names and one-unit strings always stay.
+priv fn sweep(mut h: Heap, has_weak_tables: bool) -> u64 {
+    // Keep one-unit ASCII strings and engine keywords rooted.
     for i in 0..h.units.len() { let _ = arena_mark(mut h.strs, h.units[i]) }
     for i in 0..WORDS.len() { h.strs.slots[128 + i].marked = true }
 
-    for i in 0..h.objs.slots.len() {
-        if h.objs.slots[i].marked {
-            match h.objs.slots[i].value.kind {
-                .WeakMap(row) | .WeakSet(row) => sweep_weak_table(mut h, row)
-                .WeakRef(row) => {
-                    if h.weak_refs.rows[row].target is .Some(v) && !weak_key_marked(h, v) {
-                        h.weak_refs.rows[row].target = .None
+    // Sweep weak collections and finalization registries only when any are live.
+    let need_weak_scan = has_weak_tables
+        || h.weak_refs.rows.len() > h.weak_refs.free.len()
+        || h.registries.rows.len() > h.registries.free.len()
+    if need_weak_scan {
+        for i in 0..h.objs.slots.len() {
+            if h.objs.slots[i].marked {
+                match h.objs.slots[i].value.kind {
+                    .WeakMap(row) | .WeakSet(row) => sweep_weak_table(mut h, row)
+                    .WeakRef(row) => {
+                        if h.weak_refs.rows[row].target is .Some(v) && !weak_key_marked(h, v) {
+                            h.weak_refs.rows[row].target = .None
+                        }
                     }
+                    .FinalizationRegistry(row) => sweep_registry(mut h, ObjId { slot: i.to_u32(), gen: h.objs.slots[i].gen }, row)
+                    _ => {}
                 }
-                .FinalizationRegistry(row) => sweep_registry(mut h, ObjId { slot: i.to_u32(), gen: h.objs.slots[i].gen }, row)
-                _ => {}
             }
         }
     }
-    let kept_pending: Vec<PendingFinalizer> = []
-    for i in h.pending_finalizer_head..h.pending_finalizers.len() {
-        if !h.pending_finalizers[i].live { continue }
-        let entry = h.pending_finalizers[i]
-        if entry.token is .Some(tok) && !weak_key_marked(h, tok) {
-            entry.token = .None
+
+    // Compact pending finalizers only when any are queued.
+    if h.pending_finalizer_head < h.pending_finalizers.len() {
+        let kept_pending: Vec<PendingFinalizer> = []
+        for i in h.pending_finalizer_head..h.pending_finalizers.len() {
+            if !h.pending_finalizers[i].live { continue }
+            let entry = h.pending_finalizers[i]
+            if entry.token is .Some(tok) && !weak_key_marked(h, tok) {
+                entry.token = .None
+            }
+            kept_pending.push(entry)
         }
-        kept_pending.push(entry)
+        h.pending_finalizers = kept_pending
+        h.pending_finalizer_head = 0
+        h.pending_finalizer_live = h.pending_finalizers.len()
     }
-    h.pending_finalizers = kept_pending
-    h.pending_finalizer_head = 0
-    h.pending_finalizer_live = h.pending_finalizers.len()
+
+    // Sweep unmarked symbols and accumulate live symbol bytes.
+    let live_bytes: u64 = 0
     for i in 0..h.symbols.len() {
         let keep = h.symbols[i].registered || i < SYMBOLS.len() || h.symbols[i].marked
         if h.symbols[i].live && !keep {
@@ -268,14 +312,13 @@ priv fn sweep(mut h: Heap) {
             h.symbols[i].kept = false
             h.symbols[i].text = .None
             h.free_symbols.push(i.to_u32())
+        } else if h.symbols[i].live {
+            live_bytes += 48 + (if h.symbols[i].text is .Some(t) { text_bytes(t) } else { 0 })
         }
         h.symbols[i].marked = false
     }
-    for i in 0..h.objs.slots.len() {
-        if arena_is_dead(h.objs, i) { release_row(mut h, i) }
-    }
 
-    // A transition to a shape that is going away must not be followed.
+    // Prune shape transitions and free unmarked shapes while tallying live shape bytes.
     for s in 1..h.shapes.len() {
         if h.shapes[s].live && h.shapes[s].marked { prune_transitions(mut h, s) }
     }
@@ -283,42 +326,119 @@ priv fn sweep(mut h: Heap) {
         if h.shapes[s].live && !h.shapes[s].marked {
             h.shapes[s] = std.Default.default()
             h.free_shapes.push(s.to_u32())
+        } else if h.shapes[s].live {
+            live_bytes += shape_bytes(h.shapes[s])
         }
         h.shapes[s].marked = false
     }
     h.free_shapes.append_copy(h.retired)
     h.retired.clear()
 
-    sweep_objs(mut h.objs)
+    // Fused single pass over objects: release dead rows, recycle small buffers, rebuild free list, and tally live bytes.
+    live_bytes += sweep_objs_fused(mut h)
     arena_sweep(mut h.cells)
+    live_bytes += h.cells.live() * 32
     arena_sweep(mut h.bigs)
-
-    // The table still names the strings about to go, so it is rebuilt from the ones that stay.
-    let size = h.atoms.table.len()
-    let old = std.mem.replace(mut h.atoms.table, Vec.filled(size, 0))
-    h.atoms.count = 0
-    for e in old {
-        if e != 0 && h.strs.slots[entry_slot(e)].marked { place_atom(mut h, e) }
+    for i in 0..h.bigs.slots.len() {
+        if h.bigs.slots[i].gen & 1 == 1 { live_bytes += big_bytes(h.bigs.slots[i].value.n) }
     }
-    arena_sweep(mut h.strs)
-    h.debt = 0
-}
 
-priv fn prune_transitions(mut h: Heap, s: u64) {
-    let i: u64 = 0
-    while i < h.shapes[s].next.len() {
-        if h.shapes[h.shapes[s].next[i].to].marked {
-            i += 1
-        } else {
-            let last = h.shapes[s].next.len() - 1
-            h.shapes[s].next[i] = h.shapes[s].next[last]
-            h.shapes[s].next.truncate(last)
+    // Rebuild the atom table only when at least one interned string died, then sweep strings and tally live string bytes.
+    let dead_atoms = for i in 0..h.strs.slots.len() {
+        if arena_is_dead(h.strs, i) && h.strs.slots[i].value.atom is .Some(_) { break true }
+    } else {
+        false
+    }
+    if dead_atoms {
+        let size = h.atoms.table.len()
+        let old = std.mem.replace(mut h.atoms.table, Vec.filled(size, 0))
+        h.atoms.count = 0
+        for e in old {
+            if e != 0 && h.strs.slots[entry_slot(e)].marked { place_atom(mut h, e) }
         }
     }
+    live_bytes += sweep_strs_fused(mut h.strs)
+    live_bytes += h.buffer_bytes + h.atoms.table.len() * 8
+        + (h.pending_finalizers.len() - h.pending_finalizer_head) * PENDING_FINALIZER_BYTES
+    h.debt = 0
+    live_bytes
 }
 
-/// Gives back the row the dead object at `at` owns.
-priv fn release_row(mut h: Heap, at: u64) {
+/// sweep_objs_fused frees unmarked objects, releases their pool rows, retains small slot/item buffers, and returns live object bytes.
+priv fn sweep_objs_fused(mut h: Heap) -> u64 {
+    // Walk slots in reverse so `free` pops lowest indices first while tallying live object sizes.
+    h.objs.free.clear()
+    let closed_iters: Vec<ObjId> = []
+    let obj_bytes: u64 = 0
+    let i = h.objs.slots.len()
+    while i > 0 {
+        i -= 1
+        let gen = h.objs.slots[i].gen
+        if gen & 1 == 1 {
+            if !h.objs.slots[i].marked {
+                release_row_fused(mut h, i, mut closed_iters)
+                h.objs.slots[i].gen = (gen + 1) & GEN_MASK
+                h.objs.slots[i].value.shape = 0
+                h.objs.slots[i].value.root = 0
+                h.objs.slots[i].value.flags = 0
+                h.objs.slots[i].value.kind = .Plain
+                if h.objs.slots[i].value.slots.cap() <= 16 {
+                    h.objs.slots[i].value.slots.clear()
+                } else {
+                    h.objs.slots[i].value.slots = []
+                }
+                if h.objs.slots[i].value.items.cap() <= 8 {
+                    h.objs.slots[i].value.items.clear()
+                } else {
+                    h.objs.slots[i].value.items = []
+                }
+                h.objs.free.push(i.to_u32())
+            } else {
+                let kind = h.objs.slots[i].value.kind
+                obj_bytes += OBJ_BYTES
+                    + (h.objs.slots[i].value.slots.len() + h.objs.slots[i].value.items.len()) * 16
+                    + own_bytes(kind) + row_bytes(h, kind)
+            }
+        } else {
+            h.objs.free.push(i.to_u32())
+        }
+        h.objs.slots[i].marked = false
+    }
+
+    // Decrement open-iterator counters on maps/sets that survived this sweep.
+    for o in closed_iters {
+        if h.objs.slots[o.slot].gen == o.gen { iter_closed(mut h, o) }
+    }
+    obj_bytes
+}
+
+/// sweep_strs_fused frees unmarked strings, rebuilds the free list, and returns estimated live string bytes.
+priv fn sweep_strs_fused(mut a: Arena<StrId, Str>) -> u64 {
+    // Walk string slots in reverse, clearing dead entries and summing live string byte counts.
+    a.free.clear()
+    let bytes: u64 = 0
+    let i = a.slots.len()
+    while i > 0 {
+        i -= 1
+        let gen = a.slots[i].gen
+        if gen & 1 == 1 {
+            if !a.slots[i].marked {
+                a.slots[i].gen = (gen + 1) & GEN_MASK
+                a.slots[i].value = std.Default.default()
+                a.free.push(i.to_u32())
+            } else {
+                bytes += STR_BYTES + (if a.slots[i].value.body is .Flat(t) { text_bytes(t) } else { 0 })
+            }
+        } else {
+            a.free.push(i.to_u32())
+        }
+        a.slots[i].marked = false
+    }
+    bytes
+}
+
+/// release_row_fused releases the pool row owned by dead object `at`, deferring live map/set iterator decrements into `closed_iters`.
+priv fn release_row_fused(mut h: Heap, at: u64, mut closed_iters: Vec<ObjId>) {
     match h.objs.slots[at].value.kind {
         .Function(row) | .AotFunction { row, .. } => h.closures.release(row)
         .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => h.maps.release(row)
@@ -334,13 +454,24 @@ priv fn release_row(mut h: Heap, at: u64) {
         }
         .TypedArray(row) | .DataView(row) => h.views.release(row)
         .MapIter { .. } | .SetIter { .. } => {
-            // An iterator dropped part way through no longer needs its table's entries kept in place.
             if h.objs.slots[at].value.items.len() == 0 { return }
-            if h.objs.slots[at].value.items[0] is .Object(o) {
-                if h.objs.slots[o.slot].marked { iter_closed(mut h, o) }
-            }
+            if h.objs.slots[at].value.items[0] is .Object(o) { closed_iters.push(o) }
         }
         _ => {}
+    }
+}
+
+/// prune_transitions removes transitions targeting unmarked shapes from shape `s`.
+priv fn prune_transitions(mut h: Heap, s: u64) {
+    let i: u64 = 0
+    while i < h.shapes[s].next.len() {
+        if h.shapes[h.shapes[s].next[i].to].marked {
+            i += 1
+        } else {
+            let last = h.shapes[s].next.len() - 1
+            h.shapes[s].next[i] = h.shapes[s].next[last]
+            h.shapes[s].next.truncate(last)
+        }
     }
 }
 
@@ -366,6 +497,7 @@ priv const OBJ_BYTES: u64 = 160
 priv const STR_BYTES: u64 = 56
 
 /// What an object of `kind` owns before a program puts anything in it.
+@inline(always)
 priv fn own_bytes(kind: Kind) -> u64 {
     match kind {
         .Function(_) | .AotFunction { .. } | .TypedArray(_) | .DataView(_) => 48
@@ -380,6 +512,7 @@ priv fn own_bytes(kind: Kind) -> u64 {
     }
 }
 
+@inline(always)
 priv fn text_bytes(t: Text) -> u64 { match t { .Ascii(s) => s.len(), .Wide(w) => w.len() * 2 } }
 
 priv fn big_bytes(b: std.bigint.BigInt) -> u64 { 48 + b.bit_len() / 8 }
@@ -432,32 +565,6 @@ priv fn heap_bytes(h: Heap) -> u64 {
     for s in h.symbols { if s.live { n += 48 + (if s.text is .Some(t) { text_bytes(t) } else { 0 }) } }
     n += (h.pending_finalizers.len() - h.pending_finalizer_head) * PENDING_FINALIZER_BYTES
     n
-}
-
-/// Frees dead objects while keeping small property slot buffers for reuse.
-priv fn sweep_objs(mut a: Arena<ObjId, Obj>) {
-    a.free.clear()
-    let i = a.slots.len()
-    while i > 0 {
-        i -= 1
-        if arena_is_dead(a, i) {
-            a.slots[i].gen = (a.slots[i].gen + 1) & GEN_MASK
-            a.slots[i].value.shape = 0
-            a.slots[i].value.root = 0
-            a.slots[i].value.flags = 0
-            a.slots[i].value.kind = .Plain
-            if a.slots[i].value.slots.cap() <= 8 {
-                a.slots[i].value.slots.clear()
-            } else {
-                a.slots[i].value.slots = []
-            }
-            if a.slots[i].value.items.cap() > 0 {
-                a.slots[i].value.items = []
-            }
-        }
-        if a.slots[i].gen & 1 == 0 { a.free.push(i.to_u32()) }
-        a.slots[i].marked = false
-    }
 }
 
 /// Drops entries whose weakly held object key is not marked in this cycle.

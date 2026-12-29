@@ -21,7 +21,22 @@ impl std.Default for MapData {
     fn default() -> Self { MapData { entries: [], table: [], live: 0, open: 0 } }
 }
 
-/// The identity of `v` as a key. Strings and bigints are interned, so that equal ones match.
+/// bigint_ident returns a compact 64-bit [[Ident]] for small `BigInt`s, falling back to interned decimal text for wider values.
+@inline
+priv fn bigint_ident(mut h: Heap, b: BigId) -> Ident {
+    // Pack 64-bit signed magnitudes directly into `Ident` kinds 9 and 10, interning wider values as decimal strings.
+    let x = big_of(h, b)
+    if x.bit_len() <= 64 {
+        if !x.is_neg() { return Ident { kind: 9, bits: x.to_u64_wrapping() } }
+        return Ident { kind: 10, bits: x.neg().to_u64_wrapping() }
+    }
+    spend_digits(mut h, b)
+    let t = Text.of(big_of(h, b).to_str())
+    Ident { kind: 6, bits: name_key(intern(mut h, t)).bits }
+}
+
+/// The identity of `v` as a key. Strings and wide bigints are interned, so that equal ones match.
+@inline
 priv fn ident(mut h: Heap, v: Value) -> Ident {
     match v {
         .Undefined | .Hole => Ident { kind: 0, bits: 0 }
@@ -30,17 +45,42 @@ priv fn ident(mut h: Heap, v: Value) -> Ident {
         .Num(n) => Ident { kind: 3, bits: if n == 0.0 { 0 } else if n.is_nan() { 1 } else { n.to_bits() } }
         .Str(s) => Ident { kind: 4, bits: name_key(atom_of(mut h, s)).bits }
         .Symbol(s) => Ident { kind: 5, bits: s.at.to_u64() }
-        .BigInt(b) => {
-            spend_digits(mut h, b)
-            let t = Text.of(big_of(h, b).to_str())
-            Ident { kind: 6, bits: name_key(intern(mut h, t)).bits }
-        }
+        .BigInt(b) => bigint_ident(mut h, b)
         .Object(o) => Ident { kind: 7, bits: o.gen.to_u64() << 32 | o.slot.to_u64() }
         .Cell(_) => Ident { kind: 8, bits: 0 }
     }
 }
 
+/// lookup_ident resolves the [[Ident]] of `v` for read/delete queries without inserting unseen strings into the atom table.
 @inline
+priv fn lookup_ident(mut h: Heap, v: Value) -> Option<Ident> {
+    match v {
+        .Str(s) => {
+            if h.strs.get(s).atom is .Some(a) {
+                return .Some(Ident { kind: 4, bits: name_key(a).bits })
+            }
+            flatten(mut h, s)
+            let hash = text_of(h, s).hash32()
+            let i = atom_place(h, text_of(h, s), hash)
+            let e = h.atoms.table[i]
+            if e == 0 { return .None }
+            let a = StrId { slot: entry_slot(e), gen: h.strs.slots[entry_slot(e)].gen }
+            h.strs.slots[s.slot].value.atom = .Some(a)
+            .Some(Ident { kind: 4, bits: name_key(a).bits })
+        }
+        .BigInt(b) => {
+            let x = big_of(h, b)
+            if x.bit_len() <= 64 {
+                if !x.is_neg() { return .Some(Ident { kind: 9, bits: x.to_u64_wrapping() }) }
+                return .Some(Ident { kind: 10, bits: x.neg().to_u64_wrapping() })
+            }
+            .Some(bigint_ident(mut h, b))
+        }
+        _ => .Some(ident(mut h, v))
+    }
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn ident_hash(i: Ident) -> u64 {
     let x = (i.bits + i.kind.to_u64()) * 0x9e37_79b9_7f4a_7c15
@@ -48,6 +88,7 @@ priv fn ident_hash(i: Ident) -> u64 {
 }
 
 /// Where the live entry for `i` is.
+@inline(always)
 priv fn map_find(m: MapData, i: Ident) -> Option<u64> {
     if m.table.is_empty() { return .None }
     let mask = m.table.len() - 1

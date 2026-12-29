@@ -192,3 +192,14 @@ test "ArraySpeciesCreate flat and flatMap keep fresh proxy arrays rooted across 
     "#
     assert eval(script, Limits { stress: true }) == r#"[true,[10,11,20,21],true,[30,31]]"#
 }
+
+test "Array.prototype.flatMap preserves prototype elements on holey returned arrays" {
+    check(r#"
+        Array.prototype[0] = "inherited"
+        try {
+            return [[1].flatMap(() => [,]), [1].flatMap(() => [, 2])]
+        } finally {
+            delete Array.prototype[0]
+        }
+    "#, r#"[["inherited"],["inherited",2]]"#)
+}

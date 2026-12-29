@@ -48,7 +48,7 @@ priv fn unwind_to(mut vm: Vm, floor: u64) {
     restore_pc(mut vm)
 }
 
-@inline
+@inline(always)
 priv fn restore_pc(mut vm: Vm) {
     let n = vm.frames.len()
     if n > 0 { vm.pc = vm.frames[n - 1].pc }
@@ -599,8 +599,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .NewArray(n) => {
                     let at = vm.stack.len() - n.to_u64()
-                    let items = vm.stack.view_of()[at..].to_vec()
-                    let a = new_array(mut vm, move items)
+                    let a = new_array_from_stack(mut vm, at)
                     cut_stack(mut vm, at)
                     push(mut vm, .Object(a))
                 }
@@ -984,16 +983,22 @@ priv fn rotate(mut vm: Vm, n: u64) {
     vm.stack[top - (n - 1)] = v
 }
 
-@inline
+@inline(always)
 priv fn set_cell(mut vm: Vm, c: CellId, v: Value) {
     let at = vm.heap.cells.index(c)
     vm.heap.cells.slots[at].value = v
 }
 
-@inline
+@inline(always)
 priv fn same_fast(mut vm: Vm, a: Value, b: Value) -> bool {
     if a is .Num(x) {
         if b is .Num(y) { return x == y }
+    }
+    if a is .Object(x) {
+        if b is .Object(y) { return x == y }
+    }
+    if a is .Str(x) {
+        if b is .Str(y) && x == y { return true }
     }
     strict_equal(mut vm, a, b)
 }
@@ -1082,12 +1087,12 @@ priv fn push_method(mut vm: Vm, code: Code, v: Value, name: u32, ic: u32) needs 
 }
 
 /// Pops two operands and compares them.
-@inline
+@inline(always)
 priv fn less(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
     let n = vm.stack.len()
     if vm.stack[n - 2] is .Num(x) {
         if vm.stack[n - 1] is .Num(y) {
-            vm.stack.truncate(n - 2)
+            cut_stack(mut vm, n - 2)
             return x < y
         }
     }
@@ -1135,11 +1140,28 @@ priv fn bit_not_slow(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
 
 /// Joins the top `n` values as strings, converting each in place.
 priv fn join_parts(mut vm: Vm, code: Code, n: u64) needs { Host } fails { Fault } {
+    // Convert all `n` operands to strings in place and handle trivial 1-part or empty-side 2-part concats.
     let at = vm.stack.len() - n
     for i in at..at + n {
         let v = vm.stack[i]
         if !(v is .Str(_)) { vm.stack[i] = .Str(to_str(mut vm, code, v)?) }
     }
+    if n == 1 { return }
+    if n == 2 {
+        if vm.stack[at] is .Str(a) && vm.stack[at + 1] is .Str(b) {
+            if str_len(vm.heap, a) == 0 {
+                vm.stack[at] = .Str(b)
+                cut_stack(mut vm, at + 1)
+                return
+            }
+            if str_len(vm.heap, b) == 0 {
+                cut_stack(mut vm, at + 1)
+                return
+            }
+        }
+    }
+
+    // Measure total output units and concatenate via a flat builder for short strings or ropes for long ones.
     let total: u64 = 0
     for i in at..at + n {
         if vm.stack[i] is .Str(s) { total += str_len(vm.heap, s) }
@@ -1165,47 +1187,119 @@ priv fn join_parts(mut vm: Vm, code: Code, n: u64) needs { Host } fails { Fault 
 
 @inline(always)
 priv fn ic_get(vm: Vm, o: ObjId, ic: u32) -> Option<Value> {
+    // Check primary cached shape first, handling own slots, prototype holders, missing props, and array/typed-array length.
     let row = vm.heap.objs.index(o)
+    let shape = vm.heap.objs.slots[row].value.shape
     let c = vm.ics[ic]
-    if vm.heap.objs.slots[row].value.shape != c.shape { return .None }
-    if c.holder is .Some(h) {
-        if c.epoch != vm.heap.epoch { return .None }
-        return .Some(slot_value(vm, h, c.slot))
+    if shape == c.shape {
+        if c.slot < IC_SENTINEL {
+            if c.holder is .Some(h) {
+                if c.epoch != vm.heap.epoch { return .None }
+                return .Some(slot_value(vm, h, c.slot))
+            }
+            return .Some(vm.heap.objs.slots[row].value.slots[c.slot])
+        }
+        if c.slot == IC_MISSING {
+            return if c.epoch == vm.heap.epoch { .Some(.Undefined) } else { .None }
+        }
+        if c.slot == IC_ARRAY_LEN {
+            if vm.heap.objs.slots[row].value.kind is .Array {
+                return .Some(.Num(vm.heap.objs.slots[row].value.items.len().to_f64()))
+            }
+            return .None
+        }
+        if c.slot == IC_TYPED_LEN && c.epoch == vm.heap.epoch {
+            if vm.heap.objs.slots[row].value.kind is .TypedArray(vi) {
+                return .Some(.Num(view_len(vm.heap, vm.heap.views.rows[vi]).to_f64()))
+            }
+        }
+        return .None
     }
-    .Some(vm.heap.objs.slots[row].value.slots[c.slot])
+
+    // Check secondary own-data shape for 2-entry polymorphic read sites.
+    if shape == c.shape2 && c.shape2 != 0 {
+        return .Some(vm.heap.objs.slots[row].value.slots[c.slot2])
+    }
+    .None
 }
 
 @inline(always)
 priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
+    // Check primary shape for overwrite or single-step property addition.
     let row = vm.heap.objs.index(o)
+    let shape = vm.heap.objs.slots[row].value.shape
     let c = vm.ics[ic]
-    if vm.heap.objs.slots[row].value.shape != c.shape { return false }
-    if c.to != 0 {
-        if c.epoch != vm.heap.epoch { return false }
-        vm.heap.objs.slots[row].value.shape = c.to
-        touch_proto(mut vm.heap, row)
-        charge(mut vm.heap, 1)
-        vm.heap.objs.slots[row].value.slots.push(in_parts(v))
+    if shape == c.shape {
+        if c.to != 0 {
+            if c.epoch != vm.heap.epoch { return false }
+            vm.heap.objs.slots[row].value.shape = c.to
+            touch_proto(mut vm.heap, row)
+            charge(mut vm.heap, 1)
+            vm.heap.objs.slots[row].value.slots.push(in_parts(v))
+            return true
+        }
+        vm.heap.objs.slots[row].value.slots[c.slot] = in_parts(v)
         return true
     }
-    vm.heap.objs.slots[row].value.slots[c.slot] = in_parts(v)
-    true
+
+    // Check secondary own-data shape for 2-entry polymorphic overwrites.
+    if shape == c.shape2 && c.shape2 != 0 {
+        vm.heap.objs.slots[row].value.slots[c.slot2] = in_parts(v)
+        return true
+    }
+    false
+}
+
+/// HolderResult classifies a prototype-chain lookup for inline-cache population.
+@derive(Copy)
+priv enum HolderResult {
+    /// Found caches a plain data property on prototype `holder` at slot `slot`.
+    Found { holder: ObjId, slot: u32 }
+    /// Absent reports that every prototype up to null was ordinary and lacked the key.
+    Absent
+    /// Uncacheable reports a proxy, accessor, or exotic prototype that cannot be cached.
+    Uncacheable
 }
 
 /// Finds data property `key` from `o`, remembering where in cache `ic`.
 priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: u32) -> Value needs { Host } fails { Fault } {
+    // Check own data slot, prototype holder, or cacheable missing property when `o` stores `key` in slots.
     let row = vm.heap.objs.index(o)
     if in_slots(vm, o, key) {
         let shape = vm.heap.objs.slots[row].value.shape
         if shape_find(vm.heap.shapes[shape], key) is .Some(i) {
             if !has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) {
-                vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: 0, holder: .None }
+                let prev = vm.ics[ic]
+                if prev.shape != 0 && prev.shape != shape && prev.to == 0 {
+                    vm.ics[ic] = Ic { shape: prev.shape, to: 0, slot: prev.slot, epoch: prev.epoch, holder: prev.holder, shape2: shape, slot2: i }
+                } else {
+                    vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: 0, holder: .None, shape2: prev.shape2, slot2: prev.slot2 }
+                }
                 return vm.heap.objs.slots[row].value.slots[i]
             }
         } else if vm.heap.shapes[shape].shared {
-            if find_holder(mut vm, code, o, key) is .Some((h, i)) {
-                vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: vm.heap.epoch, holder: .Some(h) }
-                return slot_value(vm, h, i)
+            match find_holder(mut vm, code, o, key) {
+                .Found { holder: h, slot: i } => {
+                    let prev = vm.ics[ic]
+                    let (s2, sl2) = if prev.shape != 0 && prev.shape != shape && prev.to == 0 && prev.holder is .None && prev.slot < IC_SENTINEL {
+                        (prev.shape, prev.slot)
+                    } else {
+                        (prev.shape2, prev.slot2)
+                    }
+                    vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: vm.heap.epoch, holder: .Some(h), shape2: s2, slot2: sl2 }
+                    return slot_value(vm, h, i)
+                }
+                .Absent => {
+                    let prev = vm.ics[ic]
+                    let (s2, sl2) = if prev.shape != 0 && prev.shape != shape && prev.to == 0 && prev.holder is .None && prev.slot < IC_SENTINEL {
+                        (prev.shape, prev.slot)
+                    } else {
+                        (prev.shape2, prev.slot2)
+                    }
+                    vm.ics[ic] = Ic { shape, to: 0, slot: IC_MISSING, epoch: vm.heap.epoch, holder: .None, shape2: s2, slot2: sl2 }
+                    return .Undefined
+                }
+                .Uncacheable => {}
             }
         }
     }
@@ -1223,32 +1317,75 @@ priv fn in_slots(vm: Vm, o: ObjId, key: Key) -> bool {
     }
 }
 
-/// The prototype of `o` that holds data property `key` in a slot, if every one before it is ordinary.
-priv fn find_holder(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<(ObjId, u32)> {
-    let at = proto_of(vm.heap, o) ?? return .None
+/// The prototype of `o` that holds data property `key` in a slot, or `.Absent` when every prototype is ordinary and lacks `key`.
+priv fn find_holder(mut vm: Vm, code: Code, o: ObjId, key: Key) -> HolderResult {
+    // Walk ordinary prototypes until the key is found as a data slot or the chain ends cleanly.
+    let at = proto_of(vm.heap, o) ?? return .Absent
     while true {
         match own(mut vm, code, at, key) {
             .Missing => {}
             .Slot { at: i, flags } => {
-                if has(flags, ACCESSOR) { return .None }
-                return .Some((at, i))
+                if has(flags, ACCESSOR) { return .Uncacheable }
+                return .Found { holder: at, slot: i }
             }
-            _ => return .None
+            _ => return .Uncacheable
         }
-        at = proto_of(vm.heap, at) ?? return .None
+        at = proto_of(vm.heap, at) ?? return .Absent
     }
-    .None
+    .Absent
+}
+
+/// typed_length_plain reports whether `o`'s prototype chain resolves `length` directly to the intrinsic `.TypedLength` getter.
+priv fn typed_length_plain(mut vm: Vm, code: Code, o: ObjId) -> bool {
+    // Reject typed arrays with an own `length` property or non-shared shape.
+    let shape = vm.heap.objs.get(o).shape
+    if !vm.heap.shapes[shape].shared || shape_find(vm.heap.shapes[shape], K_LENGTH) is .Some(_) { return false }
+
+    // Walk prototypes until the intrinsic `.TypedLength` accessor is found.
+    let at = proto_of(vm.heap, o) ?? return false
+    while true {
+        match own(mut vm, code, at, K_LENGTH) {
+            .Missing => {}
+            .Slot { at: i, flags } => {
+                if !has(flags, ACCESSOR) { return false }
+                let .Object(pair) = slot_value(vm, at, i) else { return false }
+                return item(vm.heap, pair, 0) is .Object(g) && kind_of(vm.heap, g) is .Native(.TypedLength)
+            }
+            _ => return false
+        }
+        at = proto_of(vm.heap, at) ?? return false
+    }
+    false
 }
 
 /// Replaces the object on top of the stack by its property.
 @inline(never)
 priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } fails { Fault } {
+    // Dispatch object, string, and primitive property reads, populating inline caches where sound.
     let v = peek(vm, 0)
     let key = code_name(vm, code, name)
     let r = match v {
         .Object(o) => {
-            if key == K_LENGTH && is_list(kind_of(vm.heap, o)) {
-                own_length(vm, o)
+            if key == K_LENGTH {
+                let row = vm.heap.objs.index(o)
+                match vm.heap.objs.slots[row].value.kind {
+                    .Array => {
+                        let shape = vm.heap.objs.slots[row].value.shape
+                        vm.ics[ic] = Ic { shape, to: 0, slot: IC_ARRAY_LEN, epoch: 0, holder: .None, shape2: 0, slot2: 0 }
+                        Value.Num(vm.heap.objs.slots[row].value.items.len().to_f64())
+                    }
+                    .Sparse { length } => Value.Num(length.to_f64())
+                    .TypedArray(vi) => {
+                        if typed_length_plain(mut vm, code, o) {
+                            let shape = vm.heap.objs.slots[row].value.shape
+                            vm.ics[ic] = Ic { shape, to: 0, slot: IC_TYPED_LEN, epoch: vm.heap.epoch, holder: .None, shape2: 0, slot2: 0 }
+                            Value.Num(view_len(vm.heap, vm.heap.views.rows[vi]).to_f64())
+                        } else {
+                            cached_get(mut vm, code, v, o, key, ic)?
+                        }
+                    }
+                    _ => cached_get(mut vm, code, v, o, key, ic)?
+                }
             } else {
                 cached_get(mut vm, code, v, o, key, ic)?
             }
@@ -1302,7 +1439,12 @@ priv fn remember_write(mut vm: Vm, code: Code, o: ObjId, from: u32, key: Key, ic
     let flags = vm.heap.shapes[now].props[i].flags
     if has(flags, ACCESSOR) || !has(flags, WRITABLE) { return }
     if now == from {
-        vm.ics[ic] = Ic { shape: now, to: 0, slot: i, epoch: 0, holder: .None }
+        let prev = vm.ics[ic]
+        if prev.shape != 0 && prev.shape != now && prev.to == 0 {
+            vm.ics[ic] = Ic { shape: prev.shape, to: 0, slot: prev.slot, epoch: 0, holder: .None, shape2: now, slot2: i }
+        } else {
+            vm.ics[ic] = Ic { shape: now, to: 0, slot: i, epoch: 0, holder: .None, shape2: prev.shape2, slot2: prev.slot2 }
+        }
         return
     }
 
@@ -1323,7 +1465,7 @@ priv fn remember_write(mut vm: Vm, code: Code, o: ObjId, from: u32, key: Key, ic
         }
         at = proto_of(vm.heap, p)
     }
-    vm.ics[ic] = Ic { shape: from, to: now, slot: i, epoch: vm.heap.epoch, holder: .None }
+    vm.ics[ic] = Ic { shape: from, to: now, slot: i, epoch: vm.heap.epoch, holder: .None, shape2: 0, slot2: 0 }
 }
 
 @inline(never)
@@ -1336,7 +1478,7 @@ priv fn def_field_slow(mut vm: Vm, code: Code, o: ObjId, name: u32, ic: u32, v: 
 }
 
 /// An element read that needs no conversion.
-@inline
+@inline(always)
 priv fn elem_fast(vm: Vm, v: Value, k: Value) -> Option<Value> {
     if v is .Object(o) {
         if k is .Num(n) {
@@ -1389,7 +1531,7 @@ priv fn key_text(mut vm: Vm, k: Value) -> str {
 
 /// `object[key] = v` for the top three values, leaving them.
 /// Writes an existing non-hole dense array slot directly in the hot loop.
-@inline
+@inline(always)
 priv fn set_elem_fast(mut vm: Vm, target: Value, k: Value, v: Value) -> bool {
     if target is .Object(o) && k is .Num(n) {
         let row = vm.heap.objs.index(o)
@@ -1449,7 +1591,7 @@ priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
 
 /// Lets the collector look after a write that took much room, which code without calls or loops can do many
 /// times over. The operands of the write are still on the stack.
-@inline
+@inline(always)
 priv fn stop_if_spent(mut vm: Vm, code: Code) needs { Host } fails { Fault } { if vm.heap.fuel < 0 { tick(mut vm, code)? } }
 
 /// Replaces the value on top of the stack by whether its `key` was deleted.
@@ -1611,10 +1753,10 @@ priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault
         return leave_frame_special(mut vm, code, n, at, to)?
     }
     let entry = vm.frames[n].entry
-    vm.frames.truncate(n)
+    vm.frames.items.truncate(n)
     restore_pc(mut vm)
     move_value(mut vm, vm.stack.len() - 1, to)
-    vm.stack.truncate(to + 1)
+    cut_stack(mut vm, to + 1)
     entry
 }
 

@@ -175,6 +175,7 @@ priv fn this_table(mut vm: Vm, code: Code, a: Args, t: Table, method: str) -> u3
 
 /// Makes a collection and fills it from argument 0 through its `set` or `add` method.
 priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { Host } fails { Fault } {
+    // Validate `new` target and allocate the backing collection object.
     let name = table_name(t)
     if a.target is .Undefined { fail type_error(mut vm, code, "Constructor $name requires 'new'${if t is .WeakMap | .WeakSet { "." } else { "" }}") }
     let other = match t { .Map => vm.realm.map, .Set => vm.realm.set, .WeakMap => vm.realm.weak_map, .WeakSet => vm.realm.weak_set }
@@ -183,13 +184,57 @@ priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { H
     let o = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), match t { .Map => .Map(row), .Set => .Set(row), .WeakMap => .WeakMap(row), .WeakSet => .WeakSet(row) }))
     let from = arg(vm, a, 0)
     if is_nullish(from) { return .Object(o) }
+
+    // Resolve the adder method and populate directly when given a plain array with the intrinsic adder.
     let pairs = t is .Map | .WeakMap
     let adder = get(mut vm, code, .Object(o), o, if pairs { K_SET } else { K_ADD })?
     if !is_callable(vm, adder) { fail type_error(mut vm, code, "'$name' returned for property 'add' of object is not a function") }
     let direct = false
     if adder is .Object(f) {
-        if kind_of(vm.heap, f) is .Native(n) { direct = n is .MapSet | .SetAdd }
+        if kind_of(vm.heap, f) is .Native(n) { direct = (t is .Map && n is .MapSet) || (t is .Set && n is .SetAdd) }
     }
+    if direct && plain_array(mut vm, from) is .Some(arr) {
+        let len = vm.heap.objs.get(arr).items.len()
+        if !pairs {
+            let all_dense = for idx in 0..len {
+                if vm.heap.objs.get(arr).items[idx] is .Hole { break false }
+            } else {
+                true
+            }
+            if all_dense {
+                for idx in 0..len {
+                    let item_v = vm.heap.objs.get(arr).items[idx]
+                    table_put(mut vm, row, item_v, .Undefined)
+                    if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                }
+                return .Object(o)
+            }
+        } else {
+            let fast_pairs = for idx in 0..len {
+                let raw = vm.heap.objs.get(arr).items[idx]
+                if !(raw is .Object(po) && kind_of(vm.heap, po) is .Array && vm.heap.objs.get(po).items.len() >= 2
+                    && !(vm.heap.objs.get(po).items[0] is .Hole) && !(vm.heap.objs.get(po).items[1] is .Hole))
+                {
+                    break false
+                }
+            } else {
+                true
+            }
+            if fast_pairs {
+                for idx in 0..len {
+                    if vm.heap.objs.get(arr).items[idx] is .Object(po) {
+                        let k = vm.heap.objs.get(po).items[0]
+                        let x = vm.heap.objs.get(po).items[1]
+                        table_put(mut vm, row, k, x)
+                        if vm.heap.fuel <= 0 { refuel(mut vm, code)? }
+                    }
+                }
+                return .Object(o)
+            }
+        }
+    }
+
+    // Fall back to generic iterator consumption for custom adders or non-array iterables.
     let _ = hold(mut vm, adder)
     let at = iter_operands(mut vm, code, from)?
     let here = savepoint(vm)
@@ -213,6 +258,7 @@ priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { H
     .Object(o)
 }
 
+@inline(always)
 priv fn table_put(mut vm: Vm, row: u32, k: Value, v: Value) {
     let key: Value = if k is .Num(n) && n == 0.0 { .Num(0.0) } else { k }
     let i = ident(mut vm.heap, key)
@@ -220,13 +266,17 @@ priv fn table_put(mut vm: Vm, row: u32, k: Value, v: Value) {
     map_put(mut vm.heap.maps.rows[row], i, key, v)
 }
 
+@inline(always)
 priv fn table_get(mut vm: Vm, row: u32, k: Value) -> Option<Value> {
-    let i = ident(mut vm.heap, k)
+    if vm.heap.maps.rows[row].table.is_empty() { return .None }
+    let .Some(i) = lookup_ident(mut vm.heap, k) else { return .None }
     if map_find(vm.heap.maps.rows[row], i) is .Some(at) { .Some(vm.heap.maps.rows[row].entries[at].value) } else { .None }
 }
 
+@inline
 priv fn table_delete(mut vm: Vm, row: u32, k: Value) -> bool {
-    let i = ident(mut vm.heap, k)
+    if vm.heap.maps.rows[row].table.is_empty() { return false }
+    let .Some(i) = lookup_ident(mut vm.heap, k) else { return false }
     map_remove(mut vm.heap.maps.rows[row], i)
 }
 

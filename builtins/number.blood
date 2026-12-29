@@ -209,10 +209,34 @@ priv fn boolean_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Faul
 // BigInt.
 
 priv fn big_int_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let v = to_primitive(mut vm, code, arg(vm, a, 0), .Number)?
-    match v {
+    // Handle direct primitive arguments without redundant `to_primitive` calls or string clones.
+    let raw = arg(vm, a, 0)
+    match raw {
+        .BigInt(b) => return .BigInt(b)
         .Num(n) => {
             if n.trunc() != n || n.is_nan() || n.is_infinite() { fail range_error(mut vm, code, "The number ${num_to_str(n)} cannot be converted to a BigInt because it is not an integer.") }
+            return add_big(mut vm, num_to_bigint(n))
+        }
+        .Str(s) => {
+            flatten(mut vm.heap, s)
+            if try_read_small_big(text_of(vm.heap, s)) is .Some(bi) {
+                return add_big(mut vm, move bi)
+            }
+            let t = taken_text(mut vm, s)
+            let .Some(b) = text_to_bigint(mut vm, code, t)? else { fail throw_error(mut vm, code, .SyntaxError, "Cannot convert \"${t.to_utf8()}\" to a BigInt.") }
+            return big_value(mut vm, code, move b)?
+        }
+        .Bool(b) => return add_big(mut vm, std.bigint.BigInt.from_u64(if b { 1 } else { 0 }))
+        _ => {}
+    }
+
+    // Coerce object or nullish arguments via `ToPrimitive(v, number)`.
+    let v = to_primitive(mut vm, code, raw, .Number)?
+    match v {
+        .Num(n) => {
+            if n.trunc() != n || n.is_nan() || n.is_infinite() {
+                fail range_error(mut vm, code, "The number ${num_to_str(n)} cannot be converted to a BigInt because it is not an integer.")
+            }
             add_big(mut vm, num_to_bigint(n))
         }
         _ => to_big(mut vm, code, v)?

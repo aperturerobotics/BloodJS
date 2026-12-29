@@ -48,3 +48,24 @@ test "typed array 8bit counting sort and bulk ops respect limits and gc stress" 
     let mem_sort = "const a = new Float64Array(70000); a.sort(); return a.length"
     assert eval(mem_sort, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
 }
+
+test "TypedArray length IC invalidates when prototype length getter is redefined" {
+    check(r#"
+        const u = new Uint8Array(4)
+        function readLen(x) { return x.length }
+        let warmed = 0
+        for (let i = 0; i < 8; i++) warmed += readLen(u)
+        const taProto = Object.getPrototypeOf(Uint8Array.prototype)
+        const orig = Object.getOwnPropertyDescriptor(taProto, "length")
+        Object.defineProperty(taProto, "length", {
+            get() { return 999 },
+            enumerable: false,
+            configurable: true,
+        })
+        try {
+            return [warmed, readLen(u), readLen(new Int32Array(2))]
+        } finally {
+            Object.defineProperty(taProto, "length", orig)
+        }
+    "#, r#"[32,999,999]"#)
+}

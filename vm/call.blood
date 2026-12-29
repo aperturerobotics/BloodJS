@@ -163,11 +163,16 @@ priv fn try_aot_call(mut vm: Vm, entry: u32, argc: u64) -> bool needs { Host } {
 @inline(always)
 priv fn enter_call(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host } fails { Fault } {
     if vm.stack[vm.stack.len() - argc - 2] is .Object(f) {
-        if vm.heap.objs.get(f).kind is .Function(row) {
+        let kind = vm.heap.objs.get(f).kind
+        if kind is .Function(row) {
             let p = vm.heap.closures.rows[row].proto
             if proto_kind(vm, code, p) is .Constructor | .DerivedConstructor { fail class_call(mut vm, code, proto_name(vm, code, p)) }
             push_frame(mut vm, code, p, row, argc, .Undefined)?
             return .Frame
+        }
+        if kind is .Native(n) {
+            enter_native(mut vm, code, n, argc, .Undefined)?
+            return .Value
         }
     }
     enter_other(mut vm, code, argc)?
@@ -290,19 +295,28 @@ priv fn callee_name(vm: Vm, code: Code) -> str {
 priv fn too_deep(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "Maximum call stack size exceeded") }
 
 /// Lays out the frame of a program function over its arguments.
+@inline(always)
 @overflow(wrap)
 priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_target: Value) needs { Host } fails { Fault } {
+    // Charge one step and read frame layout metadata without cloning the `Proto`.
     tick(mut vm, code)?
-    let p = if is_dyn(proto) { vm.dyn_code.protos[proto & DYN_MASK] } else { code.protos[proto] }
-    let slots = p.slots.to_u64()
+    let dyn_p = is_dyn(proto)
+    let slots: u64 = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].slots.to_u64() } else { code.protos[proto].slots.to_u64() }
     if vm.frames.len() >= MAX_FRAMES || vm.stack.len() + slots > MAX_STACK { fail too_deep(mut vm, code) }
     let base = vm.stack.len() - argc
-    let params = p.params.to_u64()
-    if p.arguments is .None && p.rest is .None {
+    let params: u64 = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].params.to_u64() } else { code.protos[proto].params.to_u64() }
+    let has_extra = if dyn_p {
+        vm.dyn_code.protos[proto & DYN_MASK].arguments is .Some(_) || vm.dyn_code.protos[proto & DYN_MASK].rest is .Some(_)
+    } else {
+        code.protos[proto].arguments is .Some(_) || code.protos[proto].rest is .Some(_)
+    }
+
+    // Populate parameter, captured-cell, and local slots on the operand stack.
+    if !has_extra {
         if argc != params {
-            if argc > params { vm.stack.truncate(base + params) } else { for _ in argc..params { vm.stack.push(.Undefined) } }
+            if argc > params { cut_stack(mut vm, base + params) } else { for _ in argc..params { vm.stack.push(.Undefined) } }
         }
-        let caps = p.captures.len()
+        let caps: u64 = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].captures.len() } else { code.protos[proto].captures.len() }
         if caps > 0 {
             for i in 0..caps { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
         }
@@ -310,8 +324,10 @@ priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_
             for _ in params + caps..slots { vm.stack.push(.Undefined) }
         }
     } else {
-        push_frame_extra(mut vm, p, row, base, argc)
+        push_frame_extra(mut vm, code, proto, row, base, argc)
     }
+
+    // Save caller `pc` and push the new call frame.
     let n = vm.frames.len()
     if n > 0 { vm.frames[n - 1].pc = vm.pc }
     vm.frames.push(Frame { proto, pc: 0, base: base.to_u32(), tries: vm.tries.len().to_u32(), new_target, co: .None, entry: false })
@@ -319,19 +335,27 @@ priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_
 }
 
 @inline(never)
-priv fn push_frame_extra(mut vm: Vm, p: Proto, row: u32, base: u64, argc: u64) {
-    let params = p.params.to_u64()
+priv fn push_frame_extra(mut vm: Vm, code: Code, proto: u32, row: u32, base: u64, argc: u64) {
+    // Read rest/arguments metadata from either dynamic or static prototype tables.
+    let dyn_p = is_dyn(proto)
+    let params: u64 = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].params.to_u64() } else { code.protos[proto].params.to_u64() }
+    let caps: u64 = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].captures.len() } else { code.protos[proto].captures.len() }
+    let slots: u64 = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].slots.to_u64() } else { code.protos[proto].slots.to_u64() }
+    let rest_slot: Option<u32> = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].rest } else { code.protos[proto].rest }
+    let args_slot: Option<u32> = if dyn_p { vm.dyn_code.protos[proto & DYN_MASK].arguments } else { code.protos[proto].arguments }
+
+    // Snapshot raw arguments, lay out frame slots, and materialize `rest` / `arguments` arrays.
     let args = vm.stack.view_of()[base..].to_vec()
-    if argc > params { vm.stack.truncate(base + params) }
+    if argc > params { cut_stack(mut vm, base + params) }
     for _ in argc..params { vm.stack.push(.Undefined) }
-    for i in 0..p.captures.len() { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
-    for _ in params + p.captures.len()..p.slots.to_u64() { vm.stack.push(.Undefined) }
-    if p.rest is .Some(slot) {
+    for i in 0..caps { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
+    for _ in params + caps..slots { vm.stack.push(.Undefined) }
+    if rest_slot is .Some(slot) {
         let rest = if argc > params { args.view_of()[params..].to_vec() } else { [] }
         let a = new_array(mut vm, move rest)
         vm.stack[base + slot.to_u64()] = .Object(a)
     }
-    if p.arguments is .Some(slot) {
+    if args_slot is .Some(slot) {
         let a = make_arguments(mut vm, move args)
         vm.stack[base + slot.to_u64()] = .Object(a)
     }
@@ -347,12 +371,137 @@ priv fn make_arguments(mut vm: Vm, move args: Vec<Value>) -> ObjId {
     o
 }
 
+/// try_fast_native handles the highest-frequency pure built-ins without entering the 807-arm `call_native` switch.
+@inline(always)
+priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<Value> needs { Host } {
+    match n {
+        .MapGet => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Map(row) {
+                let k: Value = if argc > 0 { vm.stack[base] } else { .Undefined }
+                return .Some(table_get(mut vm, row, k) ?? .Undefined)
+            }
+        }
+        .MapHas => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Map(row) {
+                let k: Value = if argc > 0 { vm.stack[base] } else { .Undefined }
+                return .Some(.Bool(table_get(mut vm, row, k) is .Some(_)))
+            }
+        }
+        .SetHas => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Set(row) {
+                let k: Value = if argc > 0 { vm.stack[base] } else { .Undefined }
+                return .Some(.Bool(table_get(mut vm, row, k) is .Some(_)))
+            }
+        }
+        .MapSet => {
+            let this_v = vm.stack[base - 1]
+            if this_v is .Object(o) && kind_of(vm.heap, o) is .Map(row) {
+                let k: Value = if argc > 0 { vm.stack[base] } else { .Undefined }
+                let v: Value = if argc > 1 { vm.stack[base + 1] } else { .Undefined }
+                table_put(mut vm, row, k, v)
+                return .Some(this_v)
+            }
+        }
+        .SetAdd => {
+            let this_v = vm.stack[base - 1]
+            if this_v is .Object(o) && kind_of(vm.heap, o) is .Set(row) {
+                let v: Value = if argc > 0 { vm.stack[base] } else { .Undefined }
+                if table_get(mut vm, row, v) is .None { table_put(mut vm, row, v, .Undefined) }
+                return .Some(this_v)
+            }
+        }
+        .MathMax => {
+            if argc == 2 {
+                if vm.stack[base] is .Num(x) && vm.stack[base + 1] is .Num(y) {
+                    let r = if x.is_nan() || y.is_nan() { std.f64.NAN } else if x > y || (x == 0.0 && y == 0.0 && x.to_bits() >> 63 == 0) { x } else { y }
+                    return .Some(.Num(r))
+                }
+            }
+        }
+        .MathMin => {
+            if argc == 2 {
+                if vm.stack[base] is .Num(x) && vm.stack[base + 1] is .Num(y) {
+                    let r = if x.is_nan() || y.is_nan() { std.f64.NAN } else if x < y || (x == 0.0 && y == 0.0 && x.to_bits() >> 63 != 0) { x } else { y }
+                    return .Some(.Num(r))
+                }
+            }
+        }
+        .MathFloor => {
+            if argc >= 1 && vm.stack[base] is .Num(x) { return .Some(.Num(x.floor())) }
+        }
+        .PerfNow => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Performance {
+                return .Some(.Num(perf_now_ms(mut vm, o)))
+            }
+        }
+        .ArrayPush => {
+            if argc == 1 && vm.stack[base - 1] is .Object(o) {
+                let row = vm.heap.objs.index(o)
+                if vm.heap.objs.slots[row].value.kind is .Array && is_open(vm, o) && appends_plainly(mut vm, o) {
+                    let len = vm.heap.objs.slots[row].value.items.len()
+                    if len < vm.limits.array {
+                        charge(mut vm.heap, 1)
+                        vm.heap.objs.slots[row].value.items.push(vm.stack[base])
+                        return .Some(.Num((len + 1).to_f64()))
+                    }
+                }
+            }
+        }
+        .ArrayPop => {
+            if vm.stack[base - 1] is .Object(o) {
+                let row = vm.heap.objs.index(o)
+                let len = vm.heap.objs.slots[row].value.items.len()
+                if len > 0 && vm.heap.objs.slots[row].value.kind is .Array && is_open(vm, o) {
+                    let last = vm.heap.objs.slots[row].value.items[len - 1]
+                    if !(last is .Hole) {
+                        let _ = vm.heap.objs.slots[row].value.items.try_pop()
+                        return .Some(last)
+                    }
+                }
+            }
+        }
+        .HostBytesCall => {
+            if vm.deadline is .None && vm.heap.fuel > 0 {
+                let name = if vm.stack[base - 2] is .Object(f) && item(vm.heap, f, 0) is .Str(s) {
+                    flat_text(mut vm, s).to_utf8()
+                } else {
+                    ""
+                }
+                if argc > 0 && vm.stack[base] is .Object(o) {
+                    let row = vm.heap.objs.index(o)
+                    if vm.heap.objs.slots[row].value.kind is .TypedArray(vi) {
+                        let view = vm.heap.views.rows[vi]
+                        let len = view_len(vm.heap, view)
+                        let start = view.from
+                        let end = start + len * elem_size(view.elem)
+                        if end <= vm.heap.buffers.rows[view.row].bytes.len() {
+                            let res = Host.call_bytes(name, mut vm.heap.buffers.rows[view.row].bytes[start..end])
+                            return .Some(.Num(res.to_f64()))
+                        }
+                    }
+                }
+                let empty: Vec<u8> = []
+                return .Some(.Num(Host.call_bytes(name, mut empty[0..0]).to_f64()))
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
 /// Runs a built-in on the arguments on the stack and leaves its result in their place.
 priv fn enter_native(mut vm: Vm, code: Code, n: Native, argc: u64, target: Value) needs { Host } fails { Fault } {
     // Calls in a row, without a loop, stop here for the limits and the collector. On the way out would count
     // a result the program is about to drop.
     tick(mut vm, code)?
     let base = vm.stack.len() - argc
+    if target is .Undefined {
+        if try_fast_native(mut vm, n, base, argc) is .Some(r) {
+            vm.stack[base - 2] = r
+            cut_stack(mut vm, base - 1)
+            return
+        }
+    }
     let floor = vm.roots.len()
     let r = call_native(mut vm, code, n, Args { base: base.to_u32(), count: argc.to_u32(), target })?
     vm.roots.truncate(floor)
@@ -373,9 +522,69 @@ priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Va
     call_through(mut vm, code, f, this, args, .None)?
 }
 
+/// call2 invokes `f` with two arguments pushed directly on the operand stack.
+@inline
+priv fn call2(mut vm: Vm, code: Code, f: Value, this: Value, a0: Value, a1: Value) -> Value needs { Host } fails { Fault } {
+    // Push callee, receiver, and two arguments onto the operand stack and invoke.
+    let at = vm.stack.len()
+    vm.stack.push(f)
+    vm.stack.push(this)
+    vm.stack.push(a0)
+    vm.stack.push(a1)
+    finish_pushed(mut vm, code, at, 2, .None)?
+}
+
+/// call3 invokes `f` with three arguments pushed directly on the operand stack.
+@inline
+priv fn call3(mut vm: Vm, code: Code, f: Value, this: Value, a0: Value, a1: Value, a2: Value) -> Value needs { Host } fails { Fault } {
+    // Push callee, receiver, and three arguments onto the operand stack and invoke.
+    let at = vm.stack.len()
+    vm.stack.push(f)
+    vm.stack.push(this)
+    vm.stack.push(a0)
+    vm.stack.push(a1)
+    vm.stack.push(a2)
+    finish_pushed(mut vm, code, at, 3, .None)?
+}
+
+/// call4 invokes `f` with four arguments pushed directly on the operand stack.
+@inline
+priv fn call4(mut vm: Vm, code: Code, f: Value, this: Value, a0: Value, a1: Value, a2: Value, a3: Value) -> Value needs { Host } fails { Fault } {
+    // Push callee, receiver, and four arguments onto the operand stack and invoke.
+    let at = vm.stack.len()
+    vm.stack.push(f)
+    vm.stack.push(this)
+    vm.stack.push(a0)
+    vm.stack.push(a1)
+    vm.stack.push(a2)
+    vm.stack.push(a3)
+    finish_pushed(mut vm, code, at, 4, .None)?
+}
+
 /// `new f(...args)` from a built-in.
 priv fn construct(mut vm: Vm, code: Code, f: Value, args: [Value], target: Value) -> Value needs { Host } fails { Fault } {
     call_through(mut vm, code, f, .Hole, args, .Some(target))?
+}
+
+/// finish_pushed runs a call whose callee, `this`, and `argc` arguments are already pushed starting at `at`.
+@inline(always)
+priv fn finish_pushed(mut vm: Vm, code: Code, at: u64, argc: u64, target: Option<Value>) -> Value needs { Host } fails { Fault } {
+    // Run the callee and restore native recursion depth and temporary roots.
+    let floor = vm.frames.len()
+    let depth = vm.depth
+    let roots = vm.roots.len()
+    let r = try finish_call(mut vm, code, floor, argc, target)
+    vm.depth = depth
+    release(mut vm, roots)
+
+    // Pop the call slots and return the result value or propagate the fault.
+    if r is .Err(e) {
+        cut_stack(mut vm, at)
+        fail e
+    }
+    let v = in_parts(vm.stack[at])
+    cut_stack(mut vm, at)
+    v
 }
 
 /// Calls `f`, or constructs it for `target` if given.
@@ -384,19 +593,7 @@ priv fn call_through(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value
     vm.stack.push(f)
     vm.stack.push(this)
     append(mut vm.stack, args)
-    let floor = vm.frames.len()
-    let depth = vm.depth
-    let roots = vm.roots.len()
-    let r = try finish_call(mut vm, code, floor, args.len(), target)
-    vm.depth = depth
-    release(mut vm, roots)
-    if r is .Err(e) {
-        vm.stack.truncate(at)
-        fail e
-    }
-    let v = in_parts(vm.stack[at])
-    vm.stack.truncate(at)
-    v
+    finish_pushed(mut vm, code, at, args.len(), target)?
 }
 
 /// Leaves the result in the place of the callee.
@@ -541,7 +738,11 @@ priv fn make_closure(mut vm: Vm, code: Code, proto: u32) -> ObjId {
     } else {
         .Function(row)
     }
-    let o = add_obj(mut vm.heap, .Some(parent), obj_kind)
+    let o = if parent == vm.realm.function {
+        add_shaped(mut vm.heap, vm.realm.function_shape, obj_kind)
+    } else {
+        add_obj(mut vm.heap, .Some(parent), obj_kind)
+    }
     let at = vm.heap.objs.index(o)
     vm.heap.objs.slots[at].value.flags |= O_LAZY
     o
@@ -555,7 +756,11 @@ priv fn make_dyn_closure(mut vm: Vm, proto: u32, parent: ObjId) -> ObjId {
     } else {
         .Function(row)
     }
-    let o = add_obj(mut vm.heap, .Some(parent), obj_kind)
+    let o = if parent == vm.realm.function {
+        add_shaped(mut vm.heap, vm.realm.function_shape, obj_kind)
+    } else {
+        add_obj(mut vm.heap, .Some(parent), obj_kind)
+    }
     let at = vm.heap.objs.index(o)
     vm.heap.objs.slots[at].value.flags |= O_LAZY
     o

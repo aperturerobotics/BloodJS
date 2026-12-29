@@ -16,6 +16,7 @@ priv fn host_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
 
 /// Invokes [[Host.call_bytes]] directly against a `Uint8Array`'s backing buffer without JSON conversion.
 priv fn host_bytes_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Dispatch directly against a TypedArray view's backing slice when provided.
     let name = called_name(mut vm, a)
     let arg = arg(vm, a, 0)
     if arg is .Object(o) {
@@ -27,14 +28,16 @@ priv fn host_bytes_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host }
             let end = start + n * elem_size(view.elem)
             if end <= vm.heap.buffers.rows[view.row].bytes.len() {
                 let res = Host.call_bytes(name, mut vm.heap.buffers.rows[view.row].bytes[start..end])
-                refuel(mut vm, code)?
+                if vm.deadline is .Some(_) || vm.heap.fuel <= 0 { refuel(mut vm, code)? }
                 return .Num(res.to_f64())
             }
         }
     }
+
+    // Fall back to an empty slice when no valid TypedArray argument is supplied.
     let empty: Vec<u8> = []
     let res = Host.call_bytes(name, mut empty[0..0])
-    refuel(mut vm, code)?
+    if vm.deadline is .Some(_) || vm.heap.fuel <= 0 { refuel(mut vm, code)? }
     .Num(res.to_f64())
 }
 

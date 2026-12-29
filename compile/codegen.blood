@@ -1734,6 +1734,7 @@ priv fn gen_template(mut g: Gen, ast: Ast, res: Resolution, quasis: [Quasi], par
             n += 1
         }
     }
+    if parts.len() == 0 && n == 1 { return }
     emit(mut g, .Concat(n))
 }
 

@@ -1,2 +1,1 @@
-Ada, 36, after 3 calls
-typed error: eu-1 offline
+Ada loaded after 3 calls

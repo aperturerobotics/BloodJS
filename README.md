@@ -83,7 +83,7 @@ them run offline:
 | [`examples/session`](examples/session/session.blood) | turns that share state, and snapshots of a session at rest and while it waits |
 | [`examples/vfs`](examples/vfs/vfs.blood) | a `vfs` module confined to one folder, which refuses `..` and links that lead out |
 | [`examples/socket`](examples/socket/socket.blood) | `fetch` over the host's own sockets to one allowed origin, and the event loop behind it |
-| [`examples/effect`](examples/effect/app.ts) | an [Effect](https://effect.website) program with typed errors, a retried fiber and `Schema`, bundled with Bun and run with `bloodjs app.js` |
+| [`examples/effect`](examples/effect/app.ts) | an [Effect](https://effect.website) program with a typed error, a retried fiber and `Schema`, bundled with Bun and run with `bloodjs app.js` |
 
 Run one with `blood run vfs.main`. `examples/check.sh` runs them all and checks what they print.
 

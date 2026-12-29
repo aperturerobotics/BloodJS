@@ -342,7 +342,7 @@ priv fn skip_operand(mut p: Parser, plain: bool) -> TypeShape fails { SyntaxErro
             }
         }
         .Import => skip_import_type(mut p)?
-        .TemplateChunk { .. } => skip_template_type(mut p)?
+        .TemplateHead | .TemplateTail => skip_template_type(mut p)?
         .LBracket => shape = skip_tuple(mut p)?
         .LBrace => shape = skip_members(mut p)?
         .New => {
@@ -370,9 +370,10 @@ priv fn skip_operand(mut p: Parser, plain: bool) -> TypeShape fails { SyntaxErro
 /// The built-in types, which take no arguments, so that a `<` after one compares.
 priv const PLAIN_TYPES: [str; 9] = ["any", "bigint", "never", "number", "object", "string", "symbol", "undefined", "unknown"]
 
-/// Whether a type can start with `t`, so that a word before it is an operator.
+/// starts_type reports whether a TypeScript type can start with `t`, so a word before it is an operator.
 priv fn starts_type(t: Token) -> bool {
-    t.kind is .Ident | .This | .Void | .Null | .True | .False | .Str | .Num | .BigInt | .Minus | .Typeof | .Import | .TemplateChunk { .. } | .LBracket | .LBrace | .LParen | .New
+    t.kind is .Ident | .This | .Void | .Null | .True | .False | .Str | .Num | .BigInt | .Minus
+        | .Typeof | .Import | .TemplateHead | .TemplateTail | .LBracket | .LBrace | .LParen | .New
 }
 
 /// Skips the `.b.c<T>` after a name.
@@ -398,7 +399,11 @@ priv fn skip_import_type(mut p: Parser) fails { SyntaxError } {
 
 priv fn skip_template_type(mut p: Parser) fails { SyntaxError } {
     while true {
-        let .TemplateChunk { tail } = p.tok.kind else { fail unexpected(p) }
+        let tail = match p.tok.kind {
+            .TemplateHead => false
+            .TemplateTail => true
+            _ => fail unexpected(p)
+        }
         advance(mut p)?
         if tail { return }
         skip_type(mut p, false)?
@@ -747,7 +752,7 @@ priv fn follows_type_args(p: Parser) -> bool {
     let next = peek_at(p.lx, p.last_end.to_u64())
     if next == '=' || next == '>' { return false }
     match p.tok.kind {
-        .LParen | .TemplateChunk { .. } => true
+        .LParen | .TemplateHead | .TemplateTail => true
         .Lt | .Gt | .Plus | .Minus | .Ge | .Shr | .UShr | .ShrAssign | .UShrAssign => false
         .In => p.tok.nl || !p.ctx.no_in
         .Ident => p.tok.nl || is_any_text(p, p.tok, CASTS)

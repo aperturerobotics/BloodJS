@@ -406,7 +406,7 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
             let this_v = vm.stack[base - 1]
             if this_v is .Object(o) && kind_of(vm.heap, o) is .Set(row) {
                 let v: Value = if argc > 0 { vm.stack[base] } else { .Undefined }
-                if table_get(mut vm, row, v) is .None { table_put(mut vm, row, v, .Undefined) }
+                table_put(mut vm, row, v, .Undefined)
                 return .Some(this_v)
             }
         }
@@ -1001,10 +1001,154 @@ priv fn call(mut vm: Vm, code: Code, f: Value, this: Value, args: [Value]) -> Va
     call_through(mut vm, code, f, this, args, .None)?
 }
 
+/// try_exec_leaf evaluates a short, pure, non-throwing static JS callback directly without entering `exec`'s frame.
+/// Preserves exact step fuel, stack depth limits, and inline-cache reads; returns `.None` to fall back on any edge case.
+@inline
+priv fn try_exec_leaf(mut vm: Vm, code: Code, f: Value, argc: u32, a0: Value, a1: Value, a2: Value) -> Option<Value> {
+    // Reject stress mode, low fuel (which must run `refuel`), deep stacks, or non-JS callees.
+    if vm.limits.stress || vm.heap.fuel <= 1 || vm.depth >= vm.max_depth || vm.frames.len() >= MAX_FRAMES { return .None }
+    let .Object(fo) = f else { return .None }
+    let .Function(row) = vm.heap.objs.get(fo).kind else { return .None }
+    let pid = vm.heap.closures.rows[row].proto
+    if is_dyn(pid) { return .None }
+
+    // Validate static prototype metadata without cloning `Proto`.
+    let kind = code.protos[pid].kind
+    if !(kind is .Normal | .Arrow) || code.protos[pid].is_async || code.protos[pid].is_generator { return .None }
+    if code.protos[pid].rest is .Some(_) || code.protos[pid].arguments is .Some(_) { return .None }
+    let nparams = code.protos[pid].params
+    let ops: [Op] = code.protos[pid].ops
+    let nops = ops.len()
+    if nparams > 3 || nops > 8 || vm.stack.len() + code.protos[pid].slots.to_u64() > MAX_STACK { return .None }
+    let ncaps = code.protos[pid].captures.len().to_u32()
+
+    // Bind up to three parameter slots, defaulting missing arguments to `undefined`.
+    let p0: Value = if argc > 0 { a0 } else { .Undefined }
+    let p1: Value = if argc > 1 { a1 } else { .Undefined }
+    let p2: Value = if argc > 2 { a2 } else { .Undefined }
+
+    // Execute pure leaf instructions on a 2-slot register stack until `.Return`.
+    let s0: Value = .Undefined
+    let s1: Value = .Undefined
+    let sp: u32 = 0
+    for i in 0..nops {
+        let op = ops[i]
+        match op {
+            .SlotWithSlot { op: bop, a, b } => {
+                if sp >= 2 || a >= nparams || b >= nparams || bop is .In | .InstanceOf { return .None }
+                let va = if a == 0 { p0 } else if a == 1 { p1 } else { p2 }
+                let vb = if b == 0 { p0 } else if b == 1 { p1 } else { p2 }
+                let (.Num(x), .Num(y)) = (va, vb) else { return .None }
+                let r = num_result(bop, x, y)
+                if sp == 0 { s0 = r } else { s1 = r }
+                sp += 1
+            }
+            .SlotWithNum { op: bop, slot, by } => {
+                if sp >= 2 || slot >= nparams || bop is .In | .InstanceOf { return .None }
+                let va = if slot == 0 { p0 } else if slot == 1 { p1 } else { p2 }
+                let .Num(x) = va else { return .None }
+                let r = num_result(bop, x, by)
+                if sp == 0 { s0 = r } else { s1 = r }
+                sp += 1
+            }
+            .WithNum { op: bop, by } => {
+                if sp == 0 || bop is .In | .InstanceOf { return .None }
+                let top = if sp == 1 { s0 } else { s1 }
+                let .Num(x) = top else { return .None }
+                let r = num_result(bop, x, by)
+                if sp == 1 { s0 = r } else { s1 = r }
+            }
+            .WithSlot { op: bop, slot } => {
+                if sp == 0 || slot >= nparams || bop is .In | .InstanceOf { return .None }
+                let top = if sp == 1 { s0 } else { s1 }
+                let vb = if slot == 0 { p0 } else if slot == 1 { p1 } else { p2 }
+                let (.Num(x), .Num(y)) = (top, vb) else { return .None }
+                let r = num_result(bop, x, y)
+                if sp == 1 { s0 = r } else { s1 = r }
+            }
+            .Add | .Sub | .Mul | .Lt | .Le | .Gt | .Ge => {
+                if sp != 2 { return .None }
+                let (.Num(x), .Num(y)) = (s0, s1) else { return .None }
+                let bop: BinaryOp = match op { .Add => .Add, .Sub => .Sub, .Mul => .Mul, .Lt => .Lt, .Le => .Le, .Gt => .Gt, _ => .Ge }
+                s0 = num_result(bop, x, y)
+                sp = 1
+            }
+            .Get(slot) => {
+                if sp >= 2 || slot >= nparams { return .None }
+                let v = if slot == 0 { p0 } else if slot == 1 { p1 } else { p2 }
+                if sp == 0 { s0 = v } else { s1 = v }
+                sp += 1
+            }
+            .GetCell(slot) => {
+                if sp >= 2 || slot < nparams || slot - nparams >= ncaps { return .None }
+                let c = vm.heap.closures.rows[row].cells[slot - nparams]
+                let v: Value = vm.heap.cells.slots[vm.heap.cells.index(c)].value
+                if sp == 0 { s0 = v } else { s1 = v }
+                sp += 1
+            }
+            .GetSlotProp { slot, ic, .. } => {
+                if sp >= 2 || slot >= nparams { return .None }
+                let v = if slot == 0 { p0 } else if slot == 1 { p1 } else { p2 }
+                let .Object(o) = v else { return .None }
+                let .Some(x) = ic_get(vm, o, ic) else { return .None }
+                if sp == 0 { s0 = x } else { s1 = x }
+                sp += 1
+            }
+            .GetProp { ic, .. } => {
+                if sp == 0 { return .None }
+                let top = if sp == 1 { s0 } else { s1 }
+                let .Object(o) = top else { return .None }
+                let .Some(x) = ic_get(vm, o, ic) else { return .None }
+                if sp == 1 { s0 = x } else { s1 = x }
+            }
+            .Num(x) => {
+                if sp >= 2 { return .None }
+                if sp == 0 { s0 = .Num(x) } else { s1 = .Num(x) }
+                sp += 1
+            }
+            .Bool(b) => {
+                if sp >= 2 { return .None }
+                if sp == 0 { s0 = .Bool(b) } else { s1 = .Bool(b) }
+                sp += 1
+            }
+            .Undefined => {
+                if sp >= 2 { return .None }
+                if sp == 0 { s0 = .Undefined } else { s1 = .Undefined }
+                sp += 1
+            }
+            .Null => {
+                if sp >= 2 { return .None }
+                if sp == 0 { s0 = .Null } else { s1 = .Null }
+                sp += 1
+            }
+            .Neg => {
+                if sp == 0 { return .None }
+                let top = if sp == 1 { s0 } else { s1 }
+                let .Num(x) = top else { return .None }
+                if sp == 1 { s0 = .Num(-x) } else { s1 = .Num(-x) }
+            }
+            .Not => {
+                if sp == 0 { return .None }
+                let top = if sp == 1 { s0 } else { s1 }
+                let r: Value = .Bool(!truthy(vm, top))
+                if sp == 1 { s0 = r } else { s1 = r }
+            }
+            .Return => {
+                if sp == 0 { return .None }
+                vm.heap.fuel -= 1
+                return .Some(if sp == 1 { s0 } else { s1 })
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
 /// call2 invokes `f` with two arguments pushed directly on the operand stack.
 @inline
 priv fn call2(mut vm: Vm, code: Code, f: Value, this: Value, a0: Value, a1: Value) -> Value needs { Host } fails { Fault } {
-    // Push callee, receiver, and two arguments onto the operand stack and invoke.
+    // Try pure leaf execution before pushing a full interpreter call frame.
+    if try_exec_leaf(mut vm, code, f, 2, a0, a1, .Undefined) is .Some(r) { return r }
     let at = vm.stack.len()
     vm.stack.push(f)
     vm.stack.push(this)
@@ -1016,7 +1160,8 @@ priv fn call2(mut vm: Vm, code: Code, f: Value, this: Value, a0: Value, a1: Valu
 /// call3 invokes `f` with three arguments pushed directly on the operand stack.
 @inline
 priv fn call3(mut vm: Vm, code: Code, f: Value, this: Value, a0: Value, a1: Value, a2: Value) -> Value needs { Host } fails { Fault } {
-    // Push callee, receiver, and three arguments onto the operand stack and invoke.
+    // Try pure leaf execution before pushing a full interpreter call frame.
+    if try_exec_leaf(mut vm, code, f, 3, a0, a1, a2) is .Some(r) { return r }
     let at = vm.stack.len()
     vm.stack.push(f)
     vm.stack.push(this)
@@ -1029,6 +1174,9 @@ priv fn call3(mut vm: Vm, code: Code, f: Value, this: Value, a0: Value, a1: Valu
 /// call4 invokes `f` with four arguments pushed directly on the operand stack.
 @inline
 priv fn call4(mut vm: Vm, code: Code, f: Value, this: Value, a0: Value, a1: Value, a2: Value, a3: Value) -> Value needs { Host } fails { Fault } {
+    // Try pure leaf execution when `f` uses at most three parameters.
+    if try_exec_leaf(mut vm, code, f, 3, a0, a1, a2) is .Some(r) { return r }
+
     // Push callee, receiver, and four arguments onto the operand stack and invoke.
     let at = vm.stack.len()
     vm.stack.push(f)
@@ -1048,15 +1196,60 @@ priv fn construct(mut vm: Vm, code: Code, f: Value, args: [Value], target: Value
 /// finish_pushed runs a call whose callee, `this`, and `argc` arguments are already pushed starting at `at`.
 @inline(always)
 priv fn finish_pushed(mut vm: Vm, code: Code, at: u64, argc: u64, target: Option<Value>) -> Value needs { Host } fails { Fault } {
-    // Run the callee and restore native recursion depth and temporary roots.
+    // Fast-path plain non-constructor JS functions directly through `exec` with one `try` boundary.
     let floor = vm.frames.len()
     let depth = vm.depth
     let roots = vm.roots.len()
+    if target is .None && vm.stack.len() <= MAX_STACK && depth < vm.max_depth {
+        if vm.stack[at] is .Object(f) {
+            if vm.heap.objs.get(f).kind is .Function(row) {
+                let p = vm.heap.closures.rows[row].proto
+                if !(proto_kind(vm, code, p) is .Constructor | .DerivedConstructor) {
+                    return finish_js_call(mut vm, code, at, floor, depth, roots, p, row, argc)?
+                }
+            }
+        }
+    }
+
+    // Fall back to full dispatch for constructors, natives, proxies, bound functions, and stack-limit checks.
     let r = try finish_call(mut vm, code, floor, argc, target)
     vm.depth = depth
     release(mut vm, roots)
+    if r is .Err(e) {
+        cut_stack(mut vm, at)
+        fail e
+    }
+    let v = in_parts(vm.stack[at])
+    cut_stack(mut vm, at)
+    v
+}
 
-    // Pop the call slots and return the result value or propagate the fault.
+/// finish_js_call enters a plain JS function frame directly and runs `exec`, routing throws to `run_thrown`.
+priv fn finish_js_call(
+    mut vm: Vm, code: Code, at: u64, floor: u64, depth: u32, roots: u64, proto: u32, row: u32, argc: u64
+) -> Value needs { Host } fails { Fault } {
+    // Enter the callee frame under incremented native depth; propagate any pre-entry fault cleanly.
+    vm.depth = depth + 1
+    let entered = try push_frame(mut vm, code, proto, row, argc, .Undefined)
+    if entered is .Err(e) {
+        vm.depth = depth
+        release(mut vm, roots)
+        cut_stack(mut vm, at)
+        fail e
+    }
+
+    // Mark the entry boundary and execute until it returns or throws.
+    vm.frames[floor].entry = true
+    let r = try exec(mut vm, code, roots)
+    if r is .Err(Fault.Throw(err)) {
+        vm.depth = depth + 1
+        release(mut vm, roots)
+        r = try run_thrown(mut vm, code, floor, depth + 1, roots, err)
+    }
+
+    // Restore native depth and roots, then pop the call result or propagate the fault.
+    vm.depth = depth
+    release(mut vm, roots)
     if r is .Err(e) {
         cut_stack(mut vm, at)
         fail e

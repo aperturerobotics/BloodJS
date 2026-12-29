@@ -1361,6 +1361,7 @@ priv fn array_to_locale_string(mut vm: Vm, code: Code, a: Args) -> Value needs {
 // Sorting.
 
 /// Whether `a` may stay before `b` under comparator `f`, or in string order without one.
+@inline
 priv fn in_order(mut vm: Vm, code: Code, f: Value, a: Value, b: Value) -> bool needs { Host } fails { Fault } {
     if a is .Undefined { return b is .Undefined }
     if b is .Undefined { return true }

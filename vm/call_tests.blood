@@ -7,3 +7,28 @@ test "zero arg bound function fast path, chained bind, and arguments stay exact 
     let step_bound = "function f() { return arguments.length } const g = f.bind(null); const args = new Array(4096).fill(1); let n = 0; for (let i = 0; i < 1000; i++) n += g(...args); return n"
     assert eval(step_bound, Limits { steps: .Some(50_000) }) == "halted HaltKind.Steps"
 }
+
+test "leaf callback fast path preserves captures, getters, exceptions, step limits, and gc stress" {
+    let prog = r#"
+        const k = 3
+        const nums = [5, 1, 4, 2, 3]
+        nums.sort((a, b) => a - b)
+        const mapped = nums.map(x => x * k).filter(x => x % 2 === 1).reduce((s, x) => s + x, 0)
+        const objs = [{ v: 10, ok: true }, { v: 20, ok: false }, { v: 30, ok: true }]
+        const sumObjs = objs.filter(o => o.ok).map(o => o.v).reduce((a, b) => a + b, 0)
+        let getterHits = 0
+        const tricky = [{ get v() { getterHits++; return 7 } }]
+        const gotGetter = tricky.map(o => o.v)[0]
+        let caught = ""
+        try { [1, 2].map(x => { if (x === 2) throw new Error("boom"); return x }) } catch (e) { caught = e.message }
+        const iter = [1, 2, 3, 4].values().map(x => x * 2).filter(x => x > 4).reduce((s, x) => s + x, 0)
+        return [nums, mapped, sumObjs, gotGetter, getterHits, caught, iter]
+    "#
+    let want = r#"[[1,2,3,4,5],27,40,7,1,"boom",14]"#
+    assert eval(prog, Limits {}) == want
+    assert eval(prog, Limits { stress: true }) == want
+
+    // Verify step limits still halt leaf callbacks cleanly.
+    let limited = "const a = []; for (let i = 0; i < 5000; i++) a.push(i); return a.map(x => x * 2).reduce((s, x) => s + x, 0)"
+    assert eval(limited, Limits { steps: .Some(8_000) }) == "halted HaltKind.Steps"
+}

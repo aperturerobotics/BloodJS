@@ -7,3 +7,16 @@ test "lexer ASCII trivia fast path preserves unicode whitespace and comments" {
 test "lexer ASCII trivia accepts vertical tab and form feed" {
     check("return 1\u{000b}+\u{000c}2", r#"3"#)
 }
+
+test "lexer fast decimal integers, bigints, templates, and name table rehashing" {
+    let expr = r#"return [0, 7, 999999999999999, 1000000000000000, 1_000, 0x10, 0b101, 0o10, 1.5, 1e3, String(0n), String(123n), `a${1 + 2}b`]"#
+    check(expr, r#"[0,7,999999999999999,1000000000000000,1000,16,5,8,1.5,1000,"0","123","a3b"]"#)
+    assert eval("01", Limits {}).starts_with("1:1 ")
+    assert eval("123abc", Limits {}).starts_with("1:4 ")
+
+    // Generate > 200 distinct identifiers to exercise `Names` open-addressed table growth.
+    let src = "let sum = 0;\n"
+    for i in 0..220u64 { src.push("const v_$i = $i; sum += v_$i;\n") }
+    src.push("return sum")
+    check(src, "24090")
+}

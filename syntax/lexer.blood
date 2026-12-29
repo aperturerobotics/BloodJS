@@ -5,8 +5,10 @@ namespace js
 @derive(Copy, Eq, Show)
 pub enum Tok {
     Eof, Ident, Num, BigInt, Str, Regex
-    /// A template chunk; `tail` when it ends the template instead of opening a `${`.
-    TemplateChunk { tail: bool }
+    /// TemplateHead starts or continues a template literal before `${`.
+    TemplateHead
+    /// TemplateTail ends a template literal at the closing backtick.
+    TemplateTail
     LParen, RParen, LBrace, RBrace, LBracket, RBracket
     Semi, Comma, Dot, Ellipsis, Colon, Question, OptChain, Arrow
     Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign, PowAssign
@@ -56,20 +58,90 @@ priv const KEYWORD_TOKS: [Tok; 36] = [
 ]
 
 /// Interned names. The first are the reserved words, in `KEYWORDS` order.
-priv struct Names { list: Vec<str>, index: Map<str, u32> }
+priv struct Names {
+    /// list stores interned identifier strings in `NameId` order.
+    list: Vec<str>
+    /// table is an open-addressed hash table holding `(hash32 << 32) | (NameId.at + 1)` (0 = empty).
+    table: Vec<u64>
+}
 
+/// hash_name_bytes computes a 32-bit FNV-1a hash for identifier byte slice `b`.
+@inline(always)
+@overflow(wrap)
+priv fn hash_name_bytes(b: [u8]) -> u32 {
+    let h: u32 = 0x811c9dc5
+    for x in b { h = (h ^ x.to_u32()) * 0x01000193 }
+    h ^ (h >> 15)
+}
+
+/// rehash_names doubles `n.table` and reinserts all existing tagged hash entries without re-reading strings.
+@cold
+priv fn rehash_names(mut n: Names) {
+    // Reinsert every live tagged entry into a table of twice the capacity.
+    let size = n.table.len() * 2
+    let mask = size - 1
+    let table: Vec<u64> = Vec.filled(size, 0)
+    for entry in n.table {
+        if entry == 0 { continue }
+        let at = (entry >> 32) & mask
+        while table[at] != 0 { at = (at + 1) & mask }
+        table[at] = entry
+    }
+    n.table = move table
+}
+
+/// new_names allocates an interned name table pre-populated with `KEYWORDS`.
 priv fn new_names() -> Names {
-    let n = Names { list: [], index: Map.new() }
+    let n = Names { list: Vec.with_capacity(128), table: Vec.filled(256, 0) }
     for k in KEYWORDS { let _ = intern_name(mut n, k) }
     n
 }
 
+/// find_name_bytes looks up identifier byte slice `raw` in `n` without allocating.
+@inline(always)
+priv fn find_name_bytes(n: Names, raw: [u8]) -> Option<NameId> {
+    // Compute the 32-bit tag and probe open-addressed slots matching both tag and bytes.
+    let hash = hash_name_bytes(raw).to_u64()
+    let mask = n.table.len() - 1
+    let at = hash & mask
+    let nlen = raw.len()
+    let b0: u8 = if nlen > 0 { raw[0] } else { 0 }
+    while n.table[at] != 0 {
+        let entry = n.table[at]
+        if (entry >> 32) == hash {
+            let idx = entry.to_u32() - 1
+            let existing: [u8] = n.list[idx]
+            if existing.len() == nlen && (nlen == 0 || (existing[0] == b0 && std.bytes.cmp(existing, raw) == .Equal)) {
+                return .Some(NameId { at: idx })
+            }
+        }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+/// add_name_owned inserts a new identifier `s` into `n`, returning its [[NameId]].
+@cold
+priv fn add_name_owned(mut n: Names, move s: str) -> NameId {
+    // Locate the first open hash slot for `s`.
+    let raw: [u8] = s
+    let hash = hash_name_bytes(raw).to_u64()
+    let mask = n.table.len() - 1
+    let at = hash & mask
+    while n.table[at] != 0 { at = (at + 1) & mask }
+
+    // Append `s`, store its tagged slot entry, and rehash if load reaches 50%.
+    let id = n.list.len().to_u32()
+    n.list.push(move s)
+    n.table[at] = (hash << 32) | (id + 1).to_u64()
+    if n.list.len() * 2 >= n.table.len() { rehash_names(mut n) }
+    NameId { at: id }
+}
+
+/// intern_name interns `s` and returns its stable [[NameId]].
 priv fn intern_name(mut n: Names, s: str) -> NameId {
-    if n.index.get_view_str(s) is .Some(at) { return NameId { at: at + 0 } }
-    let at = n.list.len().to_u32()
-    n.list.push(s.clone())
-    n.index.insert(s.clone(), at)
-    NameId { at }
+    if find_name_bytes(n, s) is .Some(id) { return id }
+    add_name_owned(mut n, s.clone())
 }
 
 @derive(Copy)
@@ -221,8 +293,12 @@ priv fn lex_word(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
     }
     let next = peek_at(lx, lx.pos)
     if next != '\\' && next < 0x80 {
-        let s = std.text.from_utf8_slice(lx.src[from..lx.pos]) ?? ""
-        t.name = intern_name(mut lx.names, s)
+        if find_name_bytes(lx.names, lx.src[from..lx.pos]) is .Some(id) {
+            t.name = id
+        } else {
+            let s = std.text.from_utf8_slice(lx.src[from..lx.pos]) ?? ""
+            t.name = add_name_owned(mut lx.names, move s)
+        }
     } else {
         // An escape or a letter past ASCII: decode the whole word.
         lx.pos = from
@@ -295,11 +371,34 @@ priv fn lex_digits(mut lx: Lexer, radix: u64, mut out: Vec<u8>) fails { SyntaxEr
     }
 }
 
+/// lex_number scans a numeric or BigInt literal starting at `lx.pos`.
 priv fn lex_number(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
+    // Fast-path plain decimal integers up to 15 digits without allocating a scratch digit vector.
     let start = lx.pos
+    let c0 = lx.src[start]
+    if is_digit(c0) {
+        let p = start + 1
+        let val: u64 = (c0 - '0').to_u64()
+        if c0 != '0' {
+            let limit = std.num.min(lx.src.len(), start + 15)
+            while p < limit && is_digit(lx.src[p]) {
+                val = val * 10 + (lx.src[p] - '0').to_u64()
+                p += 1
+            }
+        }
+        let next = peek_at(lx, p)
+        if next < 0x80 && next != '.' && !is_digit(next) && !is_id_start(next.to_u32()) {
+            lx.pos = p
+            t.kind = .Num
+            t.num = val.to_f64()
+            return
+        }
+    }
+
+    // Parse floats, exponents, separators, non-decimal radices, and BigInt literals via scratch digits.
     let digits: Vec<u8> = []
     let radix: u64 = 10
-    if lx.src[start] == '0' {
+    if c0 == '0' {
         radix = match peek_at(lx, start + 1) { 'x' | 'X' => 16, 'o' | 'O' => 8, 'b' | 'B' => 2, _ => 10 }
     }
     let is_int = true
@@ -308,7 +407,7 @@ priv fn lex_number(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
         lex_digits(mut lx, radix, mut digits)?
         if digits.is_empty() { fail lex_error(lx.pos, "Unexpected end of number") }
     } else {
-        if lx.src[start] == '0' && (is_digit(peek_at(lx, start + 1)) || peek_at(lx, start + 1) == '_') {
+        if c0 == '0' && (is_digit(peek_at(lx, start + 1)) || peek_at(lx, start + 1) == '_') {
             fail lex_error(start, "'0'-prefixed octal literals and octal escape sequences are deprecated")
         }
         lex_digits(mut lx, 10, mut digits)?
@@ -332,6 +431,8 @@ priv fn lex_number(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
             lex_digits(mut lx, 10, mut digits)?
         }
     }
+
+    // Finalize BigInt or IEEE 754 number value and reject invalid trailing identifier characters.
     if is_int && peek_at(lx, lx.pos) == 'n' {
         if digit_bits(digits, radix.to_u32()).1 > MAX_BIG_BITS { fail lex_error(start, "BigInt literal is too large") }
         lx.pos += 1
@@ -426,12 +527,12 @@ priv fn lex_template(mut lx: Lexer, mut t: Token) fails { SyntaxError } {
         let c = lx.src[lx.pos]
         if c == '`' {
             lx.pos += 1
-            t.kind = .TemplateChunk { tail: true }
+            t.kind = .TemplateTail
             break
         }
         if c == '$' && peek_at(lx, lx.pos + 1) == '{' {
             lx.pos += 2
-            t.kind = .TemplateChunk { tail: false }
+            t.kind = .TemplateHead
             break
         }
         let from = lx.pos
@@ -499,6 +600,7 @@ priv fn take(mut lx: Lexer, n: u64, k: Tok) -> Tok {
     k
 }
 
+@inline
 priv fn lex_punct(mut lx: Lexer, c: u8) -> Tok fails { SyntaxError } {
     let a = peek_at(lx, lx.pos + 1)
     let b = peek_at(lx, lx.pos + 2)

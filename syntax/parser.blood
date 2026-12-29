@@ -80,8 +80,8 @@ priv fn parse_as(src: str, nesting: u32, is_module: bool, ts: bool) -> Ast fails
 
 /// Shared parser entry point with opt-in `keep_types` retention.
 priv fn parse_with_types(src: str, nesting: u32, is_module: bool, ts: bool, keep_types: bool) -> Ast fails { SyntaxError } {
-    let expr_cap = std.num.min(src.len() / 8, 4096)
-    let stmt_cap = std.num.min(src.len() / 24, 1024)
+    let expr_cap = std.num.min(src.len() / 8, 65536)
+    let stmt_cap = std.num.min(src.len() / 24, 16384)
     let p = Parser {
         lx: Lexer { src, pos: 0, names: new_names(), texts: [] }
         tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
@@ -1729,7 +1729,7 @@ priv fn parse_postfix(mut p: Parser) -> ExprId fails { SyntaxError } {
                 e = add_expr(mut p, pos, .Call { callee: e, args: move args, optional: false })
                 if is_async && p.tok.kind == .Arrow { return e }
             }
-            .TemplateChunk { .. } => {
+            .TemplateHead | .TemplateTail => {
                 if in_chain { fail error_at(p.tok.start, "Tagged template expressions are not permitted in an optional chain") }
                 let (quasis, parts) = parse_template(mut p, true)?
                 e = add_expr(mut p, pos, .Tagged { tag: e, quasis: move quasis, parts: move parts })
@@ -1756,7 +1756,11 @@ priv fn parse_template(mut p: Parser, tagged: bool) -> (Vec<Quasi>, Vec<ExprId>)
     let quasis: Vec<Quasi> = []
     let parts: Vec<ExprId> = []
     while true {
-        let .TemplateChunk { tail } = p.tok.kind else { fail unexpected(p) }
+        let tail = match p.tok.kind {
+            .TemplateHead => false
+            .TemplateTail => true
+            _ => fail unexpected(p)
+        }
         if p.tok.extra is .None && !tagged { fail error_at(p.tok.start, "Bad escape sequence in untagged template literal") }
         quasis.push(Quasi { cooked: p.tok.extra, raw: p.tok.text })
         advance(mut p)?
@@ -1812,7 +1816,7 @@ priv fn parse_primary(mut p: Parser) -> ExprId fails { SyntaxError } {
             advance(mut p)?
             add_expr(mut p, pos, .BigInt(t.text))
         }
-        .TemplateChunk { .. } => {
+        .TemplateHead | .TemplateTail => {
             let (quasis, parts) = parse_template(mut p, false)?
             add_expr(mut p, pos, .Template { quasis: move quasis, parts: move parts })
         }

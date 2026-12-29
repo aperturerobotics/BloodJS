@@ -16,3 +16,40 @@ test "captures resolve through nested functions and empty scopes" {
         Limits { steps: .Some(5_000) }
     ) == "halted HaltKind.Steps"
 }
+
+test "lexical binding stack handles shadowing, split params, catch, switch, and nested captures" {
+    check(r#"
+        let x = 1;
+        const out = [];
+        {
+            let x = 2;
+            const inner = () => x;
+            {
+                let x = 3;
+                out.push(x, inner());
+            }
+            out.push(x);
+        }
+        out.push(x);
+        function withDefault(a, b = () => a) {
+            let a2 = a + 10;
+            return b() + a2;
+        }
+        out.push(withDefault(5));
+        function captureThisArgs(k) {
+            return {
+                v: k,
+                run() {
+                    {
+                        const f = () => this.v + arguments.length;
+                        return f();
+                    }
+                }
+            }.run(1, 2, 3);
+        }
+        out.push(captureThisArgs(10));
+        try { throw 7; } catch (x) { out.push(x); }
+        out.push(x);
+        return out
+    "#, "[3,2,2,1,20,13,7,1]")
+}

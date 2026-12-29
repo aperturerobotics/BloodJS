@@ -181,6 +181,7 @@ pub fn Text.matches_at(t: Text, needle: Text, at: u64) -> bool {
 }
 
 impl Eq for Text {
+    @inline
     fn eq(a: Self, b: Self) -> bool {
         match a {
             .Ascii(x) => match b { .Ascii(y) => x == y, .Wide(_) => false }

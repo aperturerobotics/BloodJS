@@ -6,18 +6,17 @@ namespace js
 @derive(Copy, Eq)
 priv enum Outcome { Return, Yield, Await }
 
-/// Runs until frame `floor` leaves the stack, first throwing `thrown` into it if given.
-priv fn run(mut vm: Vm, code: Code, floor: u64, thrown: Option<Value>) -> Outcome needs { Host } fails { Fault } {
-    let depth = vm.depth
-    let roots = vm.roots.len()
-    let pending = thrown
+/// run_thrown delivers an exception `v` across frames down to `floor` and resumes execution if caught.
+@cold
+priv fn run_thrown(mut vm: Vm, code: Code, floor: u64, depth: u32, roots: u64, v: Value) -> Outcome needs { Host } fails { Fault } {
+    let pending: Option<Value> = .Some(v)
     while true {
-        if pending is .Some(v) {
+        if pending is .Some(err) {
             pending = .None
-            match catch_throw(mut vm, code, floor, v) {
+            match catch_throw(mut vm, code, floor, err) {
                 .Resumed => {}
                 .Finished => return .Return
-                .Uncaught => fail .Throw(v)
+                .Uncaught => fail .Throw(err)
             }
         }
         try {
@@ -25,15 +24,34 @@ priv fn run(mut vm: Vm, code: Code, floor: u64, thrown: Option<Value>) -> Outcom
             release(mut vm, roots)
             return out
         } catch {
-            Fault.Throw(v) => {
+            Fault.Throw(next) => {
                 vm.depth = depth
                 release(mut vm, roots)
-                pending = .Some(v)
+                pending = .Some(next)
             }
             Fault.Halt(k) => fail .Halt(k)
         }
     }
     .Return
+}
+
+/// Runs until frame `floor` leaves the stack, first throwing `thrown` into it if given.
+priv fn run(mut vm: Vm, code: Code, floor: u64, thrown: Option<Value>) -> Outcome needs { Host } fails { Fault } {
+    let depth = vm.depth
+    let roots = vm.roots.len()
+    if thrown is .Some(v) { return run_thrown(mut vm, code, floor, depth, roots, v)? }
+    match try exec(mut vm, code, roots) {
+        .Ok(out) => {
+            release(mut vm, roots)
+            out
+        }
+        .Err(Fault.Throw(v)) => {
+            vm.depth = depth
+            release(mut vm, roots)
+            run_thrown(mut vm, code, floor, depth, roots, v)?
+        }
+        .Err(Fault.Halt(k)) => fail .Halt(k)
+    }
 }
 
 /// Takes frame `floor` and everything above it off the stack.

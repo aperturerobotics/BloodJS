@@ -247,27 +247,40 @@ priv fn co_row(vm: Vm, co: ObjId) -> u32 {
     }
 }
 
-/// Moves the running frame into `co`.
+/// suspend moves the running frame into coroutine object `co`.
 priv fn suspend(mut vm: Vm, co: ObjId, phase: Phase) {
-    let row = co_row(vm, co)
+    // Resolve the coroutine slot and pool row in a single arena lookup.
     let corow = vm.heap.objs.index(co)
-    wb_obj_row(mut vm.heap, corow)
+    let row: u32 = match vm.heap.objs.slots[corow].value.kind {
+        .Coroutine(r) | .Generator(r) | .AsyncGenerator(r) => r
+        _ => 0
+    }
+    let is_old = vm.heap.objs.slots[corow].gc & GC_OLD != 0
+    if is_old { wb_obj_row(mut vm.heap, corow) }
+
+    // Pop the active call frame and record its template on the first suspension.
     let n = vm.frames.len() - 1
     if vm.heap.coroutines.rows[row].frame is .None { vm.heap.coroutines.rows[row].frame = .Some(Frame { entry: false, co: .Some(co), ..vm.frames[n] }) }
     let at = vm.frames[n].base.to_u64() - 2
     let from = vm.frames[n].tries.to_u64()
     vm.frames.truncate(n)
 
-    // Move stack operands into the coroutine buffer and account any capacity growth on tenured coroutines.
-    let prev_cap = vm.heap.coroutines.rows[row].stack.cap()
-    append(mut vm.heap.coroutines.rows[row].stack, vm.stack.view_of()[at..])
-    let new_cap = vm.heap.coroutines.rows[row].stack.cap()
-    if new_cap > prev_cap { charge_old_obj(mut vm.heap, corow, new_cap - prev_cap) }
-    vm.stack.truncate(at)
+    // Copy stack operands into the coroutine buffer and charge capacity growth on tenured coroutines.
+    let count = vm.stack.len() - at
+    let prev_cap: u64 = if is_old { vm.heap.coroutines.rows[row].stack.cap() } else { 0 }
+    if vm.heap.coroutines.rows[row].stack.cap() < count { vm.heap.coroutines.rows[row].stack.reserve(count) }
+    for i in at..vm.stack.len() { vm.heap.coroutines.rows[row].stack.push(vm.stack[i]) }
+    if is_old {
+        let new_cap = vm.heap.coroutines.rows[row].stack.cap()
+        if new_cap > prev_cap { vm.heap.old_debt += new_cap - prev_cap }
+    }
+    cut_stack(mut vm, at)
 
-    // Save active exception handlers, program counter, and suspended phase.
-    for i in from..vm.tries.len() { vm.heap.coroutines.rows[row].tries.push(vm.tries[i]) }
-    vm.tries.truncate(from)
+    // Save active exception handlers when present, then record program counter and suspended phase.
+    if from < vm.tries.len() {
+        for i in from..vm.tries.len() { vm.heap.coroutines.rows[row].tries.push(vm.tries[i]) }
+        vm.tries.truncate(from)
+    }
     vm.heap.coroutines.rows[row].pc = vm.pc
     vm.heap.coroutines.rows[row].phase = phase
     restore_pc(mut vm)
@@ -305,24 +318,36 @@ priv fn resume(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) -> Outc
 
 /// Puts `co`, whose frame is `f`, back on the stack to go on as `how` says, or to throw what it gives.
 priv fn wake(mut vm: Vm, code: Code, co: ObjId, f: Frame, how: Resume, v: Value) -> Option<Value> needs { Host } fails { Fault } {
+    wake_row(mut vm, code, co_row(vm, co), f, how, v)?
+}
+
+/// wake_row restores coroutine pool `row` onto the VM stack to continue under `how` with value `v`.
+priv fn wake_row(mut vm: Vm, code: Code, row: u32, f: Frame, how: Resume, v: Value) -> Option<Value> needs { Host } fails { Fault } {
+    // Charge one step, validate stack limits, and transition the coroutine to running.
     tick(mut vm, code)?
-    let row = co_row(vm, co)
     if vm.frames.len() >= MAX_FRAMES || vm.stack.len() + vm.heap.coroutines.rows[row].stack.len() > MAX_STACK { fail too_deep(mut vm, code) }
     let fresh = vm.heap.coroutines.rows[row].phase == .Start
     vm.heap.coroutines.rows[row].phase = .Running
     let below = vm.frames.len()
     if below > 0 { vm.frames[below - 1].pc = vm.pc }
+
+    // Bulk-restore saved operands and active handlers onto the VM stack.
     let base = vm.stack.len() + 2
     vm.stack.append_copy(vm.heap.coroutines.rows[row].stack)
     vm.heap.coroutines.rows[row].stack.clear()
     let tries = vm.tries.len()
-    vm.tries.append_copy(vm.heap.coroutines.rows[row].tries)
-    vm.heap.coroutines.rows[row].tries.clear()
+    if !vm.heap.coroutines.rows[row].tries.is_empty() {
+        vm.tries.append_copy(vm.heap.coroutines.rows[row].tries)
+        vm.heap.coroutines.rows[row].tries.clear()
+    }
+
+    // Push the restored frame and resume from the saved program counter.
     vm.frames.push(Frame { base: base.to_u32(), tries: tries.to_u32(), ..f })
     let pc = vm.heap.coroutines.rows[row].pc
     vm.pc = pc
     if fresh { return .None }
 
+    // Deliver the resumed value or exception according to the suspended instruction.
     match proto_op(vm, code, f.proto, pc - 1) {
         .DelegateYield(slot) => {
             vm.stack[base + slot.to_u64() + 2] = .Num(match how { .Next => 0.0, .Throw => 1.0, .Return => 2.0 })
@@ -427,7 +452,7 @@ priv fn enter_step(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fails
     let f = vm.heap.coroutines.rows[row].frame ?? return false
     push(mut vm, .Object(g))
     vm.stack[at] = .Undefined
-    let _ = wake(mut vm, code, g, f, .Next, .Undefined)?
+    let _ = wake_row(mut vm, code, row, f, .Next, .Undefined)?
     true
 }
 

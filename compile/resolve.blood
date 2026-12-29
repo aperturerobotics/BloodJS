@@ -101,10 +101,19 @@ priv enum SourceKind {
     EvalStrict
 }
 
+/// NO_SYM marks an unbound identifier slot in `Resolver.bindings`.
+priv const NO_SYM: SymId = SymId { at: 0xffff_ffff }
+
 priv struct Resolver {
     out: Resolution
-    /// Bindings by scope and name.
-    table: Map<u64, SymId>
+    /// bindings maps each `NameId.at` to the innermost live `SymId` (or `NO_SYM`).
+    bindings: Vec<SymId>
+    /// sym_scope records the owning `ScopeId` of each `SymId.at`.
+    sym_scope: Vec<ScopeId>
+    /// undo records `(name_at, previous_sym)` pairs to restore on scope exit.
+    undo: Vec<(u32, SymId)>
+    /// internals maps `(scope_at << 32 | name_at)` to synthetic `.Internal` symbols (`this`, `arguments`, etc.).
+    internals: Map<u64, SymId>
     scope: ScopeId
     func: FuncId
     /// How deep the walk is. The compiler goes no deeper, so this bounds it too.
@@ -125,7 +134,8 @@ priv fn resolve(ast: Ast, nesting: u32, kind: SourceKind) -> Resolution fails { 
             funcs: Vec.from_fn(ast.funcs.len(), { _ => FuncInfo { scope: none, body: none, parent: .None, captures: [], simple_params: true } })
             class_scopes: Vec.filled(ast.classes.len(), none), kind, exports: [], cells: Map.new()
         }
-        table: Map.new(), scope: none, func: ast.program, depth: 0, max_depth: nesting
+        bindings: Vec.filled(ast.names.len(), NO_SYM), sym_scope: [], undo: [], internals: Map.new()
+        scope: none, func: ast.program, depth: 0, max_depth: nesting
     }
     walk_func(mut r, ast, ast.program, .None)?
     if kind == .Module { find_exports(mut r, ast)? }
@@ -138,7 +148,7 @@ priv fn find_exports(mut r: Resolver, ast: Ast) fails { SyntaxError } {
     for e in ast.exports {
         let found: Option<SymId> = .None
         if e.what is .Local(name) {
-            let .Some(sym) = find_in(r, top, name) else { fail error_at(e.pos, "Export '${ast.name(name)}' is not defined in the module") }
+            let .Some(sym) = find_active(r, top, name) else { fail error_at(e.pos, "Export '${ast.name(name)}' is not defined in the module") }
             found = .Some(sym)
             if r.out.syms[sym.at].kind != .Import && r.out.cells.get_cloned(sym.at) is .None {
                 r.out.syms[sym.at].captured = true
@@ -155,23 +165,66 @@ priv fn open_scope(mut r: Resolver, is_top: bool, is_switch: bool, parent: Optio
     r.scope
 }
 
-priv fn find_in(r: Resolver, s: ScopeId, name: NameId) -> Option<SymId> { r.table.get_cloned(table_key(s, name)) }
+/// close_scope unwinds lexical bindings added since `undo_mark` and restores `outer` as the active scope.
+@inline
+priv fn close_scope(mut r: Resolver, outer: ScopeId, undo_mark: u64) {
+    while r.undo.len() > undo_mark {
+        let (name_at, prev) = r.undo[r.undo.len() - 1]
+        let _ = r.undo.try_pop()
+        r.bindings[name_at] = prev
+    }
+    r.scope = outer
+}
 
+/// find_active checks whether `name` is declared directly in the active scope `s` in O(1).
+@inline
+priv fn find_active(r: Resolver, s: ScopeId, name: NameId) -> Option<SymId> {
+    let sym = r.bindings[name.at]
+    if sym != NO_SYM && r.sym_scope[sym.at] == s { .Some(sym) } else { .None }
+}
+
+/// find_in_scope scans scope `s`'s own symbol list for `name` (used only for small ancestor/param/catch scopes).
+priv fn find_in_scope(r: Resolver, s: ScopeId, name: NameId) -> Option<SymId> {
+    for sym in r.out.scopes[s.at].syms {
+        if r.out.syms[sym.at].name == name { return .Some(sym) }
+    }
+    .None
+}
+
+/// add_sym appends a symbol to active scope `s` and pushes it onto the lexical binding stack.
 priv fn add_sym(mut r: Resolver, s: ScopeId, name: NameId, kind: SymKind) -> SymId {
+    // Allocate the symbol record and register it in its owning scope.
     let func = r.out.scopes[s.at].func
     let id = SymId { at: r.out.syms.len().to_u32() }
     r.out.syms.push(Sym { name, kind, func, captured: kind == .Import, checked: false, ready: !is_lexical(kind), global: false })
+    r.sym_scope.push(s)
     r.out.scopes[s.at].syms.push(id)
-    r.table.insert(table_key(s, name), id)
+
+    // Record the previous lexical binding on the undo stack and activate `id`.
+    let prev = r.bindings[name.at]
+    r.undo.push((name.at, prev))
+    r.bindings[name.at] = id
+    id
+}
+
+/// add_internal_sym appends a synthetic `.Internal` symbol directly to ancestor function scope `s`.
+priv fn add_internal_sym(mut r: Resolver, s: ScopeId, name: NameId) -> SymId {
+    // Allocate the synthetic symbol and record it in both its scope and the internal lookup table.
+    let func = r.out.scopes[s.at].func
+    let id = SymId { at: r.out.syms.len().to_u32() }
+    r.out.syms.push(Sym { name, kind: .Internal, func, captured: false, checked: false, ready: true, global: false })
+    r.sym_scope.push(s)
+    r.out.scopes[s.at].syms.push(id)
+    r.internals.insert(table_key(s, name), id)
     id
 }
 
 /// Declares `name` in `s`, refusing a clash.
 priv fn declare(mut r: Resolver, ast: Ast, s: ScopeId, name: NameId, kind: SymKind, pos: u32) fails { SyntaxError } {
     if is_lexical(kind) && r.out.scopes[s.at].params is .Some(params) {
-        if find_in(r, params, name) is .Some(_) { fail error_at(pos, "Identifier '${ast.name(name)}' has already been declared") }
+        if find_in_scope(r, params, name) is .Some(_) { fail error_at(pos, "Identifier '${ast.name(name)}' has already been declared") }
     }
-    if find_in(r, s, name) is .Some(old) {
+    if find_active(r, s, name) is .Some(old) {
         let had = r.out.syms[old.at].kind
         let shares = (kind is .Var | .Function) && (had is .Var | .Function | .Param | .Internal)
         if had is .Catch && kind is .Var { return }
@@ -280,7 +333,7 @@ priv fn check_var_clash(mut r: Resolver, ast: Ast, e: ExprId) fails { SyntaxErro
         .Ident(name) => {
             let s = r.scope
             while !r.out.scopes[s.at].is_top {
-                if find_in(r, s, name) is .Some(sym) {
+                if find_in_scope(r, s, name) is .Some(sym) {
                     if !(r.out.syms[sym.at].kind is .Catch) { fail error_at(ast.pos(e), "Identifier '${ast.name(name)}' has already been declared") }
                 }
                 s = r.out.scopes[s.at].parent ?? break
@@ -326,12 +379,13 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
     let f = ast.func(id)
     let func = r.func
     let scope = r.scope
+    let undo_mark = r.undo.len()
     if outer is .Some(_) { r.out.funcs[id.at].parent = .Some(func) }
     r.func = id
     let own = open_scope(mut r, true, false, outer)
     r.out.funcs[id.at].scope = own
 
-    // The parameters come first, then what the body declares.
+    // Declare parameters in `own` and hoist body declarations when parameters have no expressions.
     let simple = true
     for x in f.params {
         if !(ast.expr(x) is .Ident(_)) { simple = false }
@@ -340,10 +394,12 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
     for x in f.params {
         if simple && ast.expr(x) is .Ident(name) {
             // The last of two parameters with one name wins, which strict mode refuses.
-            if find_in(r, own, name) is .Some(_) { fail error_at(ast.pos(x), "Argument name clash") }
+            if find_active(r, own, name) is .Some(_) { fail error_at(ast.pos(x), "Argument name clash") }
         }
         declare_pattern(mut r, ast, own, x, if simple { .Param } else { .Let })?
     }
+
+    // Split parameter and body scopes when a parameter contains an initializer or computed key.
     let split = false
     for x in f.params { if has_expression(ast, x) { split = true } }
     if !split { declare_body(mut r, ast, own, f.body)? }
@@ -354,7 +410,7 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
     // comes after the parameters, which take the first slots.
     if f.kind == .DerivedConstructor { let _ = use_internal(mut r, ast, N_THIS) }
     if f.binds_name && f.name is .Some(name) {
-        if find_in(r, own, name) is .None { let _ = add_sym(mut r, own, name, .SelfName) }
+        if find_active(r, own, name) is .None { let _ = add_sym(mut r, own, name, .SelfName) }
     }
 
     for x in f.params { walk_target(mut r, ast, x, true)? }
@@ -368,7 +424,7 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
     for s in f.body { walk_stmt(mut r, ast, s)? }
     if f.result is .Some(e) { walk_expr(mut r, ast, e)? }
     r.func = func
-    r.scope = scope
+    if outer is .Some(_) { close_scope(mut r, scope, undo_mark) } else { r.scope = scope }
 }
 
 /// share_eval_vars marks top-level `var` and `function` declarations of non-strict indirect `eval` as global
@@ -389,16 +445,11 @@ priv fn share_turn(mut r: Resolver, own: ScopeId) {
     }
 }
 
-/// The binding `name` names from the current scope.
+/// lookup returns the innermost live binding for `name` in O(1) via `Resolver.bindings`.
+@inline
 priv fn lookup(r: Resolver, name: NameId) -> Option<SymId> {
-    let s = r.scope
-    while true {
-        if !r.out.scopes[s.at].syms.is_empty() {
-            if find_in(r, s, name) is .Some(sym) { return .Some(sym) }
-        }
-        s = r.out.scopes[s.at].parent ?? break
-    }
-    .None
+    let sym = r.bindings[name.at]
+    if sym == NO_SYM { .None } else { .Some(sym) }
 }
 
 /// Notes a use of `sym` from the current function: captures it in every function between the two, and
@@ -437,18 +488,19 @@ priv fn use_internal(mut r: Resolver, ast: Ast, name: NameId) -> Option<SymId> {
     let needs_slot = name == N_ARGUMENTS || (name == N_THIS && ast.func(owner).kind == .DerivedConstructor)
     if owner == r.func && !needs_slot { return .None }
     let scope = r.out.funcs[owner.at].scope
-    let sym = match find_in(r, scope, name) { .Some(s) => s, .None => add_sym(mut r, scope, name, .Internal) }
+    let sym = match r.internals.get_cloned(table_key(scope, name)) { .Some(s) => s, .None => add_internal_sym(mut r, scope, name) }
     let _ = use_sym(mut r, sym)
     .Some(sym)
 }
 
 priv fn walk_block(mut r: Resolver, ast: Ast, id: StmtId, list: [StmtId]) fails { SyntaxError } {
     let outer = r.scope
+    let undo_mark = r.undo.len()
     let s = open_scope(mut r, false, false, .Some(outer))
     r.out.stmt_scopes[id.at] = .Some(s)
     declare_block(mut r, ast, s, list)?
     for x in list { walk_stmt(mut r, ast, x)? }
-    r.scope = outer
+    close_scope(mut r, outer, undo_mark)
 }
 
 /// Marks the bindings a declaration initializes, once its initializer has been walked.
@@ -507,6 +559,7 @@ priv fn walk_stmt(mut r: Resolver, ast: Ast, id: StmtId) fails { SyntaxError } {
         }
         .For { init, cond, update, body } => {
             let outer = r.scope
+            let undo_mark = r.undo.len()
             let s = open_scope(mut r, false, false, .Some(outer))
             r.out.stmt_scopes[id.at] = .Some(s)
             if init is .Some(i) {
@@ -516,7 +569,7 @@ priv fn walk_stmt(mut r: Resolver, ast: Ast, id: StmtId) fails { SyntaxError } {
             if cond is .Some(e) { walk_expr(mut r, ast, e)? }
             if update is .Some(e) { walk_expr(mut r, ast, e)? }
             walk_stmt(mut r, ast, body)?
-            r.scope = outer
+            close_scope(mut r, outer, undo_mark)
         }
         .ForIn { decl, target, object, body } => walk_for_each(mut r, ast, id, decl, target, object, body)?
         .ForOf { decl, target, object, body, .. } => walk_for_each(mut r, ast, id, decl, target, object, body)?
@@ -533,6 +586,7 @@ priv fn walk_stmt(mut r: Resolver, ast: Ast, id: StmtId) fails { SyntaxError } {
             walk_stmt(mut r, ast, block)?
             if handler is .Some(h) {
                 let outer = r.scope
+                let undo_mark = r.undo.len()
                 let s = open_scope(mut r, false, false, .Some(outer))
                 r.out.catch_scopes[id.at] = .Some(s)
                 if param is .Some(x) {
@@ -541,13 +595,14 @@ priv fn walk_stmt(mut r: Resolver, ast: Ast, id: StmtId) fails { SyntaxError } {
                     walk_target(mut r, ast, x, true)?
                 }
                 walk_stmt(mut r, ast, h)?
-                r.scope = outer
+                close_scope(mut r, outer, undo_mark)
             }
             if finalizer is .Some(f) { walk_stmt(mut r, ast, f)? }
         }
         .Switch { value, cases } => {
             walk_expr(mut r, ast, value)?
             let outer = r.scope
+            let undo_mark = r.undo.len()
             let s = open_scope(mut r, false, true, .Some(outer))
             r.out.stmt_scopes[id.at] = .Some(s)
             for c in cases { declare_block(mut r, ast, s, c.body)? }
@@ -555,7 +610,7 @@ priv fn walk_stmt(mut r: Resolver, ast: Ast, id: StmtId) fails { SyntaxError } {
                 if c.cond is .Some(e) { walk_expr(mut r, ast, e)? }
                 for x in c.body { walk_stmt(mut r, ast, x)? }
             }
-            r.scope = outer
+            close_scope(mut r, outer, undo_mark)
         }
         .Labeled { body, .. } => walk_stmt(mut r, ast, body)?
         .Block(list) => walk_block(mut r, ast, id, list)?
@@ -569,7 +624,7 @@ priv fn check_catch_clash(mut r: Resolver, ast: Ast, s: ScopeId, list: [StmtId])
             if kind != .Var {
                 for d in decls {
                     if ast.expr(d.target) is .Ident(name) {
-                        if find_in(r, s, name) is .Some(_) { fail error_at(ast.pos(d.target), "Identifier '${ast.name(name)}' has already been declared") }
+                        if find_active(r, s, name) is .Some(_) { fail error_at(ast.pos(d.target), "Identifier '${ast.name(name)}' has already been declared") }
                     }
                 }
             }
@@ -579,6 +634,7 @@ priv fn check_catch_clash(mut r: Resolver, ast: Ast, s: ScopeId, list: [StmtId])
 
 priv fn walk_for_each(mut r: Resolver, ast: Ast, id: StmtId, decl: Option<DeclKind>, target: ExprId, object: ExprId, body: StmtId) fails { SyntaxError } {
     let outer = r.scope
+    let undo_mark = r.undo.len()
     let s = open_scope(mut r, false, false, .Some(outer))
     r.out.stmt_scopes[id.at] = .Some(s)
     if decl is .Some(k) {
@@ -588,7 +644,7 @@ priv fn walk_for_each(mut r: Resolver, ast: Ast, id: StmtId, decl: Option<DeclKi
     walk_expr(mut r, ast, object)?
     walk_target(mut r, ast, target, decl is .Some(_))?
     walk_stmt(mut r, ast, body)?
-    r.scope = outer
+    close_scope(mut r, outer, undo_mark)
 }
 
 /// Walks a pattern. `binds` says it initializes its names rather than assigning them.
@@ -738,6 +794,7 @@ priv fn use_super(mut r: Resolver, ast: Ast) {
 priv fn walk_class(mut r: Resolver, ast: Ast, id: ClassId) fails { SyntaxError } {
     let c = ast.class(id)
     let outer = r.scope
+    let undo_mark = r.undo.len()
     let s = open_scope(mut r, false, false, .Some(outer))
     r.out.class_scopes[id.at] = s
     let own: Option<SymId> = match c.name { .Some(name) => .Some(add_sym(mut r, s, name, .Const)), .None => .None }
@@ -754,5 +811,5 @@ priv fn walk_class(mut r: Resolver, ast: Ast, id: ClassId) fails { SyntaxError }
         if m.half is .Some(f) { walk_func(mut r, ast, f, .Some(s))? }
     }
     if own is .Some(sym) { r.out.syms[sym.at].ready = true }
-    r.scope = outer
+    close_scope(mut r, outer, undo_mark)
 }

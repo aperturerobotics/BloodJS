@@ -32,6 +32,14 @@ priv struct AotCliArgs {
     priv bundle_ts: bool = false
     /// no_intl omits `Intl` installation and CLDR/IANA timezone tables (`--no-intl`).
     priv no_intl: bool = false
+    /// direct compiles straight from `TirModule` to Wasm32 without Blood as an intermediate (`--direct`).
+    priv direct: bool = false
+    /// wasi enables WASI preview 1 `fd_write`/`clock_time_get` and `_start` export in `--direct` mode (`--wasi`).
+    priv wasi: bool = false
+    /// wasm_opt runs optional Binaryen `wasm-opt` optimization (`--wasm-opt O3|Oz|Os`) after direct emission.
+    priv wasm_opt: Option<str> = .None
+    /// run_tir_opt enables TIR-level tuning passes in `--direct` mode (disabled by `--no-tir-opt`).
+    priv run_tir_opt: bool = true
     /// emit_main controls whether Stage 1 emits `pub fn main()`.
     priv emit_main: bool = true
     /// script_export is an optional `--script-export` symbol override.
@@ -79,12 +87,17 @@ priv fn parse_aot_args(args: [str]) -> Result<AotCliArgs, str> {
 
 /// parse_aot_flag consumes one flag at `args[i]` into `parsed`, returning tokens consumed or `0` for positional args.
 priv fn parse_aot_flag(mut parsed: AotCliArgs, args: [str], i: u64) -> Result<u64, str> {
-    // Handle zero-argument boolean flags.
+    // Handle mode and target boolean flags.
     let a = args[i]
     if a == "--wasm-cdylib" { parsed.wasm_cdylib = true; return .Ok(1) }
     if a == "--module" { parsed.is_module = true; return .Ok(1) }
     if a == "--bundle" { parsed.bundle_ts = true; return .Ok(1) }
     if a == "--no-intl" { parsed.no_intl = true; return .Ok(1) }
+    if a == "--direct" { parsed.direct = true; return .Ok(1) }
+    if a == "--wasi" { parsed.wasi = true; return .Ok(1) }
+
+    // Handle optimization and build-profile boolean flags.
+    if a == "--no-tir-opt" { parsed.run_tir_opt = false; return .Ok(1) }
     if a == "--no-main" { parsed.emit_main = false; return .Ok(1) }
     if a == "--debug" { parsed.build_cfg.release = false; return .Ok(1) }
     if a == "--release" { parsed.build_cfg.release = true; return .Ok(1) }
@@ -94,7 +107,7 @@ priv fn parse_aot_flag(mut parsed: AotCliArgs, args: [str], i: u64) -> Result<u6
     if a == "-o" || a == "--aot" || a == "--package" || a == "--import-module"
         || a == "--export-prefix" || a == "--script-export" || a == "--blood-bin"
         || a == "--target" || a == "--emit" || a == "--opt" || a == "--lto"
-        || a == "--workspace" || a == "--keep-blood" {
+        || a == "--workspace" || a == "--keep-blood" || a == "--wasm-opt" {
         if i + 1 >= args.len() { return .Err("bloodjs aot: missing value for $a") }
         let val = args[i + 1].clone()
         apply_aot_value_flag(mut parsed, a, move val)
@@ -117,6 +130,9 @@ priv fn apply_aot_value_flag(mut parsed: AotCliArgs, flag: str, move val: str) {
     else if flag == "--lto" { parsed.build_cfg.lto = .Some(val) }
     else if flag == "--workspace" { parsed.workspace_dir = .Some(val) }
     else if flag == "--keep-blood" { parsed.keep_blood_dir = .Some(val) }
+    else if flag == "--wasm-opt" {
+        if val == "none" || val == "off" { parsed.wasm_opt = .None } else { parsed.wasm_opt = .Some(val) }
+    }
 }
 
 /// is_js_source_path returns whether `path` has a JavaScript or TypeScript source extension.
@@ -178,7 +194,7 @@ priv fn print_aot_usage() needs { std.sys.Stdio } {
     // Print usage for Stage 1, Stage 2, and legacy AOT forms.
     std.sys.Stdio.eprintln("usage:")
     std.sys.Stdio.eprintln("  bloodjs aot blood FILE [-o DIR] [--package PKG] [--module] [--bundle] [--no-intl] [--no-main]")
-    std.sys.Stdio.eprintln("  bloodjs aot wasm (PKG_DIR | FILE) [-o OUT.wasm] [--package PKG] [--workspace DIR]")
+    std.sys.Stdio.eprintln("  bloodjs aot wasm (PKG_DIR | FILE) [-o OUT.wasm] [--direct [--wasi] [--wasm-opt O3|Oz]] [--package PKG] [--workspace DIR]")
     std.sys.Stdio.eprintln("                  [--bundle] [--no-intl] [--blood-bin BIN] [--target TRIPLE] [--opt LEVEL] [--lto MODE] [--keep-blood DIR]")
     std.sys.Stdio.eprintln("  bloodjs aot FILE [-o DIR|OUT.wasm] [--package PKG] [--wasm-cdylib] [--bundle] [--no-intl] [--import-module MOD] [--export-prefix PFX]")
 }
@@ -277,6 +293,11 @@ priv fn run_aot_wasm(args: AotCliArgs) -> u8 needs { std.sys.Fs, std.sys.Process
     let abs_out = resolve_output_path(raw_out, cwd)
     let has_pkg_manifest = (try std.sys.Fs.exists("${args.input}/package.blood")).ok() ?? false
     let has_ws_manifest = (try std.sys.Fs.exists("${args.input}/workspace.blood")).ok() ?? false
+
+    // Dispatch straight to the direct TIR->Wasm32 backend when `--direct` is set.
+    if args.direct {
+        return run_aot_wasm_direct(args, abs_out)
+    }
 
     // Compile an existing Blood package or workspace directly when input is not a JS/TS file.
     if has_pkg_manifest || has_ws_manifest || !is_js_source_path(args.input) {
@@ -417,5 +438,71 @@ priv fn write_wasm_package(out_dir: str, pkg: js.WasmPackage) -> u8 needs { std.
     }
     let stats = "structs=${pkg.structs_count} imports=${pkg.imports_count} funcs=${pkg.funcs_count} native=${pkg.native_count} dyn=${pkg.dyn_count}"
     std.sys.Stdio.eprintln("bloodjs aot (${mode_label(pkg.mode)}): $stats -> $out_dir")
+    0
+}
+
+/// run_aot_wasm_direct compiles JS/TS directly from `TirModule` to Wasm32 bytes without Blood as an intermediate.
+priv fn run_aot_wasm_direct(args: AotCliArgs, abs_out: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // Read source and emit tuned Wasm32 binary directly via `js.compile_to_wasm`.
+    let .Some(source) = read_aot_source(args) else { return 2 }
+    let is_mod = args.is_module || source.contains("export ") || source.contains("import ")
+    let se: Option<str> = if args.script_export is .Some(s) { .Some(s.clone()) } else { .Some("run") }
+    let opts = js.DirectWasmOptions {
+        script_export: se
+        import_module: args.import_module.clone(), export_prefix: args.export_prefix.clone()
+        wasi: args.wasi, run_tir_opt: args.run_tir_opt
+    }
+    let out = js.compile_to_wasm(source, is_mod, opts) catch { e => {
+        let (line, col) = js.line_col(source, e.pos)
+        std.sys.Stdio.eprintln("$line:$col: ${e.message}")
+        return 1
+    } }
+    if out.dyn_count > 0 {
+        std.sys.Stdio.eprintln("bloodjs aot wasm --direct: pure-typed mode encountered dyn=${out.dyn_count}; hybrid direct merge required")
+        return 1
+    }
+
+    // Write raw `.wasm` binary to `abs_out` and optionally polish with Binaryen `wasm-opt`.
+    let out_parent = (try std.path.parent(abs_out)).ok() ?? "."
+    if (try std.sys.Fs.make_dir_all(out_parent)) is .Err(_) {}
+    if !((try std.sys.Fs.write(abs_out, out.bytes)) is .Ok(_)) {
+        std.sys.Stdio.eprintln("bloodjs: cannot write $abs_out")
+        return 1
+    }
+    if args.wasm_opt is .Some(level) {
+        let opt_rc = invoke_wasm_opt(abs_out, level)
+        if opt_rc != 0 { return opt_rc }
+    }
+    let st = out.opt_stats
+    let summary = "inlined=${st.inlined_calls} sroa=${st.sroa_fields} folded=${st.folded_consts} fused=${st.fused_hofs} i32=${st.narrowed_i32}"
+    std.sys.Stdio.eprintln("bloodjs aot (direct wasm): ${out.bytes.len()} bytes ($summary) -> $abs_out")
+    0
+}
+
+/// invoke_wasm_opt runs Binaryen `wasm-opt` in place on `wasm_path` with optimization flag `-<level>`.
+priv fn invoke_wasm_opt(wasm_path: str, level: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    // Configure deterministic core Wasm32 feature flags matching Modlock/Wasmtime.
+    let cmd = std.sys.command("wasm-opt")
+    let flag = if level.starts_with("-") { level.clone() } else { "-$level" }
+    std.sys.arg(mut cmd, flag)
+    std.sys.arg(mut cmd, "--enable-bulk-memory")
+    std.sys.arg(mut cmd, "--enable-nontrapping-float-to-int")
+    std.sys.arg(mut cmd, "--enable-multivalue")
+
+    // Attach input and in-place output paths.
+    std.sys.arg(mut cmd, wasm_path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, wasm_path)
+
+    // Run `wasm-opt` and forward any stderr on failure.
+    let res = std.sys.Process.run_status(cmd) catch { e => {
+        std.sys.Stdio.eprintln("bloodjs aot wasm --direct: failed to run 'wasm-opt': $e")
+        return 1
+    } }
+    if res.status != (std.sys.Exit.Code { code: 0 }) {
+        if res.stderr.len() > 0 { std.sys.Stdio.eprintln(res.stderr) }
+        std.sys.Stdio.eprintln("bloodjs aot wasm --direct: 'wasm-opt' exited with ${res.status}")
+        return 1
+    }
     0
 }

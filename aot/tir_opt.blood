@@ -1,0 +1,1473 @@
+/// Target-agnostic Typed IR optimization passes for direct WebAssembly (and Blood) codegen:
+/// 1. Small `Copy`-struct method inlining and `FieldGet(NewStruct)` scalar replacement (SROA).
+/// 2. Constant folding of arithmetic, bitwise, and `Math` literal expressions.
+/// 3. Higher-order array pipeline fusion (`filter` followed by `some` and/or `.length` into one zero-alloc loop).
+/// 4. Counted-loop `i32` counter narrowing and counted-loop bounds-check hoisting metadata.
+namespace js
+
+/// TirOptStats records counts of optimizations applied by [[optimize_tir_with_stats]].
+@derive(Copy, Eq, Show)
+pub struct TirOptStats {
+    /// inlined_calls is the number of small `Copy`-struct method calls inlined into callers.
+    pub inlined_calls: u32 = 0
+    /// sroa_fields is the number of `FieldGet(NewStruct)` projections eliminated directly.
+    pub sroa_fields: u32 = 0
+    /// folded_consts is the number of constant expressions folded at compile time.
+    pub folded_consts: u32 = 0
+    /// fused_hofs is the number of `filter`+`some`/`.length` pipelines fused into zero-alloc loops.
+    pub fused_hofs: u32 = 0
+    /// narrowed_i32 is the number of loop counters narrowed from `f64` to `i32`.
+    pub narrowed_i32: u32 = 0
+    /// hoisted_loops is the number of counted array loops verified for bounds-check hoisting.
+    pub hoisted_loops: u32 = 0
+}
+
+/// TirOptState holds mutable optimization state across passes on one [[TirModule]].
+priv struct TirOptState {
+    /// mod_ir is the TIR module being transformed in place.
+    priv mod_ir: TirModule
+    /// stats accumulates optimization counters.
+    priv stats: TirOptStats
+    /// tmp_seq generates unique fused temporary variable names.
+    priv tmp_seq: u32
+}
+
+/// optimize_tir runs all TIR tuning passes on `m` and returns the optimized [[TirModule]].
+pub fn optimize_tir(move m: TirModule) -> TirModule {
+    let (out, _) = optimize_tir_with_stats(move m)
+    out
+}
+
+/// optimize_tir_with_stats runs all TIR tuning passes on `m` and returns `(optimized_module, stats)`.
+pub fn optimize_tir_with_stats(move m: TirModule) -> (TirModule, TirOptStats) {
+    // Initialize optimizer state over `m`.
+    let st = TirOptState { mod_ir: move m, stats: TirOptStats {}, tmp_seq: 0 }
+
+    // Pass 1: inline small `Copy`-struct methods and collapse `FieldGet(NewStruct)` chains (up to 4 rounds).
+    for _ in 0..4 {
+        let before = st.stats.inlined_calls + st.stats.sroa_fields
+        inline_and_sroa_module(mut st)
+        if st.stats.inlined_calls + st.stats.sroa_fields == before { break }
+    }
+
+    // Pass 2: fold constant arithmetic, bitwise, and `Math` expressions.
+    fold_constants_module(mut st)
+
+    // Pass 3: fuse non-escaping `filter` + `some` / `.length` pipelines into single zero-alloc loops.
+    fuse_hof_module(mut st)
+
+    // Pass 4: narrow counted `for` loop counters to `i32` and count hoistable array loops.
+    narrow_loops_module(mut st)
+    (move st.mod_ir, st.stats)
+}
+
+/// add_opt_expr appends one expression node to `st.mod_ir.exprs` and returns its id.
+priv fn add_opt_expr(mut st: TirOptState, ty: TirTypeId, move kind: TirExprKind) -> TirExprId {
+    let id = TirExprId { at: st.mod_ir.exprs.len().to_u32() }
+    st.mod_ir.exprs.push(TirExpr { ty, kind: move kind })
+    id
+}
+
+/// is_inlineable_copy_method returns the returned expression if `func_id` is a single-return pure `Copy`-struct method.
+priv fn is_inlineable_copy_method(m: TirModule, func_id: u32) -> Option<TirExprId> {
+    // Verify `func_id` is a single-return `Copy`-struct method with zero dynamic fallbacks.
+    if func_id.to_u64() >= m.funcs.len() { return .None }
+    let f = m.funcs[func_id]
+    let .Some(sid) = f.owner_struct else { return .None }
+    if !m.structs[sid].is_copy || f.dyn_count != 0u32 || f.body.len() != 1 { return .None }
+    let .Return(.Some(ret_e)) = f.body[0] else { return .None }
+    if !expr_is_pure_inline(m, ret_e, 0) { return .None }
+    .Some(ret_e)
+}
+
+/// expr_is_pure_inline checks that `eid` contains only pure, side-effect-free operations safe to inline.
+priv fn expr_is_pure_inline(m: TirModule, eid: TirExprId, depth: u32) -> bool {
+    if depth > 24u32 { return false }
+    match m.exprs[eid.at].kind {
+        .Num(_) | .Int(_) | .Bool(_) | .Str(_) | .Var(_) | .This => true
+        .Unary { arg, .. } | .ToF64(arg) | .ToI32(arg) | .FieldGet { obj: arg, .. } | .Len(arg) => {
+            expr_is_pure_inline(m, arg, depth + 1u32)
+        }
+        .Binary { left, right, .. } | .Logical { left, right, .. } => {
+            expr_is_pure_inline(m, left, depth + 1u32) && expr_is_pure_inline(m, right, depth + 1u32)
+        }
+        .Cond { cond, yes, no } => {
+            expr_is_pure_inline(m, cond, depth + 1u32)
+                && expr_is_pure_inline(m, yes, depth + 1u32)
+                && expr_is_pure_inline(m, no, depth + 1u32)
+        }
+        .NewStruct { fields, .. } => {
+            for fi in fields {
+                if !expr_is_pure_inline(m, fi.value, depth + 1u32) { return false }
+            }
+            true
+        }
+        .MathCall { args, .. } => {
+            for a in args {
+                if !expr_is_pure_inline(m, a, depth + 1u32) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// expr_is_cheap_to_dup returns whether `eid` is pure and cheap to substitute into multiple uses.
+priv fn expr_is_cheap_to_dup(m: TirModule, eid: TirExprId, depth: u32) -> bool {
+    if depth > 6u32 { return false }
+    match m.exprs[eid.at].kind {
+        .Num(_) | .Int(_) | .Bool(_) | .Var(_) | .This => true
+        .FieldGet { obj, .. } => expr_is_cheap_to_dup(m, obj, depth + 1u32)
+        .IndexGet { obj, idx } => expr_is_cheap_to_dup(m, obj, depth + 1u32) && expr_is_cheap_to_dup(m, idx, depth + 1u32)
+        .NewStruct { fields, .. } => {
+            for fi in fields {
+                if !expr_is_cheap_to_dup(m, fi.value, depth + 1u32) { return false }
+            }
+            true
+        }
+        .Unary { arg, .. } | .ToF64(arg) | .ToI32(arg) => expr_is_cheap_to_dup(m, arg, depth + 1u32)
+        .Binary { left, right, .. } => expr_is_cheap_to_dup(m, left, depth + 1u32) && expr_is_cheap_to_dup(m, right, depth + 1u32)
+        _ => false
+    }
+}
+
+/// clone_subst_expr clones `eid`, substituting `This` with `this_rep` and parameter names with `param_reps`.
+priv fn clone_subst_expr(
+    mut st: TirOptState, eid: TirExprId, this_rep: TirExprId, param_names: [str], param_reps: [TirExprId]
+) -> TirExprId {
+    // Handle leaves and parameter substitutions directly.
+    let orig = st.mod_ir.exprs[eid.at].clone()
+    let ty = orig.ty
+    match orig.kind {
+        .This => this_rep
+        .Var(v) => {
+            for i in 0..param_names.len() {
+                if param_names[i] == v { return param_reps[i] }
+            }
+            eid
+        }
+        .Num(_) | .Int(_) | .Bool(_) | .Str(_) => eid
+        .Unary { op, arg } => {
+            let a = clone_subst_expr(mut st, arg, this_rep, param_names, param_reps)
+            add_opt_expr(mut st, ty, .Unary { op, arg: a })
+        }
+        .ToF64(arg) => {
+            let a = clone_subst_expr(mut st, arg, this_rep, param_names, param_reps)
+            add_opt_expr(mut st, ty, .ToF64(a))
+        }
+        .ToI32(arg) => {
+            let a = clone_subst_expr(mut st, arg, this_rep, param_names, param_reps)
+            add_opt_expr(mut st, ty, .ToI32(a))
+        }
+        .Binary { op, left, right } => {
+            let l = clone_subst_expr(mut st, left, this_rep, param_names, param_reps)
+            let r = clone_subst_expr(mut st, right, this_rep, param_names, param_reps)
+            add_opt_expr(mut st, ty, .Binary { op, left: l, right: r })
+        }
+        .Logical { op, left, right } => {
+            let l = clone_subst_expr(mut st, left, this_rep, param_names, param_reps)
+            let r = clone_subst_expr(mut st, right, this_rep, param_names, param_reps)
+            add_opt_expr(mut st, ty, .Logical { op, left: l, right: r })
+        }
+        .Cond { cond, yes, no } => {
+            let c = clone_subst_expr(mut st, cond, this_rep, param_names, param_reps)
+            let y = clone_subst_expr(mut st, yes, this_rep, param_names, param_reps)
+            let n = clone_subst_expr(mut st, no, this_rep, param_names, param_reps)
+            add_opt_expr(mut st, ty, .Cond { cond: c, yes: y, no: n })
+        }
+        .FieldGet { obj, struct_id, field } => {
+            let o = clone_subst_expr(mut st, obj, this_rep, param_names, param_reps)
+            let res = add_opt_expr(mut st, ty, .FieldGet { obj: o, struct_id, field: field.clone() })
+            sroa_field_get(mut st, res)
+        }
+        .NewStruct { struct_id, fields } => {
+            let out: Vec<TirFieldInit> = []
+            for fi in fields {
+                let v = clone_subst_expr(mut st, fi.value, this_rep, param_names, param_reps)
+                out.push(TirFieldInit { name: fi.name.clone(), value: v })
+            }
+            add_opt_expr(mut st, ty, .NewStruct { struct_id, fields: move out })
+        }
+        .MathCall { name, args } => {
+            let out: Vec<TirExprId> = []
+            for a in args { out.push(clone_subst_expr(mut st, a, this_rep, param_names, param_reps)) }
+            add_opt_expr(mut st, ty, .MathCall { name: name.clone(), args: move out })
+        }
+        _ => eid
+    }
+}
+
+/// sroa_field_get collapses `FieldGet { obj: NewStruct { fields }, field }` directly to the field's value.
+priv fn sroa_field_get(mut st: TirOptState, eid: TirExprId) -> TirExprId {
+    let .FieldGet { obj, field, .. } = st.mod_ir.exprs[eid.at].kind else { return eid }
+    let .NewStruct { fields, .. } = st.mod_ir.exprs[obj.at].kind else { return eid }
+    for fi in fields {
+        if fi.name == field {
+            st.stats.sroa_fields += 1u32
+            return fi.value
+        }
+    }
+    eid
+}
+
+/// inline_and_sroa_module runs Pass 1 over every function body and top-level statement.
+priv fn inline_and_sroa_module(mut st: TirOptState) {
+    // Transform every function body.
+    for fi in 0..st.mod_ir.funcs.len() {
+        let body = st.mod_ir.funcs[fi].body.clone()
+        let out = inline_sroa_stmts(mut st, body)
+        st.mod_ir.funcs[fi].body = move out
+    }
+
+    // Transform top-level script statements.
+    let top = st.mod_ir.top_stmts.clone()
+    st.mod_ir.top_stmts = inline_sroa_stmts(mut st, top)
+}
+
+/// inline_sroa_stmts rewrites all expressions in `stmts` with inlined methods and collapsed struct projections.
+priv fn inline_sroa_stmts(mut st: TirOptState, stmts: [TirStmt]) -> Vec<TirStmt> {
+    let out: Vec<TirStmt> = []
+    for s in stmts { out.push(inline_sroa_stmt(mut st, s)) }
+    out
+}
+
+/// inline_sroa_stmt rewrites one statement recursively for Pass 1.
+priv fn inline_sroa_stmt(mut st: TirOptState, s: TirStmt) -> TirStmt {
+    match s {
+        .Empty | .Break | .Continue => s.clone()
+        .Let { name, ty, init } => .Let { name: name.clone(), ty, init: inline_sroa_expr(mut st, init) }
+        .Expr(e) => .Expr(inline_sroa_expr(mut st, e))
+        .Return(opt) => .Return(if opt is .Some(e) { .Some(inline_sroa_expr(mut st, e)) } else { .None })
+        .If { cond, yes, no } => {
+            let c = inline_sroa_expr(mut st, cond)
+            let y = inline_sroa_stmts(mut st, yes)
+            let n = inline_sroa_stmts(mut st, no)
+            .If { cond: c, yes: move y, no: move n }
+        }
+        .For { init, cond, update, body } => {
+            let ini = inline_sroa_stmts(mut st, init)
+            let c: Option<TirExprId> = if cond is .Some(ce) { .Some(inline_sroa_expr(mut st, ce)) } else { .None }
+            let u: Option<TirExprId> = if update is .Some(ue) { .Some(inline_sroa_expr(mut st, ue)) } else { .None }
+            let b = inline_sroa_stmts(mut st, body)
+            .For { init: move ini, cond: c, update: u, body: move b }
+        }
+        .ForOfArray { item, elem_ty, arr, mutates_item, body } => {
+            let a = inline_sroa_expr(mut st, arr)
+            let b = inline_sroa_stmts(mut st, body)
+            .ForOfArray { item: item.clone(), elem_ty, arr: a, mutates_item, body: move b }
+        }
+        .ForOfMap { key_name, val_name, key_ty, val_ty, map, body } => {
+            let mp = inline_sroa_expr(mut st, map)
+            let b = inline_sroa_stmts(mut st, body)
+            .ForOfMap { key_name: key_name.clone(), val_name: val_name.clone(), key_ty, val_ty, map: mp, body: move b }
+        }
+        .While { cond, body } => .While { cond: inline_sroa_expr(mut st, cond), body: inline_sroa_stmts(mut st, body) }
+        .DoWhile { body, cond } => .DoWhile { body: inline_sroa_stmts(mut st, body), cond: inline_sroa_expr(mut st, cond) }
+        .Block(list) => .Block(inline_sroa_stmts(mut st, list))
+        .Multi(list) => .Multi(inline_sroa_stmts(mut st, list))
+    }
+}
+
+/// inline_sroa_expr rewrites `eid` bottom-up, inlining eligible `MethodCall`s and collapsing `FieldGet(NewStruct)`.
+priv fn inline_sroa_expr(mut st: TirOptState, eid: TirExprId) -> TirExprId {
+    // Rewrite children first so chained calls collapse inner-to-outer.
+    let e = st.mod_ir.exprs[eid.at].clone()
+    let ty = e.ty
+    match e.kind {
+        .Unary { op, arg } => {
+            let a = inline_sroa_expr(mut st, arg)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Unary { op, arg: a } }
+            eid
+        }
+        .ToF64(arg) => {
+            let a = inline_sroa_expr(mut st, arg)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ToF64(a) }
+            eid
+        }
+        .ToI32(arg) => {
+            let a = inline_sroa_expr(mut st, arg)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ToI32(a) }
+            eid
+        }
+        .Binary { op, left, right } => {
+            let l = inline_sroa_expr(mut st, left)
+            let r = inline_sroa_expr(mut st, right)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Binary { op, left: l, right: r } }
+            eid
+        }
+        .Logical { op, left, right } => {
+            let l = inline_sroa_expr(mut st, left)
+            let r = inline_sroa_expr(mut st, right)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Logical { op, left: l, right: r } }
+            eid
+        }
+        .Assign { op, target, value } => {
+            let t = inline_sroa_expr(mut st, target)
+            let v = inline_sroa_expr(mut st, value)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Assign { op, target: t, value: v } }
+            eid
+        }
+        .Cond { cond, yes, no } => {
+            let c = inline_sroa_expr(mut st, cond)
+            let y = inline_sroa_expr(mut st, yes)
+            let n = inline_sroa_expr(mut st, no)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Cond { cond: c, yes: y, no: n } }
+            eid
+        }
+        .NewStruct { struct_id, fields } => {
+            let out: Vec<TirFieldInit> = []
+            for fi in fields { out.push(TirFieldInit { name: fi.name.clone(), value: inline_sroa_expr(mut st, fi.value) }) }
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .NewStruct { struct_id, fields: move out } }
+            eid
+        }
+        .NewArray { elem_ty, items } => {
+            let out: Vec<TirExprId> = []
+            for it in items { out.push(inline_sroa_expr(mut st, it)) }
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .NewArray { elem_ty, items: move out } }
+            eid
+        }
+        .NewBytes(n) => {
+            let nn = inline_sroa_expr(mut st, n)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .NewBytes(nn) }
+            eid
+        }
+        .FieldGet { obj, struct_id, field } => {
+            let o = inline_sroa_expr(mut st, obj)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .FieldGet { obj: o, struct_id, field: field.clone() } }
+            sroa_field_get(mut st, eid)
+        }
+        .IndexGet { obj, idx } => {
+            let o = inline_sroa_expr(mut st, obj)
+            let ix = inline_sroa_expr(mut st, idx)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .IndexGet { obj: o, idx: ix } }
+            eid
+        }
+        .Len(obj) => {
+            let o = inline_sroa_expr(mut st, obj)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Len(o) }
+            eid
+        }
+        .Call { func_id, args } => {
+            let out: Vec<TirExprId> = []
+            for a in args { out.push(inline_sroa_expr(mut st, a)) }
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Call { func_id, args: move out } }
+            eid
+        }
+        .ImportCall { import_id, args } => {
+            let out: Vec<TirExprId> = []
+            for a in args { out.push(inline_sroa_expr(mut st, a)) }
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ImportCall { import_id, args: move out } }
+            eid
+        }
+        .MethodCall { obj, func_id, args } => inline_method_call(mut st, eid, ty, obj, func_id, args)
+        .ArrayPush { arr, val } => {
+            let a = inline_sroa_expr(mut st, arr)
+            let v = inline_sroa_expr(mut st, val)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ArrayPush { arr: a, val: v } }
+            eid
+        }
+        .ArrayFilter { arr, elem_ty, param, body } => {
+            let a = inline_sroa_expr(mut st, arr)
+            let b = inline_sroa_expr(mut st, body)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ArrayFilter { arr: a, elem_ty, param: param.clone(), body: b } }
+            eid
+        }
+        .ArraySome { arr, elem_ty, param, body } => {
+            let a = inline_sroa_expr(mut st, arr)
+            let b = inline_sroa_expr(mut st, body)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ArraySome { arr: a, elem_ty, param: param.clone(), body: b } }
+            eid
+        }
+        .ArrayMap { arr, elem_ty, out_ty, param, body } => {
+            let a = inline_sroa_expr(mut st, arr)
+            let b = inline_sroa_expr(mut st, body)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ArrayMap { arr: a, elem_ty, out_ty, param: param.clone(), body: b } }
+            eid
+        }
+        .ArrayJoin { arr, sep } => {
+            let a = inline_sroa_expr(mut st, arr)
+            let sp = inline_sroa_expr(mut st, sep)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ArrayJoin { arr: a, sep: sp } }
+            eid
+        }
+        .MapGet { map, key, val_ty } => {
+            let mp = inline_sroa_expr(mut st, map)
+            let k = inline_sroa_expr(mut st, key)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .MapGet { map: mp, key: k, val_ty } }
+            eid
+        }
+        .MapSet { map, key, val } => {
+            let mp = inline_sroa_expr(mut st, map)
+            let k = inline_sroa_expr(mut st, key)
+            let v = inline_sroa_expr(mut st, val)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .MapSet { map: mp, key: k, val: v } }
+            eid
+        }
+        .MathCall { name, args } => {
+            let out: Vec<TirExprId> = []
+            for a in args { out.push(inline_sroa_expr(mut st, a)) }
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .MathCall { name: name.clone(), args: move out } }
+            eid
+        }
+        .JsonStringify(arg) => {
+            let a = inline_sroa_expr(mut st, arg)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .JsonStringify(a) }
+            eid
+        }
+        .Template { quasis, parts } => {
+            let out: Vec<TirExprId> = []
+            for p in parts { out.push(inline_sroa_expr(mut st, p)) }
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Template { quasis: quasis.clone(), parts: move out } }
+            eid
+        }
+        .ConsoleLog(args) => {
+            let out: Vec<TirExprId> = []
+            for a in args { out.push(inline_sroa_expr(mut st, a)) }
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ConsoleLog(move out) }
+            eid
+        }
+        .ToFixed { val, digits } => {
+            let v = inline_sroa_expr(mut st, val)
+            let d = inline_sroa_expr(mut st, digits)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ToFixed { val: v, digits: d } }
+            eid
+        }
+        _ => eid
+    }
+}
+
+/// inline_method_call rewrites `obj.method(args)` by inlining single-return pure `Copy`-struct methods.
+priv fn inline_method_call(
+    mut st: TirOptState, eid: TirExprId, ty: TirTypeId, obj: TirExprId, func_id: u32, args: [TirExprId]
+) -> TirExprId {
+    // Rewrite receiver and argument subexpressions first.
+    let o = inline_sroa_expr(mut st, obj)
+    let out_args: Vec<TirExprId> = []
+    for a in args { out_args.push(inline_sroa_expr(mut st, a)) }
+
+    // Check whether the callee is an inlineable `Copy`-struct method with cheap-to-duplicate arguments.
+    let .Some(ret_e) = is_inlineable_copy_method(st.mod_ir, func_id) else {
+        st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .MethodCall { obj: o, func_id, args: move out_args } }
+        return eid
+    }
+    let cheap = expr_is_cheap_to_dup(st.mod_ir, o, 0)
+    if cheap {
+        for a in out_args {
+            if !expr_is_cheap_to_dup(st.mod_ir, a, 0) { cheap = false }
+        }
+    }
+    if !cheap || out_args.len() != st.mod_ir.funcs[func_id].params.len() {
+        st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .MethodCall { obj: o, func_id, args: move out_args } }
+        return eid
+    }
+
+    // Substitute `this` and parameters into a cloned expression tree and record the inlined call.
+    let pnames: Vec<str> = []
+    for p in st.mod_ir.funcs[func_id].params { pnames.push(p.name.clone()) }
+    st.stats.inlined_calls += 1u32
+    clone_subst_expr(mut st, ret_e, o, pnames, out_args)
+}
+
+/// fold_constants_module runs Pass 2 constant folding across the flat expression arena.
+priv fn fold_constants_module(mut st: TirOptState) {
+    // Fold bottom-up in arena order since children always precede parents (or are updated across 2 passes).
+    for _ in 0..2 {
+        for i in 0..st.mod_ir.exprs.len() {
+            fold_one_expr(mut st, TirExprId { at: i.to_u32() })
+        }
+    }
+}
+
+/// fold_one_expr folds constant numeric unary, binary, and `Math` expressions at `eid`.
+priv fn fold_one_expr(mut st: TirOptState, eid: TirExprId) {
+    // Match constant unary and binary numeric expressions.
+    let e = st.mod_ir.exprs[eid.at].clone()
+    match e.kind {
+        .Unary { op, arg } => {
+            if st.mod_ir.exprs[arg.at].kind is .Num(x) {
+                let folded: Option<f64> = match op {
+                    .Neg => .Some(-x)
+                    .Plus => .Some(x)
+                    .BitNot => .Some((~x.to_i64().to_i32()).to_f64())
+                    _ => .None
+                }
+                if folded is .Some(v) {
+                    st.mod_ir.exprs[eid.at] = TirExpr { ty: T_F64, kind: .Num(v) }
+                    st.stats.folded_consts += 1u32
+                }
+            }
+        }
+        .Binary { op, left, right } => fold_binary_const(mut st, eid, op, left, right)
+        .MathCall { name, args } => {
+            if args.len() == 1 && st.mod_ir.exprs[args[0].at].kind is .Num(x) {
+                let res: Option<f64> = if name == "sqrt" { .Some(std.f64.sqrt(x)) }
+                else if name == "floor" { .Some(std.f64.floor(x)) }
+                else if name == "ceil" { .Some(std.f64.ceil(x)) }
+                else if name == "abs" { .Some(std.f64.abs(x)) }
+                else if name == "round" { .Some(std.f64.floor(x + 0.5)) }
+                else { .None }
+                if res is .Some(v) {
+                    st.mod_ir.exprs[eid.at] = TirExpr { ty: T_F64, kind: .Num(v) }
+                    st.stats.folded_consts += 1u32
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// fold_binary_const folds a constant `f64` binary expression or exact `Math.sqrt(nonneg) < C` comparison at `eid`.
+priv fn fold_binary_const(mut st: TirOptState, eid: TirExprId, op: BinaryOp, left: TirExprId, right: TirExprId) {
+    // Eliminate `Math.sqrt(sum_of_squares) < C` when `C` is a small exact non-negative integer.
+    if op is .Lt | .Le | .Gt | .Ge {
+        if st.mod_ir.exprs[left.at].kind is .MathCall { name, args } && name == "sqrt" && args.len() == 1 {
+            if st.mod_ir.exprs[right.at].kind is .Num(c) {
+                let inner = args[0]
+                if c >= 0.0 && c <= 10_000_000.0 && c == c.to_i32().to_f64() && expr_is_nonneg_f64(st.mod_ir, inner) {
+                    let sq = add_opt_expr(mut st, T_F64, .Num(c * c))
+                    st.mod_ir.exprs[eid.at] = TirExpr { ty: T_BOOL, kind: .Binary { op, left: inner, right: sq } }
+                    st.stats.folded_consts += 1u32
+                    return
+                }
+            }
+        }
+    }
+
+    // Require both operands to be numeric literals.
+    let .Num(a) = st.mod_ir.exprs[left.at].kind else { return }
+    let .Num(b) = st.mod_ir.exprs[right.at].kind else { return }
+
+    // Evaluate arithmetic and 32-bit bitwise operations with ECMAScript semantics.
+    let res: Option<f64> = match op {
+        .Add => .Some(a + b)
+        .Sub => .Some(a - b)
+        .Mul => .Some(a * b)
+        .Div => if b != 0.0 { .Some(a / b) } else { .None }
+        .BitOr => .Some((a.to_i64().to_i32() | b.to_i64().to_i32()).to_f64())
+        .BitAnd => .Some((a.to_i64().to_i32() & b.to_i64().to_i32()).to_f64())
+        .BitXor => .Some((a.to_i64().to_i32() ^ b.to_i64().to_i32()).to_f64())
+        .Shl => .Some((a.to_i64().to_i32() << (b.to_i64().to_i32() & 31)).to_f64())
+        .Shr => .Some((a.to_i64().to_i32() >> (b.to_i64().to_i32() & 31)).to_f64())
+        .UShr => .Some((a.to_i64().to_u32() >> (b.to_i64().to_u32() & 31)).to_f64())
+        _ => .None
+    }
+    if res is .Some(v) {
+        st.mod_ir.exprs[eid.at] = TirExpr { ty: T_F64, kind: .Num(v) }
+        st.stats.folded_consts += 1u32
+    }
+}
+
+/// expr_is_nonneg_f64 reports whether `eid` is syntactically guaranteed non-negative (or NaN).
+priv fn expr_is_nonneg_f64(m: TirModule, eid: TirExprId) -> bool {
+    match m.exprs[eid.at].kind {
+        .Num(v) => v >= 0.0
+        .Binary { op: .Add, left, right } => expr_is_nonneg_f64(m, left) && expr_is_nonneg_f64(m, right)
+        .Binary { op: .Mul, left, right } => tir_exprs_same(m, left, right)
+        _ => false
+    }
+}
+
+/// tir_exprs_same reports whether two pure side-effect-free TIR expressions are structurally identical.
+priv fn tir_exprs_same(m: TirModule, a: TirExprId, b: TirExprId) -> bool {
+    if a.at == b.at { return true }
+    match (m.exprs[a.at].kind, m.exprs[b.at].kind) {
+        (.Num(x), .Num(y)) => x == y
+        (.Int(x), .Int(y)) => x == y
+        (.Var(x), .Var(y)) => x == y
+        (.FieldGet { obj: oa, struct_id: sa, field: fa }, .FieldGet { obj: ob, struct_id: sb, field: fb }) => {
+            sa == sb && fa == fb && tir_exprs_same(m, oa, ob)
+        }
+        (.Binary { op: oa, left: la, right: ra }, .Binary { op: ob, left: lb, right: rb }) => {
+            oa == ob && tir_exprs_same(m, la, lb) && tir_exprs_same(m, ra, rb)
+        }
+        _ => false
+    }
+}
+
+/// fuse_hof_module runs Pass 3 HOF pipeline fusion over all functions and top-level statements.
+priv fn fuse_hof_module(mut st: TirOptState) {
+    // Fuse HOF sequences in every function body.
+    for fi in 0..st.mod_ir.funcs.len() {
+        let body = st.mod_ir.funcs[fi].body.clone()
+        st.mod_ir.funcs[fi].body = fuse_hof_stmts(mut st, body)
+    }
+
+    // Fuse HOF sequences in top-level statements.
+    let top = st.mod_ir.top_stmts.clone()
+    st.mod_ir.top_stmts = fuse_hof_stmts(mut st, top)
+}
+
+/// fuse_hof_stmts recursively fuses `let v = arr.filter(p)` followed by `v.some(q)` and/or `v.length` uses.
+priv fn fuse_hof_stmts(mut st: TirOptState, stmts: [TirStmt]) -> Vec<TirStmt> {
+    // First recurse into nested statement lists.
+    let walked: Vec<TirStmt> = []
+    for s in stmts { walked.push(fuse_hof_nested(mut st, s)) }
+
+    // Scan sibling statements for non-escaping `let v = arr.filter(p)` bindings.
+    let out: Vec<TirStmt> = []
+    let i: u64 = 0
+    while i < walked.len() {
+        let fused = try_fuse_filter_at(mut st, walked, i)
+        if fused is .Some((prefix, rest_rewritten)) {
+            for ps in prefix { out.push(ps.clone()) }
+            for rs in rest_rewritten { out.push(rs.clone()) }
+            return out
+        }
+        out.push(walked[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// fuse_hof_nested applies Pass 3 inside nested statement bodies of `s`.
+priv fn fuse_hof_nested(mut st: TirOptState, s: TirStmt) -> TirStmt {
+    match s {
+        .If { cond, yes, no } => .If { cond, yes: fuse_hof_stmts(mut st, yes), no: fuse_hof_stmts(mut st, no) }
+        .For { init, cond, update, body } => .For { init: fuse_hof_stmts(mut st, init), cond, update, body: fuse_hof_stmts(mut st, body) }
+        .ForOfArray { item, elem_ty, arr, mutates_item, body } => {
+            .ForOfArray { item: item.clone(), elem_ty, arr, mutates_item, body: fuse_hof_stmts(mut st, body) }
+        }
+        .ForOfMap { key_name, val_name, key_ty, val_ty, map, body } => {
+            .ForOfMap { key_name: key_name.clone(), val_name: val_name.clone(), key_ty, val_ty, map, body: fuse_hof_stmts(mut st, body) }
+        }
+        .While { cond, body } => .While { cond, body: fuse_hof_stmts(mut st, body) }
+        .DoWhile { body, cond } => .DoWhile { body: fuse_hof_stmts(mut st, body), cond }
+        .Block(list) => .Block(fuse_hof_stmts(mut st, list))
+        .Multi(list) => .Multi(fuse_hof_stmts(mut st, list))
+        _ => s.clone()
+    }
+}
+
+/// FilterUseScan summarizes every occurrence of a `filter` local inside subsequent sibling statements.
+priv struct FilterUseScan {
+    /// ok is false if the filtered array escapes or is used outside `.some(...)` and `.length`.
+    priv ok: bool
+    /// some_count is the number of `.some(...)` calls targeting this array.
+    priv some_count: u32
+    /// some_param is the callback parameter name of the single `.some(...)` call, if any.
+    priv some_param: str
+    /// some_body is the callback predicate expression of the single `.some(...)` call, if any.
+    priv some_body: Option<TirExprId>
+}
+
+/// try_fuse_filter_at checks whether `stmts[idx]` is a fusable `let v = arr.filter(p)` and rewrites `stmts[idx..]`.
+priv fn try_fuse_filter_at(mut st: TirOptState, stmts: [TirStmt], idx: u64) -> Option<(Vec<TirStmt>, Vec<TirStmt>)> {
+    // Match `let v = arr.filter((param) => pred)`.
+    let .Let { name: var_name, init, .. } = stmts[idx] else { return .None }
+    let init_kind = st.mod_ir.exprs[init.at].kind.clone()
+    let .ArrayFilter { arr, elem_ty, param: fparam, body: fbody } = init_kind else { return .None }
+
+    // Scan remaining sibling statements to verify `var_name` is used only via `.length` and at most one `.some`.
+    let scan = FilterUseScan { ok: true, some_count: 0, some_param: "", some_body: .None }
+    for j in (idx + 1)..stmts.len() {
+        scan_filter_uses_stmt(st.mod_ir, stmts[j], var_name, mut scan)
+    }
+    if !scan.ok || scan.some_count > 1u32 { return .None }
+
+    // Build zero-allocation fused loop updating `__flen` (f64 count) and optional `__fany` (bool).
+    let seq = st.tmp_seq
+    st.tmp_seq += 1u32
+    let len_var = "__flen_$seq"
+    let any_var = "__fany_$seq"
+    let zero_e = add_opt_expr(mut st, T_F64, .Num(0.0))
+    let one_e = add_opt_expr(mut st, T_F64, .Num(1.0))
+    let len_ref = add_opt_expr(mut st, T_F64, .Var(len_var.clone()))
+    let inc_stmt: TirStmt = .Expr(add_opt_expr(mut st, T_F64, .Assign { op: .Binary(.Add), target: len_ref, value: one_e }))
+
+    // Assemble the loop body: increment count, and optionally evaluate the `.some` predicate.
+    let loop_body: Vec<TirStmt> = [inc_stmt]
+    let prefix: Vec<TirStmt> = [.Let { name: len_var.clone(), ty: T_F64, init: zero_e }]
+    if scan.some_body is .Some(sbody) {
+        let false_e = add_opt_expr(mut st, T_BOOL, .Bool(false))
+        let true_e = add_opt_expr(mut st, T_BOOL, .Bool(true))
+        let any_ref = add_opt_expr(mut st, T_BOOL, .Var(any_var.clone()))
+        prefix.push(.Let { name: any_var.clone(), ty: T_BOOL, init: false_e })
+        let sub_pred = if scan.some_param == fparam {
+            sbody
+        } else {
+            let item_ref = add_opt_expr(mut st, elem_ty, .Var(fparam.clone()))
+            clone_subst_expr(mut st, sbody, item_ref, [scan.some_param.clone()], [item_ref])
+        }
+        loop_body.push(.If {
+            cond: sub_pred
+            yes: [.Expr(add_opt_expr(mut st, T_BOOL, .Assign { op: .Plain, target: any_ref, value: true_e }))]
+            no: []
+        })
+    }
+
+    // Wrap the inner body under the filter predicate inside one `ForOfArray` loop.
+    prefix.push(.ForOfArray {
+        item: fparam.clone(), elem_ty, arr, mutates_item: false
+        body: [.If { cond: fbody, yes: move loop_body, no: [] }]
+    })
+
+    // Rewrite remaining sibling statements replacing `var.length` and `var.some(...)` with the scalar results.
+    let rest: Vec<TirStmt> = []
+    for j in (idx + 1)..stmts.len() {
+        rest.push(replace_filter_uses_stmt(mut st, stmts[j], var_name, len_var, any_var))
+    }
+    st.stats.fused_hofs += 1u32
+    .Some((move prefix, fuse_hof_stmts(mut st, rest)))
+}
+
+/// scan_filter_uses_stmt checks all uses of `vname` in `s`, clearing `scan.ok` on any escaping use.
+priv fn scan_filter_uses_stmt(m: TirModule, s: TirStmt, vname: str, mut scan: FilterUseScan) {
+    match s {
+        .Empty | .Break | .Continue => {}
+        .Let { init, .. } => scan_filter_uses_expr(m, init, vname, mut scan)
+        .Expr(e) => scan_filter_uses_expr(m, e, vname, mut scan)
+        .Return(.Some(e)) => scan_filter_uses_expr(m, e, vname, mut scan)
+        .Return(.None) => {}
+        .If { cond, yes, no } => {
+            scan_filter_uses_expr(m, cond, vname, mut scan)
+            for ys in yes { scan_filter_uses_stmt(m, ys, vname, mut scan) }
+            for ns in no { scan_filter_uses_stmt(m, ns, vname, mut scan) }
+        }
+        .For { init, cond, update, body } => {
+            for is_s in init { scan_filter_uses_stmt(m, is_s, vname, mut scan) }
+            if cond is .Some(c) { scan_filter_uses_expr(m, c, vname, mut scan) }
+            if update is .Some(u) { scan_filter_uses_expr(m, u, vname, mut scan) }
+            for bs in body { scan_filter_uses_stmt(m, bs, vname, mut scan) }
+        }
+        .ForOfArray { arr, body, .. } => {
+            scan_filter_uses_expr(m, arr, vname, mut scan)
+            for bs in body { scan_filter_uses_stmt(m, bs, vname, mut scan) }
+        }
+        .ForOfMap { map, body, .. } => {
+            scan_filter_uses_expr(m, map, vname, mut scan)
+            for bs in body { scan_filter_uses_stmt(m, bs, vname, mut scan) }
+        }
+        .While { cond, body } | .DoWhile { body, cond } => {
+            scan_filter_uses_expr(m, cond, vname, mut scan)
+            for bs in body { scan_filter_uses_stmt(m, bs, vname, mut scan) }
+        }
+        .Block(list) | .Multi(list) => {
+            for bs in list { scan_filter_uses_stmt(m, bs, vname, mut scan) }
+        }
+    }
+}
+
+/// scan_filter_uses_expr validates uses of `vname` in `eid`, allowing only `Len(Var(vname))` and `ArraySome(Var(vname))`.
+priv fn scan_filter_uses_expr(m: TirModule, eid: TirExprId, vname: str, mut scan: FilterUseScan) {
+    match m.exprs[eid.at].kind {
+        .Var(v) => { if v == vname { scan.ok = false } }
+        .Len(obj) => {
+            if m.exprs[obj.at].kind is .Var(v) && v == vname { return }
+            scan_filter_uses_expr(m, obj, vname, mut scan)
+        }
+        .ArraySome { arr, param, body, .. } => {
+            if m.exprs[arr.at].kind is .Var(v) {
+                if v == vname {
+                    scan.some_count += 1u32
+                    scan.some_param = param.clone()
+                    scan.some_body = .Some(body)
+                    if !expr_is_pure_inline(m, body, 0) { scan.ok = false }
+                    scan_filter_uses_expr(m, body, vname, mut scan)
+                    return
+                }
+            }
+            scan_filter_uses_expr(m, arr, vname, mut scan)
+            scan_filter_uses_expr(m, body, vname, mut scan)
+        }
+        .Unary { arg, .. } | .Update { arg, .. } | .ToF64(arg) | .ToI32(arg) | .NewBytes(arg)
+        | .FieldGet { obj: arg, .. } | .JsonStringify(arg) => {
+            scan_filter_uses_expr(m, arg, vname, mut scan)
+        }
+        .Binary { left, right, .. } | .Logical { left, right, .. } | .Assign { target: left, value: right, .. }
+        | .IndexGet { obj: left, idx: right } | .ArrayPush { arr: left, val: right }
+        | .ArrayJoin { arr: left, sep: right } | .MapGet { map: left, key: right, .. }
+        | .ToFixed { val: left, digits: right } => {
+            scan_filter_uses_expr(m, left, vname, mut scan)
+            scan_filter_uses_expr(m, right, vname, mut scan)
+        }
+        .Cond { cond, yes, no } => {
+            scan_filter_uses_expr(m, cond, vname, mut scan)
+            scan_filter_uses_expr(m, yes, vname, mut scan)
+            scan_filter_uses_expr(m, no, vname, mut scan)
+        }
+        .MapSet { map, key, val } => {
+            scan_filter_uses_expr(m, map, vname, mut scan)
+            scan_filter_uses_expr(m, key, vname, mut scan)
+            scan_filter_uses_expr(m, val, vname, mut scan)
+        }
+        .NewStruct { fields, .. } => {
+            for fi in fields { scan_filter_uses_expr(m, fi.value, vname, mut scan) }
+        }
+        .NewArray { items, .. } | .Call { args: items, .. } | .ImportCall { args: items, .. }
+        | .MathCall { args: items, .. } | .Template { parts: items, .. } | .ConsoleLog(items) => {
+            for it in items { scan_filter_uses_expr(m, it, vname, mut scan) }
+        }
+        .MethodCall { obj, args, .. } => {
+            scan_filter_uses_expr(m, obj, vname, mut scan)
+            for a in args { scan_filter_uses_expr(m, a, vname, mut scan) }
+        }
+        .ArrayFilter { arr, body, .. } | .ArrayMap { arr, body, .. } => {
+            scan_filter_uses_expr(m, arr, vname, mut scan)
+            scan_filter_uses_expr(m, body, vname, mut scan)
+        }
+        _ => {}
+    }
+}
+
+/// replace_filter_uses_stmts rewrites `vname.length` and `vname.some(...)` in every statement of `list`.
+priv fn replace_filter_uses_stmts(mut st: TirOptState, list: [TirStmt], vname: str, len_var: str, any_var: str) -> Vec<TirStmt> {
+    let out: Vec<TirStmt> = []
+    for s in list { out.push(replace_filter_uses_stmt(mut st, s, vname, len_var, any_var)) }
+    out
+}
+
+/// replace_filter_uses_stmt rewrites `vname.length` and `vname.some(...)` in `s` to scalar locals.
+priv fn replace_filter_uses_stmt(mut st: TirOptState, s: TirStmt, vname: str, len_var: str, any_var: str) -> TirStmt {
+    match s {
+        .Empty | .Break | .Continue => s.clone()
+        .Let { name, ty, init } => .Let { name: name.clone(), ty, init: replace_filter_uses_expr(mut st, init, vname, len_var, any_var) }
+        .Expr(e) => .Expr(replace_filter_uses_expr(mut st, e, vname, len_var, any_var))
+        .Return(opt) => .Return(if opt is .Some(e) { .Some(replace_filter_uses_expr(mut st, e, vname, len_var, any_var)) } else { .None })
+        .If { cond, yes, no } => {
+            let c = replace_filter_uses_expr(mut st, cond, vname, len_var, any_var)
+            let y = replace_filter_uses_stmts(mut st, yes, vname, len_var, any_var)
+            let n = replace_filter_uses_stmts(mut st, no, vname, len_var, any_var)
+            .If { cond: c, yes: move y, no: move n }
+        }
+        .For { init, cond, update, body } => {
+            let ini = replace_filter_uses_stmts(mut st, init, vname, len_var, any_var)
+            let c: Option<TirExprId> = if cond is .Some(ce) { .Some(replace_filter_uses_expr(mut st, ce, vname, len_var, any_var)) } else { .None }
+            let u: Option<TirExprId> = if update is .Some(ue) { .Some(replace_filter_uses_expr(mut st, ue, vname, len_var, any_var)) } else { .None }
+            let b = replace_filter_uses_stmts(mut st, body, vname, len_var, any_var)
+            .For { init: move ini, cond: c, update: u, body: move b }
+        }
+        .ForOfArray { item, elem_ty, arr, mutates_item, body } => {
+            let a = replace_filter_uses_expr(mut st, arr, vname, len_var, any_var)
+            let b = replace_filter_uses_stmts(mut st, body, vname, len_var, any_var)
+            .ForOfArray { item: item.clone(), elem_ty, arr: a, mutates_item, body: move b }
+        }
+        .ForOfMap { key_name, val_name, key_ty, val_ty, map, body } => {
+            let mp = replace_filter_uses_expr(mut st, map, vname, len_var, any_var)
+            let b = replace_filter_uses_stmts(mut st, body, vname, len_var, any_var)
+            .ForOfMap { key_name: key_name.clone(), val_name: val_name.clone(), key_ty, val_ty, map: mp, body: move b }
+        }
+        .While { cond, body } => {
+            let c = replace_filter_uses_expr(mut st, cond, vname, len_var, any_var)
+            let b = replace_filter_uses_stmts(mut st, body, vname, len_var, any_var)
+            .While { cond: c, body: move b }
+        }
+        .DoWhile { body, cond } => {
+            let b = replace_filter_uses_stmts(mut st, body, vname, len_var, any_var)
+            let c = replace_filter_uses_expr(mut st, cond, vname, len_var, any_var)
+            .DoWhile { body: move b, cond: c }
+        }
+        .Block(list) => .Block(replace_filter_uses_stmts(mut st, list, vname, len_var, any_var))
+        .Multi(list) => .Multi(replace_filter_uses_stmts(mut st, list, vname, len_var, any_var))
+    }
+}
+
+/// replace_filter_uses_expr replaces `Len(Var(vname))` and `ArraySome(Var(vname), ...)` in `eid`.
+priv fn replace_filter_uses_expr(mut st: TirOptState, eid: TirExprId, vname: str, len_var: str, any_var: str) -> TirExprId {
+    let e = st.mod_ir.exprs[eid.at].clone()
+    let ty = e.ty
+    match e.kind {
+        .Len(obj) => {
+            if st.mod_ir.exprs[obj.at].kind is .Var(v) && v == vname {
+                return add_opt_expr(mut st, T_F64, .Var(len_var.clone()))
+            }
+            let o = replace_filter_uses_expr(mut st, obj, vname, len_var, any_var)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Len(o) }
+            eid
+        }
+        .ArraySome { arr, elem_ty, param, body } => {
+            if st.mod_ir.exprs[arr.at].kind is .Var(v) && v == vname {
+                return add_opt_expr(mut st, T_BOOL, .Var(any_var.clone()))
+            }
+            let a = replace_filter_uses_expr(mut st, arr, vname, len_var, any_var)
+            let b = replace_filter_uses_expr(mut st, body, vname, len_var, any_var)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .ArraySome { arr: a, elem_ty, param: param.clone(), body: b } }
+            eid
+        }
+        .Unary { op, arg } => {
+            let a = replace_filter_uses_expr(mut st, arg, vname, len_var, any_var)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Unary { op, arg: a } }
+            eid
+        }
+        .Binary { op, left, right } => {
+            let l = replace_filter_uses_expr(mut st, left, vname, len_var, any_var)
+            let r = replace_filter_uses_expr(mut st, right, vname, len_var, any_var)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Binary { op, left: l, right: r } }
+            eid
+        }
+        .Logical { op, left, right } => {
+            let l = replace_filter_uses_expr(mut st, left, vname, len_var, any_var)
+            let r = replace_filter_uses_expr(mut st, right, vname, len_var, any_var)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Logical { op, left: l, right: r } }
+            eid
+        }
+        .Assign { op, target, value } => {
+            let t = replace_filter_uses_expr(mut st, target, vname, len_var, any_var)
+            let v = replace_filter_uses_expr(mut st, value, vname, len_var, any_var)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Assign { op, target: t, value: v } }
+            eid
+        }
+        .Cond { cond, yes, no } => {
+            let c = replace_filter_uses_expr(mut st, cond, vname, len_var, any_var)
+            let y = replace_filter_uses_expr(mut st, yes, vname, len_var, any_var)
+            let n = replace_filter_uses_expr(mut st, no, vname, len_var, any_var)
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Cond { cond: c, yes: y, no: n } }
+            eid
+        }
+        .Call { func_id, args } => {
+            let out: Vec<TirExprId> = [replace_filter_uses_expr(mut st, a, vname, len_var, any_var) for a in args]
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .Call { func_id, args: move out } }
+            eid
+        }
+        .MathCall { name, args } => {
+            let out: Vec<TirExprId> = [replace_filter_uses_expr(mut st, a, vname, len_var, any_var) for a in args]
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .MathCall { name: name.clone(), args: move out } }
+            eid
+        }
+        .NewStruct { struct_id, fields } => {
+            let out: Vec<TirFieldInit> = [
+                TirFieldInit { name: fi.name.clone(), value: replace_filter_uses_expr(mut st, fi.value, vname, len_var, any_var) }
+                for fi in fields
+            ]
+            st.mod_ir.exprs[eid.at] = TirExpr { ty, kind: .NewStruct { struct_id, fields: move out } }
+            eid
+        }
+        _ => eid
+    }
+}
+
+/// narrow_loops_module runs Pass 4: narrows canonical counted `for` loop counters to `i32` and detects hoistable array loops.
+priv fn narrow_loops_module(mut st: TirOptState) {
+    // Narrow loops in every function body.
+    for fi in 0..st.mod_ir.funcs.len() {
+        let body = st.mod_ir.funcs[fi].body.clone()
+        st.mod_ir.funcs[fi].body = narrow_loops_stmts(mut st, body)
+    }
+
+    // Narrow loops in top-level statements.
+    let top = st.mod_ir.top_stmts.clone()
+    st.mod_ir.top_stmts = narrow_loops_stmts(mut st, top)
+}
+
+/// narrow_loops_stmts recursively narrows counted `for` loops and bitwise-integer locals in `stmts`.
+priv fn narrow_loops_stmts(mut st: TirOptState, stmts: [TirStmt]) -> Vec<TirStmt> {
+    let out: Vec<TirStmt> = []
+    for s in stmts { out.push(narrow_loops_stmt(mut st, s)) }
+    narrow_int_locals_stmts(mut st, out)
+}
+
+/// narrow_loops_stmt narrows one `For` loop counter to `T_I32` when provably bounded and safe.
+priv fn narrow_loops_stmt(mut st: TirOptState, s: TirStmt) -> TirStmt {
+    match s {
+        .For { init, cond, update, body } => {
+            let b_walked = narrow_loops_stmts(mut st, body)
+            try_narrow_for(mut st, init, cond, update, b_walked)
+        }
+        .If { cond, yes, no } => .If { cond, yes: narrow_loops_stmts(mut st, yes), no: narrow_loops_stmts(mut st, no) }
+        .ForOfArray { item, elem_ty, arr, mutates_item, body } => {
+            .ForOfArray { item: item.clone(), elem_ty, arr, mutates_item, body: narrow_loops_stmts(mut st, body) }
+        }
+        .ForOfMap { key_name, val_name, key_ty, val_ty, map, body } => {
+            .ForOfMap { key_name: key_name.clone(), val_name: val_name.clone(), key_ty, val_ty, map, body: narrow_loops_stmts(mut st, body) }
+        }
+        .While { cond, body } => .While { cond, body: narrow_loops_stmts(mut st, body) }
+        .DoWhile { body, cond } => .DoWhile { body: narrow_loops_stmts(mut st, body), cond }
+        .Block(list) => .Block(narrow_loops_stmts(mut st, list))
+        .Multi(list) => .Multi(narrow_loops_stmts(mut st, list))
+        _ => s.clone()
+    }
+}
+
+/// try_narrow_for narrows `for (let i = K; i < bound; i++)` to `T_I32` when `i` is never reassigned in `body`.
+priv fn try_narrow_for(
+    mut st: TirOptState, init: [TirStmt], cond: Option<TirExprId>, update: Option<TirExprId>, body: [TirStmt]
+) -> TirStmt {
+    // Match single `let i: f64 = int_lit` init, `i < bound` / `i <= bound` cond, and `i++` update.
+    if init.len() != 1 { return .For { init: init.to_vec(), cond, update, body: body.to_vec() } }
+    let .Let { name: ivar, ty: init_ty, init: init_e } = init[0] else {
+        return .For { init: init.to_vec(), cond, update, body: body.to_vec() }
+    }
+    if init_ty != T_F64 {
+        return .For { init: init.to_vec(), cond, update, body: body.to_vec() }
+    }
+    let .Num(init_v) = st.mod_ir.exprs[init_e.at].kind else {
+        return .For { init: init.to_vec(), cond, update, body: body.to_vec() }
+    }
+    let init_i = init_v.to_i32()
+    if init_i.to_f64() != init_v { return .For { init: init.to_vec(), cond, update, body: body.to_vec() } }
+    let .Some(cond_e) = cond else { return .For { init: init.to_vec(), cond, update, body: body.to_vec() } }
+    let .Some(upd_e) = update else { return .For { init: init.to_vec(), cond, update, body: body.to_vec() } }
+
+    // Verify `cond` compares `ivar < bound` or `ivar <= bound` and `update` is `ivar++`.
+    let .Binary { op: cmp_op, left: cl, right: cr } = st.mod_ir.exprs[cond_e.at].kind else {
+        return .For { init: init.to_vec(), cond, update, body: body.to_vec() }
+    }
+    if !(cmp_op is .Lt | .Le) || !(st.mod_ir.exprs[cl.at].kind is .Var(vn) && vn == ivar) {
+        return .For { init: init.to_vec(), cond, update, body: body.to_vec() }
+    }
+    let .Update { inc: true, arg: uarg, .. } = st.mod_ir.exprs[upd_e.at].kind else {
+        return .For { init: init.to_vec(), cond, update, body: body.to_vec() }
+    }
+    if !(st.mod_ir.exprs[uarg.at].kind is .Var(un) && un == ivar) || stmts_assign_var(st.mod_ir, body, ivar) {
+        return .For { init: init.to_vec(), cond, update, body: body.to_vec() }
+    }
+
+    // Track hoistable counted array loop (`i < arr.length` with no array push on `arr` in `body`).
+    if cmp_op == .Lt && st.mod_ir.exprs[cr.at].kind is .Len(arr_e) {
+        if st.mod_ir.exprs[arr_e.at].kind is .Var(aname) && !stmts_push_array(st.mod_ir, body, aname) {
+            st.stats.hoisted_loops += 1u32
+        }
+    }
+
+    // Build narrowed `T_I32` initializer and condition expressions.
+    let new_init = add_opt_expr(mut st, T_I32, .Int(init_i))
+    let new_cl = add_opt_expr(mut st, T_I32, .Var(ivar.clone()))
+    let bound_i32 = if st.mod_ir.exprs[cr.at].kind is .Num(bv) && bv.to_i32().to_f64() == bv {
+        add_opt_expr(mut st, T_I32, .Int(bv.to_i32()))
+    } else {
+        add_opt_expr(mut st, T_I32, .ToI32(cr))
+    }
+    let new_cond = add_opt_expr(mut st, T_BOOL, .Binary { op: cmp_op, left: new_cl, right: bound_i32 })
+
+    // Build `T_I32` update expression and rewrite non-index uses of `ivar` inside `body`.
+    let new_uarg = add_opt_expr(mut st, T_I32, .Var(ivar.clone()))
+    let new_upd = add_opt_expr(mut st, T_I32, .Update { inc: true, prefix: false, arg: new_uarg })
+    let new_body = wrap_i32_var_stmts(mut st, body, ivar)
+    st.stats.narrowed_i32 += 1u32
+    .For {
+        init: [.Let { name: ivar.clone(), ty: T_I32, init: new_init }]
+        cond: .Some(new_cond), update: .Some(new_upd), body: move new_body
+    }
+}
+
+/// stmts_assign_var reports whether any statement in `stmts` mutates local `vname`.
+priv fn stmts_assign_var(m: TirModule, stmts: [TirStmt], vname: str) -> bool {
+    for s in stmts {
+        let hit = match s {
+            .Let { init, .. } => expr_assigns_var(m, init, vname)
+            .Expr(e) | .Return(.Some(e)) => expr_assigns_var(m, e, vname)
+            .If { cond, yes, no } => expr_assigns_var(m, cond, vname) || stmts_assign_var(m, yes, vname) || stmts_assign_var(m, no, vname)
+            .For { init, cond, update, body } => {
+                stmts_assign_var(m, init, vname)
+                    || (if cond is .Some(c) { expr_assigns_var(m, c, vname) } else { false })
+                    || (if update is .Some(u) { expr_assigns_var(m, u, vname) } else { false })
+                    || stmts_assign_var(m, body, vname)
+            }
+            .ForOfArray { body, .. } | .ForOfMap { body, .. } | .Block(body) | .Multi(body) => stmts_assign_var(m, body, vname)
+            .While { cond, body } | .DoWhile { body, cond } => expr_assigns_var(m, cond, vname) || stmts_assign_var(m, body, vname)
+            _ => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// expr_assigns_var reports whether `eid` assigns to or updates local `vname`.
+priv fn expr_assigns_var(m: TirModule, eid: TirExprId, vname: str) -> bool {
+    match m.exprs[eid.at].kind {
+        .Assign { target, value, .. } => {
+            (m.exprs[target.at].kind is .Var(v) && v == vname) || expr_assigns_var(m, target, vname) || expr_assigns_var(m, value, vname)
+        }
+        .Update { arg, .. } => (m.exprs[arg.at].kind is .Var(v) && v == vname) || expr_assigns_var(m, arg, vname)
+        .Binary { left, right, .. } | .Logical { left, right, .. } | .IndexGet { obj: left, idx: right } => {
+            expr_assigns_var(m, left, vname) || expr_assigns_var(m, right, vname)
+        }
+        .Unary { arg, .. } | .FieldGet { obj: arg, .. } => expr_assigns_var(m, arg, vname)
+        .Cond { cond, yes, no } => expr_assigns_var(m, cond, vname) || expr_assigns_var(m, yes, vname) || expr_assigns_var(m, no, vname)
+        _ => false
+    }
+}
+
+/// stmts_push_array reports whether `stmts` calls `.push(...)` on array `aname`.
+priv fn stmts_push_array(m: TirModule, stmts: [TirStmt], aname: str) -> bool {
+    for s in stmts {
+        let hit = match s {
+            .Expr(e) => expr_pushes_array(m, e, aname)
+            .If { yes, no, .. } => stmts_push_array(m, yes, aname) || stmts_push_array(m, no, aname)
+            .For { body, .. } | .ForOfArray { body, .. } | .ForOfMap { body, .. } | .While { body, .. } | .DoWhile { body, .. }
+            | .Block(body) | .Multi(body) => stmts_push_array(m, body, aname)
+            _ => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// expr_pushes_array reports whether `eid` contains `ArrayPush` targeting `Var(aname)`.
+priv fn expr_pushes_array(m: TirModule, eid: TirExprId, aname: str) -> bool {
+    match m.exprs[eid.at].kind {
+        .ArrayPush { arr, val } => (m.exprs[arr.at].kind is .Var(v) && v == aname) || expr_pushes_array(m, val, aname)
+        _ => false
+    }
+}
+
+/// wrap_i32_var_stmts rewrites uses of narrowed `i32` counter `ivar` in `stmts`, keeping direct index uses as `i32`.
+priv fn wrap_i32_var_stmts(mut st: TirOptState, stmts: [TirStmt], ivar: str) -> Vec<TirStmt> {
+    let out: Vec<TirStmt> = []
+    for s in stmts { out.push(wrap_i32_var_stmt(mut st, s, ivar)) }
+    out
+}
+
+/// wrap_i32_var_stmt rewrites uses of narrowed `i32` counter `ivar` in one statement.
+priv fn wrap_i32_var_stmt(mut st: TirOptState, s: TirStmt, ivar: str) -> TirStmt {
+    match s {
+        .Empty | .Break | .Continue => s.clone()
+        .Let { name, ty, init } => .Let { name: name.clone(), ty, init: wrap_i32_var_expr(mut st, init, ivar, false) }
+        .Expr(e) => .Expr(wrap_i32_var_expr(mut st, e, ivar, false))
+        .Return(opt) => .Return(if opt is .Some(e) { .Some(wrap_i32_var_expr(mut st, e, ivar, false)) } else { .None })
+        .If { cond, yes, no } => {
+            .If {
+                cond: wrap_i32_var_expr(mut st, cond, ivar, false)
+                yes: wrap_i32_var_stmts(mut st, yes, ivar)
+                no: wrap_i32_var_stmts(mut st, no, ivar)
+            }
+        }
+        .For { init, cond, update, body } => {
+            .For {
+                init: wrap_i32_var_stmts(mut st, init, ivar)
+                cond: if cond is .Some(c) { .Some(wrap_i32_var_expr(mut st, c, ivar, false)) } else { .None }
+                update: if update is .Some(u) { .Some(wrap_i32_var_expr(mut st, u, ivar, false)) } else { .None }
+                body: wrap_i32_var_stmts(mut st, body, ivar)
+            }
+        }
+        .ForOfArray { item, elem_ty, arr, mutates_item, body } => {
+            .ForOfArray { item: item.clone(), elem_ty, arr: wrap_i32_var_expr(mut st, arr, ivar, false), mutates_item, body: wrap_i32_var_stmts(mut st, body, ivar) }
+        }
+        .ForOfMap { key_name, val_name, key_ty, val_ty, map, body } => {
+            .ForOfMap {
+                key_name: key_name.clone(), val_name: val_name.clone(), key_ty, val_ty
+                map: wrap_i32_var_expr(mut st, map, ivar, false)
+                body: wrap_i32_var_stmts(mut st, body, ivar)
+            }
+        }
+        .While { cond, body } => .While { cond: wrap_i32_var_expr(mut st, cond, ivar, false), body: wrap_i32_var_stmts(mut st, body, ivar) }
+        .DoWhile { body, cond } => .DoWhile { body: wrap_i32_var_stmts(mut st, body, ivar), cond: wrap_i32_var_expr(mut st, cond, ivar, false) }
+        .Block(list) => .Block(wrap_i32_var_stmts(mut st, list, ivar))
+        .Multi(list) => .Multi(wrap_i32_var_stmts(mut st, list, ivar))
+    }
+}
+
+/// wrap_i32_var_expr keeps `ivar` as `T_I32` in index positions (`allow_i32`) and wraps `f64` contexts with `ToF64`.
+priv fn wrap_i32_var_expr(mut st: TirOptState, eid: TirExprId, ivar: str, allow_i32: bool) -> TirExprId {
+    let e = st.mod_ir.exprs[eid.at].clone()
+    let ty = e.ty
+    match e.kind {
+        .Var(v) => {
+            if v == ivar {
+                let raw = add_opt_expr(mut st, T_I32, .Var(v.clone()))
+                if allow_i32 { return raw }
+                return add_opt_expr(mut st, T_F64, .ToF64(raw))
+            }
+            eid
+        }
+        .IndexGet { obj, idx } => {
+            let o = wrap_i32_var_expr(mut st, obj, ivar, false)
+            let ix = wrap_i32_var_expr(mut st, idx, ivar, true)
+            add_opt_expr(mut st, ty, .IndexGet { obj: o, idx: ix })
+        }
+        .Unary { op, arg } => add_opt_expr(mut st, ty, .Unary { op, arg: wrap_i32_var_expr(mut st, arg, ivar, false) })
+        .ToF64(arg) => add_opt_expr(mut st, ty, .ToF64(wrap_i32_var_expr(mut st, arg, ivar, true)))
+        .ToI32(arg) => add_opt_expr(mut st, ty, .ToI32(wrap_i32_var_expr(mut st, arg, ivar, false)))
+        .Binary { op, left, right } => {
+            let bit = op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr
+            let l = wrap_i32_var_expr(mut st, left, ivar, bit)
+            let r = wrap_i32_var_expr(mut st, right, ivar, bit)
+            add_opt_expr(mut st, ty, .Binary { op, left: l, right: r })
+        }
+        .Logical { op, left, right } => {
+            let l = wrap_i32_var_expr(mut st, left, ivar, false)
+            let r = wrap_i32_var_expr(mut st, right, ivar, false)
+            add_opt_expr(mut st, ty, .Logical { op, left: l, right: r })
+        }
+        .Assign { op, target, value } => {
+            let is_self = st.mod_ir.exprs[target.at].kind is .Var(v) && v == ivar
+            let t = wrap_i32_var_expr(mut st, target, ivar, is_self)
+            let v = wrap_i32_var_expr(mut st, value, ivar, is_self)
+            add_opt_expr(mut st, if is_self { T_I32 } else { ty }, .Assign { op, target: t, value: v })
+        }
+        .Cond { cond, yes, no } => {
+            let c = wrap_i32_var_expr(mut st, cond, ivar, false)
+            let y = wrap_i32_var_expr(mut st, yes, ivar, false)
+            let n = wrap_i32_var_expr(mut st, no, ivar, false)
+            add_opt_expr(mut st, ty, .Cond { cond: c, yes: y, no: n })
+        }
+        .NewStruct { struct_id, fields } => {
+            let out: Vec<TirFieldInit> = [
+                TirFieldInit { name: fi.name.clone(), value: wrap_i32_var_expr(mut st, fi.value, ivar, false) }
+                for fi in fields
+            ]
+            add_opt_expr(mut st, ty, .NewStruct { struct_id, fields: move out })
+        }
+        .NewArray { elem_ty, items } => {
+            let out: Vec<TirExprId> = [wrap_i32_var_expr(mut st, it, ivar, false) for it in items]
+            add_opt_expr(mut st, ty, .NewArray { elem_ty, items: move out })
+        }
+        .NewBytes(n) => add_opt_expr(mut st, ty, .NewBytes(wrap_i32_var_expr(mut st, n, ivar, false)))
+        .FieldGet { obj, struct_id, field } => {
+            add_opt_expr(mut st, ty, .FieldGet { obj: wrap_i32_var_expr(mut st, obj, ivar, false), struct_id, field: field.clone() })
+        }
+        .Len(obj) => add_opt_expr(mut st, ty, .Len(wrap_i32_var_expr(mut st, obj, ivar, false)))
+        .Call { func_id, args } => {
+            let out: Vec<TirExprId> = [wrap_i32_var_expr(mut st, a, ivar, false) for a in args]
+            add_opt_expr(mut st, ty, .Call { func_id, args: move out })
+        }
+        .ImportCall { import_id, args } => {
+            let out: Vec<TirExprId> = [wrap_i32_var_expr(mut st, a, ivar, false) for a in args]
+            add_opt_expr(mut st, ty, .ImportCall { import_id, args: move out })
+        }
+        .MethodCall { obj, func_id, args } => {
+            let o = wrap_i32_var_expr(mut st, obj, ivar, false)
+            let out: Vec<TirExprId> = [wrap_i32_var_expr(mut st, a, ivar, false) for a in args]
+            add_opt_expr(mut st, ty, .MethodCall { obj: o, func_id, args: move out })
+        }
+        .ArrayPush { arr, val } => {
+            let a = wrap_i32_var_expr(mut st, arr, ivar, false)
+            let v = wrap_i32_var_expr(mut st, val, ivar, false)
+            add_opt_expr(mut st, ty, .ArrayPush { arr: a, val: v })
+        }
+        .ArrayFilter { arr, elem_ty, param, body } => {
+            let a = wrap_i32_var_expr(mut st, arr, ivar, false)
+            let b = wrap_i32_var_expr(mut st, body, ivar, false)
+            add_opt_expr(mut st, ty, .ArrayFilter { arr: a, elem_ty, param: param.clone(), body: b })
+        }
+        .ArraySome { arr, elem_ty, param, body } => {
+            let a = wrap_i32_var_expr(mut st, arr, ivar, false)
+            let b = wrap_i32_var_expr(mut st, body, ivar, false)
+            add_opt_expr(mut st, ty, .ArraySome { arr: a, elem_ty, param: param.clone(), body: b })
+        }
+        .ArrayMap { arr, elem_ty, out_ty, param, body } => {
+            let a = wrap_i32_var_expr(mut st, arr, ivar, false)
+            let b = wrap_i32_var_expr(mut st, body, ivar, false)
+            add_opt_expr(mut st, ty, .ArrayMap { arr: a, elem_ty, out_ty, param: param.clone(), body: b })
+        }
+        .ArrayJoin { arr, sep } => {
+            let a = wrap_i32_var_expr(mut st, arr, ivar, false)
+            let sp = wrap_i32_var_expr(mut st, sep, ivar, false)
+            add_opt_expr(mut st, ty, .ArrayJoin { arr: a, sep: sp })
+        }
+        .MapGet { map, key, val_ty } => {
+            let mp = wrap_i32_var_expr(mut st, map, ivar, false)
+            let k = wrap_i32_var_expr(mut st, key, ivar, false)
+            add_opt_expr(mut st, ty, .MapGet { map: mp, key: k, val_ty })
+        }
+        .MapSet { map, key, val } => {
+            let mp = wrap_i32_var_expr(mut st, map, ivar, false)
+            let k = wrap_i32_var_expr(mut st, key, ivar, false)
+            let v = wrap_i32_var_expr(mut st, val, ivar, false)
+            add_opt_expr(mut st, ty, .MapSet { map: mp, key: k, val: v })
+        }
+        .MathCall { name, args } => {
+            let out: Vec<TirExprId> = [wrap_i32_var_expr(mut st, a, ivar, false) for a in args]
+            add_opt_expr(mut st, ty, .MathCall { name: name.clone(), args: move out })
+        }
+        .JsonStringify(arg) => add_opt_expr(mut st, ty, .JsonStringify(wrap_i32_var_expr(mut st, arg, ivar, false)))
+        .Template { quasis, parts } => {
+            let out: Vec<TirExprId> = [wrap_i32_var_expr(mut st, p, ivar, false) for p in parts]
+            add_opt_expr(mut st, ty, .Template { quasis: quasis.clone(), parts: move out })
+        }
+        .ConsoleLog(args) => {
+            let out: Vec<TirExprId> = [wrap_i32_var_expr(mut st, a, ivar, false) for a in args]
+            add_opt_expr(mut st, ty, .ConsoleLog(move out))
+        }
+        .ToFixed { val, digits } => {
+            let v = wrap_i32_var_expr(mut st, val, ivar, false)
+            let d = wrap_i32_var_expr(mut st, digits, ivar, false)
+            add_opt_expr(mut st, ty, .ToFixed { val: v, digits: d })
+        }
+        _ => eid
+    }
+}
+
+/// narrow_int_locals_stmts narrows `let x: f64 = int` locals whose writes are all exact 32-bit integers.
+priv fn narrow_int_locals_stmts(mut st: TirOptState, stmts: [TirStmt]) -> Vec<TirStmt> {
+    // Flatten `Multi` declarations so `let a = 0, b = 0;` exposes sibling statements for narrowing.
+    let cur: Vec<TirStmt> = []
+    for s in stmts {
+        if s is .Multi(list) {
+            for sub in list { cur.push(sub.clone()) }
+        } else {
+            cur.push(s.clone())
+        }
+    }
+    let i: u64 = 0
+    while i < cur.len() {
+        let cand: Option<(str, i32)> = match cur[i] {
+            .Let { name, ty, init, .. } => {
+                if ty == T_F64 {
+                    if exact_i32_lit(st.mod_ir, init) is .Some(v) { .Some((name.clone(), v)) } else { .None }
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        if cand is .Some((vname, init_v)) {
+            let rest: Vec<TirStmt> = [cur[j].clone() for j in (i + 1)..cur.len()]
+            if can_narrow_int_local(st.mod_ir, rest, vname) {
+                let ninit = add_opt_expr(mut st, T_I32, .Int(init_v))
+                cur[i] = .Let { name: vname.clone(), ty: T_I32, init: ninit }
+                let wrapped = wrap_i32_var_stmts(mut st, rest, vname)
+                for j in 0..wrapped.len() { cur[i + 1 + j] = wrapped[j].clone() }
+                st.stats.narrowed_i32 += 1u32
+            }
+        }
+        i += 1
+    }
+    cur
+}
+
+/// exact_i32_lit returns `Some(v)` when `eid` is an `f64` literal representing an exact signed 32-bit integer.
+priv fn exact_i32_lit(m: TirModule, eid: TirExprId) -> Option<i32> {
+    let .Num(n) = m.exprs[eid.at].kind else { return .None }
+    if n >= -2147483648.0 && n <= 2147483647.0 && n == n.to_i32().to_f64() {
+        return .Some(n.to_i32())
+    }
+    .None
+}
+
+/// can_narrow_int_local checks that every write to `vname` in `stmts` stays within exact `i32` semantics.
+priv fn can_narrow_int_local(m: TirModule, stmts: [TirStmt], vname: str) -> bool {
+    // Walk `stmts` collecting read/write patterns for `vname`.
+    let saw_write = false
+    let ok = true
+    let only_shift_reads = true
+    let has_add_assign = false
+    check_int_local_stmts(m, stmts, vname, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+    ok && saw_write && (!has_add_assign || only_shift_reads)
+}
+
+/// check_int_local_stmts scans `stmts` for all reads and writes of `vname`.
+priv fn check_int_local_stmts(
+    m: TirModule, stmts: [TirStmt], vname: str, mut saw_write: bool, mut ok: bool, mut only_shift_reads: bool, mut has_add_assign: bool
+) {
+    for s in stmts {
+        if !ok { return }
+        match s {
+            .Let { name, init, .. } => {
+                check_int_local_expr(m, init, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+                if name == vname { ok = false; return }
+            }
+            .Expr(e) => check_int_local_expr(m, e, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            .Return(.Some(e)) => check_int_local_expr(m, e, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            .If { cond, yes, no } => {
+                check_int_local_expr(m, cond, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+                check_int_local_stmts(m, yes, vname, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+                check_int_local_stmts(m, no, vname, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            }
+            .While { cond, body } | .DoWhile { body, cond } => {
+                check_int_local_expr(m, cond, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+                check_int_local_stmts(m, body, vname, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            }
+            .For { init, cond, update, body } => {
+                check_int_local_stmts(m, init, vname, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+                if cond is .Some(c) { check_int_local_expr(m, c, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign) }
+                if update is .Some(u) { check_int_local_expr(m, u, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign) }
+                check_int_local_stmts(m, body, vname, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            }
+            .ForOfArray { arr, body, .. } => {
+                check_int_local_expr(m, arr, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+                check_int_local_stmts(m, body, vname, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            }
+            .ForOfMap { map, body, .. } => {
+                check_int_local_expr(m, map, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+                check_int_local_stmts(m, body, vname, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            }
+            .Block(list) | .Multi(list) => check_int_local_stmts(m, list, vname, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            _ => {}
+        }
+    }
+}
+
+/// expr_produces_exact_i32 reports whether `eid` always evaluates to an exact signed 32-bit integer.
+priv fn expr_produces_exact_i32(m: TirModule, eid: TirExprId) -> bool {
+    match m.exprs[eid.at].kind {
+        .Int(_) => true
+        .Num(_) => exact_i32_lit(m, eid) is .Some(_)
+        .Binary { op, .. } => op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr
+        .Unary { op: .BitNot, .. } => true
+        .IndexGet { obj, .. } => m.types[m.exprs[obj.at].ty.at] is .Bytes
+        .Len(_) => true
+        _ => false
+    }
+}
+
+/// check_int_local_expr checks reads and assignments to `vname` inside `eid`.
+priv fn check_int_local_expr(
+    m: TirModule, eid: TirExprId, vname: str, in_shift_rhs: bool,
+    mut saw_write: bool, mut ok: bool, mut only_shift_reads: bool, mut has_add_assign: bool
+) {
+    if !ok { return }
+    match m.exprs[eid.at].kind {
+        .Var(v) => {
+            if v == vname && !in_shift_rhs { only_shift_reads = false }
+        }
+        .Update { arg, .. } => {
+            if m.exprs[arg.at].kind is .Var(v) && v == vname { ok = false; return }
+            check_int_local_expr(m, arg, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+        }
+        .Assign { op, target, value } => {
+            if m.exprs[target.at].kind is .Var(v) && v == vname {
+                saw_write = true
+                let valid = match op {
+                    .Plain => expr_produces_exact_i32(m, value)
+                    .Binary(.BitOr | .BitAnd | .BitXor | .Shl | .Shr) => true
+                    .Binary(.Add) => {
+                        if exact_i32_lit(m, value) is .Some(d) && d >= 0 && d <= 31 {
+                            has_add_assign = true
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false
+                }
+                if !valid { ok = false; return }
+                check_int_local_expr(m, value, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+                return
+            }
+            check_int_local_expr(m, target, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            check_int_local_expr(m, value, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+        }
+        .Binary { op, left, right } => {
+            check_int_local_expr(m, left, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            let is_shift = op is .Shl | .Shr | .UShr
+            check_int_local_expr(m, right, vname, is_shift, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+        }
+        .Unary { arg, .. } | .ToF64(arg) | .ToI32(arg) | .FieldGet { obj: arg, .. } | .Len(arg) | .NewBytes(arg) | .JsonStringify(arg) => {
+            check_int_local_expr(m, arg, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+        }
+        .Logical { left, right, .. } | .IndexGet { obj: left, idx: right } | .ArrayPush { arr: left, val: right }
+        | .ArrayJoin { arr: left, sep: right } | .MapGet { map: left, key: right, .. } | .ToFixed { val: left, digits: right } => {
+            check_int_local_expr(m, left, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            check_int_local_expr(m, right, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+        }
+        .Cond { cond, yes, no } => {
+            check_int_local_expr(m, cond, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            check_int_local_expr(m, yes, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            check_int_local_expr(m, no, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+        }
+        .MapSet { map, key, val } => {
+            check_int_local_expr(m, map, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            check_int_local_expr(m, key, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            check_int_local_expr(m, val, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+        }
+        .NewStruct { fields, .. } => {
+            for fi in fields { check_int_local_expr(m, fi.value, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign) }
+        }
+        .NewArray { items, .. } | .Call { args: items, .. } | .ImportCall { args: items, .. }
+        | .MathCall { args: items, .. } | .ConsoleLog(items) => {
+            for a in items { check_int_local_expr(m, a, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign) }
+        }
+        .MethodCall { obj, args, .. } => {
+            check_int_local_expr(m, obj, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            for a in args { check_int_local_expr(m, a, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign) }
+        }
+        .ArrayFilter { arr, body, .. } | .ArraySome { arr, body, .. } | .ArrayMap { arr, body, .. } => {
+            check_int_local_expr(m, arr, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+            check_int_local_expr(m, body, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign)
+        }
+        .Template { parts, .. } => {
+            for p in parts { check_int_local_expr(m, p, vname, false, mut saw_write, mut ok, mut only_shift_reads, mut has_add_assign) }
+        }
+        _ => {}
+    }
+}

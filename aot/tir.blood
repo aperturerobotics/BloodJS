@@ -87,6 +87,8 @@ pub struct TirFunc {
     pub dyn_count: u32 = 0
     /// Whether any parameter has a default-value initializer or destructuring pattern.
     pub has_complex_params: bool = false
+    /// Whether `compile/resolve.blood` reports that this function captures outer lexical bindings.
+    pub has_captures: bool = false
     /// Body statements.
     pub body: Vec<TirStmt>
 }
@@ -213,6 +215,10 @@ pub enum TirExprKind {
     ToFixed { val: TirExprId, digits: TirExprId }
     /// Reference/element identity comparison `a === b` or `a !== b` on loop items.
     IdentityEq { left: str, right: str, is_ne: bool }
+    /// Explicit `i32` to `f64` conversion emitted by TIR integer narrowing.
+    ToF64(TirExprId)
+    /// Explicit `f64` to `i32` conversion emitted by TIR integer narrowing.
+    ToI32(TirExprId)
     /// Dynamic fallback marker for expressions that cannot be statically specialized.
     DynUnsupported(str)
 }
@@ -274,10 +280,16 @@ priv struct TirLower {
     loop_items: Map<str, str>
     /// Counter for anonymous record structs.
     anon_seq: u32
+    /// Optional lexical resolution from `compile/resolve.blood` for `SymId` scoping and capture flags.
+    res: Option<Resolution>
+    /// Canonical TIR variable name assigned to each resolved `SymId.at`.
+    sym_names: Map<u32, str>
+    /// Count of distinct `SymId`s that have claimed each base source identifier.
+    used_names: Map<str, u32>
 }
 
 /// Creates a fresh [[TirLower]] with fixed primitive types registered at 0..7.
-priv fn new_tir_lower() -> TirLower {
+priv fn new_tir_lower(move res: Option<Resolution>) -> TirLower {
     let types: Vec<TirType> = [.Dyn, .Void, .Bool, .I32, .F64, .Str, .Bytes]
     TirLower {
         out: TirModule { types, exprs: [], structs: [], imports: [], funcs: [], top_stmts: [], dyn_count: 0 }
@@ -289,7 +301,32 @@ priv fn new_tir_lower() -> TirLower {
         this_struct: .None
         loop_items: Map.new()
         anon_seq: 0
+        res: move res
+        sym_names: Map.new()
+        used_names: Map.new()
     }
+}
+
+/// Returns the canonical TIR variable name for identifier expression `eid`, disambiguating shadowed `SymId`s per function.
+priv fn resolved_var_name(mut l: TirLower, ast: Ast, eid: ExprId, base: str) -> str {
+    let .Some(res) = l.res else { return base.clone() }
+    if eid.at.to_u64() >= res.idents.len() { return base.clone() }
+    let .Some(sym) = res.idents[eid.at] else { return base.clone() }
+    if l.sym_names.get_cloned(sym.at) is .Some(existing) { return existing }
+    let func_id = res.syms[sym.at].func.at
+    let scope_key = "$func_id:$base"
+    let count = l.used_names.get_cloned(scope_key) ?? 0u32
+    let chosen = if count == 0u32 { base.clone() } else { "${base}__s${sym.at}" }
+    l.used_names.insert(scope_key, count + 1u32)
+    l.sym_names.insert(sym.at, chosen.clone())
+    chosen
+}
+
+/// Returns whether function `fid` captures any outer lexical binding according to `l.res`.
+priv fn func_has_captures(l: TirLower, fid: FuncId) -> bool {
+    let .Some(res) = l.res else { return false }
+    if fid.at.to_u64() >= res.funcs.len() { return false }
+    res.funcs[fid.at].captures.len() > 0
 }
 
 /// Interns a compound [[TirType]] in `l.out.types`.
@@ -352,7 +389,9 @@ priv fn tir_is_num(m: TirModule, ty: TirTypeId) -> bool {
 
 /// Lowers a typed [[Ast]] (from [[parse_typed]]) into a [[TirModule]].
 pub fn lower_tir(ast: Ast) -> TirModule {
-    let l = new_tir_lower()
+    let kind: SourceKind = if ast.exports.len() > 0 { .Module } else { .Program }
+    let res: Option<Resolution> = (try resolve(ast, MAX_NESTING, kind)).ok()
+    let l = new_tir_lower(move res)
     let prog = ast.func(ast.program)
 
     // Pass 1: pre-register class and interface struct names.
@@ -654,8 +693,9 @@ priv fn register_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
                     if !(ast.exprs[pe.at] is .Ident(_)) { has_complex = true }
                 }
                 let exp = exports.get_cloned(name)
+                let caps = func_has_captures(l, fid)
                 l.func_by_name.insert(name.clone(), idx)
-                l.out.funcs.push(TirFunc { name: name.clone(), blood_name: "js_${blood_ident(name)}", export_name: exp, owner_struct: .None, params: move params, ret, has_complex_params: has_complex, body: [] })
+                l.out.funcs.push(TirFunc { name: name.clone(), blood_name: "js_${blood_ident(name)}", export_name: exp, owner_struct: .None, params: move params, ret, has_complex_params: has_complex, has_captures: caps, body: [] })
             }
             .Class(cid) => {
                 let .Some(cnid) = ast.classes[cid.at].name else { continue }
@@ -690,7 +730,8 @@ priv fn collect_params(mut l: TirLower, ast: Ast, fid: FuncId) -> Vec<TirParam> 
     let f = ast.func(fid)
     for pe in f.params {
         let bare = ast.bare(pe)
-        let pname = if ast.exprs[bare.at] is .Ident(nid) { ast.name(nid).to_owned() } else { "_p" }
+        let raw_name = if ast.exprs[bare.at] is .Ident(nid) { ast.name(nid).to_owned() } else { "_p" }
+        let pname = resolved_var_name(mut l, ast, bare, raw_name)
         let pty = if ast.type_info.decl_types.get_cloned(bare.at) is .Some(tid) {
             resolve_type(mut l, ast, tid)
         } else {
@@ -960,7 +1001,7 @@ pub fn hybrid_native_funcs(m: TirModule) -> Vec<u32> {
         let is_bytes0 = f.params.len() > 0 && f.params.len() <= 3 && f.params[0].ty == T_BYTES
         let has_struct = false
         for p in f.params { if is_f64_copy_struct(m, p.ty) { has_struct = true } }
-        let good = f.dyn_count == 0u32 && !f.has_complex_params && f.owner_struct is .None && f.export_name is .None
+        let good = f.dyn_count == 0u32 && !f.has_complex_params && !f.has_captures && f.owner_struct is .None && f.export_name is .None
             && f.params.len() <= 4 && f.body.len() > 0 && !(is_bytes0 && has_struct)
             && (f.ret == T_F64 || f.ret == T_I32 || f.ret == T_BOOL)
             && (f.body[f.body.len() - 1] is .Return(.Some(_)))
@@ -1089,7 +1130,8 @@ priv fn lower_stmt(mut l: TirLower, ast: Ast, sid: StmtId) -> TirStmt {
             let stmts: Vec<TirStmt> = []
             for d in list {
                 let bare = ast.bare(d.target)
-                let vname = if ast.exprs[bare.at] is .Ident(nid) { ast.name(nid).to_owned() } else { "_tmp" }
+                let raw_name = if ast.exprs[bare.at] is .Ident(nid) { ast.name(nid).to_owned() } else { "_tmp" }
+                let vname = resolved_var_name(mut l, ast, bare, raw_name)
                 let ann: Option<TirTypeId> = if ast.type_info.decl_types.get_cloned(bare.at) is .Some(tid) {
                     .Some(resolve_type(mut l, ast, tid))
                 } else {
@@ -1150,8 +1192,9 @@ priv fn lower_for_of(mut l: TirLower, ast: Ast, target: ExprId, object: ExprId, 
     let obj_ty = l.out.exprs[obj_id.at].ty
     match l.out.types[obj_ty.at] {
         .Array(elem_ty) => {
-            let item = if ast.exprs[target.at] is .Ident(nid) { ast.name(nid).to_owned() } else { "_item" }
-            let mutates = stmt_mutates_name(ast, body, item)
+            let raw_item = if ast.exprs[target.at] is .Ident(nid) { ast.name(nid).to_owned() } else { "_item" }
+            let item = resolved_var_name(mut l, ast, target, raw_item)
+            let mutates = stmt_mutates_name(ast, body, raw_item)
             let saved = l.vars.clone()
             l.vars.insert(item.clone(), elem_ty)
             let b = lower_stmt_list(mut l, ast, body)
@@ -1162,8 +1205,12 @@ priv fn lower_for_of(mut l: TirLower, ast: Ast, target: ExprId, object: ExprId, 
             let key_name: Option<str> = .None
             let val_name: Option<str> = .None
             if ast.exprs[target.at] is .Array(elems) {
-                if elems.len() > 0 && ast.exprs[elems[0].at] is .Ident(kn) { key_name = .Some(ast.name(kn).to_owned()) }
-                if elems.len() > 1 && ast.exprs[elems[1].at] is .Ident(vn) { val_name = .Some(ast.name(vn).to_owned()) }
+                if elems.len() > 0 && ast.exprs[elems[0].at] is .Ident(kn) {
+                    key_name = .Some(resolved_var_name(mut l, ast, elems[0], ast.name(kn).to_owned()))
+                }
+                if elems.len() > 1 && ast.exprs[elems[1].at] is .Ident(vn) {
+                    val_name = .Some(resolved_var_name(mut l, ast, elems[1], ast.name(vn).to_owned()))
+                }
             }
             let saved = l.vars.clone()
             if key_name is .Some(kn) { l.vars.insert(kn.clone(), key_ty) }
@@ -1192,7 +1239,8 @@ priv fn lower_expr(mut l: TirLower, ast: Ast, eid: ExprId, expected: Option<TirT
             add_tir_expr(mut l, T_DYN, .This)
         }
         .Ident(nid) => {
-            let name = ast.name(nid).to_owned()
+            let raw = ast.name(nid).to_owned()
+            let name = resolved_var_name(mut l, ast, eid, raw)
             let ty = l.vars.get_cloned(name) ?? T_DYN
             add_tir_expr(mut l, ty, .Var(name))
         }
@@ -1307,7 +1355,26 @@ priv fn lower_object_literal(mut l: TirLower, ast: Ast, props: [Prop], expected:
                 }
             }
             match found_sid {
-                .Some(s) => s
+                .Some(s) => {
+                    // Upgrade any unresolved `T_DYN` field types discovered in earlier inference passes.
+                    let upgraded = false
+                    for fi in 0..anon_fields.len() {
+                        let cur_ty = l.out.structs[s].fields[fi].ty
+                        let new_ty = anon_fields[fi].ty
+                        let cur_dyn_arr = if l.out.types[cur_ty.at] is .Array(et) { et == T_DYN } else { false }
+                        let new_conc_arr = if l.out.types[new_ty.at] is .Array(et) { et != T_DYN } else { false }
+                        if (cur_ty == T_DYN && new_ty != T_DYN) || (cur_dyn_arr && new_conc_arr) {
+                            l.out.structs[s].fields[fi].ty = new_ty
+                            upgraded = true
+                        }
+                    }
+                    if upgraded {
+                        let copy = true
+                        for f in l.out.structs[s].fields { if !tir_is_copy(l.out, f.ty) { copy = false } }
+                        l.out.structs[s].is_copy = copy
+                    }
+                    s
+                }
                 .None => {
                     let s = l.out.structs.len().to_u32()
                     let seq = l.anon_seq
@@ -1318,6 +1385,17 @@ priv fn lower_object_literal(mut l: TirLower, ast: Ast, props: [Prop], expected:
                     s
                 }
             }
+        }
+    }
+    // Patch empty `NewArray { elem_ty: T_DYN }` field initializers with the converged struct field element type.
+    for fi in 0..inits.len() {
+        let .Some(fty) = find_struct_field(l.out, sid, inits[fi].name) else { continue }
+        let et_opt: Option<TirTypeId> = if l.out.types[fty.at] is .Array(et) && et != T_DYN { .Some(et) } else { .None }
+        let .Some(et) = et_opt else { continue }
+        let val_at = inits[fi].value.at
+        let cur_kind = l.out.exprs[val_at].kind.clone()
+        if cur_kind is .NewArray { elem_ty, items } && elem_ty == T_DYN {
+            l.out.exprs[val_at] = TirExpr { ty: fty, kind: .NewArray { elem_ty: et, items } }
         }
     }
     let st_ty = add_tir_type(mut l, .Struct(sid))
@@ -1534,7 +1612,11 @@ priv fn lower_array_hof(mut l: TirLower, ast: Ast, arr: TirExprId, arr_ast: Expr
         l.out.dyn_count += 1
         return add_tir_expr(mut l, T_DYN, .DynUnsupported(kind.clone()))
     }
-    let pname = if cf.params.len() > 0 && ast.exprs[cf.params[0].at] is .Ident(pn) { ast.name(pn).to_owned() } else { "_el" }
+    let pname = if cf.params.len() > 0 && ast.exprs[cf.params[0].at] is .Ident(pn) {
+        resolved_var_name(mut l, ast, cf.params[0], ast.name(pn).to_owned())
+    } else {
+        "_el"
+    }
     let arr_key = expr_source_key(ast, arr_ast)
     let saved_vars = l.vars.clone()
     let saved_items = l.loop_items.clone()

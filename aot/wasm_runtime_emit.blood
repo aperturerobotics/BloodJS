@@ -1,0 +1,1066 @@
+/// Embedded pure-WebAssembly runtime helpers emitted lazily by `aot/wasm_direct.blood`
+/// (`caps: []`): bump allocator with dynamic `memory.grow`, dynamic array push/grow,
+/// exact range-reduced `sin`/`cos`, UTF-8 string concatenation and number formatting,
+/// open-addressed linear-memory `Map`, and optional WASI `fd_write`/`clock_time_get`.
+namespace js
+
+/// WasmRuntimeFns records the global Wasm function and global indices of lazily emitted helpers.
+priv struct WasmRuntimeFns {
+    /// hp_global is the mutable `i32` bump-allocator cursor global index.
+    priv hp_global: u32
+    /// epoch_global is the mutable `i32` persistent-growth counter global index.
+    priv epoch_global: u32
+    /// watermark_global is the active loop-reclaim heap watermark address (0 when inactive).
+    priv watermark_global: u32
+    /// alloc_fn is the `$alloc(bytes: i32) -> i32` function index.
+    priv alloc_fn: u32
+    /// arr_new_fn is the `$arr_new(cap: i32, stride: i32) -> i32` function index.
+    priv arr_new_fn: u32
+    /// arr_push_fn is the `$arr_push_slot(arr: i32, stride: i32) -> i32` function index.
+    priv arr_push_fn: u32
+    /// sin_fn is the `$js_sin(x: f64) -> f64` function index.
+    priv sin_fn: u32
+    /// cos_fn is the `$js_cos(x: f64) -> f64` function index.
+    priv cos_fn: u32
+    /// str_concat_fn is the `$js_str_concat(a: i32, b: i32) -> i32` function index.
+    priv str_concat_fn: u32
+    /// fmt_num_fn is the `$js_fmt_num(x: f64) -> i32` function index.
+    priv fmt_num_fn: u32
+    /// to_fixed_fn is the `$js_to_fixed(x: f64, digits: f64) -> i32` function index.
+    priv to_fixed_fn: u32
+    /// map_new_fn is the `$map_new() -> i32` function index.
+    priv map_new_fn: u32
+    /// map_get_fn is the `$map_get(m: i32, key: i64) -> (f64, i32)` function index.
+    priv map_get_fn: u32
+    /// map_set_fn is the `$map_set(m: i32, key: i64, val: f64)` function index.
+    priv map_set_fn: u32
+    /// log_fn is the `$js_log(str_ptr: i32)` function index.
+    priv log_fn: u32
+    /// now_ms_fn is the `$js_now_ms() -> f64` function index.
+    priv now_ms_fn: u32
+    /// fd_write_imp is the optional WASI `fd_write` import function index.
+    priv fd_write_imp: Option<u32>
+    /// clock_get_imp is the optional WASI `clock_time_get` import function index.
+    priv clock_get_imp: Option<u32>
+}
+
+/// WasmRuntimeNeeds tracks which optional runtime helpers a [[TirModule]] actually references.
+@derive(Copy)
+priv struct WasmRuntimeNeeds {
+    /// needs_alloc is true when any heap allocation is emitted.
+    priv needs_alloc: bool = false
+    /// needs_arr is true when any dynamic array or bytes helper is emitted.
+    priv needs_arr: bool = false
+    /// needs_trig is true when `Math.sin` or `Math.cos` is called.
+    priv needs_trig: bool = false
+    /// needs_str is true when string formatting, concat, template, JSON, or logging is used.
+    priv needs_str: bool = false
+    /// needs_map is true when any `Map` operation is used.
+    priv needs_map: bool = false
+    /// needs_log is true when `console.log` is used.
+    priv needs_log: bool = false
+    /// needs_clock is true when `performance.now()` is used.
+    priv needs_clock: bool = false
+}
+
+/// reserve_wasi_imports registers optional WASI `fd_write` and `clock_time_get` imports on `b`.
+priv fn reserve_wasi_imports(mut b: WasmModuleBuilder, wasi: bool, needs: WasmRuntimeNeeds) -> (Option<u32>, Option<u32>) {
+    // Emit WASI imports only when WASI mode is requested and the module uses stdio or clock.
+    let fdw: Option<u32> = .None
+    let clk: Option<u32> = .None
+    if !wasi { return (fdw, clk) }
+    if needs.needs_log {
+        let ty = b.add_type([WASM_I32, WASM_I32, WASM_I32, WASM_I32], [WASM_I32])
+        fdw = .Some(b.add_import_func("wasi_snapshot_preview1", "fd_write", ty))
+    }
+    if needs.needs_clock {
+        let ty = b.add_type([WASM_I32, WASM_I64, WASM_I32], [WASM_I32])
+        clk = .Some(b.add_import_func("wasi_snapshot_preview1", "clock_time_get", ty))
+    }
+    (fdw, clk)
+}
+
+/// emit_wasm_runtime_helpers emits only the needed runtime helpers onto `b` and returns their indices.
+priv fn emit_wasm_runtime_helpers(
+    mut b: WasmModuleBuilder, needs: WasmRuntimeNeeds, heap_base: i32, fd_write_imp: Option<u32>, clock_get_imp: Option<u32>
+) -> WasmRuntimeFns {
+    // Create the bump cursor, persistent-growth epoch, and loop watermark globals when heap helpers are needed.
+    let need_heap = needs.needs_alloc || needs.needs_arr || needs.needs_str || needs.needs_map
+    let hp_global = if need_heap { b.add_global_i32(true, heap_base) } else { 0u32 }
+    let epoch_global = if need_heap { b.add_global_i32(true, 0i32) } else { 0u32 }
+    let watermark_global = if need_heap { b.add_global_i32(true, 0i32) } else { 0u32 }
+    let rt = WasmRuntimeFns {
+        hp_global, epoch_global, watermark_global, alloc_fn: 0u32, arr_new_fn: 0u32, arr_push_fn: 0u32
+        sin_fn: 0u32, cos_fn: 0u32, str_concat_fn: 0u32, fmt_num_fn: 0u32, to_fixed_fn: 0u32
+        map_new_fn: 0u32, map_get_fn: 0u32, map_set_fn: 0u32, log_fn: 0u32, now_ms_fn: 0u32
+        fd_write_imp, clock_get_imp
+    }
+
+    // Emit bump allocator and array helpers when referenced.
+    if need_heap { rt.alloc_fn = emit_rt_alloc(mut b, hp_global) }
+    if needs.needs_arr {
+        rt.arr_new_fn = emit_rt_arr_new(mut b, rt.alloc_fn)
+        rt.arr_push_fn = emit_rt_arr_push_slot(mut b, rt.alloc_fn, epoch_global, watermark_global)
+    }
+
+    // Emit pure-Wasm trig, string, Map, and WASI I/O helpers only when referenced.
+    if needs.needs_trig {
+        rt.sin_fn = emit_rt_sin(mut b)
+        rt.cos_fn = emit_rt_cos(mut b, rt.sin_fn)
+    }
+    if needs.needs_str {
+        rt.str_concat_fn = emit_rt_str_concat(mut b, rt.alloc_fn)
+        rt.fmt_num_fn = emit_rt_fmt_num(mut b, rt.alloc_fn)
+        rt.to_fixed_fn = emit_rt_to_fixed(mut b, rt.alloc_fn)
+    }
+    if needs.needs_map {
+        rt.map_new_fn = emit_rt_map_new(mut b, rt.alloc_fn)
+        rt.map_get_fn = emit_rt_map_get(mut b)
+        rt.map_set_fn = emit_rt_map_set(mut b, rt.alloc_fn, epoch_global, watermark_global)
+    }
+    if needs.needs_log { rt.log_fn = emit_rt_log(mut b, fd_write_imp) }
+    if needs.needs_clock { rt.now_ms_fn = emit_rt_now_ms(mut b, clock_get_imp) }
+    rt
+}
+
+/// emit_load_field32 loads an `i32` field at `off` from pointer `ptr_loc` into `dst_loc`.
+priv fn emit_load_field32(mut w: WasmBody, ptr_loc: u32, off: u32, dst_loc: u32) {
+    w.local_get(ptr_loc)
+    w.i32_load(off)
+    w.local_set(dst_loc)
+}
+
+/// emit_store_field32 stores local `val_loc` at `off` inside pointer `ptr_loc`.
+priv fn emit_store_field32(mut w: WasmBody, ptr_loc: u32, off: u32, val_loc: u32) {
+    w.local_get(ptr_loc)
+    w.local_get(val_loc)
+    w.i32_store(off)
+}
+
+/// emit_store_const32 stores immediate `val` at `off` inside pointer `ptr_loc`.
+priv fn emit_store_const32(mut w: WasmBody, ptr_loc: u32, off: u32, val: i32) {
+    w.local_get(ptr_loc)
+    w.i32_const(val)
+    w.i32_store(off)
+}
+
+/// emit_bump_epoch_if_outer increments `epoch_global` when `container_loc` lies below `watermark_global`.
+priv fn emit_bump_epoch_if_outer(mut w: WasmBody, container_loc: u32, epoch_global: u32, watermark_global: u32) {
+    // Check `container_loc <u watermark_global`.
+    w.local_get(container_loc)
+    w.global_get(watermark_global)
+    w.emit(0x49u8)
+    w.if_op(WASM_VOID)
+
+    // Increment `epoch_global` to signal persistent outer heap growth.
+    w.global_get(epoch_global)
+    w.i32_const(1i32)
+    w.emit(0x6Au8)
+    w.global_set(epoch_global)
+    w.end_op()
+}
+
+/// emit_rt_alloc emits `$alloc(bytes: i32) -> i32` with 8-byte alignment and automatic `memory.grow`.
+priv fn emit_rt_alloc(mut b: WasmModuleBuilder, hp_global: u32) -> u32 {
+    // Params: 0=bytes; Locals: 1=p, 2=next, 3=cur_bytes, 4=need_pages.
+    let ty = b.add_type([WASM_I32], [WASM_I32])
+    let w = WasmBody.new()
+
+    // Compute 8-byte aligned `next = (hp + bytes + 7) & -8` while leaving `next` on stack.
+    w.global_get(hp_global)
+    w.local_tee(1u32)
+    w.local_get(0u32)
+    w.emit(0x6Au8)
+    w.i32_const(7i32)
+    w.emit(0x6Au8)
+    w.i32_const(-8i32)
+    w.emit(0x71u8)
+
+    // Check `next >u memory.size * 65536`.
+    w.local_tee(2u32)
+    w.memory_size()
+    w.i32_const(16i32)
+    w.emit(0x74u8)
+    w.local_tee(3u32)
+    w.emit(0x4Bu8)
+    w.if_op(WASM_VOID)
+
+    // Compute required pages `((next - cur_bytes) + 65535) >>> 16` and grow linear memory.
+    w.local_get(2u32)
+    w.local_get(3u32)
+    w.emit(0x6Bu8)
+    w.i32_const(65535i32)
+    w.emit(0x6Au8)
+    w.i32_const(16i32)
+    w.emit(0x76u8)
+    w.memory_grow()
+
+    // Trap on out-of-memory (`memory.grow == -1`).
+    w.i32_const(-1i32)
+    w.emit(0x46u8)
+    w.if_op(WASM_VOID)
+    w.unreachable()
+    w.end_op()
+    w.end_op()
+
+    // Commit the updated bump cursor and return `p`.
+    w.local_get(2u32)
+    w.global_set(hp_global)
+    w.local_get(1u32)
+    b.add_func(ty, [WASM_I32, WASM_I32, WASM_I32, WASM_I32], move w.buf)
+}
+
+/// emit_rt_arr_new emits `$arr_new(cap: i32, stride: i32) -> i32` returning `{ len=0, cap, data }`.
+priv fn emit_rt_arr_new(mut b: WasmModuleBuilder, alloc_fn: u32) -> u32 {
+    // Allocate the 16-byte array header (Params: 0=cap, 1=stride; Locals: 2=hdr, 3=data).
+    let ty = b.add_type([WASM_I32, WASM_I32], [WASM_I32])
+    let w = WasmBody.new()
+    w.i32_const(16i32)
+    w.call(alloc_fn)
+    w.local_set(2u32)
+
+    // Allocate backing buffer `cap * stride` when `cap > 0`, else null pointer `0`.
+    w.local_get(0u32)
+    w.i32_const(0i32)
+    w.emit(0x4Au8)
+    w.if_op(WASM_I32)
+    w.local_get(0u32)
+    w.local_get(1u32)
+    w.emit(0x6Cu8)
+    w.call(alloc_fn)
+
+    // Complete conditional allocation and store `data` into local 3.
+    w.else_op()
+    w.i32_const(0i32)
+    w.end_op()
+    w.local_set(3u32)
+
+    // Store `{ len: 0, cap, data }` into the header and return `hdr`.
+    emit_store_const32(mut w, 2u32, 0u32, 0i32)
+    emit_store_field32(mut w, 2u32, 4u32, 0u32)
+    emit_store_field32(mut w, 2u32, 8u32, 3u32)
+    w.local_get(2u32)
+    b.add_func(ty, [WASM_I32, WASM_I32], move w.buf)
+}
+
+/// emit_rt_arr_push_slot emits `$arr_push_slot(arr: i32, stride: i32) -> i32` returning the address of the new slot.
+priv fn emit_rt_arr_push_slot(mut b: WasmModuleBuilder, alloc_fn: u32, epoch_global: u32, watermark_global: u32) -> u32 {
+    // Load `{ len, cap, data }` from `arr` (Params: 0=arr, 1=stride; Locals: 2=len, 3=cap, 4=data, 5=ncap, 6=ndata).
+    let ty = b.add_type([WASM_I32, WASM_I32], [WASM_I32])
+    let w = WasmBody.new()
+    emit_load_field32(mut w, 0u32, 0u32, 2u32)
+    emit_load_field32(mut w, 0u32, 4u32, 3u32)
+    emit_load_field32(mut w, 0u32, 8u32, 4u32)
+
+    // Check `len >= cap` and compute `new_cap = cap > 0 ? cap * 2 : 8`.
+    w.local_get(2u32)
+    w.local_get(3u32)
+    w.emit(0x4Eu8)
+    w.if_op(WASM_VOID)
+    w.local_get(3u32)
+    w.i32_const(0i32)
+    w.emit(0x4Au8)
+    w.if_op(WASM_I32)
+
+    // Select doubled capacity or initial 8 slots, then allocate `new_cap * stride`.
+    w.local_get(3u32)
+    w.i32_const(1i32)
+    w.emit(0x74u8)
+    w.else_op()
+    w.i32_const(8i32)
+    w.end_op()
+    w.local_tee(5u32)
+    w.local_get(1u32)
+
+    // Finish allocation and copy existing `len * stride` bytes when `len > 0`.
+    w.emit(0x6Cu8)
+    w.call(alloc_fn)
+    w.local_set(6u32)
+    w.local_get(2u32)
+    w.i32_const(0i32)
+    w.emit(0x4Au8)
+    w.if_op(WASM_VOID)
+
+    // Copy old elements into `new_data`.
+    w.local_get(6u32)
+    w.local_get(4u32)
+    w.local_get(2u32)
+    w.local_get(1u32)
+    w.emit(0x6Cu8)
+    w.memory_copy()
+    w.end_op()
+
+    // Update header `{ cap, data }` and bump `epoch_global` if `arr` predates the loop watermark.
+    emit_store_field32(mut w, 0u32, 4u32, 5u32)
+    emit_store_field32(mut w, 0u32, 8u32, 6u32)
+    w.local_get(6u32)
+    w.local_set(4u32)
+    emit_bump_epoch_if_outer(mut w, 0u32, epoch_global, watermark_global)
+    w.end_op()
+
+    // Increment `len` in header.
+    w.local_get(0u32)
+    w.local_get(2u32)
+    w.i32_const(1i32)
+    w.emit(0x6Au8)
+    w.i32_store(0u32)
+
+    // Return `data + old_len * stride`.
+    w.local_get(4u32)
+    w.local_get(2u32)
+    w.local_get(1u32)
+    w.emit(0x6Cu8)
+    w.emit(0x6Au8)
+    b.add_func(ty, [WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32], move w.buf)
+}
+
+/// emit_rt_sin emits `$js_sin(x: f64) -> f64` using range reduction to `[-pi/2, pi/2]` and a 9-term Horner polynomial.
+priv fn emit_rt_sin(mut b: WasmModuleBuilder) -> u32 {
+    // Compute `k = nearest(x * (1 / 2*pi))` (Param: 0=x; Locals: 1=t, 2=x2, 3=k).
+    let ty = b.add_type([WASM_F64], [WASM_F64])
+    let w = WasmBody.new()
+    w.local_get(0u32)
+    w.f64_const(0.15915494309189535)
+    w.emit(0xA2u8)
+    w.emit(0x9Eu8)
+    w.local_set(3u32)
+
+    // Compute reduced angle `t = x - k * 2*pi` in `[-pi, pi]`.
+    w.local_get(0u32)
+    w.local_get(3u32)
+    w.f64_const(6.283185307179586)
+    w.emit(0xA2u8)
+    w.emit(0xA1u8)
+    w.local_set(1u32)
+
+    // Reflect `t > pi/2` to `pi - t`.
+    w.local_get(1u32)
+    w.f64_const(1.5707963267948966)
+    w.emit(0x64u8)
+    w.if_op(WASM_VOID)
+    w.f64_const(3.141592653589793)
+    w.local_get(1u32)
+    w.emit(0xA1u8)
+    w.local_set(1u32)
+
+    // Reflect `t < -pi/2` to `-pi - t`.
+    w.else_op()
+    w.local_get(1u32)
+    w.f64_const(-1.5707963267948966)
+    w.emit(0x63u8)
+    w.if_op(WASM_VOID)
+    w.f64_const(-3.141592653589793)
+    w.local_get(1u32)
+    w.emit(0xA1u8)
+
+    // Close reflection branches and compute `x2 = t * t`.
+    w.local_set(1u32)
+    w.end_op()
+    w.end_op()
+    w.local_get(1u32)
+    w.local_get(1u32)
+    w.emit(0xA2u8)
+    w.local_set(2u32)
+
+    // Evaluate `t * (1 + x2 * (-1/3! + ... + x2 * (1/17!)))` via Horner's rule.
+    w.f64_const(2.8114572543455206e-15)
+    let coeffs: [f64; 7] = [
+        -7.647163731819816e-13
+        1.6059043836821613e-10
+        -2.505210838544172e-8
+        2.7557319223985893e-6
+        -0.0001984126984126984
+        0.008333333333333333
+        -0.16666666666666666
+    ]
+    for c in coeffs {
+        w.local_get(2u32)
+        w.emit(0xA2u8)
+        w.f64_const(c)
+        w.emit(0xA0u8)
+    }
+
+    // Finish final `t * (1 + x2 * poly)` multiply and return.
+    w.local_get(2u32)
+    w.emit(0xA2u8)
+    w.f64_const(1.0)
+    w.emit(0xA0u8)
+    w.local_get(1u32)
+    w.emit(0xA2u8)
+    b.add_func(ty, [WASM_F64, WASM_F64, WASM_F64], move w.buf)
+}
+
+/// emit_rt_cos emits `$js_cos(x: f64) -> f64` as `$js_sin(x + pi/2)`.
+priv fn emit_rt_cos(mut b: WasmModuleBuilder, sin_fn: u32) -> u32 {
+    // Shift angle by `+pi/2` and delegate to `$js_sin`.
+    let ty = b.add_type([WASM_F64], [WASM_F64])
+    let w = WasmBody.new()
+    w.local_get(0u32)
+    w.f64_const(1.5707963267948966)
+    w.emit(0xA0u8)
+    w.call(sin_fn)
+    b.add_func(ty, [], move w.buf)
+}
+
+/// emit_rt_str_concat emits `$js_str_concat(a: i32, b: i32) -> i32` concatenating two `{ len, data }` strings.
+priv fn emit_rt_str_concat(mut b: WasmModuleBuilder, alloc_fn: u32) -> u32 {
+    // Fast-path empty left operand `a.len == 0` -> return `b` (Params: 0=a, 1=b; Locals: 2=la, 3=lb, 4=tot, 5=hdr, 6=dst).
+    let ty = b.add_type([WASM_I32, WASM_I32], [WASM_I32])
+    let w = WasmBody.new()
+    w.local_get(0u32)
+    w.i32_load(0u32)
+    w.local_tee(2u32)
+    w.emit(0x45u8)
+    w.if_op(WASM_VOID)
+    w.local_get(1u32)
+
+    // Finish empty-left return and fast-path empty right operand `b.len == 0`.
+    w.ret()
+    w.end_op()
+    w.local_get(1u32)
+    w.i32_load(0u32)
+    w.local_tee(3u32)
+    w.emit(0x45u8)
+    w.if_op(WASM_VOID)
+    w.local_get(0u32)
+
+    // Close empty-right return and allocate `tot = la + lb` bytes.
+    w.ret()
+    w.end_op()
+    w.local_get(2u32)
+    w.local_get(3u32)
+    w.emit(0x6Au8)
+    w.local_tee(4u32)
+    w.call(alloc_fn)
+    w.local_set(6u32)
+
+    // Copy `a` bytes into `dst[0..la]`.
+    w.local_get(6u32)
+    w.local_get(0u32)
+    w.i32_load(4u32)
+    w.local_get(2u32)
+    w.memory_copy()
+
+    // Copy `b` bytes into `dst[la..la+lb]`.
+    w.local_get(6u32)
+    w.local_get(2u32)
+    w.emit(0x6Au8)
+    w.local_get(1u32)
+    w.i32_load(4u32)
+    w.local_get(3u32)
+    w.memory_copy()
+
+    // Allocate `{ len: tot, data: dst }` header and return it.
+    w.i32_const(8i32)
+    w.call(alloc_fn)
+    w.local_set(5u32)
+    emit_store_field32(mut w, 5u32, 0u32, 4u32)
+    emit_store_field32(mut w, 5u32, 4u32, 6u32)
+    w.local_get(5u32)
+    b.add_func(ty, [WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32], move w.buf)
+}
+
+/// emit_scratch_digit writes `val_i64 % 10 + '0'` at `pos_loc`, decrements `pos_loc`, and divides `val_i64` by 10.
+priv fn emit_scratch_digit(mut w: WasmBody, val_loc: u32, pos_loc: u32) {
+    // Store ASCII digit at `pos_loc`.
+    w.local_get(pos_loc)
+    w.local_get(val_loc)
+    w.i64_const(10i64)
+    w.emit(0x82u8)
+    w.emit(0xA7u8)
+    w.i32_const(48i32)
+    w.emit(0x6Au8)
+    w.i32_store8(0u32)
+
+    // Decrement `pos_loc` and divide `val_loc` by 10.
+    w.local_get(pos_loc)
+    w.i32_const(1i32)
+    w.emit(0x6Bu8)
+    w.local_set(pos_loc)
+    w.local_get(val_loc)
+    w.i64_const(10i64)
+    w.emit(0x80u8)
+    w.local_set(val_loc)
+}
+
+/// emit_finalize_scratch_str prepends `-` if `neg_loc`, copies `scratch[pos+1..64]` into heap, and leaves `{ len, data }`.
+priv fn emit_finalize_scratch_str(
+    mut w: WasmBody, alloc_fn: u32, neg_loc: u32, pos_loc: u32, len_loc: u32, dst_loc: u32, hdr_loc: u32
+) {
+    // Prepend ASCII `-` when `neg_loc` is non-zero.
+    w.local_get(neg_loc)
+    w.if_op(WASM_VOID)
+    w.local_get(pos_loc)
+    w.i32_const(45i32)
+    w.i32_store8(0u32)
+    w.local_get(pos_loc)
+    w.i32_const(1i32)
+    w.emit(0x6Bu8)
+
+    // Allocate `len = 63 - pos` bytes and copy scratch digits into heap buffer `dst`.
+    w.local_set(pos_loc)
+    w.end_op()
+    w.i32_const(63i32)
+    w.local_get(pos_loc)
+    w.emit(0x6Bu8)
+    w.local_tee(len_loc)
+    w.call(alloc_fn)
+    w.local_tee(dst_loc)
+
+    // Finish `memory.copy` and allocate `{ len, data }` header.
+    w.local_get(pos_loc)
+    w.i32_const(1i32)
+    w.emit(0x6Au8)
+    w.local_get(len_loc)
+    w.memory_copy()
+    w.i32_const(8i32)
+    w.call(alloc_fn)
+    w.local_set(hdr_loc)
+
+    // Populate `{ len, data }` header and leave `hdr_loc` on the stack.
+    emit_store_field32(mut w, hdr_loc, 0u32, len_loc)
+    emit_store_field32(mut w, hdr_loc, 4u32, dst_loc)
+    w.local_get(hdr_loc)
+}
+
+/// emit_rt_fmt_num emits `$js_fmt_num(x: f64) -> i32` formatting a finite integer into `{ len, data }`.
+priv fn emit_rt_fmt_num(mut b: WasmModuleBuilder, alloc_fn: u32) -> u32 {
+    // Convert `x` to signed `i64` and record sign (Param: 0=x; Locals: 1=v, 2=neg, 3=pos, 4=len, 5=dst, 6=hdr).
+    let ty = b.add_type([WASM_F64], [WASM_I32])
+    let w = WasmBody.new()
+    w.local_get(0u32)
+    w.i64_trunc_sat_f64_s()
+    w.local_set(1u32)
+    w.i32_const(0i32)
+    w.local_set(2u32)
+
+    // Negate negative integers into positive magnitude.
+    w.local_get(1u32)
+    w.i64_const(0i64)
+    w.emit(0x53u8)
+    w.if_op(WASM_VOID)
+    w.i32_const(1i32)
+    w.local_set(2u32)
+    w.i64_const(0i64)
+    w.local_get(1u32)
+
+    // Finish negation and emit base-10 digits backwards into scratch `32..63`.
+    w.emit(0x7Du8)
+    w.local_set(1u32)
+    w.end_op()
+    w.i32_const(63i32)
+    w.local_set(3u32)
+    w.loop_op(WASM_VOID)
+    emit_scratch_digit(mut w, 1u32, 3u32)
+
+    // Repeat while `v != 0`, then copy scratch digits into `{ len, data }`.
+    w.local_get(1u32)
+    w.i64_const(0i64)
+    w.emit(0x52u8)
+    w.br_if(0u32)
+    w.end_op()
+    emit_finalize_scratch_str(mut w, alloc_fn, 2u32, 3u32, 4u32, 5u32, 6u32)
+    b.add_func(ty, [WASM_I64, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32], move w.buf)
+}
+
+/// emit_rt_to_fixed emits `$js_to_fixed(x: f64, digits: f64) -> i32` formatting fixed decimals into `{ len, data }`.
+priv fn emit_rt_to_fixed(mut b: WasmModuleBuilder, alloc_fn: u32) -> u32 {
+    // Clamp `digits` to `d >= 0` (Locals: 2=d, 3=scale, 4=i, 5=scaled, 6=pos, 7=len, 8=dst, 9=hdr, 10=neg).
+    let ty = b.add_type([WASM_F64, WASM_F64], [WASM_I32])
+    let w = WasmBody.new()
+    w.local_get(1u32)
+    w.i32_trunc_sat_f64_s()
+    w.local_set(2u32)
+    w.local_get(2u32)
+    w.i32_const(0i32)
+    w.emit(0x48u8)
+
+    // Zero out negative digit counts and initialize `scale = 1.0`, `i = 0`.
+    w.if_op(WASM_VOID)
+    w.i32_const(0i32)
+    w.local_set(2u32)
+    w.end_op()
+    w.f64_const(1.0)
+    w.local_set(3u32)
+    w.i32_const(0i32)
+    w.local_set(4u32)
+
+    // Loop `scale *= 10.0` `d` times.
+    w.block(WASM_VOID)
+    w.loop_op(WASM_VOID)
+    w.local_get(4u32)
+    w.local_get(2u32)
+    w.emit(0x4Eu8)
+    w.br_if(1u32)
+    w.local_get(3u32)
+    w.f64_const(10.0)
+
+    // Complete scale loop increment and branch.
+    w.emit(0xA2u8)
+    w.local_set(3u32)
+    w.local_get(4u32)
+    w.i32_const(1i32)
+    w.emit(0x6Au8)
+    w.local_set(4u32)
+    w.br(0u32)
+    w.end_op()
+
+    // Close scale block, capture sign `neg`, and compute `scaled = floor(abs(x) * scale + 0.5)`.
+    w.end_op()
+    w.local_get(0u32)
+    w.f64_const(0.0)
+    w.emit(0x63u8)
+    w.local_set(10u32)
+    w.local_get(0u32)
+    w.emit(0x99u8)
+    w.local_get(3u32)
+
+    // Convert scaled magnitude to `i64` and initialize backward cursor `pos = 63`.
+    w.emit(0xA2u8)
+    w.f64_const(0.5)
+    w.emit(0xA0u8)
+    w.emit(0x9Cu8)
+    w.i64_trunc_sat_f64_s()
+    w.local_set(5u32)
+    w.i32_const(63i32)
+    w.local_set(6u32)
+
+    // Emit `d` fractional digits followed by `.` when `d > 0`.
+    w.local_get(2u32)
+    w.i32_const(0i32)
+    w.emit(0x4Au8)
+    w.if_op(WASM_VOID)
+    w.i32_const(0i32)
+    w.local_set(4u32)
+    w.block(WASM_VOID)
+    w.loop_op(WASM_VOID)
+
+    // Emit one fractional digit per iteration until `i >= d`.
+    w.local_get(4u32)
+    w.local_get(2u32)
+    w.emit(0x4Eu8)
+    w.br_if(1u32)
+    emit_scratch_digit(mut w, 5u32, 6u32)
+    w.local_get(4u32)
+    w.i32_const(1i32)
+    w.emit(0x6Au8)
+
+    // Close fractional loop and store ASCII `.` at `pos`.
+    w.local_set(4u32)
+    w.br(0u32)
+    w.end_op()
+    w.end_op()
+    w.local_get(6u32)
+    w.i32_const(46i32)
+    w.i32_store8(0u32)
+    w.local_get(6u32)
+
+    // Decrement `pos`, close `d > 0` branch, and emit integer-part digits.
+    w.i32_const(1i32)
+    w.emit(0x6Bu8)
+    w.local_set(6u32)
+    w.end_op()
+    w.loop_op(WASM_VOID)
+    emit_scratch_digit(mut w, 5u32, 6u32)
+
+    // Continue integer loop while `scaled != 0`, then copy into `{ len, data }`.
+    w.local_get(5u32)
+    w.i64_const(0i64)
+    w.emit(0x52u8)
+    w.br_if(0u32)
+    w.end_op()
+    emit_finalize_scratch_str(mut w, alloc_fn, 10u32, 6u32, 7u32, 8u32, 9u32)
+    b.add_func(ty, [WASM_I32, WASM_F64, WASM_I32, WASM_I64, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32], move w.buf)
+}
+
+/// emit_map_hash_slot hashes 64-bit `key_loc` into `dst_idx_loc = mix(key) & mask_loc`.
+priv fn emit_map_hash_slot(mut w: WasmBody, key_loc: u32, mask_loc: u32, dst_idx_loc: u32) {
+    // Fold upper 32 bits into lower 32 bits via `(key ^ (key >>> 32))`.
+    w.local_get(key_loc)
+    w.local_get(key_loc)
+    w.i64_const(32i64)
+    w.emit(0x88u8)
+    w.emit(0x85u8)
+    w.emit(0xA7u8)
+
+    // Multiply by golden-ratio constant and mask into `[0, cap)`.
+    w.i32_const(-1640531527i32)
+    w.emit(0x6Cu8)
+    w.local_get(mask_loc)
+    w.emit(0x71u8)
+    w.local_set(dst_idx_loc)
+}
+
+/// emit_map_slot_ptr pushes `base_loc + (idx_loc << 3)` onto the Wasm stack.
+priv fn emit_map_slot_ptr(mut w: WasmBody, base_loc: u32, idx_loc: u32) {
+    // Shift index by 3 (8-byte stride) and add to `base_loc`.
+    w.local_get(base_loc)
+    w.local_get(idx_loc)
+    w.i32_const(3i32)
+    w.emit(0x74u8)
+    w.emit(0x6Au8)
+}
+
+/// emit_map_advance_idx updates `idx_loc = (idx_loc + 1) & mask_loc`.
+priv fn emit_map_advance_idx(mut w: WasmBody, idx_loc: u32, mask_loc: u32) {
+    // Increment probe index and wrap modulo capacity via `mask_loc`.
+    w.local_get(idx_loc)
+    w.i32_const(1i32)
+    w.emit(0x6Au8)
+    w.local_get(mask_loc)
+    w.emit(0x71u8)
+    w.local_set(idx_loc)
+}
+
+/// emit_rt_map_new emits `$map_new() -> i32` creating an open-addressed 64-slot hash map header.
+/// Header layout (24 bytes): `+0 cap`, `+4 count`, `+8 keys(i64*)`, `+12 vals(f64*)`, `+16 used(u8*)`.
+priv fn emit_rt_map_new(mut b: WasmModuleBuilder, alloc_fn: u32) -> u32 {
+    // Allocate 24-byte header, 64-slot keys buffer, and 64-slot values buffer (Locals: 0=hdr, 1=keys, 2=vals, 3=used).
+    let ty = b.add_type([], [WASM_I32])
+    let w = WasmBody.new()
+    w.i32_const(24i32)
+    w.call(alloc_fn)
+    w.local_set(0u32)
+    w.i32_const(512i32)
+    w.call(alloc_fn)
+    w.local_set(1u32)
+
+    // Allocate values buffer and zero-initialized `used` occupancy array.
+    w.i32_const(512i32)
+    w.call(alloc_fn)
+    w.local_set(2u32)
+    w.i32_const(64i32)
+    w.call(alloc_fn)
+    w.local_tee(3u32)
+    w.i32_const(0i32)
+    w.i32_const(64i32)
+
+    // Fill `used` with zeros and store all header fields.
+    w.memory_fill()
+    emit_store_const32(mut w, 0u32, 0u32, 64i32)
+    emit_store_const32(mut w, 0u32, 4u32, 0i32)
+    emit_store_field32(mut w, 0u32, 8u32, 1u32)
+    emit_store_field32(mut w, 0u32, 12u32, 2u32)
+    emit_store_field32(mut w, 0u32, 16u32, 3u32)
+    w.local_get(0u32)
+    b.add_func(ty, [WASM_I32, WASM_I32, WASM_I32, WASM_I32], move w.buf)
+}
+
+/// emit_rt_map_get emits `$map_get(m: i32, key: i64) -> (f64, i32)` returning `(val, found)`.
+priv fn emit_rt_map_get(mut b: WasmModuleBuilder) -> u32 {
+    // Load `mask = cap - 1` and buffer pointers (Params: 0=m, 1=key; Locals: 2=mask, 3=idx, 4=keys, 5=vals, 6=used).
+    let ty = b.add_type([WASM_I32, WASM_I64], [WASM_F64, WASM_I32])
+    let w = WasmBody.new()
+    w.local_get(0u32)
+    w.i32_load(0u32)
+    w.i32_const(1i32)
+    w.emit(0x6Bu8)
+    w.local_set(2u32)
+
+    // Load `keys`, `vals`, and `used` arrays and compute initial probe index.
+    emit_load_field32(mut w, 0u32, 8u32, 4u32)
+    emit_load_field32(mut w, 0u32, 12u32, 5u32)
+    emit_load_field32(mut w, 0u32, 16u32, 6u32)
+    emit_map_hash_slot(mut w, 1u32, 2u32, 3u32)
+
+    // Linear-probe until an empty slot is reached (miss -> `(0.0, 0)`).
+    w.loop_op(WASM_VOID)
+    w.local_get(6u32)
+    w.local_get(3u32)
+    w.emit(0x6Au8)
+    w.i32_load8_u(0u32)
+    w.emit(0x45u8)
+    w.if_op(WASM_VOID)
+
+    // Return miss `(0.0, 0)` on empty slot and compare `keys[idx] == key`.
+    w.f64_const(0.0)
+    w.i32_const(0i32)
+    w.ret()
+    w.end_op()
+    emit_map_slot_ptr(mut w, 4u32, 3u32)
+    w.i64_load(0u32)
+    w.local_get(1u32)
+    w.emit(0x51u8)
+
+    // Return hit `(vals[idx], 1)` on key match.
+    w.if_op(WASM_VOID)
+    emit_map_slot_ptr(mut w, 5u32, 3u32)
+    w.f64_load(0u32)
+    w.i32_const(1i32)
+    w.ret()
+    w.end_op()
+
+    // Advance probe slot and loop.
+    emit_map_advance_idx(mut w, 3u32, 2u32)
+    w.br(0u32)
+    w.end_op()
+    w.f64_const(0.0)
+    w.i32_const(0i32)
+    b.add_func(ty, [WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32], move w.buf)
+}
+
+/// emit_map_rehash emits the 2x capacity rehash block inside `$map_set`.
+priv fn emit_map_rehash(mut w: WasmBody, alloc_fn: u32, epoch_global: u32, watermark_global: u32) {
+    // Allocate `ncap = cap * 2` keys (`11`) and vals (`12`) buffers.
+    w.local_get(3u32)
+    w.i32_const(1i32)
+    w.emit(0x74u8)
+    w.local_tee(10u32)
+    w.i32_const(3i32)
+    w.emit(0x74u8)
+    w.call(alloc_fn)
+    w.local_set(11u32)
+
+    // Allocate `nvals` (`12`) and zero-filled `nused` (`13`).
+    w.local_get(10u32)
+    w.i32_const(3i32)
+    w.emit(0x74u8)
+    w.call(alloc_fn)
+    w.local_set(12u32)
+    w.local_get(10u32)
+    w.call(alloc_fn)
+    w.local_tee(13u32)
+
+    // Zero `nused`, compute `mask = ncap - 1`, and initialize old-table loop index `oi = 0`.
+    w.i32_const(0i32)
+    w.local_get(10u32)
+    w.memory_fill()
+    w.local_get(10u32)
+    w.i32_const(1i32)
+    w.emit(0x6Bu8)
+    w.local_set(8u32)
+    w.i32_const(0i32)
+
+    // Walk all `oi in 0..cap` entries and re-insert occupied slots.
+    w.local_set(14u32)
+    w.block(WASM_VOID)
+    w.loop_op(WASM_VOID)
+    w.local_get(14u32)
+    w.local_get(3u32)
+    w.emit(0x4Eu8)
+    w.br_if(1u32)
+
+    // Skip unoccupied entries and load `ok = keys[oi]`.
+    w.local_get(7u32)
+    w.local_get(14u32)
+    w.emit(0x6Au8)
+    w.i32_load8_u(0u32)
+    w.if_op(WASM_VOID)
+    emit_map_slot_ptr(mut w, 5u32, 14u32)
+    w.i64_load(0u32)
+    w.local_set(15u32)
+
+    // Hash `ok` into the new table and probe for an empty slot.
+    emit_map_hash_slot(mut w, 15u32, 8u32, 9u32)
+    w.block(WASM_VOID)
+    w.loop_op(WASM_VOID)
+    w.local_get(13u32)
+    w.local_get(9u32)
+    w.emit(0x6Au8)
+    w.i32_load8_u(0u32)
+    w.emit(0x45u8)
+
+    // Advance new-table probe slot until empty.
+    w.br_if(1u32)
+    emit_map_advance_idx(mut w, 9u32, 8u32)
+    w.br(0u32)
+    w.end_op()
+    w.end_op()
+
+    // Mark `nused[idx] = 1` and store `nkeys[idx] = ok`.
+    w.local_get(13u32)
+    w.local_get(9u32)
+    w.emit(0x6Au8)
+    w.i32_const(1i32)
+    w.i32_store8(0u32)
+    emit_map_slot_ptr(mut w, 11u32, 9u32)
+    w.local_get(15u32)
+    w.i64_store(0u32)
+
+    // Copy `nvals[idx] = vals[oi]` and advance `oi`.
+    emit_map_slot_ptr(mut w, 12u32, 9u32)
+    emit_map_slot_ptr(mut w, 6u32, 14u32)
+    w.f64_load(0u32)
+    w.f64_store(0u32)
+    w.end_op()
+    w.local_get(14u32)
+    w.i32_const(1i32)
+    w.emit(0x6Au8)
+
+    // Close rehash loop and store updated pointers into the map header.
+    w.local_set(14u32)
+    w.br(0u32)
+    w.end_op()
+    w.end_op()
+    emit_store_field32(mut w, 0u32, 0u32, 10u32)
+    emit_store_field32(mut w, 0u32, 8u32, 11u32)
+    emit_store_field32(mut w, 0u32, 12u32, 12u32)
+    emit_store_field32(mut w, 0u32, 16u32, 13u32)
+
+    // Refresh local copies (`cap`, `keys`, `vals`, `used`) from the rehashed buffers.
+    w.local_get(10u32)
+    w.local_set(3u32)
+    w.local_get(11u32)
+    w.local_set(5u32)
+    w.local_get(12u32)
+    w.local_set(6u32)
+    w.local_get(13u32)
+    w.local_set(7u32)
+
+    // Bump `epoch_global` if the map header predates the active loop watermark.
+    emit_bump_epoch_if_outer(mut w, 0u32, epoch_global, watermark_global)
+}
+
+/// emit_rt_map_set emits `$map_set(m: i32, key: i64, val: f64)` with 2x rehashing and watermark-guarded epoch bump.
+priv fn emit_rt_map_set(mut b: WasmModuleBuilder, alloc_fn: u32, epoch_global: u32, watermark_global: u32) -> u32 {
+    // Load map header fields (Locals: 3=cap, 4=cnt, 5=keys, 6=vals, 7=used, 8=mask, 9=idx, 10..15=rehash).
+    let ty = b.add_type([WASM_I32, WASM_I64, WASM_F64], [])
+    let w = WasmBody.new()
+    emit_load_field32(mut w, 0u32, 0u32, 3u32)
+    emit_load_field32(mut w, 0u32, 4u32, 4u32)
+    emit_load_field32(mut w, 0u32, 8u32, 5u32)
+    emit_load_field32(mut w, 0u32, 12u32, 6u32)
+    emit_load_field32(mut w, 0u32, 16u32, 7u32)
+
+    // Rehash to 2x capacity whenever `count * 2 >= cap`.
+    w.local_get(4u32)
+    w.i32_const(1i32)
+    w.emit(0x74u8)
+    w.local_get(3u32)
+    w.emit(0x4Eu8)
+    w.if_op(WASM_VOID)
+    emit_map_rehash(mut w, alloc_fn, epoch_global, watermark_global)
+    w.end_op()
+
+    // Compute `mask = cap - 1` and initial probe slot `idx`.
+    w.local_get(3u32)
+    w.i32_const(1i32)
+    w.emit(0x6Bu8)
+    w.local_set(8u32)
+    emit_map_hash_slot(mut w, 1u32, 8u32, 9u32)
+
+    // Probe for an empty slot to insert a new `(key, val)` pair.
+    w.loop_op(WASM_VOID)
+    w.local_get(7u32)
+    w.local_get(9u32)
+    w.emit(0x6Au8)
+    w.i32_load8_u(0u32)
+    w.emit(0x45u8)
+    w.if_op(WASM_VOID)
+
+    // Populate empty slot (`used=1`, `keys[idx]=key`, `vals[idx]=val`) and increment `count`.
+    w.local_get(7u32)
+    w.local_get(9u32)
+    w.emit(0x6Au8)
+    w.i32_const(1i32)
+    w.i32_store8(0u32)
+    emit_map_slot_ptr(mut w, 5u32, 9u32)
+    w.local_get(1u32)
+    w.i64_store(0u32)
+
+    // Store value, increment `count`, and return.
+    emit_map_slot_ptr(mut w, 6u32, 9u32)
+    w.local_get(2u32)
+    w.f64_store(0u32)
+    w.local_get(0u32)
+    w.local_get(4u32)
+    w.i32_const(1i32)
+    w.emit(0x6Au8)
+    w.i32_store(4u32)
+
+    // Close insert branch and check for existing matching key (`keys[idx] == key`).
+    w.ret()
+    w.end_op()
+    emit_map_slot_ptr(mut w, 5u32, 9u32)
+    w.i64_load(0u32)
+    w.local_get(1u32)
+    w.emit(0x51u8)
+    w.if_op(WASM_VOID)
+
+    // Update existing entry's value in place and return.
+    emit_map_slot_ptr(mut w, 6u32, 9u32)
+    w.local_get(2u32)
+    w.f64_store(0u32)
+    w.ret()
+    w.end_op()
+
+    // Advance linear probe slot and continue loop.
+    emit_map_advance_idx(mut w, 9u32, 8u32)
+    w.br(0u32)
+    w.end_op()
+    b.add_func(ty, [WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I64], move w.buf)
+}
+
+/// emit_rt_log emits `$js_log(str_ptr: i32)` writing `str + "\n"` via WASI `fd_write` (or no-op in freestanding mode).
+priv fn emit_rt_log(mut b: WasmModuleBuilder, fd_write_imp: Option<u32>) -> u32 {
+    // Emit a no-op body when WASI `fd_write` is not imported.
+    let ty = b.add_type([WASM_I32], [])
+    let w = WasmBody.new()
+    let .Some(fdw) = fd_write_imp else {
+        return b.add_func(ty, [], move w.buf)
+    }
+
+    // Write iovec `[str.data, str.len]` into linear memory `0..8`.
+    w.i32_const(0i32)
+    w.local_get(0u32)
+    w.i32_load(4u32)
+    w.i32_store(0u32)
+    w.i32_const(4i32)
+    w.local_get(0u32)
+    w.i32_load(0u32)
+    w.i32_store(0u32)
+
+    // Flush message slice via WASI `fd_write(fd=1, iovs=0, iovs_len=1, nwritten=16)`.
+    w.i32_const(1i32)
+    w.i32_const(0i32)
+    w.i32_const(1i32)
+    w.i32_const(16i32)
+    w.call(fdw)
+    w.drop()
+
+    // Write single `\n` byte at address `24` and point iovec `0..8` at `[24, 1]`.
+    w.i32_const(24i32)
+    w.i32_const(10i32)
+    w.i32_store8(0u32)
+    w.i32_const(0i32)
+    w.i32_const(24i32)
+    w.i32_store(0u32)
+    w.i32_const(4i32)
+    w.i32_const(1i32)
+
+    // Finish iovec length store and flush trailing newline via `fd_write`.
+    w.i32_store(0u32)
+    w.i32_const(1i32)
+    w.i32_const(0i32)
+    w.i32_const(1i32)
+    w.i32_const(16i32)
+    w.call(fdw)
+    w.drop()
+    b.add_func(ty, [], move w.buf)
+}
+
+/// emit_rt_now_ms emits `$js_now_ms() -> f64` using WASI `clock_time_get` (or `0.0` in freestanding mode).
+priv fn emit_rt_now_ms(mut b: WasmModuleBuilder, clock_get_imp: Option<u32>) -> u32 {
+    // Return `0.0` when WASI `clock_time_get` is not imported.
+    let ty = b.add_type([], [WASM_F64])
+    let w = WasmBody.new()
+    let .Some(clk) = clock_get_imp else {
+        w.f64_const(0.0)
+        return b.add_func(ty, [], move w.buf)
+    }
+
+    // Call `clock_time_get(monotonic=1, precision=1000, out=16)`.
+    w.i32_const(1i32)
+    w.i64_const(1000i64)
+    w.i32_const(16i32)
+    w.call(clk)
+    w.drop()
+
+    // Load 64-bit nanosecond timestamp from address `16` and convert to milliseconds.
+    w.i32_const(16i32)
+    w.i64_load(0u32)
+    w.emit(0xBAu8)
+    w.f64_const(1_000_000.0)
+    w.emit(0xA3u8)
+    b.add_func(ty, [], move w.buf)
+}

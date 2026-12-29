@@ -880,6 +880,8 @@ priv fn emit_expr(mut e: Emitter, m: TirModule, ex_id: TirExprId) -> str {
             let op = if is_ne { "!=" } else { "==" }
             "(__idx_$left $op __idx_$right)"
         }
+        .ToF64(arg) => "(${emit_expr(mut e, m, arg)}).to_f64()"
+        .ToI32(arg) => "js_to_i32(${emit_expr(mut e, m, arg)})"
         .DynUnsupported(_) => if e.uses_dyn { "js.Value.Undefined" } else { "0.0f64" }
     }
 }

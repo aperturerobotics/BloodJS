@@ -1,0 +1,2351 @@
+/// Direct `TirModule -> Wasm32` compiler (`caps: []`).
+/// Lowers BloodJS's target-neutral Typed IR (after [[optimize_tir]]) straight into tuned core
+/// linear-memory WebAssembly binary bytes without emitting Blood source or invoking `blood build`.
+namespace js
+
+/// DirectWasmOptions configures direct `TirModule -> Wasm32` binary emission.
+pub struct DirectWasmOptions {
+    /// script_export is the exported Wasm entry name for freestanding scripts (default `"run"`).
+    pub script_export: Option<str> = .Some("run")
+    /// import_module is the Wasm import module namespace (defaults to `"env"`) for `declare function` imports.
+    pub import_module: Option<str> = .None
+    /// export_prefix is prepended to exported Wasm function names.
+    pub export_prefix: str = ""
+    /// wasi enables WASI preview 1 `fd_write`/`clock_time_get` imports and `_start` export for runnable scripts.
+    pub wasi: bool = false
+    /// run_tir_opt controls whether [[optimize_tir]] runs before Wasm emission.
+    pub run_tir_opt: bool = true
+}
+
+/// DirectWasmOutput holds the directly encoded Wasm binary and compilation statistics.
+pub struct DirectWasmOutput {
+    /// bytes is the complete, valid WebAssembly binary module.
+    pub bytes: Vec<u8>
+    /// opt_stats reports optimization counts applied by [[optimize_tir_with_stats]].
+    pub opt_stats: TirOptStats
+    /// structs_count is the number of lowered TIR structs.
+    pub structs_count: u64
+    /// imports_count is the number of ambient host imports.
+    pub imports_count: u64
+    /// funcs_count is the number of lowered TIR functions.
+    pub funcs_count: u64
+    /// dyn_count is the number of dynamic fallback expressions encountered during TIR lowering.
+    pub dyn_count: u64
+}
+
+/// StructLayout describes the linear-memory byte layout of one [[TirStruct]].
+priv struct StructLayout {
+    /// size is the 8-byte-aligned total byte size of the struct.
+    priv size: u32
+    /// offsets holds the byte offset of each field in declaration order.
+    priv offsets: Vec<u32>
+}
+
+/// DirectEmitter holds module-wide state while lowering a [[TirModule]] directly to Wasm32 bytes.
+priv struct DirectEmitter {
+    /// m is the optimized TIR module being compiled.
+    priv m: TirModule
+    /// opts configures ABI exports, imports, and WASI hooks.
+    priv opts: DirectWasmOptions
+    /// b is the Wasm binary module builder.
+    priv b: WasmModuleBuilder
+    /// layouts stores computed byte layouts parallel to `m.structs`.
+    priv layouts: Vec<StructLayout>
+    /// rt stores global and function indices of lazily emitted runtime helpers.
+    priv rt: WasmRuntimeFns
+    /// import_fn_ids maps `m.imports` indices to Wasm import function indices.
+    priv import_fn_ids: Vec<u32>
+    /// user_fn_ids maps `m.funcs` indices to Wasm local function indices.
+    priv user_fn_ids: Vec<u32>
+    /// static_cursor is the next 8-byte-aligned linear memory address for static string data.
+    priv static_cursor: u32
+    /// str_cache interns static string literals to their `{ len, data }` header address.
+    priv str_cache: Map<str, u32>
+    /// has_heap is true when `rt.hp_global` and `rt.epoch_global` exist.
+    priv has_heap: bool
+}
+
+/// FnEmit holds per-function Wasm local allocation and control-flow nesting state.
+priv struct FnEmit {
+    /// w accumulates encoded Wasm instructions for the function body.
+    priv w: WasmBody
+    /// param_count is the number of Wasm parameters (locals `0..param_count`).
+    priv param_count: u32
+    /// locals lists non-parameter local types (local indices start at `param_count`).
+    priv locals: Vec<u8>
+    /// var_locals maps TIR variable names to `(wasm_local_idx, tir_type)`.
+    priv var_locals: Map<str, (u32, TirTypeId)>
+    /// idx_locals maps loop element variable names to their `i32` index local for `IdentityEq`.
+    priv idx_locals: Map<str, u32>
+    /// this_local is the Wasm local index of `this` inside a class method.
+    priv this_local: Option<u32>
+    /// block_depth tracks active Wasm structured control blocks (`block`/`loop`/`if`).
+    priv block_depth: u32
+    /// loop_stack holds `(break_depth, continue_depth)` pairs for enclosing loops.
+    priv loop_stack: Vec<(u32, u32)>
+    /// ret_ty is the enclosing function's TIR return type.
+    priv ret_ty: TirTypeId
+    /// last_log_i64_local optionally captures the last logged numeric checksum for freestanding `run() -> i64`.
+    priv last_log_i64_local: Option<u32>
+}
+
+/// compile_to_wasm parses, lowers, optimizes, and directly encodes JS/TS `source` into Wasm32 bytes (`caps: []`).
+pub fn compile_to_wasm(source: str, is_module: bool, opts: DirectWasmOptions) -> DirectWasmOutput fails { SyntaxError } {
+    let ast = parse_typed(source, MAX_NESTING, is_module)?
+    let tir = lower_tir(ast)
+    emit_wasm_direct(move tir, opts)
+}
+
+/// emit_wasm_direct optimizes (when enabled) and directly encodes `m` into a standalone Wasm32 binary.
+pub fn emit_wasm_direct(move m: TirModule, opts: DirectWasmOptions) -> DirectWasmOutput {
+    // Run TIR optimization passes when requested and record stats.
+    let (tir, opt_stats) = if opts.run_tir_opt {
+        optimize_tir_with_stats(move m)
+    } else {
+        (move m, TirOptStats {})
+    }
+    let structs_count = tir.structs.len()
+    let imports_count = tir.imports.len()
+    let funcs_count = tir.funcs.len()
+    let dyn_count = tir.dyn_count.to_u64()
+
+    // Compute struct layouts, scan needed runtime helpers, and reserve imports before local functions.
+    let layouts = compute_struct_layouts(tir)
+    let needs = scan_runtime_needs(tir)
+    let b = WasmModuleBuilder.new()
+    let (fd_write_imp, clock_get_imp) = reserve_wasi_imports(mut b, opts.wasi, needs)
+    let imp_mod = opts.import_module ?? "env"
+    let import_fn_ids = reserve_user_imports(mut b, tir, imp_mod)
+
+    // Pre-intern static strings starting at byte 64 so `heap_base` sits cleanly above all static data.
+    let static_cursor = 64u32
+    let str_cache: Map<str, u32> = Map.new()
+    if needs.needs_str || needs.needs_log {
+        preintern_module_strings(tir, mut b, mut static_cursor, mut str_cache)
+    }
+    let heap_base = align8_u32(if static_cursor > 4096u32 { static_cursor } else { 4096u32 })
+
+    // Emit lazily needed runtime helpers and reserve every user function index.
+    let has_heap = needs.needs_alloc || needs.needs_arr || needs.needs_str || needs.needs_map
+    let rt = emit_wasm_runtime_helpers(mut b, needs, heap_base.to_i32(), fd_write_imp, clock_get_imp)
+    let user_fn_ids = reserve_user_funcs(mut b, tir)
+    b.add_export("memory", WASM_EXPORT_MEM, 0u32)
+
+    // Construct emitter state and compile all user functions and top-level script entrypoints.
+    let em = DirectEmitter {
+        m: move tir, opts: opts.clone(), b: move b, layouts: move layouts, rt
+        import_fn_ids: move import_fn_ids, user_fn_ids: move user_fn_ids
+        static_cursor, str_cache: move str_cache, has_heap
+    }
+    compile_all_user_funcs(mut em)
+    emit_script_entrypoints(mut em)
+    let bytes = em.b.finish()
+    DirectWasmOutput { bytes: move bytes, opt_stats, structs_count, imports_count, funcs_count, dyn_count }
+}
+
+/// align8_u32 rounds `n` up to the next multiple of 8 bytes.
+priv fn align8_u32(n: u32) -> u32 { (n + 7u32) & 0xFFFF_FFF8u32 }
+
+/// wasm_val_type maps a [[TirTypeId]] to its single Wasm32 value type (`i32` for pointers/bools/i32, `f64` for numbers).
+priv fn wasm_val_type(m: TirModule, ty: TirTypeId) -> u8 {
+    match m.types[ty.at] {
+        .F64 => WASM_F64
+        _ => WASM_I32
+    }
+}
+
+/// type_byte_size returns the inline storage size in bytes for one element or struct field of type `ty`.
+priv fn type_byte_size(m: TirModule, layouts: [StructLayout], ty: TirTypeId) -> u32 {
+    match m.types[ty.at] {
+        .F64 => 8u32
+        .Struct(sid) => layouts[sid].size
+        _ => 4u32
+    }
+}
+
+/// type_byte_align returns the linear-memory alignment in bytes for type `ty`.
+priv fn type_byte_align(m: TirModule, ty: TirTypeId) -> u32 {
+    match m.types[ty.at] {
+        .F64 | .Struct(_) => 8u32
+        _ => 4u32
+    }
+}
+
+/// compute_struct_layouts computes deterministic inline byte offsets and 8-byte-aligned sizes for `m.structs`.
+priv fn compute_struct_layouts(m: TirModule) -> Vec<StructLayout> {
+    // Initialize empty layouts and converge nested inline struct sizes over `structs.len() + 1` passes.
+    let layouts: Vec<StructLayout> = [StructLayout { size: 8u32, offsets: [] } for _ in m.structs]
+    for _ in 0..(m.structs.len() + 1) {
+        for sid in 0..m.structs.len() {
+            let off = 0u32
+            let offsets: Vec<u32> = []
+            for f in m.structs[sid].fields {
+                let al = type_byte_align(m, f.ty)
+                off = (off + al - 1u32) & ~(al - 1u32)
+                offsets.push(off)
+                off += type_byte_size(m, layouts, f.ty)
+            }
+            let sz = align8_u32(if off == 0u32 { 8u32 } else { off })
+            layouts[sid] = StructLayout { size: sz, offsets: move offsets }
+        }
+    }
+    layouts
+}
+
+/// scan_runtime_needs scans `m` once to determine which embedded pure-Wasm helpers are referenced.
+priv fn scan_runtime_needs(m: TirModule) -> WasmRuntimeNeeds {
+    // Check expression arena for allocations, arrays, trig, strings, maps, console.log, and clock.
+    let n = WasmRuntimeNeeds {}
+    for e in m.exprs {
+        match e.kind {
+            .NewStruct { .. } => { n.needs_alloc = true }
+            .NewArray { .. } | .NewBytes(_) | .ArrayPush { .. } | .ArrayFilter { .. } | .ArrayMap { .. } => {
+                n.needs_alloc = true
+                n.needs_arr = true
+            }
+            .ArrayJoin { .. } | .Template { .. } | .JsonStringify(_) | .ToFixed { .. } => {
+                n.needs_alloc = true
+                n.needs_str = true
+            }
+            .ConsoleLog(_) => {
+                n.needs_alloc = true
+                n.needs_str = true
+                n.needs_log = true
+            }
+            .PerfNow => { n.needs_clock = true }
+            .NewMap { .. } | .MapGet { .. } | .MapSet { .. } => {
+                n.needs_alloc = true
+                n.needs_map = true
+            }
+            .MathCall { name, .. } => {
+                if name == "sin" || name == "cos" { n.needs_trig = true }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// reserve_user_imports emits Wasm function imports for every ambient `declare function` in `m.imports`.
+priv fn reserve_user_imports(mut b: WasmModuleBuilder, m: TirModule, mod_name: str) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for imp in m.imports {
+        let params: Vec<u8> = []
+        for p in imp.params {
+            if p.ty == T_BYTES {
+                params.push(WASM_I32)
+                params.push(WASM_I32)
+            } else {
+                params.push(wasm_val_type(m, p.ty))
+            }
+        }
+        let results: Vec<u8> = if imp.ret == T_VOID { [] } else { [wasm_val_type(m, imp.ret)] }
+        let ty = b.add_type(params, results)
+        ids.push(b.add_import_func(mod_name, imp.name, ty))
+    }
+    ids
+}
+
+/// reserve_user_funcs reserves one Wasm function index per [[TirFunc]] and exports public functions.
+priv fn reserve_user_funcs(mut b: WasmModuleBuilder, m: TirModule) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for f in m.funcs {
+        let params: Vec<u8> = []
+        if f.owner_struct is .Some(_) { params.push(WASM_I32) }
+        for p in f.params { params.push(wasm_val_type(m, p.ty)) }
+        let results: Vec<u8> = if f.ret == T_VOID { [] } else { [wasm_val_type(m, f.ret)] }
+        let ty = b.add_type(params, results)
+        ids.push(b.reserve_func(ty))
+    }
+    ids
+}
+
+/// preintern_module_strings registers every static string literal, template quasi, and JSON key in data segments.
+priv fn preintern_module_strings(m: TirModule, mut b: WasmModuleBuilder, mut cursor: u32, mut cache: Map<str, u32>) {
+    // Intern empty string and space separator used by formatting helpers.
+    let _ = intern_static_str("", mut b, mut cursor, mut cache)
+    let _ = intern_static_str(" ", mut b, mut cursor, mut cache)
+
+    // Intern string literals, template quasis, and struct JSON field prefixes.
+    for e in m.exprs {
+        match e.kind {
+            .Str(s) => { let _ = intern_static_str(s, mut b, mut cursor, mut cache) }
+            .Template { quasis, .. } => {
+                for q in quasis { let _ = intern_static_str(q, mut b, mut cursor, mut cache) }
+            }
+            .JsonStringify(arg) => {
+                let _ = intern_static_str("{", mut b, mut cursor, mut cache)
+                let _ = intern_static_str("}", mut b, mut cursor, mut cache)
+                let _ = intern_static_str("\"", mut b, mut cursor, mut cache)
+                if m.types[m.exprs[arg.at].ty.at] is .Struct(sid) {
+                    let fields = m.structs[sid].fields
+                    for i in 0..fields.len() {
+                        let comma = if i > 0 { "," } else { "" }
+                        let key_part = "$comma\"${fields[i].name}\":"
+                        let _ = intern_static_str(key_part, mut b, mut cursor, mut cache)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// intern_static_str places `{ len, data_ptr }` and UTF-8 bytes into active data segments and returns the header address.
+priv fn intern_static_str(s: str, mut b: WasmModuleBuilder, mut cursor: u32, mut cache: Map<str, u32>) -> u32 {
+    // Return cached header address when `s` was already interned.
+    if cache.get_cloned(s) is .Some(addr) { return addr }
+
+    // Build the `{ len: u32, data_ptr: u32 }` header bytes and append UTF-8 payload.
+    let hdr_addr = align8_u32(cursor)
+    let data_addr = hdr_addr + 8u32
+    let raw: [u8] = s
+    let n = raw.len().to_u32()
+    let seg: Vec<u8> = [
+        (n & 0xFFu32).to_u8(), ((n >> 8u32) & 0xFFu32).to_u8(), ((n >> 16u32) & 0xFFu32).to_u8(), ((n >> 24u32) & 0xFFu32).to_u8()
+        (data_addr & 0xFFu32).to_u8(), ((data_addr >> 8u32) & 0xFFu32).to_u8(), ((data_addr >> 16u32) & 0xFFu32).to_u8(), ((data_addr >> 24u32) & 0xFFu32).to_u8()
+    ]
+    for c in raw { seg.push(c) }
+
+    // Register the active data segment, advance cursor, and cache the header address.
+    b.add_data(hdr_addr, seg)
+    cursor = align8_u32(data_addr + n)
+    cache.insert(s.clone(), hdr_addr)
+    hdr_addr
+}
+
+/// alloc_local allocates one Wasm local of `val_type` in `fe` and returns its local index.
+priv fn alloc_local(mut fe: FnEmit, val_type: u8) -> u32 {
+    let idx = fe.param_count + fe.locals.len().to_u32()
+    fe.locals.push(val_type)
+    idx
+}
+
+/// compile_all_user_funcs lowers every function in `em.m.funcs` to Wasm and attaches `@export` names.
+priv fn compile_all_user_funcs(mut em: DirectEmitter) {
+    for fi in 0..em.m.funcs.len() {
+        let f = em.m.funcs[fi]
+        let wasm_idx = em.user_fn_ids[fi]
+        if f.export_name is .Some(en) {
+            em.b.add_export("${em.opts.export_prefix}$en", WASM_EXPORT_FUNC, wasm_idx)
+        }
+        compile_one_func(mut em, fi.to_u32(), wasm_idx)
+    }
+}
+
+/// compile_one_func emits the Wasm body for `em.m.funcs[fi]` into reserved function `wasm_idx`.
+priv fn compile_one_func(mut em: DirectEmitter, fi: u32, wasm_idx: u32) {
+    // Bind parameters (plus optional `this` receiver at local 0) into `fe.var_locals`.
+    let f = em.m.funcs[fi]
+    let var_locals: Map<str, (u32, TirTypeId)> = Map.new()
+    let p_idx = 0u32
+    let this_local: Option<u32> = .None
+    if f.owner_struct is .Some(_) {
+        this_local = .Some(0u32)
+        p_idx = 1u32
+    }
+    for p in f.params {
+        var_locals.insert(p.name.clone(), (p_idx, p.ty))
+        p_idx += 1u32
+    }
+    let fe = FnEmit {
+        w: WasmBody.new(), param_count: p_idx, locals: [], var_locals: move var_locals
+        idx_locals: Map.new(), this_local, block_depth: 0u32, loop_stack: []
+        ret_ty: f.ret, last_log_i64_local: .None
+    }
+
+    // Lower function body statements and emit a default fallback return value for non-void signatures.
+    let body_stmts = f.body.clone()
+    emit_wasm_stmts(mut em, mut fe, body_stmts)
+    if f.ret != T_VOID { emit_zero_value(mut fe.w, em.m, f.ret) }
+    em.b.set_func_body(wasm_idx, move fe.locals, move fe.w.buf)
+}
+
+/// emit_script_entrypoints compiles `em.m.top_stmts` into `_start` (WASI) and/or `run() -> i64` (freestanding).
+priv fn emit_script_entrypoints(mut em: DirectEmitter) {
+    // Skip script wrapper when there are no top-level statements and explicit exports exist.
+    let has_exports = false
+    for f in em.m.funcs { if f.export_name is .Some(_) { has_exports = true } }
+    if em.m.top_stmts.len() == 0 && has_exports { return }
+
+    // Emit `_start() -> ()` when WASI mode is requested.
+    if em.opts.wasi {
+        let ty = em.b.add_type([], [])
+        let fe = FnEmit {
+            w: WasmBody.new(), param_count: 0u32, locals: [], var_locals: Map.new()
+            idx_locals: Map.new(), this_local: .None, block_depth: 0u32, loop_stack: []
+            ret_ty: T_VOID, last_log_i64_local: .None
+        }
+        let top = em.m.top_stmts.clone()
+        emit_wasm_stmts(mut em, mut fe, top)
+        let idx = em.b.add_func(ty, move fe.locals, move fe.w.buf)
+        em.b.add_export("_start", WASM_EXPORT_FUNC, idx)
+        return
+    }
+
+    // Allocate the script wrapper function state and `last_i64` capture local.
+    let .Some(se) = em.opts.script_export else { return }
+    if has_exports { return }
+    let ty = em.b.add_type([], [WASM_I64])
+    let fe = FnEmit {
+        w: WasmBody.new(), param_count: 0u32, locals: [], var_locals: Map.new()
+        idx_locals: Map.new(), this_local: .None, block_depth: 0u32, loop_stack: []
+        ret_ty: T_VOID, last_log_i64_local: .None
+    }
+
+    // Lower top-level statements, return `last_i64`, and export under `se`.
+    let last_i64 = alloc_local(mut fe, WASM_I64)
+    fe.last_log_i64_local = .Some(last_i64)
+    let top = em.m.top_stmts.clone()
+    emit_wasm_stmts(mut em, mut fe, top)
+    fe.w.local_get(last_i64)
+    let idx = em.b.add_func(ty, move fe.locals, move fe.w.buf)
+    em.b.add_export(se.clone(), WASM_EXPORT_FUNC, idx)
+}
+
+/// emit_zero_value pushes a neutral Wasm zero value for `ty` onto the stack.
+priv fn emit_zero_value(mut w: WasmBody, m: TirModule, ty: TirTypeId) {
+    if wasm_val_type(m, ty) == WASM_F64 { w.f64_const(0.0) } else { w.i32_const(0i32) }
+}
+
+/// emit_wasm_stmts lowers a slice of [[TirStmt]] into `fe.w`.
+priv fn emit_wasm_stmts(mut em: DirectEmitter, mut fe: FnEmit, stmts: [TirStmt]) {
+    for s in stmts { emit_wasm_stmt(mut em, mut fe, s) }
+}
+
+/// emit_wasm_stmt lowers one [[TirStmt]] into Wasm structured control flow and instructions.
+priv fn emit_wasm_stmt(mut em: DirectEmitter, mut fe: FnEmit, st: TirStmt) {
+    match st {
+        .Empty => {}
+        .Let { name, ty, init } => {
+            let loc = alloc_local(mut fe, wasm_val_type(em.m, ty))
+            fe.var_locals.insert(name.clone(), (loc, ty))
+            emit_wasm_expr_as(mut em, mut fe, init, ty)
+            fe.w.local_set(loc)
+        }
+        .Expr(eid) => emit_expr_stmt(mut em, mut fe, eid)
+        .Return(opt) => {
+            if opt is .Some(eid) && fe.ret_ty != T_VOID {
+                emit_wasm_expr_as(mut em, mut fe, eid, fe.ret_ty)
+            }
+            fe.w.ret()
+        }
+        .Break => {
+            if fe.loop_stack.len() > 0 {
+                let target = fe.loop_stack[fe.loop_stack.len() - 1].0
+                fe.w.br(fe.block_depth - target)
+            }
+        }
+        .Continue => {
+            if fe.loop_stack.len() > 0 {
+                let target = fe.loop_stack[fe.loop_stack.len() - 1].1
+                fe.w.br(fe.block_depth - target)
+            }
+        }
+        .Block(list) | .Multi(list) => emit_wasm_stmts(mut em, mut fe, list)
+        .If { cond, yes, no } => emit_if_stmt(mut em, mut fe, cond, yes, no)
+        .While { cond, body } => emit_while_stmt(mut em, mut fe, cond, body)
+        .DoWhile { body, cond } => emit_dowhile_stmt(mut em, mut fe, body, cond)
+        .For { init, cond, update, body } => emit_for_stmt(mut em, mut fe, init, cond, update, body)
+        .ForOfArray { item, elem_ty, arr, mutates_item, body } => {
+            emit_for_of_array(mut em, mut fe, item, elem_ty, arr, mutates_item, body)
+        }
+        .ForOfMap { key_name, val_name, key_ty, val_ty, map, body } => {
+            emit_for_of_map(mut em, mut fe, key_name, val_name, key_ty, val_ty, map, body)
+        }
+    }
+}
+
+/// emit_expr_stmt lowers an expression statement, dropping any unused stack result.
+priv fn emit_expr_stmt(mut em: DirectEmitter, mut fe: FnEmit, eid: TirExprId) {
+    // Dispatch void side-effect statements without leaving a stack value.
+    let e = em.m.exprs[eid.at]
+    if e.kind is .Assign { .. } | .ArrayPush { .. } | .MapSet { .. } | .ConsoleLog(_) {
+        emit_void_side_effect(mut em, mut fe, eid)
+        return
+    }
+    if e.ty == T_VOID {
+        emit_wasm_expr(mut em, mut fe, eid)
+        return
+    }
+
+    // Evaluate value expression and capture it in `last_log_i64_local` or drop it.
+    emit_wasm_expr(mut em, mut fe, eid)
+    if fe.last_log_i64_local is .Some(last_loc) && (e.ty == T_F64 || e.ty == T_I32) {
+        if e.ty == T_F64 { fe.w.i64_trunc_sat_f64_s() } else { fe.w.emit(0xACu8) }
+        fe.w.local_set(last_loc)
+        return
+    }
+    fe.w.drop()
+}
+
+/// emit_if_stmt lowers `if (cond) { yes } else { no }` to Wasm `if`/`else`/`end`.
+priv fn emit_if_stmt(mut em: DirectEmitter, mut fe: FnEmit, cond: TirExprId, yes: [TirStmt], no: [TirStmt]) {
+    // Evaluate condition and open structured Wasm `if`.
+    emit_cond_i32(mut em, mut fe, cond)
+    fe.w.if_op(WASM_VOID)
+    fe.block_depth += 1u32
+    emit_wasm_stmts(mut em, mut fe, yes)
+
+    // Emit optional `else` branch and close the `if` block.
+    if no.len() > 0 {
+        fe.w.else_op()
+        emit_wasm_stmts(mut em, mut fe, no)
+    }
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_while_stmt lowers `while (cond) { body }` with `block`/`loop` labels.
+priv fn emit_while_stmt(mut em: DirectEmitter, mut fe: FnEmit, cond: TirExprId, body: [TirStmt]) {
+    // Open `block $brk` and `loop $lp` and push loop labels.
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+    fe.loop_stack.push((brk_d, lp_d))
+
+    // Exit when `!cond`, run `body`, and branch back to `$lp`.
+    emit_cond_i32(mut em, mut fe, cond)
+    fe.w.emit(0x45u8)
+    fe.w.br_if(fe.block_depth - brk_d)
+    emit_wasm_stmts(mut em, mut fe, body)
+    fe.w.br(fe.block_depth - lp_d)
+
+    // Pop loop labels and close `loop` and `block`.
+    let _ = fe.loop_stack.try_pop()
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_dowhile_stmt lowers `do { body } while (cond)` with separate break and continue targets.
+priv fn emit_dowhile_stmt(mut em: DirectEmitter, mut fe: FnEmit, body: [TirStmt], cond: TirExprId) {
+    // Open `block $brk` and `loop $lp`.
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+
+    // Wrap `body` in `block $cont` so `continue` jumps straight to the condition check.
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let cont_d = fe.block_depth
+    fe.loop_stack.push((brk_d, cont_d))
+    emit_wasm_stmts(mut em, mut fe, body)
+    let _ = fe.loop_stack.try_pop()
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+
+    // Branch back to `$lp` when `cond` holds, then close `loop` and `block`.
+    emit_cond_i32(mut em, mut fe, cond)
+    fe.w.br_if(fe.block_depth - lp_d)
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_for_stmt lowers a C-style `for` loop with a `$cont` block before `update` and optional epoch-guarded heap reclaim.
+priv fn emit_for_stmt(
+    mut em: DirectEmitter, mut fe: FnEmit, init: [TirStmt], cond: Option<TirExprId>, update: Option<TirExprId>, body: [TirStmt]
+) {
+    // Emit loop initializer statements and check whether per-iteration watermark reclaim is sound.
+    let saved_vars = fe.var_locals.clone()
+    emit_wasm_stmts(mut em, mut fe, init)
+    let can_reclaim = em.has_heap && loop_can_reclaim_heap(em.m, body, fe.var_locals)
+    let saved_hp = if can_reclaim { alloc_local(mut fe, WASM_I32) } else { 0u32 }
+    let saved_ep = if can_reclaim { alloc_local(mut fe, WASM_I32) } else { 0u32 }
+    let saved_wm = if can_reclaim { alloc_local(mut fe, WASM_I32) } else { 0u32 }
+
+    // Open `block $brk`, `loop $lp`, and emit loop exit condition and watermark snapshot.
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+    if cond is .Some(c) {
+        emit_cond_i32(mut em, mut fe, c)
+        fe.w.emit(0x45u8)
+        fe.w.br_if(fe.block_depth - brk_d)
+    }
+    if can_reclaim {
+        fe.w.global_get(em.rt.hp_global)
+        fe.w.local_tee(saved_hp)
+        fe.w.global_get(em.rt.watermark_global)
+        fe.w.local_set(saved_wm)
+        fe.w.global_set(em.rt.watermark_global)
+        fe.w.global_get(em.rt.epoch_global)
+        fe.w.local_set(saved_ep)
+    }
+
+    // Wrap `body` in `block $cont` so `continue` lands before watermark rollback and `update`.
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let cont_d = fe.block_depth
+    fe.loop_stack.push((brk_d, cont_d))
+    emit_wasm_stmts(mut em, mut fe, body)
+    let _ = fe.loop_stack.try_pop()
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+
+    // Roll back non-escaping per-iteration scratch allocations if no persistent heap growth occurred.
+    if can_reclaim {
+        fe.w.local_get(saved_wm)
+        fe.w.global_set(em.rt.watermark_global)
+        fe.w.global_get(em.rt.epoch_global)
+        fe.w.local_get(saved_ep)
+        fe.w.emit(0x46u8)
+        fe.w.if_op(WASM_VOID)
+        fe.w.local_get(saved_hp)
+        fe.w.global_set(em.rt.hp_global)
+        fe.w.end_op()
+    }
+
+    // Emit `update`, branch back to `$lp`, and restore variable scope.
+    if update is .Some(u) { emit_expr_stmt(mut em, mut fe, u) }
+    fe.w.br(fe.block_depth - lp_d)
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.var_locals = move saved_vars
+}
+
+/// loop_can_reclaim_heap returns true when `body` allocates transient values and never stores heap pointers into outer state.
+priv fn loop_can_reclaim_heap(m: TirModule, body: [TirStmt], outer_vars: Map<str, (u32, TirTypeId)>) -> bool {
+    let allocates = stmts_may_allocate(m, body)
+    if !allocates { return false }
+    !stmts_store_heap_to_outer(m, body, outer_vars)
+}
+
+/// stmts_may_allocate reports whether `stmts` contains any heap-allocating expression or call.
+priv fn stmts_may_allocate(m: TirModule, stmts: [TirStmt]) -> bool {
+    for s in stmts {
+        let hit = match s {
+            .Let { init, .. } => expr_may_allocate(m, init)
+            .Expr(e) | .Return(.Some(e)) => expr_may_allocate(m, e)
+            .If { cond, yes, no } => expr_may_allocate(m, cond) || stmts_may_allocate(m, yes) || stmts_may_allocate(m, no)
+            .For { init, body, .. } => stmts_may_allocate(m, init) || stmts_may_allocate(m, body)
+            .ForOfArray { body, .. } | .ForOfMap { body, .. } | .While { body, .. } | .DoWhile { body, .. } | .Block(body) | .Multi(body) => {
+                stmts_may_allocate(m, body)
+            }
+            _ => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// expr_may_allocate reports whether `eid` allocates linear-memory heap objects or calls a user function.
+priv fn expr_may_allocate(m: TirModule, eid: TirExprId) -> bool {
+    match m.exprs[eid.at].kind {
+        .NewStruct { .. } | .NewArray { .. } | .NewBytes(_) | .NewMap { .. } | .ArrayFilter { .. }
+        | .ArrayMap { .. } | .ArrayJoin { .. } | .Template { .. } | .JsonStringify(_) | .ToFixed { .. }
+        | .Call { .. } => true
+        .Assign { value, .. } => expr_may_allocate(m, value)
+        _ => false
+    }
+}
+
+/// is_heap_ptr_type returns true when values of `ty` are linear-memory heap pointers that must not dangle.
+priv fn is_heap_ptr_type(m: TirModule, ty: TirTypeId) -> bool {
+    match m.types[ty.at] {
+        .Void | .Bool | .I32 | .F64 => false
+        _ => true
+    }
+}
+
+/// stmts_store_heap_to_outer conservatively checks whether `stmts` writes any heap pointer into an outer variable/container.
+priv fn stmts_store_heap_to_outer(m: TirModule, stmts: [TirStmt], outer_vars: Map<str, (u32, TirTypeId)>) -> bool {
+    for s in stmts {
+        let hit = match s {
+            .Let { init, .. } => expr_stores_heap_to_outer(m, init, outer_vars)
+            .Expr(e) => expr_stores_heap_to_outer(m, e, outer_vars)
+            .Return(.Some(e)) => is_heap_ptr_type(m, m.exprs[e.at].ty)
+            .If { cond, yes, no } => {
+                expr_stores_heap_to_outer(m, cond, outer_vars)
+                    || stmts_store_heap_to_outer(m, yes, outer_vars)
+                    || stmts_store_heap_to_outer(m, no, outer_vars)
+            }
+            .For { init, body, .. } => stmts_store_heap_to_outer(m, init, outer_vars) || stmts_store_heap_to_outer(m, body, outer_vars)
+            .ForOfArray { body, .. } | .ForOfMap { body, .. } | .While { body, .. } | .DoWhile { body, .. } | .Block(body) | .Multi(body) => {
+                stmts_store_heap_to_outer(m, body, outer_vars)
+            }
+            _ => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// expr_stores_heap_to_outer returns true if `eid` assigns or pushes a heap pointer into an outer container or variable.
+priv fn expr_stores_heap_to_outer(m: TirModule, eid: TirExprId, outer_vars: Map<str, (u32, TirTypeId)>) -> bool {
+    match m.exprs[eid.at].kind {
+        .Assign { target, value, .. } => {
+            if is_heap_ptr_type(m, m.exprs[value.at].ty) {
+                if expr_root_in_outer(m, target, outer_vars) {
+                    // Inline `Copy`-struct field overwrite (`entities[i].pos = new Vec3(...)`) copies scalars in place.
+                    if !(m.types[m.exprs[target.at].ty.at] is .Struct(sid) && m.structs[sid].is_copy) {
+                        return true
+                    }
+                }
+            }
+            expr_stores_heap_to_outer(m, value, outer_vars)
+        }
+        .ArrayPush { arr, val } => {
+            if expr_root_in_outer(m, arr, outer_vars) {
+                if is_heap_ptr_type(m, m.exprs[val.at].ty) && !(m.types[m.exprs[val.at].ty.at] is .Struct(sid) && m.structs[sid].is_copy) {
+                    return true
+                }
+            }
+            expr_stores_heap_to_outer(m, val, outer_vars)
+        }
+        .MapSet { map, key, val } => {
+            if expr_root_in_outer(m, map, outer_vars) {
+                if is_heap_ptr_type(m, m.exprs[key.at].ty) || is_heap_ptr_type(m, m.exprs[val.at].ty) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// expr_root_in_outer reports whether `eid` roots at a variable present in `outer_vars`.
+priv fn expr_root_in_outer(m: TirModule, eid: TirExprId, outer_vars: Map<str, (u32, TirTypeId)>) -> bool {
+    match m.exprs[eid.at].kind {
+        .Var(v) => outer_vars.get_cloned(v) is .Some(_)
+        .FieldGet { obj, .. } | .IndexGet { obj, .. } => expr_root_in_outer(m, obj, outer_vars)
+        _ => false
+    }
+}
+
+/// emit_for_of_array lowers `for (const item of arr)` using hoisted `len` and `data` locals.
+priv fn emit_for_of_array(
+    mut em: DirectEmitter, mut fe: FnEmit, item: str, elem_ty: TirTypeId, arr: TirExprId, mutates_item: bool, body: [TirStmt]
+) {
+    // Allocate loop locals for array header, hoisted length/data, index, and current element.
+    let _ = mutates_item
+    let arr_loc = alloc_local(mut fe, WASM_I32)
+    let len_loc = alloc_local(mut fe, WASM_I32)
+    let data_loc = alloc_local(mut fe, WASM_I32)
+    let idx_loc = alloc_local(mut fe, WASM_I32)
+    let item_loc = alloc_local(mut fe, wasm_val_type(em.m, elem_ty))
+    let stride = type_byte_size(em.m, em.layouts, elem_ty).to_i32()
+
+    // Evaluate `arr`, hoist `len` and `data`, and zero `idx_loc`.
+    emit_wasm_expr(mut em, mut fe, arr)
+    fe.w.local_tee(arr_loc)
+    fe.w.i32_load(0u32)
+    fe.w.local_set(len_loc)
+    emit_load_field32(mut fe.w, arr_loc, 8u32, data_loc)
+    fe.w.i32_const(0i32)
+    fe.w.local_set(idx_loc)
+
+    // Bind `item` and its index local, then open `block $brk` and `loop $lp`.
+    let saved_vars = fe.var_locals.clone()
+    let saved_idxs = fe.idx_locals.clone()
+    fe.var_locals.insert(item.clone(), (item_loc, elem_ty))
+    fe.idx_locals.insert(item.clone(), idx_loc)
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+
+    // Exit loop when `idx >= len`, then load the current element into `item_loc`.
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+    fe.w.local_get(idx_loc)
+    fe.w.local_get(len_loc)
+    fe.w.emit(0x4Eu8)
+    fe.w.br_if(fe.block_depth - brk_d)
+    emit_load_elem_at_idx(mut fe.w, em.m, elem_ty, data_loc, idx_loc, stride)
+    fe.w.local_set(item_loc)
+
+    // Emit loop body inside `block $cont`.
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let cont_d = fe.block_depth
+    fe.loop_stack.push((brk_d, cont_d))
+    emit_wasm_stmts(mut em, mut fe, body)
+    let _ = fe.loop_stack.try_pop()
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+
+    // Advance `idx_loc`, branch to `$lp`, and restore scope maps.
+    fe.w.local_get(idx_loc)
+    fe.w.i32_const(1i32)
+    fe.w.emit(0x6Au8)
+    fe.w.local_set(idx_loc)
+    fe.w.br(fe.block_depth - lp_d)
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+
+    // Restore outer variable and index bindings.
+    fe.block_depth -= 1u32
+    fe.var_locals = move saved_vars
+    fe.idx_locals = move saved_idxs
+}
+
+/// emit_load_elem_at_idx pushes `data_loc[idx_loc]` onto `w` (address for inline struct, value otherwise).
+priv fn emit_load_elem_at_idx(mut w: WasmBody, m: TirModule, elem_ty: TirTypeId, data_loc: u32, idx_loc: u32, stride: i32) {
+    // Compute `data_loc + idx_loc * stride` and dereference non-struct elements.
+    w.local_get(data_loc)
+    w.local_get(idx_loc)
+    w.i32_const(stride)
+    w.emit(0x6Cu8)
+    w.emit(0x6Au8)
+    match m.types[elem_ty.at] {
+        .Struct(_) => {}
+        .F64 => w.f64_load(0u32)
+        _ => w.i32_load(0u32)
+    }
+}
+
+/// emit_for_of_map lowers `for (const [k, v] of map)` scanning occupied open-addressed table slots.
+priv fn emit_for_of_map(
+    mut em: DirectEmitter, mut fe: FnEmit, key_name: Option<str>, val_name: Option<str>,
+    key_ty: TirTypeId, val_ty: TirTypeId, map: TirExprId, body: [TirStmt]
+) {
+    // Allocate map iteration locals.
+    let m_loc = alloc_local(mut fe, WASM_I32)
+    let cap_loc = alloc_local(mut fe, WASM_I32)
+    let keys_loc = alloc_local(mut fe, WASM_I32)
+    let vals_loc = alloc_local(mut fe, WASM_I32)
+    let used_loc = alloc_local(mut fe, WASM_I32)
+    let idx_loc = alloc_local(mut fe, WASM_I32)
+
+    // Evaluate `map` and hoist capacity and table buffer pointers.
+    emit_wasm_expr(mut em, mut fe, map)
+    fe.w.local_set(m_loc)
+    emit_load_field32(mut fe.w, m_loc, 0u32, cap_loc)
+    emit_load_field32(mut fe.w, m_loc, 8u32, keys_loc)
+    emit_load_field32(mut fe.w, m_loc, 12u32, vals_loc)
+    emit_load_field32(mut fe.w, m_loc, 16u32, used_loc)
+    fe.w.i32_const(0i32)
+    fe.w.local_set(idx_loc)
+
+    // Bind optional key/value locals and open `block $brk` and `loop $lp`.
+    let saved_vars = fe.var_locals.clone()
+    let k_loc: Option<u32> = if key_name is .Some(kn) {
+        let l = alloc_local(mut fe, wasm_val_type(em.m, key_ty))
+        fe.var_locals.insert(kn.clone(), (l, key_ty))
+        .Some(l)
+    } else {
+        .None
+    }
+    let v_loc: Option<u32> = if val_name is .Some(vn) {
+        let l = alloc_local(mut fe, wasm_val_type(em.m, val_ty))
+        fe.var_locals.insert(vn.clone(), (l, val_ty))
+        .Some(l)
+    } else {
+        .None
+    }
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+    fe.block_depth += 1u32
+
+    // Exit when `idx >= cap`, then open `block $cont` and check `used[idx] != 0`.
+    let lp_d = fe.block_depth
+    fe.w.local_get(idx_loc)
+    fe.w.local_get(cap_loc)
+    fe.w.emit(0x4Eu8)
+    fe.w.br_if(fe.block_depth - brk_d)
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let cont_d = fe.block_depth
+
+    // Guard body on `used[idx] != 0` and unpack key/value slots.
+    fe.loop_stack.push((brk_d, cont_d))
+    fe.w.local_get(used_loc)
+    fe.w.local_get(idx_loc)
+    fe.w.emit(0x6Au8)
+    fe.w.i32_load8_u(0u32)
+    fe.w.if_op(WASM_VOID)
+    fe.block_depth += 1u32
+    if k_loc is .Some(kl) {
+        emit_map_slot_ptr(mut fe.w, keys_loc, idx_loc)
+        fe.w.i64_load(0u32)
+        if key_ty == T_F64 { fe.w.emit(0xBFu8) } else { fe.w.emit(0xA7u8) }
+        fe.w.local_set(kl)
+    }
+
+    // Load value slot, emit loop body, and close `if` and `$cont`.
+    if v_loc is .Some(vl) {
+        emit_map_slot_ptr(mut fe.w, vals_loc, idx_loc)
+        fe.w.f64_load(0u32)
+        if val_ty != T_F64 { fe.w.i32_trunc_sat_f64_s() }
+        fe.w.local_set(vl)
+    }
+    emit_wasm_stmts(mut em, mut fe, body)
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    let _ = fe.loop_stack.try_pop()
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+
+    // Advance `idx_loc`, branch back to `$lp`, and restore outer bindings.
+    fe.w.local_get(idx_loc)
+    fe.w.i32_const(1i32)
+    fe.w.emit(0x6Au8)
+    fe.w.local_set(idx_loc)
+    fe.w.br(fe.block_depth - lp_d)
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+
+    // Pop break block depth and restore outer variable bindings.
+    fe.block_depth -= 1u32
+    fe.var_locals = move saved_vars
+}
+
+/// emit_cond_i32 evaluates `eid` and leaves an `i32` truthiness boolean (0 or 1) on the Wasm stack.
+priv fn emit_cond_i32(mut em: DirectEmitter, mut fe: FnEmit, eid: TirExprId) {
+    // Keep bitwise conditions directly in `i32` without an intermediate `f64` conversion.
+    let ty = em.m.exprs[eid.at].ty
+    if ty == T_F64 {
+        let ek = em.m.exprs[eid.at].kind.clone()
+        if ek is .Binary { op, left, right } && (op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr) {
+            emit_binary_expr(mut em, mut fe, op, left, right, T_I32)
+            fe.w.i32_const(0i32)
+            fe.w.emit(0x47u8)
+            return
+        }
+    }
+
+    // Evaluate general condition and normalize to `0`/`1`.
+    emit_wasm_expr(mut em, mut fe, eid)
+    if ty == T_BOOL { return }
+    if ty == T_I32 {
+        fe.w.i32_const(0i32)
+        fe.w.emit(0x47u8)
+        return
+    }
+    if ty == T_F64 {
+        fe.w.f64_const(0.0)
+        fe.w.emit(0x62u8)
+        return
+    }
+    fe.w.i32_const(0i32)
+    fe.w.emit(0x47u8)
+}
+
+/// emit_wasm_expr_as evaluates `eid` and converts between `i32` and `f64` if `want_ty` differs.
+priv fn emit_wasm_expr_as(mut em: DirectEmitter, mut fe: FnEmit, eid: TirExprId, want_ty: TirTypeId) {
+    // Specialize empty `[]` literals whose element type converged on the destination variable or struct field.
+    if em.m.types[want_ty.at] is .Array(want_elem) && want_elem != T_DYN {
+        if em.m.exprs[eid.at].kind is .NewArray { elem_ty, items } && elem_ty == T_DYN {
+            emit_new_array(mut em, mut fe, want_elem, items.clone())
+            return
+        }
+    }
+
+    // Avoid `i32 -> f64 -> i64.trunc_sat -> i32` roundtrips when an `i32`-native expression is consumed as `T_I32`.
+    let have_ty = em.m.exprs[eid.at].ty
+    if want_ty == T_I32 && have_ty == T_F64 {
+        let ek = em.m.exprs[eid.at].kind.clone()
+        match ek {
+            .Num(n) => {
+                if n >= -2147483648.0 && n <= 2147483647.0 && n == n.to_i32().to_f64() {
+                    fe.w.i32_const(n.to_i32())
+                    return
+                }
+            }
+            .Binary { op, left, right } => {
+                if op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr {
+                    emit_binary_expr(mut em, mut fe, op, left, right, T_I32)
+                    return
+                }
+            }
+            .Unary { op: .BitNot, arg } => {
+                emit_wasm_expr_as(mut em, mut fe, arg, T_I32)
+                fe.w.i32_const(-1i32)
+                fe.w.emit(0x73u8)
+                return
+            }
+            .IndexGet { obj, idx } => {
+                if em.m.types[em.m.exprs[obj.at].ty.at] is .Bytes {
+                    emit_wasm_expr(mut em, mut fe, obj)
+                    fe.w.i32_load(8u32)
+                    emit_wasm_expr_as(mut em, mut fe, idx, T_I32)
+                    fe.w.emit(0x6Au8)
+                    fe.w.i32_load8_u(0u32)
+                    return
+                }
+            }
+            .Len(obj) => {
+                emit_wasm_expr(mut em, mut fe, obj)
+                fe.w.i32_load(0u32)
+                return
+            }
+            .Var(v) => {
+                if fe.var_locals.get_cloned(v) is .Some((loc, vty)) && vty == T_I32 {
+                    fe.w.local_get(loc)
+                    return
+                }
+            }
+            .ToF64(inner) => {
+                if em.m.exprs[inner.at].ty == T_I32 {
+                    emit_wasm_expr(mut em, mut fe, inner)
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Emit general expression and coerce `i32`/`bool`/`f64` when `want_ty` differs.
+    emit_wasm_expr(mut em, mut fe, eid)
+    if want_ty == T_F64 && (have_ty == T_I32 || have_ty == T_BOOL) {
+        fe.w.emit(0xB7u8)
+    } else if (want_ty == T_I32 || want_ty == T_DYN) && have_ty == T_F64 {
+        emit_js_to_i32_top(mut fe.w)
+    } else if want_ty == T_BOOL && have_ty == T_F64 {
+        fe.w.f64_const(0.0)
+        fe.w.emit(0x62u8)
+    }
+}
+
+/// emit_js_to_i32_top converts top-of-stack `f64` to signed 32-bit integer via `i32.wrap_i64(i64.trunc_sat_f64_s)`.
+priv fn emit_js_to_i32_top(mut w: WasmBody) {
+    w.i64_trunc_sat_f64_s()
+    w.emit(0xA7u8)
+}
+
+/// emit_wasm_expr lowers `eid` and pushes its single Wasm value (or 0 values for `T_VOID`) onto `fe.w`.
+priv fn emit_wasm_expr(mut em: DirectEmitter, mut fe: FnEmit, eid: TirExprId) {
+    let e = em.m.exprs[eid.at].clone()
+    let ty = e.ty
+    match e.kind {
+        .Num(n) => {
+            if ty == T_I32 { fe.w.i32_const(n.to_i32()) } else { fe.w.f64_const(n) }
+        }
+        .Int(i) => {
+            if ty == T_F64 { fe.w.f64_const(i.to_f64()) } else { fe.w.i32_const(i) }
+        }
+        .Bool(bv) => fe.w.i32_const(if bv { 1i32 } else { 0i32 })
+        .Str(s) => {
+            let addr = em.str_cache.get_cloned(s) ?? 64u32
+            fe.w.i32_const(addr.to_i32())
+        }
+        .Var(v) => {
+            if fe.var_locals.get_cloned(v) is .Some((loc, vty)) {
+                fe.w.local_get(loc)
+                if ty == T_F64 && (vty == T_I32 || vty == T_BOOL) { fe.w.emit(0xB7u8) }
+                else if ty == T_I32 && vty == T_F64 { emit_js_to_i32_top(mut fe.w) }
+            } else {
+                emit_zero_value(mut fe.w, em.m, ty)
+            }
+        }
+        .This => fe.w.local_get(fe.this_local ?? 0u32)
+        .ToF64(arg) => {
+            emit_wasm_expr(mut em, mut fe, arg)
+            if em.m.exprs[arg.at].ty != T_F64 { fe.w.emit(0xB7u8) }
+        }
+        .ToI32(arg) => {
+            emit_wasm_expr(mut em, mut fe, arg)
+            if em.m.exprs[arg.at].ty == T_F64 { emit_js_to_i32_top(mut fe.w) }
+        }
+        .Unary { op, arg } => emit_unary_expr(mut em, mut fe, op, arg)
+        .Binary { op, left, right } => emit_binary_expr(mut em, mut fe, op, left, right, ty)
+        .Logical { op, left, right } => emit_logical_expr(mut em, mut fe, op, left, right, ty)
+        .Cond { cond, yes, no } => emit_wasm_cond_expr(mut em, mut fe, cond, yes, no, ty)
+        .Update { inc, prefix, arg } => emit_update_expr(mut em, mut fe, inc, prefix, arg, ty)
+        .Assign { op, target, value } => emit_assign_expr(mut em, mut fe, op, target, value, ty, true)
+        .NewStruct { struct_id, fields } => emit_new_struct(mut em, mut fe, struct_id, fields)
+        .NewArray { elem_ty, items } => emit_new_array(mut em, mut fe, elem_ty, items)
+        .NewBytes(len_e) => emit_new_bytes(mut em, mut fe, len_e)
+        .NewMap { .. } => fe.w.call(em.rt.map_new_fn)
+        .FieldGet { obj, struct_id, field } => emit_field_get(mut em, mut fe, obj, struct_id, field, ty)
+        .IndexGet { obj, idx } => emit_index_get(mut em, mut fe, obj, idx, ty)
+        .Len(obj) => {
+            emit_wasm_expr(mut em, mut fe, obj)
+            fe.w.i32_load(0u32)
+            if ty == T_F64 { fe.w.emit(0xB7u8) }
+        }
+        .Call { func_id, args } => emit_user_call(mut em, mut fe, func_id, args)
+        .ImportCall { import_id, args } => emit_import_call(mut em, mut fe, import_id, args)
+        .MethodCall { obj, func_id, args } => emit_method_call(mut em, mut fe, obj, func_id, args)
+        .ArrayPush { arr, val } => emit_array_push(mut em, mut fe, arr, val, true)
+        .ArrayFilter { arr, elem_ty, param, body } => emit_array_filter(mut em, mut fe, arr, elem_ty, param, body)
+        .ArraySome { arr, elem_ty, param, body } => emit_array_some(mut em, mut fe, arr, elem_ty, param, body)
+        .ArrayMap { arr, elem_ty, out_ty, param, body } => emit_array_map(mut em, mut fe, arr, elem_ty, out_ty, param, body)
+        .ArrayJoin { arr, sep } => emit_array_join(mut em, mut fe, arr, sep)
+        .MapGet { map, key, .. } => {
+            emit_map_lookup(mut em, mut fe, map, key)
+            fe.w.drop()
+        }
+        .MapSet { map, key, val } => emit_map_set(mut em, mut fe, map, key, val)
+        .MathCall { name, args } => emit_math_call(mut em, mut fe, name, args)
+        .JsonStringify(arg) => emit_json_stringify_wasm(mut em, mut fe, arg)
+        .Template { quasis, parts } => emit_template_wasm(mut em, mut fe, quasis, parts)
+        .PerfNow => fe.w.call(em.rt.now_ms_fn)
+        .ConsoleLog(args) => emit_console_log_wasm(mut em, mut fe, args)
+        .ToFixed { val, digits } => {
+            emit_wasm_expr_as(mut em, mut fe, val, T_F64)
+            emit_wasm_expr_as(mut em, mut fe, digits, T_F64)
+            fe.w.call(em.rt.to_fixed_fn)
+        }
+        .IdentityEq { left, right, is_ne } => {
+            let li = fe.idx_locals.get_cloned(left) ?? 0u32
+            let ri = fe.idx_locals.get_cloned(right) ?? 0u32
+            fe.w.local_get(li)
+            fe.w.local_get(ri)
+            fe.w.emit(if is_ne { 0x47u8 } else { 0x46u8 })
+        }
+        .DynUnsupported(_) => emit_zero_value(mut fe.w, em.m, ty)
+    }
+}
+
+/// emit_void_side_effect emits side-effecting statements without leaving a value on the stack.
+priv fn emit_void_side_effect(mut em: DirectEmitter, mut fe: FnEmit, eid: TirExprId) {
+    let e = em.m.exprs[eid.at].clone()
+    match e.kind {
+        .Assign { op, target, value } => emit_assign_expr(mut em, mut fe, op, target, value, e.ty, false)
+        .ArrayPush { arr, val } => emit_array_push(mut em, mut fe, arr, val, false)
+        .MapSet { map, key, val } => emit_map_set(mut em, mut fe, map, key, val)
+        .ConsoleLog(args) => emit_console_log_wasm(mut em, mut fe, args)
+        _ => {
+            emit_wasm_expr(mut em, mut fe, eid)
+            if e.ty != T_VOID { fe.w.drop() }
+        }
+    }
+}
+
+/// emit_unary_expr lowers unary `-`, `+`, `!`, and `~` to Wasm instructions.
+priv fn emit_unary_expr(mut em: DirectEmitter, mut fe: FnEmit, op: UnaryOp, arg: TirExprId) {
+    let aty = em.m.exprs[arg.at].ty
+    match op {
+        .Neg => {
+            if aty == T_I32 {
+                fe.w.i32_const(0i32)
+                emit_wasm_expr(mut em, mut fe, arg)
+                fe.w.emit(0x6Bu8)
+            } else {
+                emit_wasm_expr_as(mut em, mut fe, arg, T_F64)
+                fe.w.emit(0x9Au8)
+            }
+        }
+        .Plus => emit_wasm_expr_as(mut em, mut fe, arg, T_F64)
+        .Not => {
+            if aty == T_F64 {
+                let tmp = alloc_local(mut fe, WASM_F64)
+                emit_wasm_expr(mut em, mut fe, arg)
+                fe.w.local_tee(tmp)
+                fe.w.f64_const(0.0)
+                fe.w.emit(0x61u8)
+                fe.w.local_get(tmp)
+                fe.w.local_get(tmp)
+                fe.w.emit(0x62u8)
+                fe.w.emit(0x72u8)
+            } else {
+                emit_wasm_expr(mut em, mut fe, arg)
+                fe.w.emit(0x45u8)
+            }
+        }
+        .BitNot => {
+            emit_wasm_expr_as(mut em, mut fe, arg, T_I32)
+            fe.w.i32_const(-1i32)
+            fe.w.emit(0x73u8)
+            fe.w.emit(0xB7u8)
+        }
+        _ => emit_wasm_expr(mut em, mut fe, arg)
+    }
+}
+
+/// emit_binary_expr lowers arithmetic, comparison, and ECMAScript 32-bit bitwise binary operators.
+priv fn emit_binary_expr(
+    mut em: DirectEmitter, mut fe: FnEmit, op: BinaryOp, left: TirExprId, right: TirExprId, res_ty: TirTypeId
+) {
+    // Handle ECMAScript 32-bit bitwise ops directly in Wasm `i32`.
+    if op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr {
+        emit_wasm_expr_as(mut em, mut fe, left, T_I32)
+        emit_wasm_expr_as(mut em, mut fe, right, T_I32)
+        if op is .Shl | .Shr | .UShr {
+            fe.w.i32_const(31i32)
+            fe.w.emit(0x71u8)
+        }
+        match op {
+            .BitAnd => fe.w.emit(0x71u8)
+            .BitOr => fe.w.emit(0x72u8)
+            .BitXor => fe.w.emit(0x73u8)
+            .Shl => fe.w.emit(0x74u8)
+            .Shr => fe.w.emit(0x75u8)
+            .UShr => fe.w.emit(0x76u8)
+            _ => {}
+        }
+        if res_ty == T_F64 {
+            fe.w.emit(if op == .UShr { 0xB8u8 } else { 0xB7u8 })
+        }
+        return
+    }
+
+    // Use native `i32` ops when both operands are `T_I32` (or `T_BOOL` for equality).
+    let lty = em.m.exprs[left.at].ty
+    let rty = em.m.exprs[right.at].ty
+    if (lty == T_I32 && rty == T_I32) || (lty == T_BOOL && rty == T_BOOL) {
+        emit_wasm_expr(mut em, mut fe, left)
+        emit_wasm_expr(mut em, mut fe, right)
+        match op {
+            .Add => fe.w.emit(0x6Au8)
+            .Sub => fe.w.emit(0x6Bu8)
+            .Mul => fe.w.emit(0x6Cu8)
+            .Div => fe.w.emit(0x6Du8)
+            .Mod => fe.w.emit(0x6Fu8)
+            .Lt => fe.w.emit(0x48u8)
+            .Le => fe.w.emit(0x4Cu8)
+            .Gt => fe.w.emit(0x4Au8)
+            .Ge => fe.w.emit(0x4Eu8)
+            .Eq | .StrictEq => fe.w.emit(0x46u8)
+            .Ne | .StrictNe => fe.w.emit(0x47u8)
+            _ => fe.w.emit(0x6Au8)
+        }
+        if res_ty == T_F64 { fe.w.emit(0xB7u8) }
+        return
+    }
+
+    // Handle IEEE-754 `f64` remainder (`a - trunc(a / b) * b`) and standard `f64` arithmetic/comparisons.
+    if op == .Mod {
+        let la = alloc_local(mut fe, WASM_F64)
+        let lb = alloc_local(mut fe, WASM_F64)
+        emit_wasm_expr_as(mut em, mut fe, left, T_F64)
+        fe.w.local_tee(la)
+        emit_wasm_expr_as(mut em, mut fe, right, T_F64)
+        fe.w.local_tee(lb)
+        fe.w.emit(0xA3u8)
+        fe.w.emit(0x9Du8)
+        fe.w.local_get(lb)
+        fe.w.emit(0xA2u8)
+        fe.w.local_get(la)
+        let prod = alloc_local(mut fe, WASM_F64)
+        fe.w.drop()
+        fe.w.local_set(prod)
+        fe.w.local_get(la)
+        fe.w.local_get(prod)
+        fe.w.emit(0xA1u8)
+        return
+    }
+    emit_wasm_expr_as(mut em, mut fe, left, T_F64)
+    emit_wasm_expr_as(mut em, mut fe, right, T_F64)
+    match op {
+        .Add => fe.w.emit(0xA0u8)
+        .Sub => fe.w.emit(0xA1u8)
+        .Mul => fe.w.emit(0xA2u8)
+        .Div => fe.w.emit(0xA3u8)
+        .Lt => fe.w.emit(0x63u8)
+        .Le => fe.w.emit(0x65u8)
+        .Gt => fe.w.emit(0x64u8)
+        .Ge => fe.w.emit(0x66u8)
+        .Eq | .StrictEq => fe.w.emit(0x61u8)
+        .Ne | .StrictNe => fe.w.emit(0x62u8)
+        _ => fe.w.emit(0xA0u8)
+    }
+}
+
+/// emit_logical_expr lowers short-circuit `&&`, `||`, and `map.get(k) ?? default`.
+priv fn emit_logical_expr(
+    mut em: DirectEmitter, mut fe: FnEmit, op: LogicalOp, left: TirExprId, right: TirExprId, res_ty: TirTypeId
+) {
+    // Specialize `map.get(k) ?? fallback` using `$map_get`'s `(val, found)` multi-value return.
+    if op == .Nullish {
+        if em.m.exprs[left.at].kind is .MapGet { map, key, .. } {
+            let val_loc = alloc_local(mut fe, WASM_F64)
+            let found_loc = alloc_local(mut fe, WASM_I32)
+            emit_map_lookup(mut em, mut fe, map, key)
+            fe.w.local_set(found_loc)
+            fe.w.local_set(val_loc)
+            fe.w.local_get(found_loc)
+            let bt = wasm_val_type(em.m, res_ty)
+            fe.w.if_op(bt)
+            fe.block_depth += 1u32
+            fe.w.local_get(val_loc)
+            if bt != WASM_F64 { emit_js_to_i32_top(mut fe.w) }
+            fe.w.else_op()
+            emit_wasm_expr_as(mut em, mut fe, right, res_ty)
+            fe.w.end_op()
+            fe.block_depth -= 1u32
+            return
+        }
+    }
+
+    // Lower short-circuit `&&` and `||` using Wasm `if (result i32)`.
+    emit_cond_i32(mut em, mut fe, left)
+    fe.w.if_op(WASM_I32)
+    fe.block_depth += 1u32
+    if op == .And {
+        emit_cond_i32(mut em, mut fe, right)
+        fe.w.else_op()
+        fe.w.i32_const(0i32)
+    } else {
+        fe.w.i32_const(1i32)
+        fe.w.else_op()
+        emit_cond_i32(mut em, mut fe, right)
+    }
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_wasm_cond_expr lowers `cond ? yes : no` into a typed Wasm `if`/`else`/`end` expression.
+priv fn emit_wasm_cond_expr(
+    mut em: DirectEmitter, mut fe: FnEmit, cond: TirExprId, yes: TirExprId, no: TirExprId, res_ty: TirTypeId
+) {
+    // Evaluate `cond` and emit the `yes` arm inside a typed Wasm `if`.
+    let bt = if res_ty == T_VOID { WASM_VOID } else { wasm_val_type(em.m, res_ty) }
+    emit_cond_i32(mut em, mut fe, cond)
+    fe.w.if_op(bt)
+    fe.block_depth += 1u32
+    if res_ty == T_VOID { emit_wasm_expr(mut em, mut fe, yes) } else { emit_wasm_expr_as(mut em, mut fe, yes, res_ty) }
+
+    // Emit the `no` arm and close the conditional block.
+    fe.w.else_op()
+    if res_ty == T_VOID { emit_wasm_expr(mut em, mut fe, no) } else { emit_wasm_expr_as(mut em, mut fe, no, res_ty) }
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_update_expr lowers `++x`, `x++`, `--x`, `x--` on locals and struct fields (`st.pos++`).
+priv fn emit_update_expr(
+    mut em: DirectEmitter, mut fe: FnEmit, inc: bool, prefix: bool, arg: TirExprId, res_ty: TirTypeId
+) {
+    // Handle local variable `i++` / `++i` in `i32` or `f64`.
+    if em.m.exprs[arg.at].kind is .Var(v) {
+        let .Some((loc, vty)) = fe.var_locals.get_cloned(v) else { emit_zero_value(mut fe.w, em.m, res_ty); return }
+        let old = alloc_local(mut fe, wasm_val_type(em.m, vty))
+        fe.w.local_get(loc)
+        fe.w.local_tee(old)
+        if vty == T_I32 {
+            fe.w.i32_const(if inc { 1i32 } else { -1i32 })
+            fe.w.emit(0x6Au8)
+        } else {
+            fe.w.f64_const(if inc { 1.0 } else { -1.0 })
+            fe.w.emit(0xA0u8)
+        }
+        fe.w.local_set(loc)
+        fe.w.local_get(if prefix { loc } else { old })
+        return
+    }
+
+    // Handle struct field `st.pos++` (such as `readVarint` in `modframe.js`).
+    if em.m.exprs[arg.at].kind is .FieldGet { obj, struct_id, field } {
+        let (off, fty) = struct_field_info(em.m, em.layouts, struct_id, field)
+        let ptr = alloc_local(mut fe, WASM_I32)
+        let old = alloc_local(mut fe, wasm_val_type(em.m, fty))
+        let nxt = alloc_local(mut fe, wasm_val_type(em.m, fty))
+        emit_wasm_expr(mut em, mut fe, obj)
+        fe.w.local_tee(ptr)
+        if fty == T_F64 {
+            fe.w.f64_load(off)
+            fe.w.local_tee(old)
+            fe.w.f64_const(if inc { 1.0 } else { -1.0 })
+            fe.w.emit(0xA0u8)
+            fe.w.local_set(nxt)
+            fe.w.local_get(ptr)
+            fe.w.local_get(nxt)
+            fe.w.f64_store(off)
+        } else {
+            fe.w.i32_load(off)
+            fe.w.local_tee(old)
+            fe.w.i32_const(if inc { 1i32 } else { -1i32 })
+            fe.w.emit(0x6Au8)
+            fe.w.local_set(nxt)
+            fe.w.local_get(ptr)
+            fe.w.local_get(nxt)
+            fe.w.i32_store(off)
+        }
+        fe.w.local_get(if prefix { nxt } else { old })
+        return
+    }
+    emit_zero_value(mut fe.w, em.m, res_ty)
+}
+
+/// emit_assign_expr lowers plain and compound assignments to locals, struct fields, bytes, and arrays.
+priv fn emit_assign_expr(
+    mut em: DirectEmitter, mut fe: FnEmit, op: AssignOp, target: TirExprId, value: TirExprId, res_ty: TirTypeId, push_val: bool
+) {
+    let tk = em.m.exprs[target.at].kind
+    match tk {
+        .Var(v) => emit_assign_var(mut em, mut fe, op, v, value, res_ty, push_val)
+        .FieldGet { obj, struct_id, field } => emit_assign_field(mut em, mut fe, op, obj, struct_id, field, value, push_val)
+        .IndexGet { obj, idx } => emit_assign_index(mut em, mut fe, op, obj, idx, value, push_val)
+        _ => {
+            emit_wasm_expr(mut em, mut fe, value)
+            if !push_val { fe.w.drop() }
+        }
+    }
+}
+
+/// emit_compound_rhs applies compound assignment operator `op` to `(cur_on_stack, value)` for type `tty`.
+priv fn emit_compound_rhs(mut em: DirectEmitter, mut fe: FnEmit, op: BinaryOp, tty: TirTypeId, value: TirExprId) {
+    if op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr {
+        if tty == T_F64 { emit_js_to_i32_top(mut fe.w) }
+        emit_wasm_expr_as(mut em, mut fe, value, T_I32)
+        if op is .Shl | .Shr | .UShr {
+            fe.w.i32_const(31i32)
+            fe.w.emit(0x71u8)
+        }
+        match op {
+            .BitAnd => fe.w.emit(0x71u8)
+            .BitOr => fe.w.emit(0x72u8)
+            .BitXor => fe.w.emit(0x73u8)
+            .Shl => fe.w.emit(0x74u8)
+            .Shr => fe.w.emit(0x75u8)
+            .UShr => fe.w.emit(0x76u8)
+            _ => {}
+        }
+        if tty == T_F64 { fe.w.emit(if op == .UShr { 0xB8u8 } else { 0xB7u8 }) }
+        return
+    }
+    emit_wasm_expr_as(mut em, mut fe, value, tty)
+    if tty == T_I32 {
+        match op {
+            .Add => fe.w.emit(0x6Au8)
+            .Sub => fe.w.emit(0x6Bu8)
+            .Mul => fe.w.emit(0x6Cu8)
+            .Div => fe.w.emit(0x6Du8)
+            _ => fe.w.emit(0x6Au8)
+        }
+    } else {
+        match op {
+            .Add => fe.w.emit(0xA0u8)
+            .Sub => fe.w.emit(0xA1u8)
+            .Mul => fe.w.emit(0xA2u8)
+            .Div => fe.w.emit(0xA3u8)
+            _ => fe.w.emit(0xA0u8)
+        }
+    }
+}
+
+/// emit_assign_var assigns `value` into local variable `v`.
+priv fn emit_assign_var(
+    mut em: DirectEmitter, mut fe: FnEmit, op: AssignOp, v: str, value: TirExprId, res_ty: TirTypeId, push_val: bool
+) {
+    let .Some((loc, vty)) = fe.var_locals.get_cloned(v) else {
+        if push_val { emit_zero_value(mut fe.w, em.m, res_ty) }
+        return
+    }
+    match op {
+        .Plain => emit_wasm_expr_as(mut em, mut fe, value, vty)
+        .Binary(bop) => {
+            fe.w.local_get(loc)
+            emit_compound_rhs(mut em, mut fe, bop, vty, value)
+        }
+        _ => emit_wasm_expr_as(mut em, mut fe, value, vty)
+    }
+    if push_val { fe.w.local_tee(loc) } else { fe.w.local_set(loc) }
+}
+
+/// emit_assign_field writes a scalar, pointer, or inline `NewStruct` directly into `obj.field`.
+priv fn emit_assign_field(
+    mut em: DirectEmitter, mut fe: FnEmit, op: AssignOp, obj: TirExprId, struct_id: u32, field: str, value: TirExprId, push_val: bool
+) {
+    // Resolve field offset/type and evaluate the base object pointer.
+    let (off, fty) = struct_field_info(em.m, em.layouts, struct_id, field)
+    let ptr = alloc_local(mut fe, WASM_I32)
+    emit_wasm_expr(mut em, mut fe, obj)
+    fe.w.local_set(ptr)
+
+    // Inline struct field assignment: write fields in place (zero allocation for `NewStruct`, `memory.copy` otherwise).
+    if em.m.types[fty.at] is .Struct(child_sid) {
+        let dst = alloc_local(mut fe, WASM_I32)
+        fe.w.local_get(ptr)
+        if off > 0u32 {
+            fe.w.i32_const(off.to_i32())
+            fe.w.emit(0x6Au8)
+        }
+        fe.w.local_set(dst)
+        emit_store_struct_at(mut em, mut fe, dst, child_sid, value, false)
+        if push_val { fe.w.local_get(dst) }
+        return
+    }
+
+    // Scalar or pointer field write.
+    let val_loc = alloc_local(mut fe, wasm_val_type(em.m, fty))
+    match op {
+        .Plain => emit_wasm_expr_as(mut em, mut fe, value, fty)
+        .Binary(bop) => {
+            fe.w.local_get(ptr)
+            if fty == T_F64 { fe.w.f64_load(off) } else { fe.w.i32_load(off) }
+            emit_compound_rhs(mut em, mut fe, bop, fty, value)
+        }
+        _ => emit_wasm_expr_as(mut em, mut fe, value, fty)
+    }
+    fe.w.local_set(val_loc)
+    fe.w.local_get(ptr)
+    fe.w.local_get(val_loc)
+    if fty == T_F64 { fe.w.f64_store(off) } else { fe.w.i32_store(off) }
+    if push_val { fe.w.local_get(val_loc) }
+}
+
+/// emit_assign_index writes an element into a `Uint8Array` (`Bytes`) or typed `Array<T>`.
+priv fn emit_assign_index(
+    mut em: DirectEmitter, mut fe: FnEmit, op: AssignOp, obj: TirExprId, idx: TirExprId, value: TirExprId, push_val: bool
+) {
+    // Handle `Uint8Array` byte store (`buf[pos] = v & 255`).
+    let oty = em.m.exprs[obj.at].ty
+    if em.m.types[oty.at] is .Bytes {
+        let addr = alloc_local(mut fe, WASM_I32)
+        let bv = alloc_local(mut fe, WASM_I32)
+        emit_wasm_expr(mut em, mut fe, obj)
+        fe.w.i32_load(8u32)
+        emit_wasm_expr_as(mut em, mut fe, idx, T_I32)
+        fe.w.emit(0x6Au8)
+        fe.w.local_set(addr)
+        emit_wasm_expr_as(mut em, mut fe, value, T_I32)
+        fe.w.i32_const(255i32)
+        fe.w.emit(0x71u8)
+        fe.w.local_set(bv)
+        fe.w.local_get(addr)
+        fe.w.local_get(bv)
+        fe.w.i32_store8(0u32)
+        if push_val {
+            fe.w.local_get(bv)
+            fe.w.emit(0xB7u8)
+        }
+        return
+    }
+
+    // Compute element address `data + idx * stride`.
+    let .Array(elem_ty) = em.m.types[oty.at] else {
+        if push_val { fe.w.f64_const(0.0) }
+        return
+    }
+    let stride = type_byte_size(em.m, em.layouts, elem_ty).to_i32()
+    let dst = alloc_local(mut fe, WASM_I32)
+    emit_wasm_expr(mut em, mut fe, obj)
+    fe.w.i32_load(8u32)
+    emit_wasm_expr_as(mut em, mut fe, idx, T_I32)
+    fe.w.i32_const(stride)
+
+    // Finish address computation and store inline struct elements directly.
+    fe.w.emit(0x6Cu8)
+    fe.w.emit(0x6Au8)
+    fe.w.local_set(dst)
+    if em.m.types[elem_ty.at] is .Struct(sid) {
+        emit_store_struct_at(mut em, mut fe, dst, sid, value, false)
+        if push_val { fe.w.local_get(dst) }
+        return
+    }
+
+    // Evaluate scalar/pointer RHS and write to `dst`.
+    let val_loc = alloc_local(mut fe, wasm_val_type(em.m, elem_ty))
+    match op {
+        .Plain => emit_wasm_expr_as(mut em, mut fe, value, elem_ty)
+        .Binary(bop) => {
+            fe.w.local_get(dst)
+            if elem_ty == T_F64 { fe.w.f64_load(0u32) } else { fe.w.i32_load(0u32) }
+            emit_compound_rhs(mut em, mut fe, bop, elem_ty, value)
+        }
+        _ => emit_wasm_expr_as(mut em, mut fe, value, elem_ty)
+    }
+    fe.w.local_set(val_loc)
+    fe.w.local_get(dst)
+    fe.w.local_get(val_loc)
+    if elem_ty == T_F64 { fe.w.f64_store(0u32) } else { fe.w.i32_store(0u32) }
+    if push_val { fe.w.local_get(val_loc) }
+}
+
+/// emit_store_struct_at evaluates `value` and stores struct `sid` into linear memory at `dst_loc`.
+priv fn emit_store_struct_at(mut em: DirectEmitter, mut fe: FnEmit, dst_loc: u32, sid: u32, value: TirExprId, no_alias: bool) {
+    // When writing into a freshly allocated destination (`no_alias`), store nested `NewStruct` fields directly in place.
+    let val_expr = em.m.exprs[value.at].clone()
+    if val_expr.kind is .NewStruct { fields, .. } {
+        if no_alias {
+            for fi in fields {
+                let (foff, fty) = struct_field_info(em.m, em.layouts, sid, fi.name)
+                if em.m.types[fty.at] is .Struct(csid) {
+                    let sub_dst = alloc_local(mut fe, WASM_I32)
+                    fe.w.local_get(dst_loc)
+                    if foff > 0u32 {
+                        fe.w.i32_const(foff.to_i32())
+                        fe.w.emit(0x6Au8)
+                    }
+                    fe.w.local_set(sub_dst)
+                    emit_store_struct_at(mut em, mut fe, sub_dst, csid, fi.value, true)
+                } else {
+                    let tmp = alloc_local(mut fe, wasm_val_type(em.m, fty))
+                    emit_wasm_expr_as(mut em, mut fe, fi.value, fty)
+                    fe.w.local_set(tmp)
+                    fe.w.local_get(dst_loc)
+                    fe.w.local_get(tmp)
+                    if fty == T_F64 { fe.w.f64_store(foff) } else { fe.w.i32_store(foff) }
+                }
+            }
+            return
+        }
+
+        // Evaluate all fields before storing so self-referential assignments (`pos = pos.add(...)`) never alias.
+        let tmps: Vec<(u32, TirTypeId, u32)> = []
+        for fi in fields {
+            let (foff, fty) = struct_field_info(em.m, em.layouts, sid, fi.name)
+            let tmp = alloc_local(mut fe, wasm_val_type(em.m, fty))
+            emit_wasm_expr_as(mut em, mut fe, fi.value, fty)
+            fe.w.local_set(tmp)
+            tmps.push((foff, fty, tmp))
+        }
+        for t in tmps {
+            if em.m.types[t.1.at] is .Struct(csid) {
+                fe.w.local_get(dst_loc)
+                if t.0 > 0u32 {
+                    fe.w.i32_const(t.0.to_i32())
+                    fe.w.emit(0x6Au8)
+                }
+                fe.w.local_get(t.2)
+                fe.w.i32_const(em.layouts[csid].size.to_i32())
+                fe.w.memory_copy()
+            } else {
+                fe.w.local_get(dst_loc)
+                fe.w.local_get(t.2)
+                if t.1 == T_F64 { fe.w.f64_store(t.0) } else { fe.w.i32_store(t.0) }
+            }
+        }
+        return
+    }
+
+    // General struct expression: copy `layouts[sid].size` bytes from source address to `dst_loc`.
+    let src = alloc_local(mut fe, WASM_I32)
+    emit_wasm_expr(mut em, mut fe, value)
+    fe.w.local_set(src)
+    fe.w.local_get(dst_loc)
+    fe.w.local_get(src)
+    fe.w.i32_const(em.layouts[sid].size.to_i32())
+    fe.w.memory_copy()
+}
+
+/// emit_new_struct allocates `layouts[sid].size` bytes via `$alloc` and initializes every field.
+priv fn emit_new_struct(mut em: DirectEmitter, mut fe: FnEmit, sid: u32, fields: [TirFieldInit]) {
+    // Allocate struct storage and initialize each field in order.
+    let ptr = alloc_local(mut fe, WASM_I32)
+    fe.w.i32_const(em.layouts[sid].size.to_i32())
+    fe.w.call(em.rt.alloc_fn)
+    fe.w.local_set(ptr)
+    for fi in fields {
+        let (foff, fty) = struct_field_info(em.m, em.layouts, sid, fi.name)
+        if em.m.types[fty.at] is .Struct(csid) {
+            let dst = alloc_local(mut fe, WASM_I32)
+            fe.w.local_get(ptr)
+            if foff > 0u32 {
+                fe.w.i32_const(foff.to_i32())
+                fe.w.emit(0x6Au8)
+            }
+            fe.w.local_set(dst)
+            emit_store_struct_at(mut em, mut fe, dst, csid, fi.value, true)
+        } else {
+            let tmp = alloc_local(mut fe, wasm_val_type(em.m, fty))
+            emit_wasm_expr_as(mut em, mut fe, fi.value, fty)
+            fe.w.local_set(tmp)
+            fe.w.local_get(ptr)
+            fe.w.local_get(tmp)
+            if fty == T_F64 { fe.w.f64_store(foff) } else { fe.w.i32_store(foff) }
+        }
+    }
+    fe.w.local_get(ptr)
+}
+
+/// emit_new_array allocates a typed array header `{ len, cap, data }` and populates initial `items`.
+priv fn emit_new_array(mut em: DirectEmitter, mut fe: FnEmit, elem_ty: TirTypeId, items: [TirExprId]) {
+    // Allocate array header and backing storage via `$arr_new`.
+    let stride = type_byte_size(em.m, em.layouts, elem_ty).to_i32()
+    let cap = if items.len() > 16 { items.len().to_i32() } else { 16i32 }
+    let arr = alloc_local(mut fe, WASM_I32)
+    fe.w.i32_const(cap)
+    fe.w.i32_const(stride)
+    fe.w.call(em.rt.arr_new_fn)
+    fe.w.local_set(arr)
+
+    // Append any literal elements and leave `arr` on the stack.
+    for it in items {
+        emit_push_elem_to_arr(mut em, mut fe, arr, elem_ty, stride, it)
+    }
+    fe.w.local_get(arr)
+}
+
+/// emit_new_bytes allocates a zero-filled `Uint8Array` `{ len, cap: len, data }`.
+priv fn emit_new_bytes(mut em: DirectEmitter, mut fe: FnEmit, len_e: TirExprId) {
+    // Evaluate byte length and allocate the 16-byte header.
+    let n_loc = alloc_local(mut fe, WASM_I32)
+    let hdr = alloc_local(mut fe, WASM_I32)
+    let data = alloc_local(mut fe, WASM_I32)
+    emit_wasm_expr_as(mut em, mut fe, len_e, T_I32)
+    fe.w.local_set(n_loc)
+    fe.w.i32_const(16i32)
+    fe.w.call(em.rt.alloc_fn)
+    fe.w.local_set(hdr)
+
+    // Allocate and zero-fill `n_loc` data bytes.
+    fe.w.local_get(n_loc)
+    fe.w.call(em.rt.alloc_fn)
+    fe.w.local_tee(data)
+    fe.w.i32_const(0i32)
+    fe.w.local_get(n_loc)
+    fe.w.memory_fill()
+
+    // Populate `{ len: n, cap: n, data }` and return `hdr`.
+    emit_store_field32(mut fe.w, hdr, 0u32, n_loc)
+    emit_store_field32(mut fe.w, hdr, 4u32, n_loc)
+    emit_store_field32(mut fe.w, hdr, 8u32, data)
+    fe.w.local_get(hdr)
+}
+
+/// struct_field_info returns `(byte_offset, field_type)` for `field` on struct `sid`.
+priv fn struct_field_info(m: TirModule, layouts: [StructLayout], sid: u32, field: str) -> (u32, TirTypeId) {
+    let s = m.structs[sid]
+    for i in 0..s.fields.len() {
+        if s.fields[i].name == field { return (layouts[sid].offsets[i], s.fields[i].ty) }
+    }
+    (0u32, T_F64)
+}
+
+/// emit_field_get reads `obj.field` (inline struct address or scalar/pointer load).
+priv fn emit_field_get(mut em: DirectEmitter, mut fe: FnEmit, obj: TirExprId, struct_id: u32, field: str, res_ty: TirTypeId) {
+    let (off, fty) = struct_field_info(em.m, em.layouts, struct_id, field)
+    emit_wasm_expr(mut em, mut fe, obj)
+    if em.m.types[fty.at] is .Struct(_) {
+        if off > 0u32 {
+            fe.w.i32_const(off.to_i32())
+            fe.w.emit(0x6Au8)
+        }
+        return
+    }
+    if fty == T_F64 {
+        fe.w.f64_load(off)
+        if res_ty == T_I32 { emit_js_to_i32_top(mut fe.w) }
+    } else {
+        fe.w.i32_load(off)
+        if res_ty == T_F64 { fe.w.emit(0xB7u8) }
+    }
+}
+
+/// emit_index_get reads `obj[idx]` from `Bytes` (`Uint8Array`) or typed `Array<T>`.
+priv fn emit_index_get(mut em: DirectEmitter, mut fe: FnEmit, obj: TirExprId, idx: TirExprId, res_ty: TirTypeId) {
+    // Handle `Uint8Array` unsigned byte load.
+    let oty = em.m.exprs[obj.at].ty
+    if em.m.types[oty.at] is .Bytes {
+        emit_wasm_expr(mut em, mut fe, obj)
+        fe.w.i32_load(8u32)
+        emit_wasm_expr_as(mut em, mut fe, idx, T_I32)
+        fe.w.emit(0x6Au8)
+        fe.w.i32_load8_u(0u32)
+        if res_ty == T_F64 { fe.w.emit(0xB7u8) }
+        return
+    }
+
+    // Compute typed `Array<T>` element address `data + idx * stride`.
+    let .Array(elem_ty) = em.m.types[oty.at] else {
+        emit_zero_value(mut fe.w, em.m, res_ty)
+        return
+    }
+    let stride = type_byte_size(em.m, em.layouts, elem_ty).to_i32()
+    emit_wasm_expr(mut em, mut fe, obj)
+    fe.w.i32_load(8u32)
+    emit_wasm_expr_as(mut em, mut fe, idx, T_I32)
+    fe.w.i32_const(stride)
+
+    // Finish element offset and load scalar/pointer (leaving address for inline structs).
+    fe.w.emit(0x6Cu8)
+    fe.w.emit(0x6Au8)
+    match em.m.types[elem_ty.at] {
+        .Struct(_) => {}
+        .F64 => fe.w.f64_load(0u32)
+        _ => fe.w.i32_load(0u32)
+    }
+}
+
+/// emit_user_call lowers a direct call to `em.m.funcs[func_id]`.
+priv fn emit_user_call(mut em: DirectEmitter, mut fe: FnEmit, func_id: u32, args: [TirExprId]) {
+    let f = em.m.funcs[func_id]
+    for i in 0..args.len() {
+        let want = if i < f.params.len() { f.params[i].ty } else { em.m.exprs[args[i].at].ty }
+        emit_wasm_expr_as(mut em, mut fe, args[i], want)
+    }
+    fe.w.call(em.user_fn_ids[func_id])
+}
+
+/// emit_import_call lowers an ambient `declare function` host import call (passing `(ptr, len)` for `Uint8Array`).
+priv fn emit_import_call(mut em: DirectEmitter, mut fe: FnEmit, import_id: u32, args: [TirExprId]) {
+    let imp = em.m.imports[import_id]
+    for i in 0..args.len() {
+        let want = if i < imp.params.len() { imp.params[i].ty } else { em.m.exprs[args[i].at].ty }
+        if want == T_BYTES {
+            let bl = alloc_local(mut fe, WASM_I32)
+            emit_wasm_expr(mut em, mut fe, args[i])
+            fe.w.local_tee(bl)
+            fe.w.i32_load(8u32)
+            fe.w.local_get(bl)
+            fe.w.i32_load(0u32)
+        } else {
+            emit_wasm_expr_as(mut em, mut fe, args[i], want)
+        }
+    }
+    fe.w.call(em.import_fn_ids[import_id])
+}
+
+/// emit_method_call lowers `obj.method(args)` passing `obj` as parameter 0.
+priv fn emit_method_call(mut em: DirectEmitter, mut fe: FnEmit, obj: TirExprId, func_id: u32, args: [TirExprId]) {
+    let f = em.m.funcs[func_id]
+    emit_wasm_expr(mut em, mut fe, obj)
+    for i in 0..args.len() {
+        let want = if i < f.params.len() { f.params[i].ty } else { em.m.exprs[args[i].at].ty }
+        emit_wasm_expr_as(mut em, mut fe, args[i], want)
+    }
+    fe.w.call(em.user_fn_ids[func_id])
+}
+
+/// emit_array_push lowers `arr.push(val)` and optionally pushes the new array length.
+priv fn emit_array_push(mut em: DirectEmitter, mut fe: FnEmit, arr: TirExprId, val: TirExprId, push_len: bool) {
+    // Evaluate `arr`, append `val`, and optionally push the updated length as `f64`.
+    let .Array(elem_ty) = em.m.types[em.m.exprs[arr.at].ty.at] else {
+        if push_len { fe.w.f64_const(0.0) }
+        return
+    }
+    let stride = type_byte_size(em.m, em.layouts, elem_ty).to_i32()
+    let arr_loc = alloc_local(mut fe, WASM_I32)
+    emit_wasm_expr(mut em, mut fe, arr)
+    fe.w.local_set(arr_loc)
+    emit_push_elem_to_arr(mut em, mut fe, arr_loc, elem_ty, stride, val)
+    if push_len {
+        fe.w.local_get(arr_loc)
+        fe.w.i32_load(0u32)
+        fe.w.emit(0xB7u8)
+    }
+}
+
+/// emit_push_elem_to_arr appends evaluated `val` into `arr_loc` at its next slot.
+priv fn emit_push_elem_to_arr(mut em: DirectEmitter, mut fe: FnEmit, arr_loc: u32, elem_ty: TirTypeId, stride: i32, val: TirExprId) {
+    // Reserve the next element slot via `$arr_push_slot` and store `val` into it.
+    let slot = alloc_local(mut fe, WASM_I32)
+    fe.w.local_get(arr_loc)
+    fe.w.i32_const(stride)
+    fe.w.call(em.rt.arr_push_fn)
+    fe.w.local_set(slot)
+    if em.m.types[elem_ty.at] is .Struct(sid) {
+        emit_store_struct_at(mut em, mut fe, slot, sid, val, true)
+    } else {
+        let v_loc = alloc_local(mut fe, wasm_val_type(em.m, elem_ty))
+        emit_wasm_expr_as(mut em, mut fe, val, elem_ty)
+        fe.w.local_set(v_loc)
+        fe.w.local_get(slot)
+        fe.w.local_get(v_loc)
+        if elem_ty == T_F64 { fe.w.f64_store(0u32) } else { fe.w.i32_store(0u32) }
+    }
+}
+
+/// emit_array_filter lowers `arr.filter((param) => body)` into an inline typed Wasm loop.
+priv fn emit_array_filter(mut em: DirectEmitter, mut fe: FnEmit, arr: TirExprId, elem_ty: TirTypeId, param: str, body: TirExprId) {
+    // Allocate locals for source/output arrays and iteration state.
+    let stride = type_byte_size(em.m, em.layouts, elem_ty).to_i32()
+    let src_arr = alloc_local(mut fe, WASM_I32)
+    let len_loc = alloc_local(mut fe, WASM_I32)
+    let data_loc = alloc_local(mut fe, WASM_I32)
+    let out_arr = alloc_local(mut fe, WASM_I32)
+    let idx_loc = alloc_local(mut fe, WASM_I32)
+    let item_loc = alloc_local(mut fe, wasm_val_type(em.m, elem_ty))
+
+    // Evaluate `arr`, allocate `out_arr` with capacity `len`, and hoist `data_loc`.
+    emit_wasm_expr(mut em, mut fe, arr)
+    fe.w.local_tee(src_arr)
+    fe.w.i32_load(0u32)
+    fe.w.local_tee(len_loc)
+    fe.w.i32_const(stride)
+    fe.w.call(em.rt.arr_new_fn)
+    fe.w.local_set(out_arr)
+
+    // Hoist source `data_loc` and zero `idx_loc`.
+    emit_load_field32(mut fe.w, src_arr, 8u32, data_loc)
+    fe.w.i32_const(0i32)
+    fe.w.local_set(idx_loc)
+
+    // Bind callback parameter and open `block $brk` and `loop $lp`.
+    let saved_vars = fe.var_locals.clone()
+    let saved_idxs = fe.idx_locals.clone()
+    fe.var_locals.insert(param.clone(), (item_loc, elem_ty))
+    fe.idx_locals.insert(param.clone(), idx_loc)
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+
+    // Exit when `idx >= len`, load element, and evaluate predicate `body`.
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+    fe.w.local_get(idx_loc)
+    fe.w.local_get(len_loc)
+    fe.w.emit(0x4Eu8)
+    fe.w.br_if(fe.block_depth - brk_d)
+    emit_load_elem_at_idx(mut fe.w, em.m, elem_ty, data_loc, idx_loc, stride)
+    fe.w.local_set(item_loc)
+
+    // Append matching element into `out_arr` when `body` is truthy.
+    emit_cond_i32(mut em, mut fe, body)
+    fe.w.if_op(WASM_VOID)
+    fe.block_depth += 1u32
+    let slot = alloc_local(mut fe, WASM_I32)
+    fe.w.local_get(out_arr)
+    fe.w.i32_const(stride)
+    fe.w.call(em.rt.arr_push_fn)
+    fe.w.local_set(slot)
+
+    // Copy struct or store scalar into `slot` and close predicate `if`.
+    if em.m.types[elem_ty.at] is .Struct(_) {
+        fe.w.local_get(slot)
+        fe.w.local_get(item_loc)
+        fe.w.i32_const(stride)
+        fe.w.memory_copy()
+    } else {
+        fe.w.local_get(slot)
+        fe.w.local_get(item_loc)
+        if elem_ty == T_F64 { fe.w.f64_store(0u32) } else { fe.w.i32_store(0u32) }
+    }
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+
+    // Advance `idx_loc`, branch back to `$lp`, and close loop blocks.
+    fe.w.local_get(idx_loc)
+    fe.w.i32_const(1i32)
+    fe.w.emit(0x6Au8)
+    fe.w.local_set(idx_loc)
+    fe.w.br(fe.block_depth - lp_d)
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+
+    // Restore bindings and push `out_arr`.
+    fe.block_depth -= 1u32
+    fe.var_locals = move saved_vars
+    fe.idx_locals = move saved_idxs
+    fe.w.local_get(out_arr)
+}
+
+/// emit_array_some lowers `arr.some((param) => body)` with short-circuit exit on first match.
+priv fn emit_array_some(mut em: DirectEmitter, mut fe: FnEmit, arr: TirExprId, elem_ty: TirTypeId, param: str, body: TirExprId) {
+    // Allocate source-array and result locals.
+    let stride = type_byte_size(em.m, em.layouts, elem_ty).to_i32()
+    let src_arr = alloc_local(mut fe, WASM_I32)
+    let len_loc = alloc_local(mut fe, WASM_I32)
+    let data_loc = alloc_local(mut fe, WASM_I32)
+    let idx_loc = alloc_local(mut fe, WASM_I32)
+    let item_loc = alloc_local(mut fe, wasm_val_type(em.m, elem_ty))
+    let res_loc = alloc_local(mut fe, WASM_I32)
+
+    // Hoist `len` and `data` and initialize `idx = 0`, `res = 0`.
+    emit_wasm_expr(mut em, mut fe, arr)
+    fe.w.local_set(src_arr)
+    emit_load_field32(mut fe.w, src_arr, 0u32, len_loc)
+    emit_load_field32(mut fe.w, src_arr, 8u32, data_loc)
+    fe.w.i32_const(0i32)
+    fe.w.local_set(idx_loc)
+    fe.w.i32_const(0i32)
+    fe.w.local_set(res_loc)
+
+    // Bind callback parameter and open `block $brk` and `loop $lp`.
+    let saved_vars = fe.var_locals.clone()
+    let saved_idxs = fe.idx_locals.clone()
+    fe.var_locals.insert(param.clone(), (item_loc, elem_ty))
+    fe.idx_locals.insert(param.clone(), idx_loc)
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+
+    // Exit when `idx >= len`, then load the current element.
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+    fe.w.local_get(idx_loc)
+    fe.w.local_get(len_loc)
+    fe.w.emit(0x4Eu8)
+    fe.w.br_if(fe.block_depth - brk_d)
+    emit_load_elem_at_idx(mut fe.w, em.m, elem_ty, data_loc, idx_loc, stride)
+    fe.w.local_set(item_loc)
+
+    // Short-circuit to `$brk` with `res = 1` on first truthy `body`.
+    emit_cond_i32(mut em, mut fe, body)
+    fe.w.if_op(WASM_VOID)
+    fe.block_depth += 1u32
+    fe.w.i32_const(1i32)
+    fe.w.local_set(res_loc)
+    fe.w.br(fe.block_depth - brk_d)
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+
+    // Advance `idx_loc`, branch back to `$lp`, and close loop blocks.
+    fe.w.local_get(idx_loc)
+    fe.w.i32_const(1i32)
+    fe.w.emit(0x6Au8)
+    fe.w.local_set(idx_loc)
+    fe.w.br(fe.block_depth - lp_d)
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+
+    // Restore bindings and push `res_loc`.
+    fe.block_depth -= 1u32
+    fe.var_locals = move saved_vars
+    fe.idx_locals = move saved_idxs
+    fe.w.local_get(res_loc)
+}
+
+/// emit_array_map lowers `arr.map((param) => body)` into an inline typed Wasm loop.
+priv fn emit_array_map(
+    mut em: DirectEmitter, mut fe: FnEmit, arr: TirExprId, elem_ty: TirTypeId, out_ty: TirTypeId, param: str, body: TirExprId
+) {
+    // Allocate locals for input/output arrays and iteration index.
+    let in_stride = type_byte_size(em.m, em.layouts, elem_ty).to_i32()
+    let out_stride = type_byte_size(em.m, em.layouts, out_ty).to_i32()
+    let src_arr = alloc_local(mut fe, WASM_I32)
+    let len_loc = alloc_local(mut fe, WASM_I32)
+    let data_loc = alloc_local(mut fe, WASM_I32)
+    let out_arr = alloc_local(mut fe, WASM_I32)
+    let idx_loc = alloc_local(mut fe, WASM_I32)
+    let item_loc = alloc_local(mut fe, wasm_val_type(em.m, elem_ty))
+
+    // Evaluate `arr`, allocate `out_arr`, and hoist `data_loc`.
+    emit_wasm_expr(mut em, mut fe, arr)
+    fe.w.local_tee(src_arr)
+    fe.w.i32_load(0u32)
+    fe.w.local_tee(len_loc)
+    fe.w.i32_const(out_stride)
+    fe.w.call(em.rt.arr_new_fn)
+    fe.w.local_set(out_arr)
+
+    // Hoist source `data_loc` and zero `idx_loc`.
+    emit_load_field32(mut fe.w, src_arr, 8u32, data_loc)
+    fe.w.i32_const(0i32)
+    fe.w.local_set(idx_loc)
+
+    // Bind callback parameter and open `block $brk` and `loop $lp`.
+    let saved_vars = fe.var_locals.clone()
+    let saved_idxs = fe.idx_locals.clone()
+    fe.var_locals.insert(param.clone(), (item_loc, elem_ty))
+    fe.idx_locals.insert(param.clone(), idx_loc)
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+
+    // Exit when `idx >= len`, map the current element into `out_arr`, and advance `idx`.
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+    fe.w.local_get(idx_loc)
+    fe.w.local_get(len_loc)
+    fe.w.emit(0x4Eu8)
+    fe.w.br_if(fe.block_depth - brk_d)
+    emit_load_elem_at_idx(mut fe.w, em.m, elem_ty, data_loc, idx_loc, in_stride)
+    fe.w.local_set(item_loc)
+
+    // Push mapped value, advance `idx_loc`, and close loop blocks.
+    emit_push_elem_to_arr(mut em, mut fe, out_arr, out_ty, out_stride, body)
+    fe.w.local_get(idx_loc)
+    fe.w.i32_const(1i32)
+    fe.w.emit(0x6Au8)
+    fe.w.local_set(idx_loc)
+    fe.w.br(fe.block_depth - lp_d)
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+
+    // Close break block, restore bindings, and push `out_arr`.
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.var_locals = move saved_vars
+    fe.idx_locals = move saved_idxs
+    fe.w.local_get(out_arr)
+}
+
+/// emit_array_join lowers `arr.join(sep)` formatting elements with `$js_fmt_num` and concatenating via `$js_str_concat`.
+priv fn emit_array_join(mut em: DirectEmitter, mut fe: FnEmit, arr: TirExprId, sep: TirExprId) {
+    // Allocate join loop locals.
+    let elem_ty = if em.m.types[em.m.exprs[arr.at].ty.at] is .Array(et) { et } else { T_F64 }
+    let stride = type_byte_size(em.m, em.layouts, elem_ty).to_i32()
+    let arr_loc = alloc_local(mut fe, WASM_I32)
+    let sep_loc = alloc_local(mut fe, WASM_I32)
+    let len_loc = alloc_local(mut fe, WASM_I32)
+    let data_loc = alloc_local(mut fe, WASM_I32)
+    let idx_loc = alloc_local(mut fe, WASM_I32)
+    let acc_loc = alloc_local(mut fe, WASM_I32)
+
+    // Evaluate `arr` and `sep`, hoist `len`/`data`, and initialize accumulator to `""`.
+    emit_wasm_expr(mut em, mut fe, arr)
+    fe.w.local_set(arr_loc)
+    emit_load_field32(mut fe.w, arr_loc, 0u32, len_loc)
+    emit_load_field32(mut fe.w, arr_loc, 8u32, data_loc)
+    emit_wasm_expr(mut em, mut fe, sep)
+    fe.w.local_set(sep_loc)
+
+    // Initialize `acc = ""` and `idx = 0`.
+    fe.w.i32_const((em.str_cache.get_cloned("") ?? 64u32).to_i32())
+    fe.w.local_set(acc_loc)
+    fe.w.i32_const(0i32)
+    fe.w.local_set(idx_loc)
+
+    // Open `block $brk` and `loop $lp` and exit when `idx >= len`.
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+    fe.w.local_get(idx_loc)
+    fe.w.local_get(len_loc)
+
+    // Branch out at end of array, else append `sep` when `idx > 0`.
+    fe.w.emit(0x4Eu8)
+    fe.w.br_if(fe.block_depth - brk_d)
+    fe.w.local_get(idx_loc)
+    fe.w.i32_const(0i32)
+    fe.w.emit(0x4Au8)
+    fe.w.if_op(WASM_VOID)
+    fe.w.local_get(acc_loc)
+    fe.w.local_get(sep_loc)
+
+    // Finish separator append and format the current element into `acc_loc`.
+    fe.w.call(em.rt.str_concat_fn)
+    fe.w.local_set(acc_loc)
+    fe.w.end_op()
+    fe.w.local_get(acc_loc)
+    emit_load_elem_at_idx(mut fe.w, em.m, elem_ty, data_loc, idx_loc, stride)
+    if elem_ty != T_STR {
+        if elem_ty != T_F64 { fe.w.emit(0xB7u8) }
+        fe.w.call(em.rt.fmt_num_fn)
+    }
+
+    // Concatenate formatted element, increment `idx`, and branch back to `$lp`.
+    fe.w.call(em.rt.str_concat_fn)
+    fe.w.local_set(acc_loc)
+    fe.w.local_get(idx_loc)
+    fe.w.i32_const(1i32)
+    fe.w.emit(0x6Au8)
+    fe.w.local_set(idx_loc)
+    fe.w.br(fe.block_depth - lp_d)
+    fe.w.end_op()
+
+    // Close loop blocks and leave `acc_loc` on the stack.
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.w.local_get(acc_loc)
+}
+
+/// emit_map_key_i64 pushes canonical 64-bit hash key bits for `key` (normalizing `-0.0` to `0u64`).
+priv fn emit_map_key_i64(mut em: DirectEmitter, mut fe: FnEmit, key: TirExprId) {
+    let kty = em.m.exprs[key.at].ty
+    if kty == T_F64 {
+        let tmp = alloc_local(mut fe, WASM_F64)
+        emit_wasm_expr(mut em, mut fe, key)
+        fe.w.local_tee(tmp)
+        fe.w.f64_const(0.0)
+        fe.w.emit(0x61u8)
+        fe.w.if_op(WASM_I64)
+        fe.w.i64_const(0i64)
+        fe.w.else_op()
+        fe.w.local_get(tmp)
+        fe.w.emit(0xBDu8)
+        fe.w.end_op()
+    } else {
+        emit_wasm_expr(mut em, mut fe, key)
+        fe.w.emit(0xADu8)
+    }
+}
+
+/// emit_map_lookup invokes `$map_get(map, key_bits)` leaving `(val: f64, found: i32)` on the stack.
+priv fn emit_map_lookup(mut em: DirectEmitter, mut fe: FnEmit, map: TirExprId, key: TirExprId) {
+    emit_wasm_expr(mut em, mut fe, map)
+    emit_map_key_i64(mut em, mut fe, key)
+    fe.w.call(em.rt.map_get_fn)
+}
+
+/// emit_map_set invokes `$map_set(map, key_bits, val_f64)`.
+priv fn emit_map_set(mut em: DirectEmitter, mut fe: FnEmit, map: TirExprId, key: TirExprId, val: TirExprId) {
+    emit_wasm_expr(mut em, mut fe, map)
+    emit_map_key_i64(mut em, mut fe, key)
+    emit_wasm_expr_as(mut em, mut fe, val, T_F64)
+    fe.w.call(em.rt.map_set_fn)
+}
+
+/// emit_math_call lowers `Math.<name>(args)` to native Wasm `f64` instructions or embedded pure-Wasm trig helpers.
+priv fn emit_math_call(mut em: DirectEmitter, mut fe: FnEmit, name: str, args: [TirExprId]) {
+    if args.len() == 1 {
+        emit_wasm_expr_as(mut em, mut fe, args[0], T_F64)
+        if name == "sqrt" { fe.w.emit(0x9Fu8); return }
+        if name == "floor" { fe.w.emit(0x9Cu8); return }
+        if name == "ceil" { fe.w.emit(0x9Bu8); return }
+        if name == "abs" { fe.w.emit(0x99u8); return }
+        if name == "trunc" { fe.w.emit(0x9Du8); return }
+        if name == "round" {
+            fe.w.f64_const(0.5)
+            fe.w.emit(0xA0u8)
+            fe.w.emit(0x9Cu8)
+            return
+        }
+        if name == "sin" { fe.w.call(em.rt.sin_fn); return }
+        if name == "cos" { fe.w.call(em.rt.cos_fn); return }
+        fe.w.drop()
+        fe.w.f64_const(0.0)
+        return
+    }
+    if args.len() == 2 {
+        if name == "imul" {
+            emit_wasm_expr_as(mut em, mut fe, args[0], T_I32)
+            emit_wasm_expr_as(mut em, mut fe, args[1], T_I32)
+            fe.w.emit(0x6Cu8)
+            fe.w.emit(0xB7u8)
+            return
+        }
+        emit_wasm_expr_as(mut em, mut fe, args[0], T_F64)
+        emit_wasm_expr_as(mut em, mut fe, args[1], T_F64)
+        if name == "min" { fe.w.emit(0xA4u8); return }
+        if name == "max" { fe.w.emit(0xA5u8); return }
+        if name == "hypot" {
+            let b = alloc_local(mut fe, WASM_F64)
+            let a = alloc_local(mut fe, WASM_F64)
+            fe.w.local_set(b)
+            fe.w.local_set(a)
+            fe.w.local_get(a)
+            fe.w.local_get(a)
+            fe.w.emit(0xA2u8)
+            fe.w.local_get(b)
+            fe.w.local_get(b)
+            fe.w.emit(0xA2u8)
+            fe.w.emit(0xA0u8)
+            fe.w.emit(0x9Fu8)
+            return
+        }
+        fe.w.drop()
+        fe.w.drop()
+    }
+    fe.w.f64_const(0.0)
+}
+
+/// emit_json_stringify_wasm lowers `JSON.stringify(arg)` for typed structs and primitives into `{ len, data }`.
+priv fn emit_json_stringify_wasm(mut em: DirectEmitter, mut fe: FnEmit, arg: TirExprId) {
+    let aty = em.m.exprs[arg.at].ty
+    if em.m.types[aty.at] is .Struct(sid) {
+        let obj = alloc_local(mut fe, WASM_I32)
+        let acc = alloc_local(mut fe, WASM_I32)
+        emit_wasm_expr(mut em, mut fe, arg)
+        fe.w.local_set(obj)
+        fe.w.i32_const((em.str_cache.get_cloned("{") ?? 64u32).to_i32())
+        fe.w.local_set(acc)
+        let fields = em.m.structs[sid].fields
+        for i in 0..fields.len() {
+            let comma = if i > 0 { "," } else { "" }
+            let kp = "$comma\"${fields[i].name}\":"
+            fe.w.local_get(acc)
+            fe.w.i32_const((em.str_cache.get_cloned(kp) ?? 64u32).to_i32())
+            fe.w.call(em.rt.str_concat_fn)
+            let off = em.layouts[sid].offsets[i]
+            if em.m.types[fields[i].ty.at] is .Str {
+                fe.w.i32_const((em.str_cache.get_cloned("\"") ?? 64u32).to_i32())
+                fe.w.call(em.rt.str_concat_fn)
+                fe.w.local_get(obj)
+                fe.w.i32_load(off)
+                fe.w.call(em.rt.str_concat_fn)
+                fe.w.i32_const((em.str_cache.get_cloned("\"") ?? 64u32).to_i32())
+                fe.w.call(em.rt.str_concat_fn)
+            } else {
+                fe.w.local_get(obj)
+                if fields[i].ty == T_F64 {
+                    fe.w.f64_load(off)
+                } else {
+                    fe.w.i32_load(off)
+                    fe.w.emit(0xB7u8)
+                }
+                fe.w.call(em.rt.fmt_num_fn)
+                fe.w.call(em.rt.str_concat_fn)
+            }
+            fe.w.local_set(acc)
+        }
+        fe.w.local_get(acc)
+        fe.w.i32_const((em.str_cache.get_cloned("}") ?? 64u32).to_i32())
+        fe.w.call(em.rt.str_concat_fn)
+        return
+    }
+    if aty == T_STR {
+        fe.w.i32_const((em.str_cache.get_cloned("\"") ?? 64u32).to_i32())
+        emit_wasm_expr(mut em, mut fe, arg)
+        fe.w.call(em.rt.str_concat_fn)
+        fe.w.i32_const((em.str_cache.get_cloned("\"") ?? 64u32).to_i32())
+        fe.w.call(em.rt.str_concat_fn)
+    } else {
+        emit_wasm_expr_as(mut em, mut fe, arg, T_F64)
+        fe.w.call(em.rt.fmt_num_fn)
+    }
+}
+
+/// emit_template_wasm lowers template literals `` `a${x}b` `` using interned quasis and `$js_str_concat`.
+priv fn emit_template_wasm(mut em: DirectEmitter, mut fe: FnEmit, quasis: [str], parts: [TirExprId]) {
+    // Initialize accumulator to `""` and interleave static quasis with formatted expressions.
+    let acc = alloc_local(mut fe, WASM_I32)
+    fe.w.i32_const((em.str_cache.get_cloned("") ?? 64u32).to_i32())
+    fe.w.local_set(acc)
+    for i in 0..quasis.len() {
+        if quasis[i].len() > 0 {
+            fe.w.local_get(acc)
+            fe.w.i32_const((em.str_cache.get_cloned(quasis[i]) ?? 64u32).to_i32())
+            fe.w.call(em.rt.str_concat_fn)
+            fe.w.local_set(acc)
+        }
+        if i < parts.len() {
+            fe.w.local_get(acc)
+            let pty = em.m.exprs[parts[i].at].ty
+            if pty == T_STR {
+                emit_wasm_expr(mut em, mut fe, parts[i])
+            } else {
+                emit_wasm_expr_as(mut em, mut fe, parts[i], T_F64)
+                fe.w.call(em.rt.fmt_num_fn)
+            }
+            fe.w.call(em.rt.str_concat_fn)
+            fe.w.local_set(acc)
+        }
+    }
+    fe.w.local_get(acc)
+}
+
+/// emit_console_log_wasm lowers `console.log(args...)`, capturing numeric output in freestanding `run()` mode.
+priv fn emit_console_log_wasm(mut em: DirectEmitter, mut fe: FnEmit, args: [TirExprId]) {
+    // In freestanding `run() -> i64` mode (without WASI), evaluate args and capture the last numeric arg.
+    if !em.opts.wasi {
+        for a in args {
+            let aty = em.m.exprs[a.at].ty
+            emit_wasm_expr(mut em, mut fe, a)
+            if fe.last_log_i64_local is .Some(last_loc) && (aty == T_F64 || aty == T_I32) {
+                if aty == T_F64 { fe.w.i64_trunc_sat_f64_s() } else { fe.w.emit(0xACu8) }
+                fe.w.local_set(last_loc)
+            } else if aty != T_VOID {
+                fe.w.drop()
+            }
+        }
+        return
+    }
+
+    // In WASI mode, format space-separated arguments and write the line to stdout via `$js_log`.
+    let acc = alloc_local(mut fe, WASM_I32)
+    fe.w.i32_const((em.str_cache.get_cloned("") ?? 64u32).to_i32())
+    fe.w.local_set(acc)
+    for i in 0..args.len() {
+        if i > 0 {
+            fe.w.local_get(acc)
+            fe.w.i32_const((em.str_cache.get_cloned(" ") ?? 64u32).to_i32())
+            fe.w.call(em.rt.str_concat_fn)
+            fe.w.local_set(acc)
+        }
+        fe.w.local_get(acc)
+        let aty = em.m.exprs[args[i].at].ty
+        if aty == T_STR {
+            emit_wasm_expr(mut em, mut fe, args[i])
+        } else {
+            emit_wasm_expr_as(mut em, mut fe, args[i], T_F64)
+            fe.w.call(em.rt.fmt_num_fn)
+        }
+        fe.w.call(em.rt.str_concat_fn)
+        fe.w.local_set(acc)
+    }
+    fe.w.local_get(acc)
+    fe.w.call(em.rt.log_fn)
+}

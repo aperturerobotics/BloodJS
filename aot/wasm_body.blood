@@ -1,0 +1,177 @@
+/// Wasm32 function body instruction builder (`caps: []`).
+/// Encodes core Wasm32, multi-value, bulk-memory, non-trapping float-to-int, and deterministic
+/// SIMD128 opcodes into a flat `Vec<u8>` byte stream for [[WasmModuleBuilder]].
+namespace js
+
+/// WasmBody accumulates encoded Wasm instructions for one function body.
+pub struct WasmBody {
+    /// buf holds the raw encoded opcode bytes.
+    pub buf: Vec<u8>
+}
+
+/// new creates an empty [[WasmBody]] instruction buffer.
+pub fn WasmBody.new() -> WasmBody { WasmBody { buf: [] } }
+
+/// emit appends one raw opcode byte.
+pub fn WasmBody.emit(mut b: WasmBody, op: u8) { b.buf.push(op) }
+
+/// emit_u32 appends an unsigned LEB128 32-bit integer operand.
+pub fn WasmBody.emit_u32(mut b: WasmBody, v: u32) { encode_u32_leb(mut b.buf, v) }
+
+/// emit_i32 appends a signed LEB128 32-bit integer operand.
+pub fn WasmBody.emit_i32(mut b: WasmBody, v: i32) { encode_i32_leb(mut b.buf, v) }
+
+/// emit_i64 appends a signed LEB128 64-bit integer operand.
+pub fn WasmBody.emit_i64(mut b: WasmBody, v: i64) { encode_i64_leb(mut b.buf, v) }
+
+/// unreachable emits `unreachable`.
+pub fn WasmBody.unreachable(mut b: WasmBody) { b.buf.push(0x00u8) }
+
+/// nop emits `nop`.
+pub fn WasmBody.nop(mut b: WasmBody) { b.buf.push(0x01u8) }
+
+/// block emits `block <block_type>`.
+pub fn WasmBody.block(mut b: WasmBody, bt: u8) { b.buf.push(0x02u8); b.buf.push(bt) }
+
+/// loop_op emits `loop <block_type>`.
+pub fn WasmBody.loop_op(mut b: WasmBody, bt: u8) { b.buf.push(0x03u8); b.buf.push(bt) }
+
+/// if_op emits `if <block_type>`.
+pub fn WasmBody.if_op(mut b: WasmBody, bt: u8) { b.buf.push(0x04u8); b.buf.push(bt) }
+
+/// else_op emits `else`.
+pub fn WasmBody.else_op(mut b: WasmBody) { b.buf.push(0x05u8) }
+
+/// end_op emits `end`.
+pub fn WasmBody.end_op(mut b: WasmBody) { b.buf.push(0x0Bu8) }
+
+/// br emits `br <depth>`.
+pub fn WasmBody.br(mut b: WasmBody, depth: u32) { b.buf.push(0x0Cu8); encode_u32_leb(mut b.buf, depth) }
+
+/// br_if emits `br_if <depth>`.
+pub fn WasmBody.br_if(mut b: WasmBody, depth: u32) { b.buf.push(0x0Du8); encode_u32_leb(mut b.buf, depth) }
+
+/// br_table emits `br_table <targets...> <default_depth>`.
+pub fn WasmBody.br_table(mut b: WasmBody, targets: [u32], default_depth: u32) {
+    b.buf.push(0x0Eu8)
+    encode_u32_leb(mut b.buf, targets.len().to_u32())
+    for t in targets { encode_u32_leb(mut b.buf, t) }
+    encode_u32_leb(mut b.buf, default_depth)
+}
+
+/// ret emits `return`.
+pub fn WasmBody.ret(mut b: WasmBody) { b.buf.push(0x0Fu8) }
+
+/// call emits `call <func_idx>`.
+pub fn WasmBody.call(mut b: WasmBody, func_idx: u32) { b.buf.push(0x10u8); encode_u32_leb(mut b.buf, func_idx) }
+
+/// drop emits `drop`.
+pub fn WasmBody.drop(mut b: WasmBody) { b.buf.push(0x1Au8) }
+
+/// select emits `select`.
+pub fn WasmBody.select(mut b: WasmBody) { b.buf.push(0x1Bu8) }
+
+/// local_get emits `local.get <idx>`.
+pub fn WasmBody.local_get(mut b: WasmBody, idx: u32) { b.buf.push(0x20u8); encode_u32_leb(mut b.buf, idx) }
+
+/// local_set emits `local.set <idx>`.
+pub fn WasmBody.local_set(mut b: WasmBody, idx: u32) { b.buf.push(0x21u8); encode_u32_leb(mut b.buf, idx) }
+
+/// local_tee emits `local.tee <idx>`.
+pub fn WasmBody.local_tee(mut b: WasmBody, idx: u32) { b.buf.push(0x22u8); encode_u32_leb(mut b.buf, idx) }
+
+/// global_get emits `global.get <idx>`.
+pub fn WasmBody.global_get(mut b: WasmBody, idx: u32) { b.buf.push(0x23u8); encode_u32_leb(mut b.buf, idx) }
+
+/// global_set emits `global.set <idx>`.
+pub fn WasmBody.global_set(mut b: WasmBody, idx: u32) { b.buf.push(0x24u8); encode_u32_leb(mut b.buf, idx) }
+
+/// i32_load emits `i32.load align=2 offset=<offset>`.
+pub fn WasmBody.i32_load(mut b: WasmBody, offset: u32) { b.buf.push(0x28u8); encode_u32_leb(mut b.buf, 2u32); encode_u32_leb(mut b.buf, offset) }
+
+/// i64_load emits `i64.load align=3 offset=<offset>`.
+pub fn WasmBody.i64_load(mut b: WasmBody, offset: u32) { b.buf.push(0x29u8); encode_u32_leb(mut b.buf, 3u32); encode_u32_leb(mut b.buf, offset) }
+
+/// f64_load emits `f64.load align=3 offset=<offset>`.
+pub fn WasmBody.f64_load(mut b: WasmBody, offset: u32) { b.buf.push(0x2Bu8); encode_u32_leb(mut b.buf, 3u32); encode_u32_leb(mut b.buf, offset) }
+
+/// i32_load8_u emits `i32.load8_u align=0 offset=<offset>`.
+pub fn WasmBody.i32_load8_u(mut b: WasmBody, offset: u32) { b.buf.push(0x2Du8); encode_u32_leb(mut b.buf, 0u32); encode_u32_leb(mut b.buf, offset) }
+
+/// i32_store emits `i32.store align=2 offset=<offset>`.
+pub fn WasmBody.i32_store(mut b: WasmBody, offset: u32) { b.buf.push(0x36u8); encode_u32_leb(mut b.buf, 2u32); encode_u32_leb(mut b.buf, offset) }
+
+/// i64_store emits `i64.store align=3 offset=<offset>`.
+pub fn WasmBody.i64_store(mut b: WasmBody, offset: u32) { b.buf.push(0x37u8); encode_u32_leb(mut b.buf, 3u32); encode_u32_leb(mut b.buf, offset) }
+
+/// f64_store emits `f64.store align=3 offset=<offset>`.
+pub fn WasmBody.f64_store(mut b: WasmBody, offset: u32) { b.buf.push(0x39u8); encode_u32_leb(mut b.buf, 3u32); encode_u32_leb(mut b.buf, offset) }
+
+/// i32_store8 emits `i32.store8 align=0 offset=<offset>`.
+pub fn WasmBody.i32_store8(mut b: WasmBody, offset: u32) { b.buf.push(0x3Au8); encode_u32_leb(mut b.buf, 0u32); encode_u32_leb(mut b.buf, offset) }
+
+/// memory_size emits `memory.size 0`.
+pub fn WasmBody.memory_size(mut b: WasmBody) { b.buf.push(0x3Fu8); b.buf.push(0x00u8) }
+
+/// memory_grow emits `memory.grow 0`.
+pub fn WasmBody.memory_grow(mut b: WasmBody) { b.buf.push(0x40u8); b.buf.push(0x00u8) }
+
+/// memory_init emits `memory.init <seg_idx> 0` (bulk-memory proposal).
+pub fn WasmBody.memory_init(mut b: WasmBody, seg_idx: u32) {
+    b.buf.push(0xFCu8)
+    b.buf.push(0x08u8)
+    encode_u32_leb(mut b.buf, seg_idx)
+    b.buf.push(0x00u8)
+}
+
+/// memory_copy emits `memory.copy 0 0` (bulk-memory proposal).
+pub fn WasmBody.memory_copy(mut b: WasmBody) { b.buf.push(0xFCu8); b.buf.push(0x0Au8); b.buf.push(0x00u8); b.buf.push(0x00u8) }
+
+/// memory_fill emits `memory.fill 0` (bulk-memory proposal).
+pub fn WasmBody.memory_fill(mut b: WasmBody) { b.buf.push(0xFCu8); b.buf.push(0x0Bu8); b.buf.push(0x00u8) }
+
+/// i32_const emits `i32.const <v>`.
+pub fn WasmBody.i32_const(mut b: WasmBody, v: i32) { b.buf.push(0x41u8); encode_i32_leb(mut b.buf, v) }
+
+/// i64_const emits `i64.const <v>`.
+pub fn WasmBody.i64_const(mut b: WasmBody, v: i64) { b.buf.push(0x42u8); encode_i64_leb(mut b.buf, v) }
+
+/// f64_const emits `f64.const <v>` in IEEE-754 little-endian format.
+pub fn WasmBody.f64_const(mut b: WasmBody, v: f64) {
+    b.buf.push(0x44u8)
+    let bits = v.to_bits()
+    for shift in 0..8 {
+        b.buf.push(((bits >> (shift * 8)) & 0xFFu64).to_u8())
+    }
+}
+
+/// i32_trunc_sat_f64_s emits `i32.trunc_sat_f64_s`.
+pub fn WasmBody.i32_trunc_sat_f64_s(mut b: WasmBody) { b.buf.push(0xFCu8); b.buf.push(0x02u8) }
+
+/// i32_trunc_sat_f64_u emits `i32.trunc_sat_f64_u`.
+pub fn WasmBody.i32_trunc_sat_f64_u(mut b: WasmBody) { b.buf.push(0xFCu8); b.buf.push(0x03u8) }
+
+/// i64_trunc_sat_f64_s emits `i64.trunc_sat_f64_s`.
+pub fn WasmBody.i64_trunc_sat_f64_s(mut b: WasmBody) { b.buf.push(0xFCu8); b.buf.push(0x06u8) }
+
+/// i64_trunc_sat_f64_u emits `i64.trunc_sat_f64_u`.
+pub fn WasmBody.i64_trunc_sat_f64_u(mut b: WasmBody) { b.buf.push(0xFCu8); b.buf.push(0x07u8) }
+
+/// simd_op emits one deterministic Wasm SIMD128 instruction (`0xFD` prefix + u32 LEB sub-opcode).
+pub fn WasmBody.simd_op(mut b: WasmBody, sub_op: u32) { b.buf.push(0xFDu8); encode_u32_leb(mut b.buf, sub_op) }
+
+/// v128_load emits `v128.load align=3 offset=<offset>`.
+pub fn WasmBody.v128_load(mut b: WasmBody, offset: u32) {
+    b.buf.push(0xFDu8)
+    encode_u32_leb(mut b.buf, 0u32)
+    encode_u32_leb(mut b.buf, 3u32)
+    encode_u32_leb(mut b.buf, offset)
+}
+
+/// v128_store emits `v128.store align=3 offset=<offset>`.
+pub fn WasmBody.v128_store(mut b: WasmBody, offset: u32) {
+    b.buf.push(0xFDu8)
+    encode_u32_leb(mut b.buf, 11u32)
+    encode_u32_leb(mut b.buf, 3u32)
+    encode_u32_leb(mut b.buf, offset)
+}

@@ -635,3 +635,98 @@ export function on_msg(size: number): Uint8Array { return new Uint8Array(size); 
     std.test.assert_eq("sanitizes $ in Blood fn name", dpkg.source.contains("priv fn js__d_h(_p__d_x: f64) -> f64"), true)
     std.test.assert_eq("escapes $ in bind_aot_kind string literal", dpkg.source.contains(r#"bind_aot_kind("$$h""#), true)
 }
+
+test "TIR Resolution disambiguates block shadowing and records closure captures" {
+    let src = r#"
+function testShadow(x: number): number {
+    let a = x + 1;
+    {
+        let a = x + 2;
+        x = a;
+    }
+    return a + x;
+}
+var __bundle = (() => {
+    let base = 10;
+    function capturingAdd(v: number): number { return base + v; }
+    return { capturingAdd };
+})();
+"#
+    let ast = parse_typed(src, MAX_NESTING, false) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    let tir = lower_tir(ast)
+    let code = emit_blood(tir, EmitOptions { package_name: "shadow_pkg" })
+    std.test.assert_eq("shadowed inner local gets distinct SymId suffix", code.contains("__s"), true)
+    let found_cap = false
+    for f in tir.funcs {
+        if f.name == "capturingAdd" {
+            found_cap = true
+            std.test.assert_eq("capturingAdd records closure capture", f.has_captures, true)
+        }
+    }
+    std.test.assert_eq("discovered capturingAdd function", found_cap, true)
+    let native_ids = hybrid_native_funcs(tir)
+    for nid in native_ids {
+        std.test.assert_eq("capturingAdd excluded from hybrid_native_funcs", tir.funcs[nid].name != "capturingAdd", true)
+    }
+}
+
+test "optimize_tir inlines Copy methods, folds constants, fuses filter+some, and narrows counted loops" {
+    let src = r#"
+class Vec3 {
+  x: number; y: number; z: number;
+  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z; }
+  sub(o: Vec3): Vec3 { return new Vec3(this.x - o.x, this.y - o.y, this.z - o.z); }
+  lenSq(): number { return this.x * this.x + this.y * this.y + this.z * this.z; }
+}
+interface Ent { pos: Vec3; hp: number; score: number }
+function tick(es: Ent[]): number {
+  const dt = 1 / 64;
+  let sum = 0;
+  for (let i = 0; i < es.length; i++) {
+    const near = es.filter((q) => q.pos.sub(es[i].pos).lenSq() < 250000);
+    if (near.some((q) => q.hp > 500)) { es[i].score += near.length; }
+    sum = (sum + es[i].score + dt) | 0;
+  }
+  return sum;
+}
+"#
+    let ast = parse_typed(src, MAX_NESTING, false) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    let tir = lower_tir(ast)
+    let (_, stats) = optimize_tir_with_stats(move tir)
+    std.test.assert_eq("inlined Vec3 methods", stats.inlined_calls >= 2u32, true)
+    std.test.assert_eq("collapsed SROA fields", stats.sroa_fields >= 3u32, true)
+    std.test.assert_eq("folded constant 1/64", stats.folded_consts >= 1u32, true)
+    std.test.assert_eq("fused filter+some pipeline", stats.fused_hofs, 1u32)
+    std.test.assert_eq("narrowed counted for loop to i32", stats.narrowed_i32 >= 1u32, true)
+    std.test.assert_eq("detected hoistable counted array loop", stats.hoisted_loops >= 1u32, true)
+}
+
+test "compile_to_wasm emits valid pure-Blood Wasm32 binary under caps: []" {
+    let src = r#"
+declare function host_mul(a: number, b: number): number;
+export function compute(x: number, y: number): number {
+    let acc = 0;
+    for (let i = 0; i < 4; i++) {
+        acc += host_mul(x + i, y);
+    }
+    return acc;
+}
+"#
+    let out = compile_to_wasm(src, true, DirectWasmOptions { import_module: .Some("env"), export_prefix: "m_" }) catch { e => {
+        std.test.assert_eq("compile_to_wasm failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("zero dyn", out.dyn_count, 0)
+    std.test.assert_eq("wasm magic byte 0", out.bytes[0], 0x00u8)
+    std.test.assert_eq("wasm magic byte 1", out.bytes[1], 0x61u8)
+    std.test.assert_eq("wasm magic byte 2", out.bytes[2], 0x73u8)
+    std.test.assert_eq("wasm magic byte 3", out.bytes[3], 0x6Du8)
+    std.test.assert_eq("wasm version 1", out.bytes[4], 0x01u8)
+    std.test.assert_eq("compact binary < 1 KB", out.bytes.len() < 1024, true)
+}

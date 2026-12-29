@@ -81,3 +81,16 @@ test "resolve_output_path anchors relative non-existent paths to cwd" {
     std.test.assert_eq("nested relative path joined with cwd", resolve_output_path("dist/mod.wasm", "/tmp/work"), "/tmp/work/dist/mod.wasm")
     std.test.assert_eq("absolute path preserved", resolve_output_path("/opt/out.wasm", "/tmp/work"), "/opt/out.wasm")
 }
+
+test "parse_aot_args parses direct Wasm flags" {
+    let .Ok(parsed) = parse_aot_args([
+        "wasm", "sim_bench.ts", "-o", "sim.wasm", "--direct", "--wasi", "--wasm-opt", "O3"
+    ]) else {
+        std.test.assert_eq("parse_aot_args direct succeeded", true, false)
+        return
+    }
+    std.test.assert_eq("subcmd is Wasm", parsed.subcmd, .Wasm)
+    std.test.assert_eq("direct enabled", parsed.direct, true)
+    std.test.assert_eq("wasi enabled", parsed.wasi, true)
+    std.test.assert_eq("wasm_opt level", parsed.wasm_opt, .Some("O3"))
+}

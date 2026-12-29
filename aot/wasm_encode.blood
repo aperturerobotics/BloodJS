@@ -1,0 +1,382 @@
+/// Pure-Blood WebAssembly 32-bit binary encoder (`caps: []`).
+/// Encodes core Wasm32 modules with multi-value, bulk-memory, non-trapping float-to-int, and
+/// deterministic SIMD128 instructions directly into `Vec<u8>` with zero external tools.
+namespace js
+
+/// WASM_I32 is the Wasm binary value type encoding for `i32`.
+pub const WASM_I32: u8 = 0x7Fu8
+/// WASM_I64 is the Wasm binary value type encoding for `i64`.
+pub const WASM_I64: u8 = 0x7Eu8
+/// WASM_F32 is the Wasm binary value type encoding for `f32`.
+pub const WASM_F32: u8 = 0x7Du8
+/// WASM_F64 is the Wasm binary value type encoding for `f64`.
+pub const WASM_F64: u8 = 0x7Cu8
+/// WASM_V128 is the Wasm binary value type encoding for deterministic 128-bit SIMD vectors.
+pub const WASM_V128: u8 = 0x7Bu8
+/// WASM_VOID is the Wasm empty block result type encoding.
+pub const WASM_VOID: u8 = 0x40u8
+
+/// WASM_EXPORT_FUNC is the Wasm export descriptor kind for functions.
+pub const WASM_EXPORT_FUNC: u8 = 0x00u8
+/// WASM_EXPORT_MEM is the Wasm export descriptor kind for linear memories.
+pub const WASM_EXPORT_MEM: u8 = 0x02u8
+/// WASM_EXPORT_GLOBAL is the Wasm export descriptor kind for globals.
+pub const WASM_EXPORT_GLOBAL: u8 = 0x03u8
+
+/// WasmFuncType represents one deduplicated Wasm function signature `(params) -> (results)`.
+pub struct WasmFuncType {
+    /// params holds the ordered Wasm parameter value types.
+    pub params: Vec<u8>
+    /// results holds the ordered Wasm result value types (supports multi-value).
+    pub results: Vec<u8>
+}
+
+/// WasmImportFunc represents one imported Wasm function `(import module_name field_name (func (type type_idx)))`.
+pub struct WasmImportFunc {
+    /// module_name is the Wasm import module namespace.
+    pub module_name: str
+    /// field_name is the Wasm import symbol name.
+    pub field_name: str
+    /// type_idx indexes into [[WasmModuleBuilder.types]].
+    pub type_idx: u32
+}
+
+/// WasmGlobalDef represents one module-level Wasm global definition.
+pub struct WasmGlobalDef {
+    /// val_type is the Wasm value type (`WASM_I32`, `WASM_I64`, `WASM_F64`).
+    pub val_type: u8
+    /// is_mut is true for mutable globals.
+    pub is_mut: bool
+    /// init_expr holds the constant initializer instructions (excluding trailing `0x0B`).
+    pub init_expr: Vec<u8>
+}
+
+/// WasmExportDef represents one module export entry.
+pub struct WasmExportDef {
+    /// name is the exported symbol name.
+    pub name: str
+    /// kind is one of [[WASM_EXPORT_FUNC]], [[WASM_EXPORT_MEM]], or [[WASM_EXPORT_GLOBAL]].
+    pub kind: u8
+    /// index is the target index in the corresponding Wasm index space.
+    pub index: u32
+}
+
+/// WasmDataSeg represents one active linear-memory data segment.
+pub struct WasmDataSeg {
+    /// offset is the linear-memory byte address where `bytes` is placed.
+    pub offset: u32
+    /// bytes is the raw segment payload.
+    pub bytes: Vec<u8>
+}
+
+/// WasmFuncDef represents one locally defined Wasm function body.
+pub struct WasmFuncDef {
+    /// type_idx indexes into [[WasmModuleBuilder.types]].
+    pub type_idx: u32
+    /// locals lists non-parameter local variable value types in index order.
+    pub locals: Vec<u8>
+    /// body holds the encoded instruction stream (excluding the final function `0x0B` end).
+    pub body: Vec<u8>
+}
+
+/// WasmModuleBuilder accumulates sections and serializes a valid WebAssembly binary module.
+pub struct WasmModuleBuilder {
+    /// types stores deduplicated function signatures.
+    pub types: Vec<WasmFuncType>
+    /// imports stores imported functions (placed before local functions in the func index space).
+    pub imports: Vec<WasmImportFunc>
+    /// funcs stores locally defined functions.
+    pub funcs: Vec<WasmFuncDef>
+    /// has_memory controls whether a linear memory section is emitted.
+    pub has_memory: bool = true
+    /// min_pages is the initial linear memory size in 64 KiB pages.
+    pub min_pages: u32 = 2u32
+    /// max_pages is an optional upper bound on linear memory pages.
+    pub max_pages: Option<u32> = .None
+    /// globals stores module globals.
+    pub globals: Vec<WasmGlobalDef>
+    /// exports stores module exports.
+    pub exports: Vec<WasmExportDef>
+    /// data_segs stores active linear-memory data segments.
+    pub data_segs: Vec<WasmDataSeg>
+}
+
+/// new creates an empty [[WasmModuleBuilder]] with a default 2-page linear memory.
+pub fn WasmModuleBuilder.new() -> WasmModuleBuilder {
+    WasmModuleBuilder {
+        types: [], imports: [], funcs: [], has_memory: true, min_pages: 2u32, max_pages: .None
+        globals: [], exports: [], data_segs: []
+    }
+}
+
+/// add_type interns `(params) -> (results)` and returns its type index.
+pub fn WasmModuleBuilder.add_type(mut m: WasmModuleBuilder, params: [u8], results: [u8]) -> u32 {
+    // Reuse an identical existing type entry when present.
+    for i in 0..m.types.len() {
+        let t = m.types[i]
+        if t.params.len() == params.len() && t.results.len() == results.len() {
+            let same = true
+            for j in 0..params.len() { if t.params[j] != params[j] { same = false } }
+            for j in 0..results.len() { if t.results[j] != results[j] { same = false } }
+            if same { return i.to_u32() }
+        }
+    }
+
+    // Append a new type entry and return its index.
+    let idx = m.types.len().to_u32()
+    m.types.push(WasmFuncType { params: params.to_vec(), results: results.to_vec() })
+    idx
+}
+
+/// add_import_func appends a function import and returns its function index.
+/// Must be called before [[WasmModuleBuilder.add_func]] so import indices precede local indices.
+pub fn WasmModuleBuilder.add_import_func(mut m: WasmModuleBuilder, module_name: str, field_name: str, type_idx: u32) -> u32 {
+    let idx = m.imports.len().to_u32()
+    m.imports.push(WasmImportFunc { module_name: module_name.clone(), field_name: field_name.clone(), type_idx })
+    idx
+}
+
+/// reserve_func reserves a local function slot and returns its global function index.
+pub fn WasmModuleBuilder.reserve_func(mut m: WasmModuleBuilder, type_idx: u32) -> u32 {
+    let idx = (m.imports.len() + m.funcs.len()).to_u32()
+    m.funcs.push(WasmFuncDef { type_idx, locals: [], body: [] })
+    idx
+}
+
+/// set_func_body fills the locals and body of a previously reserved function index.
+pub fn WasmModuleBuilder.set_func_body(mut m: WasmModuleBuilder, func_idx: u32, move locals: Vec<u8>, move body: Vec<u8>) {
+    let local_slot = func_idx.to_u64() - m.imports.len()
+    m.funcs[local_slot].locals = move locals
+    m.funcs[local_slot].body = move body
+}
+
+/// add_func appends a complete local function and returns its global function index.
+pub fn WasmModuleBuilder.add_func(mut m: WasmModuleBuilder, type_idx: u32, move locals: Vec<u8>, move body: Vec<u8>) -> u32 {
+    let idx = (m.imports.len() + m.funcs.len()).to_u32()
+    m.funcs.push(WasmFuncDef { type_idx, locals: move locals, body: move body })
+    idx
+}
+
+/// add_global_i32 appends an `i32` global initialized to `init_val` and returns its index.
+pub fn WasmModuleBuilder.add_global_i32(mut m: WasmModuleBuilder, is_mut: bool, init_val: i32) -> u32 {
+    // Encode `i32.const init_val` constant initializer and append the global entry.
+    let init: Vec<u8> = [0x41u8]
+    encode_i32_leb(mut init, init_val)
+    let idx = m.globals.len().to_u32()
+    m.globals.push(WasmGlobalDef { val_type: WASM_I32, is_mut, init_expr: move init })
+    idx
+}
+
+/// add_export appends an export entry to the module.
+pub fn WasmModuleBuilder.add_export(mut m: WasmModuleBuilder, name: str, kind: u8, index: u32) {
+    m.exports.push(WasmExportDef { name: name.clone(), kind, index })
+}
+
+/// add_data appends an active linear-memory data segment at `offset`.
+pub fn WasmModuleBuilder.add_data(mut m: WasmModuleBuilder, offset: u32, bytes: [u8]) {
+    m.data_segs.push(WasmDataSeg { offset, bytes: bytes.to_vec() })
+}
+
+/// finish serializes the complete Wasm32 binary module.
+pub fn WasmModuleBuilder.finish(m: WasmModuleBuilder) -> Vec<u8> {
+    // Emit the 8-byte Wasm binary magic header (`\0asm`, version 1).
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+
+    // Emit Type (1), Import (2), Function (3), Memory (5), Global (6), and Export (7) sections.
+    if m.types.len() > 0 { write_section(mut out, 1u8, encode_type_section(m.types)) }
+    if m.imports.len() > 0 { write_section(mut out, 2u8, encode_import_section(m.imports)) }
+    if m.funcs.len() > 0 { write_section(mut out, 3u8, encode_func_section(m.funcs)) }
+    if m.has_memory { write_section(mut out, 5u8, encode_memory_section(m.min_pages, m.max_pages)) }
+    if m.globals.len() > 0 { write_section(mut out, 6u8, encode_global_section(m.globals)) }
+    if m.exports.len() > 0 { write_section(mut out, 7u8, encode_export_section(m.exports)) }
+
+    // Emit Code (10) and Data (11) sections.
+    if m.funcs.len() > 0 { write_section(mut out, 10u8, encode_code_section(m.funcs)) }
+    if m.data_segs.len() > 0 { write_section(mut out, 11u8, encode_data_section(m.data_segs)) }
+    out
+}
+
+/// encode_u32_leb appends unsigned LEB128 bytes for `val` to `out`.
+pub fn encode_u32_leb(mut out: Vec<u8>, val: u32) {
+    let v = val
+    loop {
+        let byte = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v == 0u32 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// encode_i32_leb appends signed LEB128 bytes for `val` to `out`.
+pub fn encode_i32_leb(mut out: Vec<u8>, val: i32) {
+    let v = val
+    loop {
+        let byte = (v & 0x7Fi32).to_u8()
+        v = v >> 7i32
+        let done = (v == 0i32 && (byte & 0x40u8) == 0u8) || (v == -1i32 && (byte & 0x40u8) != 0u8)
+        if done {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// encode_i64_leb appends signed LEB128 bytes for `val` to `out`.
+pub fn encode_i64_leb(mut out: Vec<u8>, val: i64) {
+    let v = val
+    loop {
+        let byte = (v & 0x7Fi64).to_u8()
+        v = v >> 7i64
+        let done = (v == 0i64 && (byte & 0x40u8) == 0u8) || (v == -1i64 && (byte & 0x40u8) != 0u8)
+        if done {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// encode_wasm_str appends a length-prefixed UTF-8 Wasm name string to `out`.
+priv fn encode_wasm_str(mut out: Vec<u8>, s: str) {
+    let bytes: [u8] = s
+    encode_u32_leb(mut out, bytes.len().to_u32())
+    for c in bytes { out.push(c) }
+}
+
+/// write_section appends one Wasm section (`section_id`, LEB128 payload size, payload bytes) to `out`.
+priv fn write_section(mut out: Vec<u8>, section_id: u8, payload: [u8]) {
+    out.push(section_id)
+    encode_u32_leb(mut out, payload.len().to_u32())
+    for c in payload { out.push(c) }
+}
+
+/// encode_type_section encodes Wasm Section 1 (Type).
+priv fn encode_type_section(types: [WasmFuncType]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode_u32_leb(mut out, types.len().to_u32())
+    for t in types {
+        out.push(0x60u8)
+        encode_u32_leb(mut out, t.params.len().to_u32())
+        for p in t.params { out.push(p) }
+        encode_u32_leb(mut out, t.results.len().to_u32())
+        for r in t.results { out.push(r) }
+    }
+    out
+}
+
+/// encode_import_section encodes Wasm Section 2 (Import).
+priv fn encode_import_section(imports: [WasmImportFunc]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode_u32_leb(mut out, imports.len().to_u32())
+    for imp in imports {
+        encode_wasm_str(mut out, imp.module_name)
+        encode_wasm_str(mut out, imp.field_name)
+        out.push(0x00u8)
+        encode_u32_leb(mut out, imp.type_idx)
+    }
+    out
+}
+
+/// encode_func_section encodes Wasm Section 3 (Function).
+priv fn encode_func_section(funcs: [WasmFuncDef]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode_u32_leb(mut out, funcs.len().to_u32())
+    for f in funcs { encode_u32_leb(mut out, f.type_idx) }
+    out
+}
+
+/// encode_memory_section encodes Wasm Section 5 (Memory).
+priv fn encode_memory_section(min_pages: u32, max_pages: Option<u32>) -> Vec<u8> {
+    let out: Vec<u8> = [1u8]
+    if max_pages is .Some(mx) {
+        out.push(0x01u8)
+        encode_u32_leb(mut out, min_pages)
+        encode_u32_leb(mut out, mx)
+    } else {
+        out.push(0x00u8)
+        encode_u32_leb(mut out, min_pages)
+    }
+    out
+}
+
+/// encode_global_section encodes Wasm Section 6 (Global).
+priv fn encode_global_section(globals: [WasmGlobalDef]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode_u32_leb(mut out, globals.len().to_u32())
+    for g in globals {
+        out.push(g.val_type)
+        out.push(if g.is_mut { 1u8 } else { 0u8 })
+        for c in g.init_expr { out.push(c) }
+        out.push(0x0Bu8)
+    }
+    out
+}
+
+/// encode_export_section encodes Wasm Section 7 (Export).
+priv fn encode_export_section(exports: [WasmExportDef]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode_u32_leb(mut out, exports.len().to_u32())
+    for ex in exports {
+        encode_wasm_str(mut out, ex.name)
+        out.push(ex.kind)
+        encode_u32_leb(mut out, ex.index)
+    }
+    out
+}
+
+/// encode_code_section encodes Wasm Section 10 (Code) with run-length-compressed local declarations.
+priv fn encode_code_section(funcs: [WasmFuncDef]) -> Vec<u8> {
+    // Emit function count followed by each length-prefixed body.
+    let out: Vec<u8> = []
+    encode_u32_leb(mut out, funcs.len().to_u32())
+    for f in funcs {
+        let fb = encode_func_body(f)
+        encode_u32_leb(mut out, fb.len().to_u32())
+        for c in fb { out.push(c) }
+    }
+    out
+}
+
+/// encode_func_body run-length encodes `f.locals` and appends `f.body` plus the terminating `0x0B`.
+priv fn encode_func_body(f: WasmFuncDef) -> Vec<u8> {
+    // Run-length compress adjacent locals of the same Wasm value type.
+    let groups: Vec<(u32, u8)> = []
+    for lt in f.locals {
+        if groups.len() > 0 && groups[groups.len() - 1].1 == lt {
+            let last = groups.len() - 1
+            groups[last] = (groups[last].0 + 1u32, lt)
+        } else {
+            groups.push((1u32, lt))
+        }
+    }
+
+    // Write local declarations, body opcodes, and closing `end`.
+    let fb: Vec<u8> = []
+    encode_u32_leb(mut fb, groups.len().to_u32())
+    for g in groups {
+        encode_u32_leb(mut fb, g.0)
+        fb.push(g.1)
+    }
+    for c in f.body { fb.push(c) }
+    fb.push(0x0Bu8)
+    fb
+}
+
+/// encode_data_section encodes Wasm Section 11 (Data) with active linear-memory segments.
+priv fn encode_data_section(segs: [WasmDataSeg]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode_u32_leb(mut out, segs.len().to_u32())
+    for s in segs {
+        out.push(0x00u8)
+        out.push(0x41u8)
+        encode_i32_leb(mut out, s.offset.to_i32())
+        out.push(0x0Bu8)
+        encode_u32_leb(mut out, s.bytes.len().to_u32())
+        for c in s.bytes { out.push(c) }
+    }
+    out
+}

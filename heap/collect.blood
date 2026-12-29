@@ -177,7 +177,7 @@ priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
     for i in 0..h.objs.slots[at].value.slots.len() { mark(mut h, mut m, h.objs.slots[at].value.slots[i]) }
     for i in 0..h.objs.slots[at].value.items.len() { mark(mut h, mut m, h.objs.slots[at].value.items[i]) }
     match h.objs.slots[at].value.kind {
-        .Function(row) => {
+        .Function(row) | .AotFunction { row, .. } => {
             mark_maybe(mut h, mut m, h.closures.rows[row].home)
             for i in 0..h.closures.rows[row].cells.len() { mark_cell(mut h, mut m, h.closures.rows[row].cells[i]) }
         }
@@ -320,7 +320,7 @@ priv fn prune_transitions(mut h: Heap, s: u64) {
 /// Gives back the row the dead object at `at` owns.
 priv fn release_row(mut h: Heap, at: u64) {
     match h.objs.slots[at].value.kind {
-        .Function(row) => h.closures.release(row)
+        .Function(row) | .AotFunction { row, .. } => h.closures.release(row)
         .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => h.maps.release(row)
         .WeakRef(row) => h.weak_refs.release(row)
         .FinalizationRegistry(row) => h.registries.release(row)
@@ -368,7 +368,7 @@ priv const STR_BYTES: u64 = 56
 /// What an object of `kind` owns before a program puts anything in it.
 priv fn own_bytes(kind: Kind) -> u64 {
     match kind {
-        .Function(_) | .TypedArray(_) | .DataView(_) => 48
+        .Function(_) | .AotFunction { .. } | .TypedArray(_) | .DataView(_) => 48
         .Promise(_) => 64
         .Map(_) | .Set(_) | .WeakMap(_) | .WeakSet(_) => 72
         .WeakRef(_) => 32
@@ -396,7 +396,7 @@ priv fn regexp_bytes(r: RegExpData) -> u64 {
 /// What a row of a pool grows by with use, for the kind of object that owns it.
 priv fn row_bytes(h: Heap, kind: Kind) -> u64 {
     match kind {
-        .Function(row) => h.closures.rows[row].cells.len() * 8
+        .Function(row) | .AotFunction { row, .. } => h.closures.rows[row].cells.len() * 8
         .Promise(row) => h.promises.rows[row].reactions.len() * REACTION_BYTES
         .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => h.maps.rows[row].entries.len() * 56 + h.maps.rows[row].table.len() * 4
         .FinalizationRegistry(row) => h.registries.rows[row].cells.len() * 48

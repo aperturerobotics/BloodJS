@@ -20,7 +20,7 @@ priv fn truthy(vm: Vm, v: Value) -> bool {
 priv fn is_callable(vm: Vm, v: Value) -> bool {
     let .Object(o) = v else { return false }
     match kind_of(vm.heap, o) {
-        .Function(_) | .Native(_) | .Bound => true
+        .Function(_) | .AotFunction { .. } | .Native(_) | .Bound => true
         .Proxy { callable, .. } => callable
         _ => false
     }
@@ -53,7 +53,7 @@ priv fn describe(vm: Vm, v: Value) -> str {
         .Object(o) => match kind_of(vm.heap, o) {
             .Array | .Sparse { .. } => "an array"
             .Arguments => "an Arguments"
-            .Function(_) | .Native(_) | .Bound => "a function"
+            .Function(_) | .AotFunction { .. } | .Native(_) | .Bound => "a function"
             .Promise(_) => "an un-awaited Promise"
             .Generator(_) => "a generator"
             .MapIter { .. } | .SetIter { .. } | .ArrayIter { .. } | .StringIter { .. } | .PairIter { .. } => "an iterator"
@@ -88,7 +88,7 @@ priv fn kind_tag(k: Kind) -> str {
     match k {
         .Array | .Sparse { .. } => "Array"
         .Arguments => "Arguments"
-        .Function(_) | .Native(_) | .Bound => "Function"
+        .Function(_) | .AotFunction { .. } | .Native(_) | .Bound => "Function"
         .Error | .DomException => "Error"
         .Boolean(_) => "Boolean"
         .Number(_) => "Number"

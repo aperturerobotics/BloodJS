@@ -64,7 +64,7 @@ priv fn reads_of(k: Kind) -> Reads {
     match k {
         .Array | .Sparse { .. } | .Arguments | .String(_) => .Elements
         .TypedArray(_) => .Numbers
-        .Function(_) | .Native(_) => .Function
+        .Function(_) | .AotFunction { .. } | .Native(_) => .Function
         _ => .Plain
     }
 }
@@ -90,6 +90,8 @@ pub enum Kind {
     /// A row of `closures`. A class's instance fields are in `items`, as key and initializer pairs, after a pair of
     /// name and function or [[Kind.Accessor]] for each private method: see [[init_private]].
     Function(u32)
+    /// A row of `closures` paired with a hybrid AOT fast-path binding (`entry`), dispatched in `enter_other`.
+    AotFunction { row: u32, entry: u32 }
     /// A built-in, with any values it closes over in `items`.
     Native(Native)
     /// `items` holds the target, `this`, and the leading arguments.

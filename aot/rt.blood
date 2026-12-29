@@ -258,6 +258,15 @@ pub fn AotRuntime.bind_aot_kind(mut rt: AotRuntime, fn_name: str, slot: u32, arg
     }
     let packed = (slot + 1u32) | ((argc & 0xFu32) << 16u32) | ((ret_kind.to_u32() & 0xFu32) << 20u32) | ((call_kind.to_u32() & 0xFu32) << 24u32)
     rt.vm.aot_slots[idx] = packed
+    // Upgrade any already-instantiated closures for this proto (e.g. from top-level IIFE init).
+    let target_proto = idx.to_u32()
+    for si in 0..rt.vm.heap.objs.slots.len() {
+        if rt.vm.heap.objs.slots[si].value.kind is .Function(row) {
+            if rt.vm.heap.closures.rows[row].proto == target_proto {
+                rt.vm.heap.objs.slots[si].value.kind = .AotFunction { row, entry: packed }
+            }
+        }
+    }
     true
 }
 

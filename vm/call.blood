@@ -144,10 +144,6 @@ priv fn enter_call(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host } 
     if vm.stack[vm.stack.len() - argc - 2] is .Object(f) {
         if vm.heap.objs.get(f).kind is .Function(row) {
             let p = vm.heap.closures.rows[row].proto
-            if p.to_u64() < vm.aot_slots.len() {
-                let entry = vm.aot_slots[p]
-                if entry != 0u32 && try_aot_call(mut vm, entry, argc) { return .Value }
-            }
             if proto_kind(vm, code, p) is .Constructor | .DerivedConstructor { fail class_call(mut vm, code, proto_name(vm, code, p)) }
             push_frame(mut vm, code, p, row, argc, .Undefined)?
             return .Frame
@@ -167,6 +163,12 @@ priv fn enter_other(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host }
     let callee = vm.stack[at]
     let .Object(f) = callee else { fail not_callable(mut vm, code) }
     match kind_of(vm.heap, f) {
+        .AotFunction { row, entry } => {
+            if try_aot_call(mut vm, entry, argc) { return .Value }
+            let p = vm.heap.closures.rows[row].proto
+            push_frame(mut vm, code, p, row, argc, .Undefined)?
+            .Frame
+        }
         .Native(n) => {
             enter_native(mut vm, code, n, argc, .Undefined)?
             .Value
@@ -513,7 +515,12 @@ priv fn make_closure(mut vm: Vm, code: Code, proto: u32) -> ObjId {
     } else {
         vm.realm.function
     }
-    let o = add_obj(mut vm.heap, .Some(parent), .Function(row))
+    let obj_kind: Kind = if proto.to_u64() < vm.aot_slots.len() && vm.aot_slots[proto] != 0u32 {
+        .AotFunction { row, entry: vm.aot_slots[proto] }
+    } else {
+        .Function(row)
+    }
+    let o = add_obj(mut vm.heap, .Some(parent), obj_kind)
     let at = vm.heap.objs.index(o)
     vm.heap.objs.slots[at].value.flags |= O_LAZY
     o
@@ -522,7 +529,12 @@ priv fn make_closure(mut vm: Vm, code: Code, proto: u32) -> ObjId {
 /// Creates a top-level dynamic closure for `proto` with prototype `parent` and no captured cells.
 priv fn make_dyn_closure(mut vm: Vm, proto: u32, parent: ObjId) -> ObjId {
     let row = vm.heap.closures.add(Closure { proto, cells: [], home: .None })
-    let o = add_obj(mut vm.heap, .Some(parent), .Function(row))
+    let obj_kind: Kind = if proto.to_u64() < vm.aot_slots.len() && vm.aot_slots[proto] != 0u32 {
+        .AotFunction { row, entry: vm.aot_slots[proto] }
+    } else {
+        .Function(row)
+    }
+    let o = add_obj(mut vm.heap, .Some(parent), obj_kind)
     let at = vm.heap.objs.index(o)
     vm.heap.objs.slots[at].value.flags |= O_LAZY
     o

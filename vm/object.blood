@@ -86,7 +86,7 @@ priv fn make_lazy(mut vm: Vm, code: Code, f: ObjId) {
             add_missing(mut vm.heap, f, K_LENGTH, n, F_CONFIGURABLE)
             add_missing(mut vm.heap, f, K_NAME, s, F_CONFIGURABLE)
         }
-        .Function(row) => {
+        .Function(row) | .AotFunction { row, .. } => {
             let pid = vm.heap.closures.rows[row].proto
             add_missing(mut vm.heap, f, K_LENGTH, .Num(proto_length(vm, code, pid).to_f64()), F_CONFIGURABLE)
             let s = key_value(mut vm.heap, code_name(vm, code, proto_name(vm, code, pid)))

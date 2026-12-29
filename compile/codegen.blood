@@ -74,6 +74,11 @@ priv const SOURCE_STACK: u64 = 8192
 /// Compiles `src` as a program body, an async function of its own, within `stack` bytes of native stack.
 pub fn compile(src: str, stack: u64) -> Module fails { SyntaxError } { compile_as(src, stack, .Program, NO_BASES, false)? }
 
+/// Compiles JavaScript or TypeScript `src` as a script or ES module for ahead-of-time bytecode packing.
+pub fn compile_ts(src: str, stack: u64, is_module: bool) -> Module fails { SyntaxError } {
+    compile_as(src, stack, if is_module { .Module } else { .Program }, NO_BASES, true)?
+}
+
 /// Compiles `src` as a turn of a session, to join code whose tables end at `from`. What it declares at its top
 /// outlives it: see [[SymKind]] and `vm/scope.blood`. `ts` reads it as TypeScript.
 priv fn compile_turn(src: str, stack: u64, from: Bases, ts: bool) -> Module fails { SyntaxError } { compile_as(src, stack, .Turn, from, ts)? }

@@ -199,3 +199,70 @@ globalThis.handle = function(buf) {
         rt.root_release(mark)
     }
 }
+
+priv layer EchoBytesHost: Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(_name: str, _args: str) -> Reply { .Nothing }
+    fn call_bytes(name: str, mut data: [u8]) -> u32 {
+        if name == "host_send" {
+            return data.len().to_u32()
+        }
+        if name == "host_recv" {
+            for i in 0..data.len() { data[i] = (i + 10).to_u8() }
+            return 0u32
+        }
+        0u32
+    }
+}
+
+test "AotRuntime zero-copy Host.call_bytes and ES module export roundtrip under Limits.stress" {
+    let src = r#"
+declare function host_send(data: Uint8Array): number;
+declare function host_recv(data: Uint8Array): void;
+export function on_msg(size: number): Uint8Array {
+    const req = new Uint8Array(size);
+    host_recv(req);
+    const n = host_send(req);
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) out[i] = req[i] + 1;
+    return out;
+}
+"#
+    let ast = parse_typed(src, MAX_NESTING, true) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    let tir = lower_tir(ast)
+    let opts = EmitOptions { package_name: "demo_reactor", script_export: .None, emit_main: false, import_module: .Some("myhost"), export_prefix: "demo_" }
+    let rc = emit_hybrid_reactor_c(tir, opts)
+    std.test.assert_eq("reactor.c sets custom import_module", rc.contains("import_module(\"myhost\")"), true)
+    let mf = emit_hybrid_manifest(tir, opts)
+    std.test.assert_eq("manifest exports prefixed symbol", mf.contains("\"demo_on_msg\""), true)
+
+    let module = compile_ts(src, MAX_NESTING.to_u64() * 8192, true) catch { e => {
+        std.test.assert_eq("compile_ts failed: ${e.message}", true, false)
+        return
+    } }
+    let packed = pack_module(module)
+    provide { EchoBytesHost } {
+        let rt = AotRuntime.new(Limits { stress: true })
+        rt.define_bytes_fn("host_send", 1u8)
+        rt.define_bytes_fn("host_recv", 1u8)
+        let init_res = rt.run_packed(packed)
+        std.test.assert_eq("module init succeeded", init_res, .Returned("null"))
+        let .Some(resp) = rt.call_global("on_msg", [.Num(4.0)]) else {
+            std.test.assert_eq("call_global found exported on_msg", true, false)
+            return
+        }
+        let .Some(bytes) = rt.read_bytes(resp) else {
+            std.test.assert_eq("read_bytes extracted reply", true, false)
+            return
+        }
+        std.test.assert_eq("reply length", bytes.len(), 4)
+        std.test.assert_eq("byte 0", bytes[0], 11u8)
+        std.test.assert_eq("byte 3", bytes[3], 14u8)
+    }
+}

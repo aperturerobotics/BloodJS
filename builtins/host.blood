@@ -14,6 +14,30 @@ priv fn host_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
     reply_value(mut vm, code, move reply)?
 }
 
+/// Invokes [[Host.call_bytes]] directly against a `Uint8Array`'s backing buffer without JSON conversion.
+priv fn host_bytes_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let name = called_name(mut vm, a)
+    let arg = arg(vm, a, 0)
+    if arg is .Object(o) {
+        let row = vm.heap.objs.index(o)
+        if vm.heap.objs.slots[row].value.kind is .TypedArray(vi) {
+            let view = vm.heap.views.rows[vi]
+            let n = view_len(vm.heap, view)
+            let start = view.from
+            let end = start + n * elem_size(view.elem)
+            if end <= vm.heap.buffers.rows[view.row].bytes.len() {
+                let res = Host.call_bytes(name, mut vm.heap.buffers.rows[view.row].bytes[start..end])
+                refuel(mut vm, code)?
+                return .Num(res.to_f64())
+            }
+        }
+    }
+    let empty: Vec<u8> = []
+    let res = Host.call_bytes(name, mut empty[0..0])
+    refuel(mut vm, code)?
+    .Num(res.to_f64())
+}
+
 /// The name the running built-in was made with.
 priv fn called_name(mut vm: Vm, a: Args) -> str {
     let .Str(s) = captured_name(vm, a) else { return "" }

@@ -25,6 +25,9 @@ pub service Host default Host.Null {
     /// Answers a program's call of the function [[Session.define]] made as `name`. `args` is what it was
     /// called with, as a JSON array.
     fn call(name: str, args: str) -> Reply
+    /// Answers a binary host call registered via [[AotRuntime.define_bytes_fn]] with a mutable byte slice
+    /// pointing directly at the `Uint8Array`'s backing buffer.
+    fn call_bytes(_name: str, mut _data: [u8]) -> u32 { 0 }
     /// Starts a call of the function [[Session.define_async]] made as `name`. After `.Later` the program waits
     /// until [[Session.resume]] is given the reply to call `id`.
     fn start(_id: u64, name: str, _args: str) -> Reply { no_function(name) }

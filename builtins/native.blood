@@ -42,7 +42,7 @@ pub enum Native {
     EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString
     FinallyDone, FromAsyncStep, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, FunctionHasInstance
     FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
-    HelperReturn, HostCall, HostStart, SetTimeout, ClearTimeout, Fetch, ModuleValue, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
+    HelperReturn, HostBytesCall, HostCall, HostStart, SetTimeout, ClearTimeout, Fetch, ModuleValue, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
     IteratorConcat, IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
     IteratorSome, IteratorTake, IteratorToArray, JsonIsRawJson, JsonParse, JsonRawJson, JsonStringify, MapClearAll
     MapConstructor, MapDelete, MapEntries, MapForEach, MapGet, MapGetOrInsert, MapGetOrInsertComputed, MapGroupBy, MapHas, MapKeys, MapSet
@@ -360,6 +360,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .GlobalIsFinite => global_is_finite(mut vm, code, a)?
         .GlobalIsNaN => global_is_nan(mut vm, code, a)?
         .HelperReturn => helper_return(mut vm, code, a)?
+        .HostBytesCall => host_bytes_call(mut vm, code, a)?
         .HostCall => host_call(mut vm, code, a)?
         .HostStart => host_start(mut vm, code, a)?
         .SetTimeout => set_timeout(mut vm, code, a)?

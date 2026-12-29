@@ -127,20 +127,58 @@ pub fn AotRuntime.dyn_json_stringify(mut rt: AotRuntime, v: Value) -> str needs 
     (try result_json(mut rt.vm, rt.code, v)).ok() ?? "null"
 }
 
+/// Registers a global binary host function `fn_name` routed directly to [[Host.call_bytes]].
+pub fn AotRuntime.define_bytes_fn(mut rt: AotRuntime, fn_name: str, length: u8) {
+    define_global(mut rt.vm, fn_name, length, .HostBytesCall)
+}
+
 /// Links and executes a precompiled [[Module]] (from [[pack_module]]) without parsing at runtime.
 pub fn AotRuntime.run_packed(mut rt: AotRuntime, bytes: [u8]) -> Ending needs { Host } {
     let module_opt: Option<Module> = try unpack_module(bytes)
     let .Some(module) = module_opt else {
         return .Threw { name: "Error", text: "invalid precompiled bytecode" }
     }
+    let has_mod_exports = module.exports.len() > 0 || module.cells > 0
+    let export_pairs: Vec<(Key, u32)> = []
+    let cells: Vec<CellId> = []
+    if has_mod_exports {
+        for _ in 0..module.cells { cells.push(rt.vm.heap.cells.add(.Hole)) }
+        for e in module.exports {
+            if e.from is .Cell(ci) {
+                export_pairs.push((name(mut rt.vm.heap, e.name), ci))
+            }
+        }
+    }
     rt.code = link(mut rt.vm, move module, "<aot>")
+    if has_mod_exports {
+        let mod_idx = rt.vm.modules.len().to_u32()
+        rt.vm.modules.push(ModuleRec {
+            name: "<aot>", unit: 0, entry: rt.code.entry, links: [], exports: [], foreign: [], stars: []
+            cells: cells.clone(), scope: .None, done: .None
+        })
+        rt.code.units[0].module = .Some(mod_idx)
+    }
     rt.vm.turn = .Start
     set_deadline(mut rt.vm)
     let here = savepoint(rt.vm)
-    try { .Returned(advance_turn(mut rt.vm, mut rt.code)?) } catch {
+    let ending = try { .Returned(advance_turn(mut rt.vm, mut rt.code)?) } catch {
         Fault.Halt(k) => .Halted(k)
         Fault.Throw(v) => threw(mut rt.vm, rt.code, caught(mut rt.vm, here, v))
     }
+    if has_mod_exports && ending is .Returned(_) {
+        let g = rt.vm.realm.global
+        for pair in export_pairs {
+            let ci = pair.1
+            if ci.to_u64() < cells.len() {
+                let c = cells[ci]
+                let v: Value = rt.vm.heap.cells.slots[rt.vm.heap.cells.index(c)].value
+                if !(v is .Hole) {
+                    add_prop(mut rt.vm.heap, g, pair.0, v, F_HIDDEN)
+                }
+            }
+        }
+    }
+    ending
 }
 
 /// Allocates a JS `Uint8Array` populated with `data`, rooted on the VM root stack.

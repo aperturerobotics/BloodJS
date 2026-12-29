@@ -1,0 +1,11 @@
+{
+  "name": "bloodjs-example-effect",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build app.ts --target=browser --format=esm --outfile=app.js"
+  },
+  "dependencies": {
+    "effect": "4.2.1"
+  }
+}

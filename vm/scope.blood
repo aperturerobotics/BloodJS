@@ -52,7 +52,7 @@ priv fn forget_caches(mut vm: Vm) { for c in mut vm.ics { c = NO_IC } }
 
 /// Pushes what `typeof` says of the variable `name`.
 priv fn typeof_global(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fault } {
-    let key = code.names[name]
+    let key = code_name(vm, code, name)
     let g = vm.realm.global
     let v = bound_value(vm, key) ?? get(mut vm, code, .Object(g), g, key)?
     push(mut vm, word(type_name(vm, v)))
@@ -60,7 +60,7 @@ priv fn typeof_global(mut vm: Vm, code: Code, name: u32) needs { Host } fails { 
 
 /// Assigns the top of the stack to the variable `name`, which must exist, and pops it.
 priv fn set_global(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fault } {
-    let key = code.names[name]
+    let key = code_name(vm, code, name)
     if find_binding(vm, key) is .Some(b) {
         if b.fixed { fail assigned_const(mut vm, code, name) }
         let v = pop(mut vm)
@@ -76,12 +76,12 @@ priv fn set_global(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fau
 
 @cold
 priv fn assigned_const(mut vm: Vm, code: Code, name: u32) -> Fault {
-    type_error(mut vm, code, "Cannot assign to constant '${key_show(vm.heap, code.names[name])}'.")
+    type_error(mut vm, code, "Cannot assign to constant '${key_show(vm.heap, code_name(vm, code, name))}'.")
 }
 
 /// Declares a turn's `var`, which keeps the value of a global that is there.
 priv fn declare_var(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fault } {
-    let key = code.names[name]
+    let key = code_name(vm, code, name)
     let _ = vm.scope.remove(key.bits)
     let g = vm.realm.global
     if own(mut vm, code, g, key) is .Missing { define_field(mut vm, code, g, key, .Undefined)? }
@@ -89,7 +89,7 @@ priv fn declare_var(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fa
 
 /// Makes the function on top of the stack the global `name`, and pops it.
 priv fn declare_function(mut vm: Vm, code: Code, name: u32) needs { Host } fails { Fault } {
-    let key = code.names[name]
+    let key = code_name(vm, code, name)
     let _ = vm.scope.remove(key.bits)
     let g = vm.realm.global
     let f = peek(vm, 0)
@@ -115,16 +115,20 @@ priv fn module_bytes(m: Module) -> u64 {
     n
 }
 
-/// Collects, then drops the code of every turn that left no function behind. The last ones go whole. One with
-/// a live turn after it leaves empty entries, because instructions name entries by number.
+/// Collects, then drops the code of every turn and dynamic unit that left no function behind. The last ones go
+/// whole. One with a live unit after it leaves empty entries, because instructions name entries by number.
 priv fn drop_dead_units(mut vm: Vm, mut code: Code) {
     collect(mut vm, code)
     let live: Vec<bool> = Vec.filled(code.units.len(), false)
+    let dyn_live: Vec<bool> = Vec.filled(vm.dyn_code.units.len(), false)
 
     // A suspended function keeps its function object, so these are all that can run.
     for i in 0..vm.heap.objs.slots.len() {
         if vm.heap.objs.slots[i].gen & 1 == 0 { continue }
-        if vm.heap.objs.slots[i].value.kind is .Function(row) { live[code.protos[vm.heap.closures.rows[row].proto].unit] = true }
+        if vm.heap.objs.slots[i].value.kind is .Function(row) {
+            let p = vm.heap.closures.rows[row].proto
+            if is_dyn(p) { dyn_live[vm.dyn_code.protos[p & DYN_MASK].unit & DYN_MASK] = true } else { live[code.protos[p].unit] = true }
+        }
     }
     while code.units.len() > 0 && !live[code.units.len() - 1] {
         let .Some(u) = code.units.try_pop() else { break }
@@ -133,13 +137,83 @@ priv fn drop_dead_units(mut vm: Vm, mut code: Code) {
         code.consts.truncate(u.consts)
         code.templates.truncate(u.templates)
         vm.templates.truncate(u.templates)
-        vm.ics.truncate(u.ics)
         vm.code_bytes -= u.bytes
     }
     for at in 0..code.units.len() {
         if !live[at] { empty_unit(mut vm, mut code, at) }
     }
+    sweep_dyn_units(mut vm, dyn_live)
+    trim_ics(mut vm, code)
     vm.code_mark = vm.code_bytes * 2 + CODE_SLACK
+}
+
+/// drop_dead_dyn_units collects and drops dead dynamic units while keeping units used by live closures or frames.
+priv fn drop_dead_dyn_units(mut vm: Vm, code: Code) {
+    collect(mut vm, code)
+    let dyn_live: Vec<bool> = Vec.filled(vm.dyn_code.units.len(), false)
+    for f in vm.frames {
+        if is_dyn(f.proto) { dyn_live[vm.dyn_code.protos[f.proto & DYN_MASK].unit & DYN_MASK] = true }
+    }
+    for i in 0..vm.heap.objs.slots.len() {
+        if vm.heap.objs.slots[i].gen & 1 == 0 { continue }
+        if vm.heap.objs.slots[i].value.kind is .Function(row) {
+            let p = vm.heap.closures.rows[row].proto
+            if is_dyn(p) { dyn_live[vm.dyn_code.protos[p & DYN_MASK].unit & DYN_MASK] = true }
+        }
+    }
+    sweep_dyn_units(mut vm, dyn_live)
+    trim_ics(mut vm, code)
+    vm.code_mark = vm.code_bytes * 2 + CODE_SLACK
+}
+
+/// sweep_dyn_units drops tail dynamic units and empties interior dead dynamic units according to `dyn_live`.
+priv fn sweep_dyn_units(mut vm: Vm, dyn_live: [bool]) {
+    while vm.dyn_code.units.len() > 0 && !dyn_live[vm.dyn_code.units.len() - 1] {
+        let .Some(u) = vm.dyn_code.units.try_pop() else { break }
+        vm.dyn_code.protos.truncate(u.protos)
+        vm.dyn_code.names.truncate(u.names)
+        vm.dyn_code.consts.truncate(u.consts)
+        vm.dyn_code.templates.truncate(u.templates)
+        vm.dyn_templates.truncate(u.templates)
+        vm.code_bytes -= u.bytes
+    }
+    for at in 0..vm.dyn_code.units.len() {
+        if !dyn_live[at] { empty_dyn_unit(mut vm, at) }
+    }
+}
+
+/// trim_ics truncates `vm.ics` to the highest `ics_end` still owned by any surviving static or dynamic unit.
+priv fn trim_ics(mut vm: Vm, code: Code) {
+    let keep: u64 = 0
+    for u in code.units { if u.ics_end > keep { keep = u.ics_end } }
+    for u in vm.dyn_code.units { if u.ics_end > keep { keep = u.ics_end } }
+    vm.ics.truncate(keep)
+}
+
+/// empty_dyn_unit clears the payload of interior dead dynamic unit `at` while preserving table indices.
+priv fn empty_dyn_unit(mut vm: Vm, at: u64) {
+    let (from, to) = (vm.dyn_code.units[at].protos, vm.dyn_code.units[at + 1].protos)
+    for i in from..to {
+        vm.dyn_code.protos[i].ops = []
+        vm.dyn_code.protos[i].lines = []
+        vm.dyn_code.protos[i].callees = []
+        vm.dyn_code.protos[i].captures = []
+    }
+    for i in vm.dyn_code.units[at].names..vm.dyn_code.units[at + 1].names { vm.dyn_code.names[i] = K_EMPTY }
+    for i in vm.dyn_code.units[at].consts..vm.dyn_code.units[at + 1].consts { vm.dyn_code.consts[i] = .Undefined }
+    for i in vm.dyn_code.units[at].templates..vm.dyn_code.units[at + 1].templates {
+        vm.dyn_code.templates[i] = TemplateSite { cooked: [], raw: [] }
+        vm.dyn_templates[i] = .None
+    }
+    vm.dyn_code.units[at].source = ""
+    vm.dyn_code.units[at].links = []
+    vm.dyn_code.units[at].foreign = []
+    let names_left = (vm.dyn_code.units[at + 1].names - vm.dyn_code.units[at].names) * 8
+    let consts_left = (vm.dyn_code.units[at + 1].consts - vm.dyn_code.units[at].consts) * 16
+    let ics_left = (vm.dyn_code.units[at].ics_end - vm.dyn_code.units[at].ics) * 32
+    let left = (to - from) * PROTO_BYTES + names_left + consts_left + ics_left
+    vm.code_bytes -= vm.dyn_code.units[at].bytes - left
+    vm.dyn_code.units[at].bytes = left
 }
 
 /// Drops what unit `at`, which has another after it, holds in its entries.
@@ -160,7 +234,7 @@ priv fn empty_unit(mut vm: Vm, mut code: Code, at: u64) {
     code.units[at].source = ""
     code.units[at].links = []
     code.units[at].foreign = []
-    let left = (to - from) * PROTO_BYTES + (code.units[at + 1].names - code.units[at].names) * 8 + (code.units[at + 1].consts - code.units[at].consts) * 16 + (code.units[at + 1].ics - code.units[at].ics) * 32
+    let left = (to - from) * PROTO_BYTES + (code.units[at + 1].names - code.units[at].names) * 8 + (code.units[at + 1].consts - code.units[at].consts) * 16 + (code.units[at].ics_end - code.units[at].ics) * 32
     vm.code_bytes -= code.units[at].bytes - left
     code.units[at].bytes = left
 }

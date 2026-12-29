@@ -400,16 +400,124 @@ priv fn install_function(mut vm: Vm) {
     let h = native_fn(mut vm, "[Symbol.hasInstance]", 1, .FunctionHasInstance, [])
     add_prop(mut vm.heap, p, S_HAS_INSTANCE, .Object(h), F_NONE)
     vm.realm.has_instance = h
-    let _ = constructor(mut vm, "Function", 1, .FunctionConstructor, p)
+    let fn_ctor = constructor(mut vm, "Function", 1, .FunctionConstructor, p)
+    vm.realm.function_ctor = fn_ctor
     vm.realm.async_function = proto_object(mut vm, p)
+    let af_ctor = class_fn(mut vm, "AsyncFunction", 1, .AsyncFunctionConstructor, vm.realm.async_function)
+    set_proto(mut vm.heap, af_ctor, .Some(fn_ctor))
     tag(mut vm, vm.realm.async_function, "AsyncFunction")
 }
 
 /// `Function.prototype` itself, which does nothing.
 priv fn nothing(_vm: Vm, _code: Code, _a: Args) -> Value { .Undefined }
 
-priv fn function_constructor(mut vm: Vm, code: Code, _a: Args) -> Value fails { Fault } {
-    fail type_error(mut vm, code, "Creating functions from strings is not supported.")
+/// EVAL_DEPTH is the native stack depth units charged for one dynamic compile + eval cycle.
+priv const EVAL_DEPTH: u32 = 4
+
+/// dyn_stack_budget returns the remaining native stack budget available for dynamic parsing and resolution.
+priv fn dyn_stack_budget(vm: Vm) -> u64 {
+    let used = vm.depth.to_u64() * CALL_STACK
+    if vm.limits.stack > used { vm.limits.stack - used } else { SOURCE_STACK }
+}
+
+/// global_eval implements indirect `globalThis.eval(x)` when `Limits.allow_eval` is true.
+priv fn global_eval(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Enforce confinement and native stack depth before compiling dynamic source.
+    if !vm.limits.allow_eval { fail type_error(mut vm, code, "Evaluating code from strings is not supported.") }
+    if vm.depth > 0 && vm.depth + EVAL_DEPTH >= vm.max_depth { fail too_deep(mut vm, code) }
+    let v = arg(vm, a, 0)
+    let .Str(s) = v else { return v }
+    let src = flat_text(mut vm, s).to_utf8()
+    if src.len() > MAX_STRING { fail too_long(mut vm, code) }
+    spend(mut vm.heap, src.len() / 16)
+    tick(mut vm, code)?
+
+    // Reclaim dead dynamic units if needed, then compile and execute in global scope.
+    if vm.code_bytes > vm.code_mark { drop_dead_dyn_units(mut vm, code) }
+    let module = match try compile_eval(src, dyn_stack_budget(vm), dyn_bases(vm)) {
+        .Ok(m) => m
+        .Err(e) => fail throw_error(mut vm, code, .SyntaxError, e.message)
+    }
+    let entry = add_dyn_unit(mut vm, move module, "<eval>", src)
+    let fn_obj = hold_obj(mut vm, make_dyn_closure(mut vm, entry, vm.realm.function))
+    refuel(mut vm, code)?
+    vm.depth += EVAL_DEPTH
+    let res = try call(mut vm, code, .Object(fn_obj), .Object(vm.realm.global), [])
+    vm.depth -= EVAL_DEPTH
+    res?
+}
+
+/// create_dynamic_function implements ES262 `CreateDynamicFunction` for `Function`, `AsyncFunction`,
+/// `GeneratorFunction`, and `AsyncGeneratorFunction` when `Limits.allow_eval` is true.
+priv fn create_dynamic_function(mut vm: Vm, code: Code, a: Args, is_async: bool, is_generator: bool) -> Value needs { Host } fails { Fault } {
+    // Enforce confinement and native stack depth before converting arguments or compiling.
+    if !vm.limits.allow_eval { fail type_error(mut vm, code, "Creating functions from strings is not supported.") }
+    if vm.depth > 0 && vm.depth + EVAL_DEPTH >= vm.max_depth { fail too_deep(mut vm, code) }
+
+    // Convert parameter and body arguments to strings left-to-right per ES262.
+    let params_src = ""
+    let body_src = ""
+    if a.count > 0 {
+        for i in 0..a.count {
+            let s = arg_str(mut vm, code, a, i)?
+            let text = flat_text(mut vm, s).to_utf8()
+            spend(mut vm.heap, text.len() / 16)
+            tick(mut vm, code)?
+            if i + 1 < a.count {
+                if i > 0 { params_src.push(",") }
+                params_src.push(text)
+                if params_src.len() > MAX_STRING { fail too_long(mut vm, code) }
+            } else {
+                body_src = move text
+                if body_src.len() > MAX_STRING { fail too_long(mut vm, code) }
+            }
+        }
+    }
+    if params_src.len() + body_src.len() + 64 > MAX_STRING { fail too_long(mut vm, code) }
+
+    // Reclaim dead dynamic units if needed, then compile and link the function into `vm.dyn_code`.
+    if vm.code_bytes > vm.code_mark { drop_dead_dyn_units(mut vm, code) }
+    let (module, canonical) = match try compile_dynamic_function(params_src, body_src, is_async, is_generator, dyn_stack_budget(vm), dyn_bases(vm)) {
+        .Ok(pair) => move pair
+        .Err(e) => fail throw_error(mut vm, code, .SyntaxError, e.message)
+    }
+    let entry = add_dyn_unit(mut vm, move module, "<anonymous>", canonical)
+    let default_proto = if is_generator {
+        if is_async { vm.realm.async_generator_function } else { vm.realm.generator_function }
+    } else if is_async {
+        vm.realm.async_function
+    } else {
+        vm.realm.function
+    }
+
+    // Root the closure before refueling or inspecting `newTarget.prototype` so the dynamic unit stays live.
+    let fn_obj = hold_obj(mut vm, make_dyn_closure(mut vm, entry, default_proto))
+    refuel(mut vm, code)?
+    if !(a.target is .Undefined) {
+        let proto = target_proto(mut vm, code, a.target, default_proto)?
+        if proto != default_proto { set_proto(mut vm.heap, fn_obj, .Some(proto)) }
+    }
+    .Object(fn_obj)
+}
+
+/// function_constructor implements `Function(...args)` and `new Function(...args)`.
+priv fn function_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    create_dynamic_function(mut vm, code, a, false, false)?
+}
+
+/// async_function_constructor implements `AsyncFunction(...args)` and `new AsyncFunction(...args)`.
+priv fn async_function_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    create_dynamic_function(mut vm, code, a, true, false)?
+}
+
+/// generator_function_constructor implements `GeneratorFunction(...args)` and `new GeneratorFunction(...args)`.
+priv fn generator_function_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    create_dynamic_function(mut vm, code, a, false, true)?
+}
+
+/// async_generator_function_constructor implements `AsyncGeneratorFunction(...args)` and `new AsyncGeneratorFunction(...args)`.
+priv fn async_generator_function_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    create_dynamic_function(mut vm, code, a, true, true)?
 }
 
 priv fn function_call(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -466,8 +574,15 @@ priv fn function_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fau
     let .Object(o) = v else { fail type_error(mut vm, code, "Function.prototype.toString requires that 'this' be a Function") }
     match kind_of(vm.heap, o) {
         .Function(row) => {
-            let p = code.protos[vm.heap.closures.rows[row].proto]
-            text_value(mut vm, Text.of(code.units[p.unit].source[p.pos.to_u64()..p.end.to_u64()].clone()))
+            let pid = vm.heap.closures.rows[row].proto
+            if is_dyn(pid) {
+                let p = vm.dyn_code.protos[pid & DYN_MASK]
+                let src = vm.dyn_code.units[p.unit & DYN_MASK].source
+                text_value(mut vm, Text.of(src[p.pos.to_u64()..p.end.to_u64()].clone()))
+            } else {
+                let p = code.protos[pid]
+                text_value(mut vm, Text.of(code.units[p.unit].source[p.pos.to_u64()..p.end.to_u64()].clone()))
+            }
         }
         .Native(_) => {
             let n = if item(vm.heap, o, 0) is .Str(s) { flat_text(mut vm, s).to_utf8() } else { "" }

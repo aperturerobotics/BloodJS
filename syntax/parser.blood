@@ -54,6 +54,10 @@ priv struct Parser {
     classes: Vec<Class>
     /// Whether the source is a module, which may export and cannot return.
     is_module: bool
+    /// Whether top-level `return` is forbidden (such as in `eval`).
+    no_return: bool
+    /// Whether `import` declarations are forbidden (such as in `eval` and `Function`).
+    no_import: bool
     exports: Vec<ExportName>
     stars: Vec<TextId>
     /// Whether the source is TypeScript. Without it nothing in `types` is used.
@@ -84,7 +88,7 @@ priv fn parse_with_types(src: str, nesting: u32, is_module: bool, ts: bool, keep
         last_end: 0, ctx: Context { is_async: true, top: true }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
         exprs: Vec.with_capacity(expr_cap), expr_pos: Vec.with_capacity(expr_cap)
         stmts: Vec.with_capacity(stmt_cap), stmt_pos: Vec.with_capacity(stmt_cap)
-        funcs: [], classes: [], is_module, exports: [], stars: [], ts, types: new_types(keep_types)
+        funcs: [], classes: [], is_module, no_return: false, no_import: false, exports: [], stars: [], ts, types: new_types(keep_types)
     }
     let body = parse_program(mut p) catch { e => {
         let at = e.pos.to_u64()
@@ -109,6 +113,111 @@ priv fn parse_with_types(src: str, nesting: u32, is_module: bool, ts: bool, keep
         funcs: move p.funcs, classes: move p.classes, names: move p.lx.names.list, texts: move p.lx.texts, program
         exports: move p.exports, stars: move p.stars, type_info: move p.types.info
     }
+}
+
+/// has_use_strict reports whether a leading directive prologue in `body` contains `"use strict"`.
+priv fn has_use_strict(p: Parser, body: [StmtId]) -> bool {
+    for s in body {
+        let .Expr(e) = p.stmts[s.at] else { return false }
+        let .Str(t) = p.exprs[e.at] else { return false }
+        if p.lx.texts[t.at].to_utf8() == "use strict" { return true }
+    }
+    false
+}
+
+/// parse_eval parses `src` as a synchronous indirect `eval` script, returning the AST and whether a
+/// `'use strict'` directive prologue appeared at the top level.
+priv fn parse_eval(src: str, nesting: u32) -> (Ast, bool) fails { SyntaxError } {
+    // Initialize parser in synchronous script mode where top-level return, import, and export are forbidden.
+    let expr_cap = std.num.min(src.len() / 8, 4096)
+    let stmt_cap = std.num.min(src.len() / 24, 1024)
+    let p = Parser {
+        lx: Lexer { src, pos: 0, names: new_names(), texts: [] }
+        tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
+        last_end: 0, ctx: Context { is_async: false, top: true }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
+        exprs: Vec.with_capacity(expr_cap), expr_pos: Vec.with_capacity(expr_cap)
+        stmts: Vec.with_capacity(stmt_cap), stmt_pos: Vec.with_capacity(stmt_cap)
+        funcs: [], classes: [], is_module: false, no_return: true, no_import: true, exports: [], stars: [], ts: false, types: new_types(false)
+    }
+
+    // Parse top-level statements, detect strict directive prologue, and wrap any `using` declarations.
+    let body = parse_program(mut p)?
+    let strict = has_use_strict(p, body)
+    body = wrap_uses(mut p, .None, move body)
+    let program = add_func(mut p, Func {
+        name: .None, kind: .Program, is_async: false, is_generator: false, binds_name: false
+        params: [], body: move body, result: .None, pos: 0, end: src.len().to_u32()
+    })
+    let ast = Ast {
+        exprs: move p.exprs, expr_pos: move p.expr_pos, stmts: move p.stmts, stmt_pos: move p.stmt_pos
+        funcs: move p.funcs, classes: move p.classes, names: move p.lx.names.list, texts: move p.lx.texts, program
+        exports: [], stars: [], type_info: move p.types.info
+    }
+    (move ast, strict)
+}
+
+/// parse_dynamic_function validates `params_src` and `body_src` independently to prevent delimiter injection,
+/// then parses the canonical ES262 `CreateDynamicFunction` source and returns the AST with that source.
+priv fn parse_dynamic_function(params_src: str, body_src: str, is_async: bool, is_generator: bool, nesting: u32) -> (Ast, str) fails { SyntaxError } {
+    // Validate `params_src` standalone as formal parameters ending at EOF.
+    let pp = Parser {
+        lx: Lexer { src: params_src, pos: 0, names: new_names(), texts: [] }
+        tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
+        last_end: 0, ctx: Context { is_async, is_generator, new_target: true }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
+        exprs: [], expr_pos: [], stmts: [], stmt_pos: []
+        funcs: [], classes: [], is_module: false, no_return: false, no_import: true, exports: [], stars: [], ts: false, types: new_types(false)
+    }
+    pp.tok = next_token(mut pp.lx)?
+    let open = pp.tok.start
+    while pp.tok.kind != .Eof {
+        let at = pp.tok.start
+        if eat(mut pp, .Ellipsis)? {
+            let _ = parse_binding(mut pp)?
+            if pp.tok.kind != .Eof { fail error_at(at, "A rest parameter must be last in a parameter list") }
+            break
+        }
+        let _ = parse_binding(mut pp)?
+        if eat(mut pp, .Assign)? { let _ = parse_assign(mut pp)? }
+        if pp.tok.kind != .Eof { expect(mut pp, .Comma, ",")? }
+    }
+    no_waits(pp, open)?
+
+    // Validate `body_src` standalone as function body statements ending at EOF.
+    let bp = Parser {
+        lx: Lexer { src: body_src, pos: 0, names: new_names(), texts: [] }
+        tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
+        last_end: 0, ctx: Context { is_async, is_generator, new_target: true }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
+        exprs: [], expr_pos: [], stmts: [], stmt_pos: []
+        funcs: [], classes: [], is_module: false, no_return: false, no_import: true, exports: [], stars: [], ts: false, types: new_types(false)
+    }
+    let _ = parse_program(mut bp)?
+
+    // Parse the canonical ES262 source so `Function.prototype.toString` and stack frames carry exact offsets.
+    let prefix = if is_async { if is_generator { "async function*" } else { "async function" } } else if is_generator { "function*" } else { "function" }
+    let canonical = "$prefix anonymous($params_src\n) {\n$body_src\n}"
+    let expr_cap = std.num.min(canonical.len() / 8, 4096)
+    let stmt_cap = std.num.min(canonical.len() / 24, 1024)
+    let p = Parser {
+        lx: Lexer { src: canonical.clone(), pos: 0, names: new_names(), texts: [] }
+        tok: Token { kind: .Eof, start: 0, end: 0, nl: false, escaped: false, num: 0.0, name: NO_NAME, text: NO_TEXT, extra: .None }
+        last_end: 0, ctx: Context { is_async: false, top: false }, labels: [], cover: .None, waits: .None, named_await: .None, uses: .None, rest_commas: Map.new(), depth: 0, max_depth: nesting
+        exprs: Vec.with_capacity(expr_cap), expr_pos: Vec.with_capacity(expr_cap)
+        stmts: Vec.with_capacity(stmt_cap), stmt_pos: Vec.with_capacity(stmt_cap)
+        funcs: [], classes: [], is_module: false, no_return: false, no_import: true, exports: [], stars: [], ts: false, types: new_types(false)
+    }
+    p.tok = next_token(mut p.lx)?
+    if is_async { advance(mut p)? }
+    let fid = parse_function(mut p, is_async, false, false)?
+    if p.tok.kind != .Eof { fail unexpected(p) }
+    p.funcs[fid.at].binds_name = false
+    p.funcs[fid.at].pos = 0
+    p.funcs[fid.at].end = canonical.len().to_u32()
+    let ast = Ast {
+        exprs: move p.exprs, expr_pos: move p.expr_pos, stmts: move p.stmts, stmt_pos: move p.stmt_pos
+        funcs: move p.funcs, classes: move p.classes, names: move p.lx.names.list, texts: move p.lx.texts, program: fid
+        exports: [], stars: [], type_info: move p.types.info
+    }
+    (move ast, move canonical)
 }
 
 priv fn parse_program(mut p: Parser) -> Vec<StmtId> fails { SyntaxError } {
@@ -299,6 +408,7 @@ priv fn parse_statement_inner(mut p: Parser, declares: bool) -> StmtId fails { S
         .Break | .Continue => parse_jump(mut p, pos)?
         .Return => {
             if p.is_module && p.ctx.top { fail error_at(pos, "Illegal return statement: a module exports its results") }
+            if p.no_return && p.ctx.top { fail error_at(pos, "Illegal return statement") }
             if p.ctx.block { fail error_at(pos, "A class static block cannot return") }
             advance(mut p)?
             let value: Option<ExprId> = if p.tok.kind == .Semi || p.tok.kind == .RBrace || p.tok.kind == .Eof || p.tok.nl { .None } else { .Some(parse_expr(mut p)?) }
@@ -370,6 +480,7 @@ priv fn string_token(mut p: Parser, what: str) -> TextId fails { SyntaxError } {
 
 /// Reads an import declaration from its keyword.
 priv fn parse_import(mut p: Parser, pos: u32) -> StmtId fails { SyntaxError } {
+    if p.no_import { fail error_at(pos, "Cannot use import statement outside a module") }
     if p.depth > 1 { fail error_at(pos, "An import declaration may only appear at the top level of the program.") }
     advance(mut p)?
     let bindings: Vec<ImportBinding> = []
@@ -623,6 +734,7 @@ priv fn parse_import_expr(mut p: Parser) -> ExprId fails { SyntaxError } {
     advance(mut p)?
     if eat(mut p, .Dot)? {
         if at_text(p, "meta") {
+            if p.no_import { fail error_at(pos, "Cannot use 'import.meta' outside a module") }
             advance(mut p)?
             return add_expr(mut p, pos, .ImportMeta)
         }

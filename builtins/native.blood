@@ -39,8 +39,8 @@ pub enum Native {
     DateToLocaleString, DateToLocaleTimeString, DateToPrimitive, DateToString, DateToTimeString
     DateToUtcString, DateUtc, DateValueOf, DecodeUri, DecodeUriComponent, DisposableStackAdopt, DisposableStackConstructor
     DisposableStackDefer, DisposableStackDispose, DisposableStackDisposed, DisposableStackMove, DisposableStackUse, EncodeUri
-    EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString
-    FinallyDone, FromAsyncStep, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, FunctionHasInstance
+    EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString, Eval
+    FinallyDone, FromAsyncStep, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, AsyncFunctionConstructor, GeneratorFunctionConstructor, AsyncGeneratorFunctionConstructor, FunctionHasInstance
     FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
     HelperReturn, HostBytesCall, HostCall, HostStart, SetTimeout, ClearTimeout, Fetch, ModuleValue, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
     IteratorConcat, IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
@@ -348,10 +348,14 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .ErrorIsError => error_is_error(vm, code, a)
         .ErrorToString => error_to_string(mut vm, code, a)?
         .FinallyDone => finally_done(mut vm, code, a)?
+        .Eval => global_eval(mut vm, code, a)?
         .FunctionApply => function_apply(mut vm, code, a)?
         .FunctionBind => function_bind(mut vm, code, a)?
         .FunctionCall => function_call(mut vm, code, a)?
         .FunctionConstructor => function_constructor(mut vm, code, a)?
+        .AsyncFunctionConstructor => async_function_constructor(mut vm, code, a)?
+        .GeneratorFunctionConstructor => generator_function_constructor(mut vm, code, a)?
+        .AsyncGeneratorFunctionConstructor => async_generator_function_constructor(mut vm, code, a)?
         .FunctionHasInstance => function_has_instance(mut vm, code, a)?
         .FunctionToString => function_to_string(mut vm, code, a)?
         .GeneratorNext => generator_next(mut vm, code, a)?
@@ -949,5 +953,5 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 
 /// Whether `new` applies to `n`.
 priv fn native_constructs(n: Native) -> bool {
-    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .FormatConstructor | .UrlPatternConstructor | .PerfMarkConstructor | .PerfIllegalConstructor | .ResponseConstructor | .RequestConstructor | .CountQueuingStrategyConstructor | .ByteLengthQueuingStrategyConstructor | .ReadableStreamConstructor | .ReadableReaderConstructor | .WritableStreamConstructor | .WritableWriterConstructor | .TransformStreamConstructor | .StreamIllegalConstructor | .BroadcastChannelConstructor | .DnConstructor | .MessageChannelConstructor | .MessagePortConstructor | .SegmenterConstructor
+    n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .AsyncFunctionConstructor | .GeneratorFunctionConstructor | .AsyncGeneratorFunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .FormatConstructor | .UrlPatternConstructor | .PerfMarkConstructor | .PerfIllegalConstructor | .ResponseConstructor | .RequestConstructor | .CountQueuingStrategyConstructor | .ByteLengthQueuingStrategyConstructor | .ReadableStreamConstructor | .ReadableReaderConstructor | .WritableStreamConstructor | .WritableWriterConstructor | .TransformStreamConstructor | .StreamIllegalConstructor | .BroadcastChannelConstructor | .DnConstructor | .MessageChannelConstructor | .MessagePortConstructor | .SegmenterConstructor
 }

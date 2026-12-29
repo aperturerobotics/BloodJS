@@ -39,17 +39,19 @@ priv fn install_iterators(mut vm: Vm) {
     tag(mut vm, g, "Generator")
     vm.realm.generator_next = find_data(vm, g, K_NEXT) ?? .Undefined
     vm.realm.generator_function = proto_object(mut vm, vm.realm.function)
-    link_generator(mut vm, vm.realm.generator_function, g, "GeneratorFunction")
+    link_generator(mut vm, vm.realm.generator_function, g, "GeneratorFunction", .GeneratorFunctionConstructor)
     let ag = proto_object(mut vm, a)
     vm.realm.async_generator = ag
     methods(mut vm, ag, [("next", 1, .AsyncGeneratorNext), ("return", 1, .AsyncGeneratorReturn), ("throw", 1, .AsyncGeneratorThrow)])
     tag(mut vm, ag, "AsyncGenerator")
     vm.realm.async_generator_function = proto_object(mut vm, vm.realm.function)
-    link_generator(mut vm, vm.realm.async_generator_function, ag, "AsyncGeneratorFunction")
+    link_generator(mut vm, vm.realm.async_generator_function, ag, "AsyncGeneratorFunction", .AsyncGeneratorFunctionConstructor)
     install_streams(mut vm)
 }
 
-priv fn link_generator(mut vm: Vm, f: ObjId, g: ObjId, name: str) {
+priv fn link_generator(mut vm: Vm, f: ObjId, g: ObjId, name: str, ctor: Native) {
+    let c = class_fn(mut vm, name, 1, ctor, f)
+    set_proto(mut vm.heap, c, .Some(vm.realm.function_ctor))
     add_prop(mut vm.heap, f, K_PROTOTYPE, .Object(g), F_CONFIGURABLE)
     add_prop(mut vm.heap, g, K_CONSTRUCTOR, .Object(f), F_CONFIGURABLE)
     tag(mut vm, f, name)

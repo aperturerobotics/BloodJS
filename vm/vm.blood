@@ -116,6 +116,8 @@ pub struct Limits {
     /// Whether the source is TypeScript, whose types the parser skips without checking them. Modules follow it too,
     /// unless their name ends like that of a TypeScript or JavaScript file: see [[is_typescript]].
     pub typescript: bool = false
+    /// allow_eval enables indirect `globalThis.eval` and `Function` / `new Function` runtime compilation.
+    pub allow_eval: bool = false
 }
 
 /// A source linked into the code, and where its entries start in each table. They end where the next one's start.
@@ -134,6 +136,8 @@ priv struct Unit {
     consts: u64
     templates: u64
     ics: u64
+    /// ics_end is one past the last inline cache slot allocated by this unit.
+    ics_end: u64
     /// About how many bytes it takes.
     bytes: u64
 }
@@ -259,6 +263,10 @@ pub struct Vm {
     /// whose code nothing can run any more.
     priv code_bytes: u64
     priv code_mark: u64
+    /// dyn_code stores dynamically compiled units created by `eval` and `Function`, indexed with [[DYN_BIT]].
+    priv dyn_code: Code
+    /// dyn_templates stores cached tagged-template arrays for [[dyn_code]] sites.
+    priv dyn_templates: Vec<Option<ObjId>>
 }
 
 /// How far the machine is with its program.
@@ -318,6 +326,7 @@ priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
         threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: no_far(), append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
         scope: Map.new(), staged: [], code_bytes: 0, code_mark: CODE_SLACK
+        dyn_code: blank_code(), dyn_templates: []
         turn: .Over, modules: [], module_index: Map.new(), imports: [], pending: Map.new(), last_call: 0
     }
 }
@@ -345,15 +354,146 @@ priv fn bases(vm: Vm, code: Code) -> Bases {
     Bases { protos: code.protos.len().to_u32(), names: code.names.len().to_u32(), consts: code.consts.len().to_u32(), templates: code.templates.len().to_u32(), ics: vm.ics.len().to_u32() }
 }
 
+/// DYN_BIT tags indices belonging to `vm.dyn_code` rather than static/turn `Code`.
+priv const DYN_BIT: u32 = 0x8000_0000
+/// DYN_MASK strips [[DYN_BIT]] from a dynamic table index.
+priv const DYN_MASK: u32 = 0x7fff_ffff
+
+/// is_dyn reports whether `id` points into `vm.dyn_code`.
+@inline
+priv fn is_dyn(id: u32) -> bool { id & DYN_BIT != 0 }
+
+/// code_name reads interned key `id` from `code` or `vm.dyn_code`.
+@inline
+priv fn code_name(vm: Vm, code: Code, id: u32) -> Key {
+    if is_dyn(id) { vm.dyn_code.names[id & DYN_MASK] } else { code.names[id] }
+}
+
+/// code_const reads constant `id` from `code` or `vm.dyn_code`.
+@inline
+priv fn code_const(vm: Vm, code: Code, id: u32) -> Value {
+    if is_dyn(id) { vm.dyn_code.consts[id & DYN_MASK] } else { code.consts[id] }
+}
+
+/// proto_kind reads the `FuncKind` of compiled prototype `id`.
+@inline
+priv fn proto_kind(vm: Vm, code: Code, id: u32) -> FuncKind {
+    if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].kind } else { code.protos[id].kind }
+}
+
+/// proto_unit reads the unit id (tagged with [[DYN_BIT]] if dynamic) of compiled prototype `id`.
+@inline
+priv fn proto_unit(vm: Vm, code: Code, id: u32) -> u32 {
+    if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].unit } else { code.protos[id].unit }
+}
+
+/// proto_name reads the name index of compiled prototype `id`.
+@inline
+priv fn proto_name(vm: Vm, code: Code, id: u32) -> u32 {
+    if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].name } else { code.protos[id].name }
+}
+
+/// proto_is_async reports whether compiled prototype `id` is async.
+@inline
+priv fn proto_is_async(vm: Vm, code: Code, id: u32) -> bool {
+    if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].is_async } else { code.protos[id].is_async }
+}
+
+/// proto_is_generator reports whether compiled prototype `id` is a generator.
+@inline
+priv fn proto_is_generator(vm: Vm, code: Code, id: u32) -> bool {
+    if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].is_generator } else { code.protos[id].is_generator }
+}
+
+/// proto_slots reads the frame slot count of compiled prototype `id`.
+@inline
+priv fn proto_slots(vm: Vm, code: Code, id: u32) -> u32 {
+    if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].slots } else { code.protos[id].slots }
+}
+
+/// proto_length reads the JS `length` of compiled prototype `id`.
+@inline
+priv fn proto_length(vm: Vm, code: Code, id: u32) -> u32 {
+    if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].length } else { code.protos[id].length }
+}
+
+/// proto_implicit reports whether compiled prototype `id` is a synthetic default constructor.
+@inline
+priv fn proto_implicit(vm: Vm, code: Code, id: u32) -> bool {
+    if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].implicit } else { code.protos[id].implicit }
+}
+
+/// proto_op reads instruction `at` of compiled prototype `id`.
+@inline
+priv fn proto_op(vm: Vm, code: Code, id: u32, at: u32) -> Op {
+    if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].ops[at] } else { code.protos[id].ops[at] }
+}
+
+/// unit_source_copy returns the source text of unit `unit` (static or dynamic).
+priv fn unit_source_copy(vm: Vm, code: Code, unit: u32) -> str {
+    if is_dyn(unit) { vm.dyn_code.units[unit & DYN_MASK].source.clone() } else { code.units[unit].source.clone() }
+}
+
+/// unit_name_copy returns the display name of unit `unit` (static or dynamic).
+priv fn unit_name_copy(vm: Vm, code: Code, unit: u32) -> str {
+    if is_dyn(unit) { vm.dyn_code.units[unit & DYN_MASK].name.clone() } else { code.units[unit].name.clone() }
+}
+
+/// dyn_bases returns the table offsets where the next dynamic unit's entries start, tagged with [[DYN_BIT]].
+priv fn dyn_bases(vm: Vm) -> Bases {
+    Bases {
+        protos: DYN_BIT | vm.dyn_code.protos.len().to_u32()
+        names: DYN_BIT | vm.dyn_code.names.len().to_u32()
+        consts: DYN_BIT | vm.dyn_code.consts.len().to_u32()
+        templates: DYN_BIT | vm.dyn_code.templates.len().to_u32()
+        ics: vm.ics.len().to_u32()
+    }
+}
+
+/// add_dyn_unit links `module` compiled for [[dyn_bases]] into `vm.dyn_code` and returns its tagged entry proto id.
+priv fn add_dyn_unit(mut vm: Vm, move module: Module, unit_name: str, source: str) -> u32 {
+    let bytes = module_bytes(module) + source.len()
+    let at = DYN_BIT | vm.dyn_code.units.len().to_u32()
+    let ic_start = vm.ics.len()
+    let ic_end = ic_start + module.ics.to_u64()
+    vm.dyn_code.units.push(Unit {
+        name: unit_name.clone(), links: [], foreign: [], module: .None, source: source.clone()
+        protos: vm.dyn_code.protos.len(), names: vm.dyn_code.names.len(), consts: vm.dyn_code.consts.len()
+        templates: vm.dyn_code.templates.len(), ics: ic_start, ics_end: ic_end, bytes
+    })
+    for n in module.names { vm.dyn_code.names.push(name(mut vm.heap, n)) }
+    for c in module.consts {
+        let v: Value = match c {
+            .Text(t) => .Str(intern(mut vm.heap, t))
+            .BigInt(b) => .BigInt(vm.heap.bigs.add(Big { n: b.clone() }))
+        }
+        vm.dyn_code.consts.push(v)
+    }
+    for _ in 0..module.ics { vm.ics.push(NO_IC) }
+    for _ in 0..module.templates.len() { vm.dyn_templates.push(.None) }
+    let entry = module.entry
+    vm.dyn_code.entry = entry
+    for p in move module.protos {
+        p.unit = at
+        vm.dyn_code.protos.push(move p)
+    }
+    for t in move module.templates { vm.dyn_code.templates.push(move t) }
+    vm.code_bytes += bytes
+    grow(mut vm.heap, bytes)
+    entry
+}
+
 /// Adds `module`, which was compiled for the [[bases]] of now, to the code, and its constants to the heap.
 priv fn add_unit(mut vm: Vm, mut code: Code, move module: Module, unit_name: str, source: str) {
     let bytes = module_bytes(module) + source.len()
     let at = code.units.len().to_u32()
     let links: Vec<Link> = [Link { spec: s.clone(), to: .None } for s in module.links]
     let foreign: Vec<Foreign> = [Foreign { link: x.0, key: name(mut vm.heap, x.1) } for x in module.foreign]
+    let ic_start = vm.ics.len()
+    let ic_end = ic_start + module.ics.to_u64()
     code.units.push(Unit {
         name: unit_name.clone(), links: move links, foreign: move foreign, module: .None, source: source.clone(), protos: code.protos.len(), names: code.names.len(), consts: code.consts.len()
-        templates: code.templates.len(), ics: vm.ics.len(), bytes
+        templates: code.templates.len(), ics: ic_start, ics_end: ic_end, bytes
     })
     for n in module.names { code.names.push(name(mut vm.heap, n)) }
     for c in module.consts {
@@ -602,16 +742,17 @@ priv fn trace(mut vm: Vm, code: Code) -> str {
     let out = ""
     let shown: u64 = 0
     let i = vm.frames.len()
-    let lines = LineIndex.new(0, code.units[0].source)
+    let first_unit = proto_unit(vm, code, vm.frames[i - 1].proto)
+    let lines = LineIndex.new(first_unit, unit_source_copy(vm, code, first_unit))
     while i > 0 && shown < TRACE_MAX {
         i -= 1
         let f = vm.frames[i]
-        let p = code.protos[f.proto]
-        if p.implicit { continue }
-        if p.unit != lines.unit { lines = LineIndex.new(p.unit, code.units[p.unit].source) }
+        if proto_implicit(vm, code, f.proto) { continue }
+        let unit = proto_unit(vm, code, f.proto)
+        if unit != lines.unit { lines = LineIndex.new(unit, unit_source_copy(vm, code, unit)) }
         let pc = if i + 1 == vm.frames.len() { vm.pc } else { f.pc }
         let callee = vm.stack[f.base - 2]
-        out.push(trace_line(mut vm, code, lines, p, pc, callee, "at"))
+        out.push(trace_line(mut vm, code, lines, f.proto, pc, callee, "at"))
         shown += 1
     }
     if vm.frames.len() == 0 { return out }
@@ -623,9 +764,9 @@ priv fn trace(mut vm: Vm, code: Code) -> str {
             if vm.heap.coroutines.rows[row].frame is .Some(f) {
                 let pc = vm.heap.coroutines.rows[row].pc
                 let callee = vm.heap.coroutines.rows[row].stack[0]
-                let unit = code.protos[f.proto].unit
-                if unit != lines.unit { lines = LineIndex.new(unit, code.units[unit].source) }
-                out.push(trace_line(mut vm, code, lines, code.protos[f.proto], pc, callee, "at async"))
+                let unit = proto_unit(vm, code, f.proto)
+                if unit != lines.unit { lines = LineIndex.new(unit, unit_source_copy(vm, code, unit)) }
+                out.push(trace_line(mut vm, code, lines, f.proto, pc, callee, "at async"))
             }
         }
         shown += 1
@@ -633,12 +774,15 @@ priv fn trace(mut vm: Vm, code: Code) -> str {
     out
 }
 
-/// The line of a stack for a call of `callee`, whose code is `p` and next instruction `pc`.
-priv fn trace_line(mut vm: Vm, code: Code, lines: LineIndex, p: Proto, pc: u32, callee: Value, at: str) -> str {
-    let (line, col) = lines.find(code.units[p.unit].source, pos_at(p, pc))
-    let file = if code.units[p.unit].name == "" { "<program>" } else { code.units[p.unit].name.clone() }
-    if p.kind == .Program { return "\n    $at $file:$line:$col" }
-    let n = call_name(mut vm, code, p, callee)
+/// The line of a stack for a call of `callee`, whose code is `proto` and next instruction `pc`.
+priv fn trace_line(mut vm: Vm, code: Code, lines: LineIndex, proto: u32, pc: u32, callee: Value, at: str) -> str {
+    let unit = proto_unit(vm, code, proto)
+    let pos = if is_dyn(proto) { pos_at(vm.dyn_code.protos[proto & DYN_MASK], pc) } else { pos_at(code.protos[proto], pc) }
+    let (line, col) = lines.find(unit_source_copy(vm, code, unit), pos)
+    let raw_name = unit_name_copy(vm, code, unit)
+    let file = if raw_name == "" { "<program>" } else { raw_name }
+    if proto_kind(vm, code, proto) == .Program { return "\n    $at $file:$line:$col" }
+    let n = call_name(mut vm, code, proto, callee)
     "\n    $at $n ($file:$line:$col)"
 }
 
@@ -646,8 +790,9 @@ priv fn trace_line(mut vm: Vm, code: Code, lines: LineIndex, p: Proto, pc: u32, 
 priv const TRACE_NAME: u64 = 256
 
 /// What a stack calls `callee`: its `name` when that is a string, on one line.
-priv fn call_name(mut vm: Vm, code: Code, p: Proto, callee: Value) -> str {
-    let name = key_value(mut vm.heap, code.names[p.name])
+priv fn call_name(mut vm: Vm, code: Code, proto: u32, callee: Value) -> str {
+    let name_key_id = code_name(vm, code, proto_name(vm, code, proto))
+    let name = key_value(mut vm.heap, name_key_id)
     if callee is .Object(o) && !obj_has(vm.heap, o, O_LAZY) { name = find_own_data(vm, o, K_NAME) ?? name }
     let .Str(s) = name else { return "<anonymous>" }
     flatten(mut vm.heap, s)
@@ -815,12 +960,15 @@ priv fn collect(mut vm: Vm, code: Code) {
     mark_all(mut vm.heap, mut m, code.consts)
     for k in code.names { mark_key(mut vm.heap, mut m, k) }
     for u in code.units { for x in u.foreign { mark_key(mut vm.heap, mut m, x.key) } }
+    mark_all(mut vm.heap, mut m, vm.dyn_code.consts)
+    for k in vm.dyn_code.names { mark_key(mut vm.heap, mut m, k) }
     for f in vm.frames {
         mark(mut vm.heap, mut m, f.new_target)
         mark_maybe(mut vm.heap, mut m, f.co)
     }
     for o in vm.visiting { mark_obj(mut vm.heap, mut m, o) }
     for t in vm.templates { mark_maybe(mut vm.heap, mut m, t) }
+    for t in vm.dyn_templates { mark_maybe(mut vm.heap, mut m, t) }
     for i in 0..vm.jobs.len() {
         if vm.jobs.get(i) is .Some(j) { mark_job(mut vm.heap, mut m, j) }
     }

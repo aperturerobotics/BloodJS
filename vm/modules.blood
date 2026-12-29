@@ -118,7 +118,7 @@ priv fn import_module(mut vm: Vm, code: Code, kind: ImportKind, at: u32) -> Valu
     out
 }
 
-priv fn running_unit(vm: Vm, code: Code) -> u32 { code.protos[vm.frames[vm.frames.len() - 1].proto].unit }
+priv fn running_unit(vm: Vm, code: Code) -> u32 { proto_unit(vm, code, vm.frames[vm.frames.len() - 1].proto) }
 
 /// Runs `.ImportCall`, which puts a promise in place of the specifier on top of the stack. What the host has loads later,
 /// once no code runs.
@@ -130,7 +130,9 @@ priv fn import_call(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     let here = savepoint(vm)
     try {
         let specifier = to_text(mut vm, code, v)?.to_utf8()
-        if Host.resolve(specifier, code.units[running_unit(vm, code)].name) is .Some(name) {
+        let u = running_unit(vm, code)
+        let from = if is_dyn(u) { "" } else { code.units[u].name.clone() }
+        if Host.resolve(specifier, from) is .Some(name) {
             grow(mut vm.heap, PENDING_BYTES + name.len())
             vm.imports.push(Importing { promise: p, name })
         } else {

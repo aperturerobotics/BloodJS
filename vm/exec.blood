@@ -77,11 +77,12 @@ priv fn catch_throw(mut vm: Vm, code: Code, floor: u64, v: Value) -> Caught {
             vm.frames[n - 1].pc = h.at
             return .Resumed
         }
-        let p = code.protos[f.proto]
+        let is_async = proto_is_async(vm, code, f.proto)
+        let is_gen = proto_is_generator(vm, code, f.proto)
         let _ = vm.frames.try_pop()
         cut_stack(mut vm, f.base.to_u64() - 2)
         restore_pc(mut vm)
-        if p.is_async && !p.is_generator {
+        if is_async && !is_gen {
             // The call that made it already has the promise once the function has awaited.
             let promise = if f.co is .Some(co) { finish_coroutine(mut vm, co) } else { new_promise(mut vm) }
             reject_promise(mut vm, promise, v)
@@ -113,10 +114,12 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
         let top = vm.frames.len() - 1
         let proto = vm.frames[top].proto
         let base = vm.frames[top].base
-        let ops: [Op] = code.protos[proto].ops
+        let is_d = is_dyn(proto)
+        let dyn_at = proto & DYN_MASK
+        let static_ops: [Op] = if is_d { [] } else { code.protos[proto].ops }
         let pc = vm.pc
         while true {
-            let op = ops[pc]
+            let op = if is_d { vm.dyn_code.protos[dyn_at].ops[pc] } else { static_ops[pc] }
             pc += 1
             vm.pc = pc
             match op {
@@ -125,7 +128,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .Bool(b) => push(mut vm, .Bool(b))
                 .Hole => push(mut vm, .Hole)
                 .Num(n) => push(mut vm, .Num(n))
-                .Const(c) => push(mut vm, code.consts[c])
+                .Const(c) => push(mut vm, code_const(vm, code, c))
                 .Pop => { let _ = pop(mut vm) }
                 .Dup => {
                     let v = peek(vm, 0)
@@ -145,7 +148,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .Rot3 => rotate(mut vm, 3)
                 .Rot4 => rotate(mut vm, 4)
-                .Reset => cut_stack(mut vm, base.to_u64() + code.protos[proto].slots.to_u64())
+                .Reset => cut_stack(mut vm, base.to_u64() + proto_slots(vm, code, proto).to_u64())
 
                 .Get(s) => {
                     if vm.stack[base + s] is .Num(x) { push(mut vm, .Num(x)) } else {
@@ -217,7 +220,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .DeclareVar(name) => declare_var(mut vm, code, name)?
                 .DeclareFunction(name) => declare_function(mut vm, code, name)?
                 .Publish { slot, name, fixed } => {
-                    if vm.stack[base + slot] is .Cell(cell) { vm.staged.push(Binding { key: code.names[name], cell, fixed }) }
+                    if vm.stack[base + slot] is .Cell(cell) { vm.staged.push(Binding { key: code_name(vm, code, name), cell, fixed }) }
                 }
 
                 .Add => {
@@ -654,7 +657,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                             set_top(mut vm, x)
                             continue
                         }
-                    } else if v is .Str(s) && code.names[name] == K_LENGTH {
+                    } else if v is .Str(s) && code_name(vm, code, name) == K_LENGTH {
                         set_top(mut vm, .Num(str_len(vm.heap, s).to_f64()))
                         continue
                     }
@@ -667,7 +670,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                             push(mut vm, x)
                             continue
                         }
-                    } else if sv is .Str(s) && code.names[name] == K_LENGTH {
+                    } else if sv is .Str(s) && code_name(vm, code, name) == K_LENGTH {
                         push(mut vm, .Num(str_len(vm.heap, s).to_f64()))
                         continue
                     }
@@ -773,7 +776,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     drop_values(mut vm, 3)
                 }
                 .DelProp(name) => {
-                    let key = code.names[name]
+                    let key = code_name(vm, code, name)
                     delete_slow(mut vm, code, key)?
                 }
                 .DelElem => {
@@ -791,7 +794,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .SetSuper => super_set(mut vm, code)?
                 .Regex { pattern, flags } => {
                     let usual = vm.realm.regexp
-                    let v = make_regexp(mut vm, code, usual, code.consts[pattern], code.consts[flags])?
+                    let v = make_regexp(mut vm, code, usual, code_const(vm, code, pattern), code_const(vm, code, flags))?
                     push(mut vm, v)
                 }
                 .Template(at) => {
@@ -1094,14 +1097,14 @@ priv fn less(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
 
 @cold
 priv fn uninitialized(mut vm: Vm, code: Code, name: u32) -> Fault {
-    let n = key_show(vm.heap, code.names[name])
+    let n = key_show(vm.heap, code_name(vm, code, name))
     if n == "this" { return throw_error(mut vm, code, .ReferenceError, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor") }
     throw_error(mut vm, code, .ReferenceError, "Cannot access '$n' before initialization.")
 }
 
 @cold
 priv fn undefined_name(mut vm: Vm, code: Code, name: u32) -> Fault {
-    throw_error(mut vm, code, .ReferenceError, "${key_show(vm.heap, code.names[name])} is not defined")
+    throw_error(mut vm, code, .ReferenceError, "${key_show(vm.heap, code_name(vm, code, name))} is not defined")
 }
 
 priv fn negate(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
@@ -1241,7 +1244,7 @@ priv fn find_holder(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Option<(ObjId
 @inline(never)
 priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
-    let key = code.names[name]
+    let key = code_name(vm, code, name)
     let r = match v {
         .Object(o) => {
             if key == K_LENGTH && is_list(kind_of(vm.heap, o)) {
@@ -1263,7 +1266,7 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
 @inline(never)
 priv fn global_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } fails { Fault } {
     let g = vm.realm.global
-    let key = code.names[name]
+    let key = code_name(vm, code, name)
     if bound_value(vm, key) is .Some(v) {
         set_top(mut vm, v)
         return
@@ -1278,7 +1281,7 @@ priv fn global_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } f
 priv fn set_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host } fails { Fault } {
     let v = peek(vm, 0)
     let target = peek(vm, 1)
-    let key = code.names[name]
+    let key = code_name(vm, code, name)
     let .Object(o) = target else {
         set_value(mut vm, code, target, key, v)?
         return
@@ -1325,7 +1328,7 @@ priv fn remember_write(mut vm: Vm, code: Code, o: ObjId, from: u32, key: Key, ic
 
 @inline(never)
 priv fn def_field_slow(mut vm: Vm, code: Code, o: ObjId, name: u32, ic: u32, v: Value) needs { Host } fails { Fault } {
-    let key = code.names[name]
+    let key = code_name(vm, code, name)
     let row = vm.heap.objs.index(o)
     let from = vm.heap.objs.slots[row].value.shape
     define_field(mut vm, code, o, key, v)?
@@ -1565,6 +1568,22 @@ priv fn static_field(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
 
 /// The strings array of tagged template `at`, the same one each time.
 priv fn template_object(mut vm: Vm, code: Code, at: u32) -> ObjId {
+    if is_dyn(at) {
+        let idx = at & DYN_MASK
+        if vm.dyn_templates[idx] is .Some(o) { return o }
+        let site = vm.dyn_code.templates[idx]
+        let cooked: Vec<Value> = []
+        for c in site.cooked { cooked.push(if c is .Some(i) { code_const(vm, code, i) } else { .Undefined }) }
+        let raw: Vec<Value> = []
+        for r in site.raw { raw.push(code_const(vm, code, r)) }
+        let strings = new_array(mut vm, move cooked)
+        let raws = new_array(mut vm, move raw)
+        restrict(mut vm, code, raws, true, true)
+        add_prop(mut vm.heap, strings, K_RAW, .Object(raws), F_NONE)
+        restrict(mut vm, code, strings, true, true)
+        vm.dyn_templates[idx] = .Some(strings)
+        return strings
+    }
     if vm.templates[at] is .Some(o) { return o }
     let site = code.templates[at]
     let cooked: Vec<Value> = []
@@ -1588,7 +1607,7 @@ priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault
     let n = vm.frames.len() - 1
     let at = vm.frames[n].proto
     let to = vm.frames[n].base.to_u64() - 2
-    if code.protos[at].is_async || code.protos[at].is_generator || !(vm.frames[n].new_target is .Undefined) {
+    if proto_is_async(vm, code, at) || proto_is_generator(vm, code, at) || !(vm.frames[n].new_target is .Undefined) {
         return leave_frame_special(mut vm, code, n, at, to)?
     }
     let entry = vm.frames[n].entry
@@ -1601,12 +1620,13 @@ priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault
 
 @inline(never)
 priv fn leave_frame_special(mut vm: Vm, code: Code, n: u64, at: u32, to: u64) -> bool needs { Host } fails { Fault } {
-    let p = code.protos[at]
+    let is_async = proto_is_async(vm, code, at)
+    let is_gen = proto_is_generator(vm, code, at)
     let f = vm.frames[n]
     vm.frames.truncate(n)
     restore_pc(mut vm)
     let v = pop(mut vm)
-    let r = leave_special(mut vm, code, f, p.is_async && !p.is_generator, v)?
+    let r = leave_special(mut vm, code, f, is_async && !is_gen, v)?
     vm.stack.truncate(to)
     push(mut vm, r)
     if f.co is .Some(_) && !f.entry { end_step(mut vm, code) }

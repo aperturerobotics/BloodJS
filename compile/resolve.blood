@@ -95,6 +95,10 @@ priv enum SourceKind {
     /// A turn of a session, whose own bindings later turns share.
     Turn
     Module
+    /// Indirect `eval` without a `'use strict'` directive, where top-level `var` and `function` bind on `globalThis`.
+    Eval
+    /// Indirect `eval` with a `'use strict'` directive, where all top-level bindings remain local to the eval.
+    EvalStrict
 }
 
 priv struct Resolver {
@@ -344,6 +348,7 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
     for x in f.params { if has_expression(ast, x) { split = true } }
     if !split { declare_body(mut r, ast, own, f.body)? }
     if r.out.kind == .Turn && f.kind == .Program { share_turn(mut r, own) }
+    if r.out.kind == .Eval && f.kind == .Program { share_eval_vars(mut r, own) }
 
     // Every return from a derived constructor checks that super() made `this`, mentioned or not. It
     // comes after the parameters, which take the first slots.
@@ -364,6 +369,15 @@ priv fn walk_func(mut r: Resolver, ast: Ast, id: FuncId, outer: Option<ScopeId>)
     if f.result is .Some(e) { walk_expr(mut r, ast, e)? }
     r.func = func
     r.scope = scope
+}
+
+/// share_eval_vars marks top-level `var` and `function` declarations of non-strict indirect `eval` as global
+/// properties, leaving lexical `let`, `const`, and `class` bindings local to the eval scope.
+priv fn share_eval_vars(mut r: Resolver, own: ScopeId) {
+    for i in 0..r.out.scopes[own.at].syms.len() {
+        let sym = r.out.scopes[own.at].syms[i]
+        if r.out.syms[sym.at].kind is .Var | .Function { r.out.syms[sym.at].global = true }
+    }
 }
 
 /// Moves what the turn declares at its top, `own`, to where later turns find it: a `var` or function to the

@@ -4,7 +4,7 @@ namespace js
 priv fn install_globals(mut vm: Vm) {
     for f in [
         ("encodeURI", Native.EncodeUri), ("encodeURIComponent", Native.EncodeUriComponent), ("decodeURI", Native.DecodeUri)
-        ("decodeURIComponent", Native.DecodeUriComponent), ("structuredClone", Native.StructuredClone), ("queueMicrotask", Native.QueueMicrotask), ("require", Native.Require)
+        ("decodeURIComponent", Native.DecodeUriComponent), ("eval", Native.Eval), ("structuredClone", Native.StructuredClone), ("queueMicrotask", Native.QueueMicrotask), ("require", Native.Require)
     ] {
         let x = native_fn(mut vm, f.0, 1, f.1, [])
         global(mut vm, f.0, .Object(x))
@@ -546,7 +546,7 @@ priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<Ob
             out.push("]")
         }
         .Function(row) => {
-            if code.protos[vm.heap.closures.rows[row].proto].kind is .Constructor | .DerivedConstructor { out.push(shown_class(mut vm, code, o)) } else { out.push("[opaque reference]") }
+            if proto_kind(vm, code, vm.heap.closures.rows[row].proto) is .Constructor | .DerivedConstructor { out.push(shown_class(mut vm, code, o)) } else { out.push("[opaque reference]") }
         }
         _ => out.push("[opaque reference]")
     }
@@ -585,7 +585,7 @@ priv fn class_name_of(mut vm: Vm, code: Code, o: ObjId) -> str {
         if has(flags, ACCESSOR) { return "" }
         if slot_value(vm, p, at) is .Object(c) {
             if kind_of(vm.heap, c) is .Function(row) {
-                if code.protos[vm.heap.closures.rows[row].proto].kind is .Constructor | .DerivedConstructor { return own_name(mut vm, code, c) }
+                if proto_kind(vm, code, vm.heap.closures.rows[row].proto) is .Constructor | .DerivedConstructor { return own_name(mut vm, code, c) }
             }
         }
     }

@@ -87,15 +87,15 @@ priv fn make_lazy(mut vm: Vm, code: Code, f: ObjId) {
             add_missing(mut vm.heap, f, K_NAME, s, F_CONFIGURABLE)
         }
         .Function(row) => {
-            let p = code.protos[vm.heap.closures.rows[row].proto]
-            add_missing(mut vm.heap, f, K_LENGTH, .Num(p.length.to_f64()), F_CONFIGURABLE)
-            let s = key_value(mut vm.heap, code.names[p.name])
+            let pid = vm.heap.closures.rows[row].proto
+            add_missing(mut vm.heap, f, K_LENGTH, .Num(proto_length(vm, code, pid).to_f64()), F_CONFIGURABLE)
+            let s = key_value(mut vm.heap, code_name(vm, code, proto_name(vm, code, pid)))
             add_missing(mut vm.heap, f, K_NAME, s, F_CONFIGURABLE)
-            if p.is_generator {
-                let parent = if p.is_async { vm.realm.async_generator } else { vm.realm.generator }
+            if proto_is_generator(vm, code, pid) {
+                let parent = if proto_is_async(vm, code, pid) { vm.realm.async_generator } else { vm.realm.generator }
                 let o = add_obj(mut vm.heap, .Some(parent), .Plain)
                 add_missing(mut vm.heap, f, K_PROTOTYPE, .Object(o), Flags { bits: WRITABLE })
-            } else if p.kind == .Normal && !p.is_async && vm.limits.function_constructors {
+            } else if proto_kind(vm, code, pid) == .Normal && !proto_is_async(vm, code, pid) && vm.limits.function_constructors {
                 let o = new_object(mut vm)
                 add_prop(mut vm.heap, o, K_CONSTRUCTOR, .Object(f), F_HIDDEN)
                 add_missing(mut vm.heap, f, K_PROTOTYPE, .Object(o), Flags { bits: WRITABLE })

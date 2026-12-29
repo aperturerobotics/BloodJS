@@ -311,7 +311,7 @@ priv fn wake(mut vm: Vm, code: Code, co: ObjId, f: Frame, how: Resume, v: Value)
     vm.pc = pc
     if fresh { return .None }
 
-    match code.protos[f.proto].ops[pc - 1] {
+    match proto_op(vm, code, f.proto, pc - 1) {
         .DelegateYield(slot) => {
             vm.stack[base + slot.to_u64() + 2] = .Num(match how { .Next => 0.0, .Throw => 1.0, .Return => 2.0 })
             push(mut vm, v)
@@ -368,7 +368,7 @@ priv fn resume_await(mut vm: Vm, code: Code, co: ObjId, how: Resume, v: Value) n
 /// Turns the running call into a generator object, its result; whether that left an entry frame.
 priv fn start_generator(mut vm: Vm, code: Code) -> bool {
     let f = vm.frames[vm.frames.len() - 1]
-    let is_async = code.protos[f.proto].is_async
+    let is_async = proto_is_async(vm, code, f.proto)
     let proto = if is_async { vm.realm.async_generator } else { vm.realm.generator }
     if vm.stack[f.base - 2] is .Object(callee) {
         if own(mut vm, code, callee, K_PROTOTYPE) is .Slot { at, .. } {
@@ -422,7 +422,7 @@ priv fn enter_step(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fails
 /// Gives `v`, which the generator on top yielded, to the loop that stepped it.
 priv fn yield_step(mut vm: Vm, code: Code, v: Value) {
     let f = vm.frames.len() - 1
-    if code.protos[vm.frames[f].proto].ops[vm.pc - 1] is .IterNext { slot, .. } {
+    if proto_op(vm, code, vm.frames[f].proto, vm.pc - 1) is .IterNext { slot, .. } {
         move_value(mut vm, vm.stack.len() - 1, (vm.frames[f].base + slot).to_u64())
         set_top(mut vm, v)
     }
@@ -431,7 +431,7 @@ priv fn yield_step(mut vm: Vm, code: Code, v: Value) {
 /// Ends the loop that stepped the generator which has just returned: its result and itself are on top.
 priv fn end_step(mut vm: Vm, code: Code) {
     let f = vm.frames.len() - 1
-    if code.protos[vm.frames[f].proto].ops[vm.pc - 1] is .IterNext { to, .. } { vm.pc = to }
+    if proto_op(vm, code, vm.frames[f].proto, vm.pc - 1) is .IterNext { to, .. } { vm.pc = to }
     drop_values(mut vm, 2)
 }
 

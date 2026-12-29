@@ -76,7 +76,7 @@ priv fn enter_call(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host } 
     if vm.stack[vm.stack.len() - argc - 2] is .Object(f) {
         if vm.heap.objs.get(f).kind is .Function(row) {
             let p = vm.heap.closures.rows[row].proto
-            if code.protos[p].kind is .Constructor | .DerivedConstructor { fail class_call(mut vm, code, code.protos[p].name) }
+            if proto_kind(vm, code, p) is .Constructor | .DerivedConstructor { fail class_call(mut vm, code, proto_name(vm, code, p)) }
             push_frame(mut vm, code, p, row, argc, .Undefined)?
             return .Frame
         }
@@ -86,7 +86,7 @@ priv fn enter_call(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host } 
 
 @cold
 priv fn class_call(mut vm: Vm, code: Code, name: u32) -> Fault {
-    type_error(mut vm, code, "Class constructor ${key_show(vm.heap, code.names[name])} cannot be invoked without 'new'")
+    type_error(mut vm, code, "Class constructor ${key_show(vm.heap, code_name(vm, code, name))} cannot be invoked without 'new'")
 }
 
 @inline(never)
@@ -178,15 +178,16 @@ priv fn not_callable(mut vm: Vm, code: Code) -> Fault {
 priv fn callee_name(vm: Vm, code: Code) -> str {
     let i = vm.frames.len()
     if i == 0 || vm.pc == 0 { return "The called value" }
-    let p = code.protos[vm.frames[i - 1].proto]
+    let proto = vm.frames[i - 1].proto
+    let callees: [Callee] = if is_dyn(proto) { vm.dyn_code.protos[proto & DYN_MASK].callees } else { code.protos[proto].callees }
     let at = vm.pc - 1
     let lo: u64 = 0
-    let hi = p.callees.len()
+    let hi = callees.len()
     while lo < hi {
         let mid = (lo + hi) / 2
-        if p.callees[mid].at < at { lo = mid + 1 } else { hi = mid }
+        if callees[mid].at < at { lo = mid + 1 } else { hi = mid }
     }
-    if lo < p.callees.len() && p.callees[lo].at == at { return p.callees[lo].name.clone() }
+    if lo < callees.len() && callees[lo].at == at { return callees[lo].name.clone() }
     "The called value"
 }
 
@@ -197,7 +198,7 @@ priv fn too_deep(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "M
 @overflow(wrap)
 priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_target: Value) needs { Host } fails { Fault } {
     tick(mut vm, code)?
-    let p = code.protos[proto]
+    let p = if is_dyn(proto) { vm.dyn_code.protos[proto & DYN_MASK] } else { code.protos[proto] }
     let slots = p.slots.to_u64()
     if vm.frames.len() >= MAX_FRAMES || vm.stack.len() + slots > MAX_STACK { fail too_deep(mut vm, code) }
     let base = vm.stack.len() - argc
@@ -324,8 +325,9 @@ priv fn is_constructor(vm: Vm, code: Code, v: Value) -> bool {
     }
     match kind_of(vm.heap, o) {
         .Function(row) => {
-            let p = code.protos[vm.heap.closures.rows[row].proto]
-            p.kind is .Constructor | .DerivedConstructor || (vm.limits.function_constructors && p.kind == .Normal && !p.is_async && !p.is_generator)
+            let pid = vm.heap.closures.rows[row].proto
+            let k = proto_kind(vm, code, pid)
+            k is .Constructor | .DerivedConstructor || (vm.limits.function_constructors && k == .Normal && !proto_is_async(vm, code, pid) && !proto_is_generator(vm, code, pid))
         }
         .Native(n) => native_constructs(n)
         .Proxy { constructs, .. } => constructs
@@ -352,7 +354,7 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
     match kind_of(vm.heap, f) {
         .Function(row) => {
             let p = vm.heap.closures.rows[row].proto
-            if code.protos[p].kind != .DerivedConstructor {
+            if proto_kind(vm, code, p) != .DerivedConstructor {
                 let usual = vm.realm.object
                 let proto = target_proto(mut vm, code, target, usual)?
                 let o = add_obj(mut vm.heap, .Some(proto), .Plain)
@@ -412,20 +414,42 @@ priv fn init_fields(mut vm: Vm, code: Code, o: ObjId, f: ObjId) needs { Host } f
 
 /// Creates the closure of `proto` over the running frame's cells.
 priv fn make_closure(mut vm: Vm, code: Code, proto: u32) -> ObjId {
-    let p = code.protos[proto]
     let f = vm.frames[vm.frames.len() - 1]
     let cells: Vec<CellId> = []
-    for slot in p.captures {
-        if vm.stack[f.base + slot] is .Cell(c) { cells.push(c) }
+    if is_dyn(proto) {
+        let caps = vm.dyn_code.protos[proto & DYN_MASK].captures.clone()
+        for slot in caps {
+            if vm.stack[f.base + slot] is .Cell(c) { cells.push(c) }
+        }
+    } else {
+        for slot in code.protos[proto].captures {
+            if vm.stack[f.base + slot] is .Cell(c) { cells.push(c) }
+        }
     }
+    let kind = proto_kind(vm, code, proto)
     let home: Option<ObjId> = .None
-    if p.kind == .Arrow || p.kind == .FieldInit {
+    if kind == .Arrow || kind == .FieldInit {
         if vm.stack[f.base - 2] is .Object(me) {
             if kind_of(vm.heap, me) is .Function(row) { home = vm.heap.closures.rows[row].home }
         }
     }
     let row = vm.heap.closures.add(Closure { proto, cells: move cells, home })
-    let parent = if p.is_generator { if p.is_async { vm.realm.async_generator_function } else { vm.realm.generator_function } } else if p.is_async { vm.realm.async_function } else { vm.realm.function }
+    let parent = if proto_is_generator(vm, code, proto) {
+        if proto_is_async(vm, code, proto) { vm.realm.async_generator_function } else { vm.realm.generator_function }
+    } else if proto_is_async(vm, code, proto) {
+        vm.realm.async_function
+    } else {
+        vm.realm.function
+    }
+    let o = add_obj(mut vm.heap, .Some(parent), .Function(row))
+    let at = vm.heap.objs.index(o)
+    vm.heap.objs.slots[at].value.flags |= O_LAZY
+    o
+}
+
+/// Creates a top-level dynamic closure for `proto` with prototype `parent` and no captured cells.
+priv fn make_dyn_closure(mut vm: Vm, proto: u32, parent: ObjId) -> ObjId {
+    let row = vm.heap.closures.add(Closure { proto, cells: [], home: .None })
     let o = add_obj(mut vm.heap, .Some(parent), .Function(row))
     let at = vm.heap.objs.index(o)
     vm.heap.objs.slots[at].value.flags |= O_LAZY
@@ -443,8 +467,8 @@ priv fn set_home(mut vm: Vm, f: Value, o: ObjId) {
 priv fn name_function(mut vm: Vm, code: Code, f: Value, k: Value) {
     let .Object(o) = f else { return }
     let .Function(row) = kind_of(vm.heap, o) else { return }
-    let p = code.protos[vm.heap.closures.rows[row].proto]
-    let n = key_show(vm.heap, code.names[p.name])
+    let pname = code_name(vm, code, proto_name(vm, code, vm.heap.closures.rows[row].proto))
+    let n = key_show(vm.heap, pname)
     if n != "" && n != "get " && n != "set " { return }
     if k is .Symbol(s) {
         n.push(match vm.heap.symbols[s.at].text { .Some(t) => "[${t.to_utf8()}]", .None => "" })
@@ -460,7 +484,7 @@ priv fn name_function(mut vm: Vm, code: Code, f: Value, k: Value) {
     if shape_find(vm.heap.shapes[shape], K_NAME) is .Some(i) {
         // A class may have a static member called `name` by now, which stays.
         if vm.heap.objs.slots[at].value.slots[i] is .Str(old) {
-            if name_key(old) == code.names[p.name] { vm.heap.objs.slots[at].value.slots[i] = v }
+            if name_key(old) == pname { vm.heap.objs.slots[at].value.slots[i] = v }
         }
     }
 }

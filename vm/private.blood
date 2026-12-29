@@ -13,7 +13,7 @@ priv const F_PRIVATE_FIELD: Flags = Flags { bits: WRITABLE }
 /// `-> private name`
 @inline(never)
 priv fn new_private(mut vm: Vm, code: Code, name: u32) {
-    let text = Text.of(key_show(vm.heap, code.names[name]))
+    let text = Text.of(key_show(vm.heap, code_name(vm, code, name)))
     let s = add_symbol(mut vm.heap, .Some(move text))
     vm.heap.symbols[s.at].private = true
     push(mut vm, .Symbol(s))
@@ -44,7 +44,7 @@ priv fn init_private(mut vm: Vm, code: Code, o: ObjId, key: Key, init: Value) ne
         match kind_of(vm.heap, f) {
             .Accessor => return add_private_prop(mut vm, code, o, key, init, Flags { bits: ACCESSOR })?
             .Function(row) => {
-                if code.protos[vm.heap.closures.rows[row].proto].kind != .FieldInit { return add_private_prop(mut vm, code, o, key, init, F_NONE)? }
+                if proto_kind(vm, code, vm.heap.closures.rows[row].proto) != .FieldInit { return add_private_prop(mut vm, code, o, key, init, F_NONE)? }
             }
             _ => {}
         }

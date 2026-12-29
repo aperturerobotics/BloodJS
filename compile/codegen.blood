@@ -48,6 +48,8 @@ priv struct Body {
     fence: u64
     /// Jumps out of each enclosing optional chain.
     chains: Vec<Vec<u64>>
+    /// Optional completion-value slot for `eval` script bodies.
+    completion: Option<u32>
     pos: u32
 }
 
@@ -85,6 +87,40 @@ priv fn compile_turn(src: str, stack: u64, from: Bases, ts: bool) -> Module fail
 
 /// Compiles `src` as a module, to join code whose tables end at `from`.
 priv fn compile_module(src: str, stack: u64, from: Bases, ts: bool) -> Module fails { SyntaxError } { compile_as(src, stack, .Module, from, ts)? }
+
+/// compile_eval compiles `src` as a synchronous indirect `eval` script to join dynamic code at `from`.
+priv fn compile_eval(src: str, stack: u64, from: Bases) -> Module fails { SyntaxError } {
+    let nesting = std.num.min(stack / SOURCE_STACK, MAX_NESTING.to_u64()).to_u32()
+    let (ast, strict) = parse_eval(src, nesting)?
+    let kind: SourceKind = if strict { .EvalStrict } else { .Eval }
+    let res = resolve(ast, nesting, kind)?
+    emit_ast(ast, res, from)
+}
+
+/// compile_dynamic_function compiles a `Function` family constructor from `params_src` and `body_src`.
+priv fn compile_dynamic_function(
+    params_src: str, body_src: str, is_async: bool, is_generator: bool, stack: u64, from: Bases
+) -> (Module, str) fails { SyntaxError } {
+    let nesting = std.num.min(stack / SOURCE_STACK, MAX_NESTING.to_u64()).to_u32()
+    let (ast, canonical) = parse_dynamic_function(params_src, body_src, is_async, is_generator, nesting)?
+    let res = resolve(ast, nesting, .Program)?
+    (emit_ast(ast, res, from), move canonical)
+}
+
+/// emit_ast generates bytecode for resolved `ast` starting at `from`.
+priv fn emit_ast(ast: Ast, res: Resolution, from: Bases) -> Module {
+    let g = Gen {
+        out: Module {
+            links: [], exports: [], foreign: [], stars: [], cells: res.cells.len().to_u32()
+            protos: [], names: [], consts: [], templates: [], ics: 0, entry: 0
+        }
+        from, body: new_body(ast.program, 0), name_index: Map.new(), text_index: Map.new()
+        link_index: Map.new(), imported: Map.new()
+    }
+    let entry = gen_func(mut g, ast, res, ast.program, .None)
+    g.out.entry = entry
+    move g.out
+}
 
 priv fn compile_as(src: str, stack: u64, kind: SourceKind, from: Bases, ts: bool) -> Module fails { SyntaxError } {
     let nesting = std.num.min(stack / SOURCE_STACK, MAX_NESTING.to_u64()).to_u32()
@@ -131,7 +167,7 @@ priv fn link_of(mut g: Gen, ast: Ast, from: TextId) -> u32 {
 }
 
 priv fn new_body(func: FuncId, pos: u32) -> Body {
-    Body { func, ops: [], lines: [], callees: [], next: 0, most: 0, slots: Map.new(), controls: [], labels: [], fence: 0, chains: [], pos }
+    Body { func, ops: [], lines: [], callees: [], next: 0, most: 0, slots: Map.new(), controls: [], labels: [], fence: 0, chains: [], completion: .None, pos }
 }
 
 priv fn emit(mut g: Gen, op: Op) { let _ = jump(mut g, op) }
@@ -615,8 +651,20 @@ priv fn gen_func(mut g: Gen, ast: Ast, res: Resolution, id: FuncId, hint: Option
     }
     if f.is_generator { emit(mut g, .GeneratorStart) }
     if f.kind == .Program { gen_waits(mut g, res) }
+    let eval_comp: Option<u32> = if f.kind == .Program && (res.kind is .Eval | .EvalStrict) {
+        let comp = new_slot(mut g)
+        emit(mut g, .Undefined)
+        emit(mut g, .Set(comp))
+        g.body.completion = .Some(comp)
+        .Some(comp)
+    } else {
+        .None
+    }
     for s in f.body { gen_stmt(mut g, ast, res, s) }
-    if f.result is .Some(e) {
+    if eval_comp is .Some(comp) {
+        emit(mut g, .Get(comp))
+        emit(mut g, .Return)
+    } else if f.result is .Some(e) {
         let by_key = f.kind == .FieldInit && hint is .None && is_anonymous(ast, e)
         if by_key { emit(mut g, .Get(0)) }
         gen_named(mut g, ast, res, e, hint)
@@ -762,7 +810,14 @@ priv fn gen_stmt(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
     let labels = std.mem.take(mut g.body.labels)
     match ast.stmt(id) {
         .Empty | .Func(_) | .Import { .. } => {}
-        .Expr(e) => gen_effect(mut g, ast, res, e)
+        .Expr(e) => {
+            if g.body.completion is .Some(comp) {
+                gen_expr(mut g, ast, res, e)
+                emit(mut g, .Set(comp))
+            } else {
+                gen_effect(mut g, ast, res, e)
+            }
+        }
         .Decl { kind, list } => {
             for d in list { gen_declarator(mut g, ast, res, kind, d) }
         }
@@ -791,6 +846,12 @@ priv fn gen_stmt(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
                 patch_all(mut g, skip)
                 gen_stmt(mut g, ast, res, n)
                 patch(mut g, end)
+            } else if g.body.completion is .Some(comp) {
+                let end = jump(mut g, .Jump(0))
+                patch_all(mut g, skip)
+                emit(mut g, .Undefined)
+                emit(mut g, .Set(comp))
+                patch(mut g, end)
             } else {
                 patch_all(mut g, skip)
             }
@@ -799,6 +860,10 @@ priv fn gen_stmt(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
         .ForIn { target, object, body, .. } => gen_for_in(mut g, ast, res, id, target, object, body, move labels)
         .ForOf { target, object, body, is_await, .. } => gen_for_of(mut g, ast, res, id, target, object, body, is_await, move labels)
         .While { cond, body } => {
+            if g.body.completion is .Some(comp) {
+                emit(mut g, .Undefined)
+                emit(mut g, .Set(comp))
+            }
             let start = jump(mut g, .Jump(0))
             let top = here(mut g)
             push_control(mut g, .Loop, move labels)
@@ -810,6 +875,10 @@ priv fn gen_stmt(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
             patch_all(mut g, c.breaks)
         }
         .DoWhile { body, cond } => {
+            if g.body.completion is .Some(comp) {
+                emit(mut g, .Undefined)
+                emit(mut g, .Set(comp))
+            }
             let top = here(mut g)
             push_control(mut g, .Loop, move labels)
             gen_stmt(mut g, ast, res, body)
@@ -988,7 +1057,10 @@ priv fn gen_try(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, block: StmtId
     patch(mut g, normal)
     patch_all(mut g, c.entries)
     emit(mut g, .Reset)
+    let saved_comp = g.body.completion
+    g.body.completion = .None
     gen_stmt(mut g, ast, res, fin)
+    g.body.completion = saved_comp
 
     // Go on to wherever the region was left for.
     emit(mut g, .Get(how))
@@ -1008,6 +1080,10 @@ priv fn gen_try(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, block: StmtId
 }
 
 priv fn gen_catch(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, block: StmtId, param: Option<ExprId>, handler: Option<StmtId>) {
+    if g.body.completion is .Some(comp) {
+        emit(mut g, .Undefined)
+        emit(mut g, .Set(comp))
+    }
     let .Some(h) = handler else {
         gen_stmt(mut g, ast, res, block)
         return
@@ -1022,12 +1098,20 @@ priv fn gen_catch(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, block: Stmt
     let slots = g.body.next
     if res.catch_scopes[id.at] is .Some(s) { enter_scope(mut g, ast, res, s) }
     if param is .Some(p) { bind(mut g, ast, res, p, true) } else { emit(mut g, .Pop) }
+    if g.body.completion is .Some(comp) {
+        emit(mut g, .Undefined)
+        emit(mut g, .Set(comp))
+    }
     gen_stmt(mut g, ast, res, h)
     g.body.next = slots
     patch(mut g, end)
 }
 
 priv fn gen_switch(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, value: ExprId, cases: [Case], move labels: Vec<NameId>) {
+    if g.body.completion is .Some(comp) {
+        emit(mut g, .Undefined)
+        emit(mut g, .Set(comp))
+    }
     let slot = new_slot(mut g)
     gen_expr(mut g, ast, res, value)
     emit(mut g, .Set(slot))
@@ -1062,7 +1146,16 @@ priv fn gen_switch(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, value: Exp
 priv fn gen_for(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, init: Option<StmtId>, cond: Option<ExprId>, update: Option<ExprId>, body: StmtId, move labels: Vec<NameId>) {
     let scope = res.stmt_scopes[id.at]
     if scope is .Some(s) { enter_scope(mut g, ast, res, s) }
-    if init is .Some(i) { gen_stmt_keeping(mut g, ast, res, i) }
+    if init is .Some(i) {
+        let saved_comp = g.body.completion
+        g.body.completion = .None
+        gen_stmt_keeping(mut g, ast, res, i)
+        g.body.completion = saved_comp
+    }
+    if g.body.completion is .Some(comp) {
+        emit(mut g, .Undefined)
+        emit(mut g, .Set(comp))
+    }
     let start: Option<u64> = if cond is .Some(_) { .Some(jump(mut g, .Jump(0))) } else { .None }
     let top = here(mut g)
     push_control(mut g, .Loop, move labels)
@@ -1102,6 +1195,10 @@ priv fn gen_stmt_keeping(mut g: Gen, ast: Ast, res: Resolution, id: StmtId) {
 /// Opens the scope of a `for`-`in` or `for`-`of` twice: around the object, where its bindings are
 /// uninitialized, and for each iteration, where they are new.
 priv fn gen_for_in(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, target: ExprId, object: ExprId, body: StmtId, move labels: Vec<NameId>) {
+    if g.body.completion is .Some(comp) {
+        emit(mut g, .Undefined)
+        emit(mut g, .Set(comp))
+    }
     let slot = new_slot(mut g)
     let _ = new_slot(mut g)
     let mark = g.body.next
@@ -1133,6 +1230,10 @@ priv fn binds_target(ast: Ast, id: StmtId) -> bool {
 }
 
 priv fn gen_for_of(mut g: Gen, ast: Ast, res: Resolution, id: StmtId, target: ExprId, object: ExprId, body: StmtId, is_await: bool, move labels: Vec<NameId>) {
+    if g.body.completion is .Some(comp) {
+        emit(mut g, .Undefined)
+        emit(mut g, .Set(comp))
+    }
     let slot = new_slot(mut g)
     let _ = new_slot(mut g)
     let mark = g.body.next

@@ -412,7 +412,7 @@ priv fn delegate_call(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fa
         f = get_method(mut vm, code, it, K_THROW)?
         if f is .Undefined {
             let r = get_method(mut vm, code, it, K_RETURN)?
-            if !(r is .Undefined) && code.protos[vm.frames[vm.frames.len() - 1].proto].is_async {
+            if !(r is .Undefined) && proto_is_async(vm, code, vm.frames[vm.frames.len() - 1].proto) {
                 // What it gives is awaited before the error is thrown.
                 let closed = call(mut vm, code, r, it, [])?
                 set_top(mut vm, closed)

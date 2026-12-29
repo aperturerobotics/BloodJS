@@ -7,6 +7,8 @@ priv struct Realm {
     global: ObjId
     object: ObjId
     function: ObjId
+    /// function_ctor holds the intrinsic `Function` constructor.
+    function_ctor: ObjId
     array: ObjId
     string: ObjId
     number: ObjId
@@ -77,7 +79,7 @@ priv struct Realm {
 
 priv fn blank_realm(o: ObjId) -> Realm {
     Realm {
-        global: o, object: o, function: o, array: o, string: o, number: o, boolean: o, symbol: o, bigint: o
+        global: o, object: o, function: o, function_ctor: o, array: o, string: o, number: o, boolean: o, symbol: o, bigint: o
         errors: [o, o, o, o, o, o, o, o, o], iterator: o, async_iterator: o, array_iter: o, map_iter: o, set_iter: o
         string_iter: o, regexp_iter: o, helper: o, wrapper: o, async_from_sync: o, modules: o, import_meta: .Undefined, generator: o, async_generator: o
         generator_function: o, async_generator_function: o, async_function: o, promise: o, map: o, set: o
@@ -90,7 +92,7 @@ priv fn blank_realm(o: ObjId) -> Realm {
 
 priv fn mark_realm(mut h: Heap, mut m: Marker, r: Realm) {
     for o in [
-        r.global, r.object, r.function, r.array, r.string, r.number, r.boolean, r.symbol, r.bigint, r.iterator
+        r.global, r.object, r.function, r.function_ctor, r.array, r.string, r.number, r.boolean, r.symbol, r.bigint, r.iterator
         r.async_iterator, r.array_iter, r.map_iter, r.set_iter, r.string_iter, r.regexp_iter, r.helper, r.wrapper
         r.async_from_sync, r.modules, r.generator, r.async_generator, r.generator_function, r.async_generator_function
         r.async_function, r.promise, r.map, r.set, r.weak_map, r.weak_set, r.weak_ref, r.finalization_registry, r.regexp, r.date, r.has_instance

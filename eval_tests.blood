@@ -228,3 +228,47 @@ test "session per-turn allow_eval and snapshot round-trip preserve dynamic funct
     assert turn(mut back, "let r; try { eval('1') } catch (e) { r = e.name } r", Limits {}) == r#""TypeError""#
     assert turn(mut back, "eval('20 + 22')", Limits { allow_eval: true, stress: true }) == "42"
 }
+
+test "dynamic units cache line_starts, evict on reclaim, and slice Function.toString" {
+    // Verify multi-line eval and new Function report exact line/col via cached dynamic line_starts and toString().
+    let s = Session.new()
+    let check_dyn = """
+        (() => {
+            const f = new Function('a', 'b', 'const café = a + b;\\nreturn new Error("dyn").stack;');
+            const out = [];
+            for (let i = 0; i < 2; i++) out.push(f(i, 2));
+            const ev = eval('\\n\\nnew Error("ev").stack');
+            return [
+                out[0] === out[1],
+                out[0].includes('anonymous (<anonymous>:4:8)'),
+                ev.includes('<eval>:3:1'),
+                f.toString() === 'function anonymous(a,b\\n) {\\nconst café = a + b;\\nreturn new Error("dyn").stack;\\n}'
+            ];
+        })()
+    """
+    assert turn(mut s, check_dyn, Limits { allow_eval: true }) == "[true,true,true,true]"
+    assert s.vm.line_starts.contains(DYN_BIT | 0)
+    assert s.vm.line_starts.contains(DYN_BIT | 1)
+    let with_dyn_bytes = s.vm.line_starts_bytes
+
+    // Allocate dead dynamic units past CODE_SLACK to trigger drop_dead_dyn_units and verify eviction.
+    let reclaim = """
+        const pad = ' '.repeat(80000);
+        eval('/*' + pad + '*/ new Error("dead").stack');
+        globalThis.keptDyn = eval('() => new Error("alive").stack');
+        true
+    """
+    assert turn(mut s, reclaim, Limits { allow_eval: true }) == "true"
+    assert !s.vm.line_starts.contains(DYN_BIT | 0)
+    assert !s.vm.line_starts.contains(DYN_BIT | 1)
+    assert !s.vm.line_starts.contains(DYN_BIT | 2)
+    let after_reclaim_bytes = s.vm.line_starts_bytes
+    assert after_reclaim_bytes < with_dyn_bytes
+
+    // Verify reclaimed dynamic unit indices report their new line layouts accurately.
+    assert turn(mut s, "keptDyn().includes('<eval>:1:')", Limits {}) == "true"
+    assert turn(mut s, "eval('\\n\\n\\n\\nnew Error(\"reused\").stack').includes('<eval>:5:1')", Limits { allow_eval: true }) == "true"
+    assert s.vm.line_starts.contains(DYN_BIT | 0)
+    assert s.vm.line_starts.contains(DYN_BIT | 1)
+    assert s.vm.line_starts_bytes > after_reclaim_bytes
+}

@@ -225,3 +225,88 @@ priv layer SlowHost(clock: view std.sync.Channel<str>): Host {
         .Response(HttpResponse {})
     }
 }
+
+test "cached line_starts resolves ASCII, UTF-8, large sources, and snapshot restore" {
+    // Verify repeated stack traces hit the cached line table and agree on ASCII and multi-byte UTF-8 columns.
+    let s = Session.new()
+    let src = """
+function boom() {
+  const café = 'π'; return new Error('hit').stack;
+}
+const out = [];
+for (let i = 0; i < 2; i++) out.push(boom());
+[out[0] === out[1], out[0].includes('<program>:2:28')]
+"""
+    assert turn(mut s, src, Limits {}) == "[true,true]"
+    assert s.vm.line_starts.contains(0)
+
+    // Verify snapshot save and restore rebuilds the derived line_starts cache transparently.
+    let bytes = s.save()
+    let restored = Session.restore(bytes)?
+    assert !restored.vm.line_starts.contains(0)
+    assert turn(mut restored, "boom().includes('<program>:2:28')", Limits {}) == "true"
+    assert restored.vm.line_starts.contains(0)
+
+    // Verify repeated stack traces inside a 25,000-line source stay accurate and fast via cache reuse.
+    let big = ""
+    for _ in 0..25_000u64 { big.push("//\n") }
+    big.push("function deep() {\n  return new Error('x').stack;\n}\n")
+    big.push("let ok = true;\nfor (let i = 0; i < 100; i++) {\n")
+    big.push("  if (!deep().includes('<program>:25002:10')) ok = false;\n}\nok\n")
+    assert eval(big, Limits {}) == "true"
+}
+
+test "dead unit reclamation evicts stale line_starts entries" {
+    // Populate line_starts on a turn whose functions are not retained so drop_dead_units reclaims unit 0.
+    let s = Session.new()
+    let pad = ""
+    for _ in 0..80_000u64 { pad.push(" ") }
+    assert turn(mut s, "new Error('u0').stack.includes('<program>:1:')", Limits {}) == "true"
+    assert s.vm.line_starts.contains(0)
+
+    // Exceed CODE_SLACK with an unretained padding turn, then reclaim and reuse unit 0 with a multi-line turn.
+    let big_turn = "/*$pad*/ 1"
+    assert turn(mut s, big_turn, Limits {}) == "1"
+    assert turn(mut s, "\n\n\nnew Error('fresh').stack.includes('<program>:4:1')", Limits {}) == "true"
+    assert s.code.units.len() == 1
+    assert s.vm.line_starts.contains(0)
+
+    // Verify interior dead-unit emptying also evicts its cached line_starts entry and releases its bytes.
+    let s2 = Session.new()
+    assert turn(mut s2, "new Error('gone').stack.includes('<program>:1:')", Limits {}) == "true"
+    assert s2.vm.line_starts.contains(0)
+    let u0_bytes = s2.vm.line_starts_bytes
+    assert u0_bytes > 0
+    let keep_turn = "/*$pad*/ globalThis.keep = () => new Error('kept').stack; keep().includes('<program>:1:')"
+    assert turn(mut s2, keep_turn, Limits {}) == "true"
+    let both_bytes = s2.vm.line_starts_bytes
+    assert both_bytes > u0_bytes
+    assert turn(mut s2, "1", Limits {}) == "1"
+    assert !s2.vm.line_starts.contains(0)
+    assert s2.vm.line_starts.contains(1)
+    assert s2.vm.line_starts_bytes == both_bytes - u0_bytes
+    assert turn(mut s2, "keep().includes('<program>:1:')", Limits {}) == "true"
+}
+
+test "line_starts cache is accounted against Limits.memory and freed on eviction" {
+    // Build a newline-dense source (~300 KiB text, ~1.2 MiB line_starts table) and verify memory cap enforcement.
+    let dense = ""
+    for _ in 0..300_000u64 { dense.push("\n") }
+    let no_trace = "${dense}42"
+    let with_trace = "${dense}new Error('dense').stack.length"
+    provide { Host.Null } {
+        assert run_source(no_trace, Limits { memory: 600_000 }) == .Returned("42")
+        assert run_source(with_trace, Limits { memory: 600_000 }) == .Halted(.Memory)
+    }
+
+    // Verify full unit eviction drops line_starts_bytes back to zero.
+    let s = Session.new()
+    assert turn(mut s, "new Error('a').stack.length > 0", Limits {}) == "true"
+    assert s.vm.line_starts_bytes == 52
+    let pad = ""
+    for _ in 0..80_000u64 { pad.push(" ") }
+    assert turn(mut s, "/*$pad*/ 1", Limits {}) == "1"
+    assert turn(mut s, "2", Limits {}) == "2"
+    assert s.vm.line_starts.len() == 0
+    assert s.vm.line_starts_bytes == 0
+}

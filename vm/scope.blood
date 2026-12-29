@@ -132,6 +132,7 @@ priv fn drop_dead_units(mut vm: Vm, mut code: Code) {
     }
     while code.units.len() > 0 && !live[code.units.len() - 1] {
         let .Some(u) = code.units.try_pop() else { break }
+        evict_line_starts(mut vm, code.units.len().to_u32())
         code.protos.truncate(u.protos)
         code.names.truncate(u.names)
         code.consts.truncate(u.consts)
@@ -170,6 +171,7 @@ priv fn drop_dead_dyn_units(mut vm: Vm, code: Code) {
 priv fn sweep_dyn_units(mut vm: Vm, dyn_live: [bool]) {
     while vm.dyn_code.units.len() > 0 && !dyn_live[vm.dyn_code.units.len() - 1] {
         let .Some(u) = vm.dyn_code.units.try_pop() else { break }
+        evict_line_starts(mut vm, DYN_BIT | vm.dyn_code.units.len().to_u32())
         vm.dyn_code.protos.truncate(u.protos)
         vm.dyn_code.names.truncate(u.names)
         vm.dyn_code.consts.truncate(u.consts)
@@ -206,6 +208,7 @@ priv fn empty_dyn_unit(mut vm: Vm, at: u64) {
         vm.dyn_templates[i] = .None
     }
     vm.dyn_code.units[at].source = ""
+    evict_line_starts(mut vm, DYN_BIT | at.to_u32())
     vm.dyn_code.units[at].links = []
     vm.dyn_code.units[at].foreign = []
     let names_left = (vm.dyn_code.units[at + 1].names - vm.dyn_code.units[at].names) * 8
@@ -232,6 +235,7 @@ priv fn empty_unit(mut vm: Vm, mut code: Code, at: u64) {
         vm.templates[i] = .None
     }
     code.units[at].source = ""
+    evict_line_starts(mut vm, at.to_u32())
     code.units[at].links = []
     code.units[at].foreign = []
     let left = (to - from) * PROTO_BYTES + (code.units[at + 1].names - code.units[at].names) * 8 + (code.units[at + 1].consts - code.units[at].consts) * 16 + (code.units[at].ics_end - code.units[at].ics) * 32

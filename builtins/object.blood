@@ -577,8 +577,7 @@ priv fn function_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fau
             let pid = vm.heap.closures.rows[row].proto
             if is_dyn(pid) {
                 let p = vm.dyn_code.protos[pid & DYN_MASK]
-                let src = vm.dyn_code.units[p.unit & DYN_MASK].source
-                text_value(mut vm, Text.of(src[p.pos.to_u64()..p.end.to_u64()].clone()))
+                text_value(mut vm, Text.of(vm.dyn_code.units[p.unit & DYN_MASK].source[p.pos.to_u64()..p.end.to_u64()].clone()))
             } else {
                 let p = code.protos[pid]
                 text_value(mut vm, Text.of(code.units[p.unit].source[p.pos.to_u64()..p.end.to_u64()].clone()))

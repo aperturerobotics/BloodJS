@@ -269,6 +269,10 @@ pub struct Vm {
     priv dyn_code: Code
     /// dyn_templates stores cached tagged-template arrays for [[dyn_code]] sites.
     priv dyn_templates: Vec<Option<ObjId>>
+    /// line_starts caches byte offsets of each line start per unit id (static or `DYN_BIT`-tagged).
+    priv line_starts: Map<u32, Vec<u32>>
+    /// line_starts_bytes tracks estimated bytes held by `line_starts` tables for memory limit accounting.
+    priv line_starts_bytes: u64
 }
 
 /// How far the machine is with its program.
@@ -330,7 +334,7 @@ priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
         threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: no_far(), append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
         scope: Map.new(), staged: [], code_bytes: 0, code_mark: CODE_SLACK
-        dyn_code: blank_code(), dyn_templates: []
+        dyn_code: blank_code(), dyn_templates: [], line_starts: Map.new(), line_starts_bytes: 0
         turn: .Over, modules: [], module_index: Map.new(), imports: [], pending: Map.new(), last_call: 0
     }
 }
@@ -431,11 +435,6 @@ priv fn proto_implicit(vm: Vm, code: Code, id: u32) -> bool {
 @inline
 priv fn proto_op(vm: Vm, code: Code, id: u32, at: u32) -> Op {
     if is_dyn(id) { vm.dyn_code.protos[id & DYN_MASK].ops[at] } else { code.protos[id].ops[at] }
-}
-
-/// unit_source_copy returns the source text of unit `unit` (static or dynamic).
-priv fn unit_source_copy(vm: Vm, code: Code, unit: u32) -> str {
-    if is_dyn(unit) { vm.dyn_code.units[unit & DYN_MASK].source.clone() } else { code.units[unit].source.clone() }
 }
 
 /// unit_name_copy returns the display name of unit `unit` (static or dynamic).
@@ -739,26 +738,24 @@ priv fn find_own_data(vm: Vm, o: ObjId, key: Key) -> Option<Value> {
 /// The most frames a stack lists.
 priv const TRACE_MAX: u64 = 10
 
-/// The program's frames, innermost first, as the lines of a stack. The async functions that wait for the outermost
-/// one come after it.
+/// trace formats the current call frames, innermost first, followed by waiting async frames.
 priv fn trace(mut vm: Vm, code: Code) -> str {
+    // Collect synchronous call frames from innermost to outermost.
     if vm.frames.is_empty() { return "" }
     let out = ""
     let shown: u64 = 0
     let i = vm.frames.len()
-    let first_unit = proto_unit(vm, code, vm.frames[i - 1].proto)
-    let lines = LineIndex.new(first_unit, unit_source_copy(vm, code, first_unit))
     while i > 0 && shown < TRACE_MAX {
         i -= 1
         let f = vm.frames[i]
         if proto_implicit(vm, code, f.proto) { continue }
-        let unit = proto_unit(vm, code, f.proto)
-        if unit != lines.unit { lines = LineIndex.new(unit, unit_source_copy(vm, code, unit)) }
         let pc = if i + 1 == vm.frames.len() { vm.pc } else { f.pc }
         let callee = vm.stack[f.base - 2]
-        out.push(trace_line(mut vm, code, lines, f.proto, pc, callee, "at"))
+        out.push(trace_line(mut vm, code, f.proto, pc, callee, "at"))
         shown += 1
     }
+
+    // Append waiting async caller frames until the stack trace cap is reached.
     if vm.frames.len() == 0 { return out }
     let at = vm.frames[0].co
     while shown < TRACE_MAX && at is .Some(co) {
@@ -768,9 +765,7 @@ priv fn trace(mut vm: Vm, code: Code) -> str {
             if vm.heap.coroutines.rows[row].frame is .Some(f) {
                 let pc = vm.heap.coroutines.rows[row].pc
                 let callee = vm.heap.coroutines.rows[row].stack[0]
-                let unit = proto_unit(vm, code, f.proto)
-                if unit != lines.unit { lines = LineIndex.new(unit, unit_source_copy(vm, code, unit)) }
-                out.push(trace_line(mut vm, code, lines, f.proto, pc, callee, "at async"))
+                out.push(trace_line(mut vm, code, f.proto, pc, callee, "at async"))
             }
         }
         shown += 1
@@ -778,11 +773,14 @@ priv fn trace(mut vm: Vm, code: Code) -> str {
     out
 }
 
-/// The line of a stack for a call of `callee`, whose code is `proto` and next instruction `pc`.
-priv fn trace_line(mut vm: Vm, code: Code, lines: LineIndex, proto: u32, pc: u32, callee: Value, at: str) -> str {
+/// trace_line formats one stack frame for `callee` at `pc` inside `proto`.
+priv fn trace_line(mut vm: Vm, code: Code, proto: u32, pc: u32, callee: Value, at: str) -> str {
+    // Resolve source position through the per-unit cached line table without cloning unit source text.
     let unit = proto_unit(vm, code, proto)
     let pos = if is_dyn(proto) { pos_at(vm.dyn_code.protos[proto & DYN_MASK], pc) } else { pos_at(code.protos[proto], pc) }
-    let (line, col) = lines.find(unit_source_copy(vm, code, unit), pos)
+    let (line, col) = unit_line_col(mut vm, code, unit, pos)
+
+    // Format the stack frame line with display filename and resolved function name.
     let raw_name = unit_name_copy(vm, code, unit)
     let file = if raw_name == "" { "<program>" } else { raw_name }
     if proto_kind(vm, code, proto) == .Program { return "\n    $at $file:$line:$col" }
@@ -828,10 +826,9 @@ priv fn pos_at(p: Proto, pc: u32) -> u32 {
     if lo == 0 { p.pos } else { p.lines[lo - 1].pos }
 }
 
-/// Where each line of a unit starts, so the frames of one unit in a stack scan its source once.
-priv struct LineIndex { unit: u32, starts: Vec<u32> }
-
-priv fn LineIndex.new(unit: u32, src: str) -> LineIndex {
+/// build_line_starts scans `src` once and returns the byte offset of each line's starting byte.
+priv fn build_line_starts(src: view str) -> Vec<u32> {
+    // Walk newline bytes in a single pass and record the byte offset following each line break.
     let starts: Vec<u32> = [0]
     let b: [u8] = src
     let at: u64 = 0
@@ -841,18 +838,73 @@ priv fn LineIndex.new(unit: u32, src: str) -> LineIndex {
         starts.push(nl.to_u32() + 1)
         at = nl + 1
     }
-    LineIndex { unit, starts: move starts }
+    starts
 }
 
-priv fn LineIndex.find(l: LineIndex, src: str, pos: u32) -> (u64, u64) {
+/// LINE_STARTS_OVERHEAD estimates per-entry map and Vec header bytes for a cached unit line table.
+priv const LINE_STARTS_OVERHEAD: u64 = 48
+
+/// ensure_line_starts populates `vm.line_starts` for `unit` if not already cached and accounts its memory.
+priv fn ensure_line_starts(mut vm: Vm, code: Code, unit: u32) {
+    // Skip scanning when line offsets for `unit` are already cached.
+    if vm.line_starts.contains(unit) { return }
+    let starts = if is_dyn(unit) {
+        build_line_starts(vm.dyn_code.units[unit & DYN_MASK].source)
+    } else {
+        build_line_starts(code.units[unit].source)
+    }
+
+    // Account the cached offset table against memory limits and heap allocation debt.
+    let bytes = starts.len() * 4 + LINE_STARTS_OVERHEAD
+    vm.line_starts_bytes += bytes
+    grow(mut vm.heap, bytes)
+    vm.line_starts.insert(unit, move starts)
+}
+
+/// evict_line_starts removes cached line offsets for `unit` and releases their accounted byte count.
+priv fn evict_line_starts(mut vm: Vm, unit: u32) {
+    if vm.line_starts.remove(unit) is .Some(starts) {
+        let bytes = starts.len() * 4 + LINE_STARTS_OVERHEAD
+        vm.line_starts_bytes = if vm.line_starts_bytes >= bytes { vm.line_starts_bytes - bytes } else { 0 }
+    }
+}
+
+/// find_line_col maps byte offset `pos` in `src` to 1-based `(line, col)` using cached line offsets `starts`.
+priv fn find_line_col(starts: [u32], src: view str, pos: u32) -> (u64, u64) {
+    // Binary search for the line containing byte offset `pos`.
     let lo: u64 = 0
-    let hi = l.starts.len()
+    let hi = starts.len()
     while lo < hi {
         let mid = (lo + hi) / 2
-        if l.starts[mid] <= pos { lo = mid + 1 } else { hi = mid }
+        if starts[mid] <= pos { lo = mid + 1 } else { hi = mid }
     }
-    let (_, col) = line_col(src[l.starts[lo - 1].to_u64()..std.num.min(pos.to_u64(), src.len())], pos - l.starts[lo - 1])
+    if lo == 0 { return (1, 1) }
+
+    // Slice the current line without copying and return directly for ASCII lines.
+    let start = starts[lo - 1].to_u64()
+    let end = std.num.min(pos.to_u64(), src.len())
+    if start > end { return (lo, 1) }
+    let slice = src[start..end]
+    if slice.is_ascii() { return (lo, 1 + (end - start)) }
+
+    // Count UTF-8 leading bytes to compute the 1-based column on non-ASCII lines.
+    let b: [u8] = slice
+    let col: u64 = 1
+    for i in 0..b.len() {
+        if b[i] & 0xc0 != 0x80 { col += 1 }
+    }
     (lo, col)
+}
+
+/// unit_line_col returns 1-based `(line, col)` for byte offset `pos` in `unit` without cloning its source text.
+priv fn unit_line_col(mut vm: Vm, code: Code, unit: u32, pos: u32) -> (u64, u64) {
+    ensure_line_starts(mut vm, code, unit)
+    let .Some(starts) = vm.line_starts.get_view(unit) else { return (1, 1) }
+    if is_dyn(unit) {
+        find_line_col(starts.view_of(), vm.dyn_code.units[unit & DYN_MASK].source, pos)
+    } else {
+        find_line_col(starts.view_of(), code.units[unit].source, pos)
+    }
 }
 
 // Limits and collection.
@@ -1011,7 +1063,7 @@ priv fn collect(mut vm: Vm, code: Code) {
 /// About how many bytes the machine holds beside the heap.
 priv fn vm_bytes(vm: Vm) -> u64 {
     let n = (vm.stack.len() + vm.roots.len() + vm.kept_objects.len()) * 16 + vm.frames.len() * 64 + vm.tries.len() * 8 + vm.jobs.len() * JOB_BYTES
-    n += vm.code_bytes + (vm.scope.len() + vm.staged.len()) * BINDING_BYTES + vm.pending.len() * PENDING_BYTES + vm.imports.len() * PENDING_BYTES
+    n += vm.code_bytes + vm.line_starts_bytes + (vm.scope.len() + vm.staged.len()) * BINDING_BYTES + vm.pending.len() * PENDING_BYTES + vm.imports.len() * PENDING_BYTES
     for x in vm.modules { n += MODULE_BYTES + x.name.len() + x.exports.len() * 32 + x.foreign.len() * 16 + x.cells.len() * 8 + x.links.len() * 40 }
     for x in vm.console.counts { n += 40 + x.0.len() }
     for x in vm.console.timers { n += 40 + x.0.len() }

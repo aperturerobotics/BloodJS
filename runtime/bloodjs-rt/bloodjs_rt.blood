@@ -1,0 +1,246 @@
+/// Prebuilt full BloodJS WebAssembly reactor runtime (`bloodjs-rt.wasm`).
+/// Built once and merged with freshly emitted `user_tir.wasm` via `wasm-merge`.
+namespace bloodjs_rt
+
+/// ReactorState caches the live `AotRuntime`, reusable reply buffer, and resolved JS exports.
+priv struct ReactorState {
+    /// rt owns the live BloodJS virtual machine and generational heap.
+    priv rt: js.AotRuntime
+    /// reply reuses its backing buffer across reactor export calls to avoid per-event allocations.
+    priv reply: Vec<u8>
+    /// exports caches resolved JS export function values indexed by metadata order.
+    priv exports: Vec<js.Value>
+}
+
+/// RtBridge declares the C/Wasm import bridge implemented by `rt_bridge.c`.
+priv shareable extern service RtBridge {
+    /// reactor_get returns the boxed `ReactorState` handle or `0` before initialization.
+    fn reactor_get() -> u64 = "bloodjs_reactor_get";
+    /// reactor_set stores the boxed `ReactorState` handle.
+    fn reactor_set(h: u64) = "bloodjs_reactor_set";
+    /// bytes_addr returns the linear-memory byte address of `data`.
+    fn bytes_addr(@ptr data: [u8]) -> u32 = "bloodjs_bytes_addr";
+    /// now_ms returns WASI wall-clock milliseconds.
+    fn now_ms() -> f64 = "bloodjs_now_ms";
+    /// random_bytes fills `buf` via WASI `random_get`, returning `1` on success.
+    fn random_bytes(@ptr mut buf: [u8], len: u32) -> u32 = "bloodjs_random_bytes";
+    /// bytecode_len returns the packed module bytecode byte length from `user_tir.wasm`.
+    fn bytecode_len() -> u32 = "bloodjs_bytecode_len";
+    /// bytecode_copy copies packed module bytecode from `user_tir.wasm` into `dst`.
+    fn bytecode_copy(@ptr mut dst: [u8], len: u32) = "bloodjs_bytecode_copy";
+    /// meta_len returns the compact reactor metadata byte length from `user_tir.wasm`.
+    fn meta_len() -> u32 = "bloodjs_meta_len";
+    /// meta_copy copies compact reactor metadata from `user_tir.wasm` into `dst`.
+    fn meta_copy(@ptr mut dst: [u8], len: u32) = "bloodjs_meta_copy";
+    /// register_import records ambient import name `name` at dispatch index `idx`.
+    fn register_import(idx: u32, @ptr name: [u8], len: u32) = "bloodjs_register_import";
+    /// host_call_named routes a named host bytes call to `aot.host_call`.
+    fn host_call_named(@ptr name: [u8], name_len: u32, @ptr mut data: [u8], data_len: u32) -> u32 = "bloodjs_host_call_named";
+    /// call_aot invokes a native scalar TIR Wasm function in `user_tir.wasm`.
+    fn call_aot(slot: u32, argc: u32, a0: f64, a1: f64, a2: f64, a3: f64) -> f64 = "bloodjs_call_aot";
+    /// call_aot_bytes invokes a native zero-copy `Uint8Array` TIR Wasm function in `user_tir.wasm`.
+    fn call_aot_bytes(slot: u32, @ptr mut buf: [u8], len: u32, argc: u32, a0: f64, a1: f64) -> f64 = "bloodjs_call_aot_bytes";
+    /// call_aot_f64s invokes a native flattened-struct TIR Wasm function in `user_tir.wasm`.
+    fn call_aot_f64s(slot: u32, @ptr args: [f64], count: u32) -> f64 = "bloodjs_call_aot_f64s";
+}
+
+/// ReactorHost implements `js.Host` on top of `RtBridge` for full-Intl hybrid Wasm reactors.
+priv layer ReactorHost: js.Host needs { RtBridge } {
+    /// log discards console output in reactor mode.
+    fn log(_line: str) {}
+    /// now_ms delegates to WASI `clock_time_get`.
+    fn now_ms() -> f64 { RtBridge.now_ms() }
+    /// random produces a uniform 53-bit IEEE-754 float from WASI `random_get`.
+    fn random() -> f64 {
+        // Sample 7 random bytes from WASI and construct a 53-bit mantissa in `[0, 1)`.
+        let buf: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        if RtBridge.random_bytes(mut buf, 7u32) == 0u32 { return 0.5 }
+        let x: u64 = 0u64
+        for b in buf { x = (x << 8u64) | b.to_u64() }
+        (x >> 3u64).to_f64() / 9_007_199_254_740_992.0
+    }
+    /// random_bytes fills `n` cryptographic bytes from WASI `random_get`.
+    fn random_bytes(n: u64) -> Option<Vec<u8>> {
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0..n { out.push(0u8) }
+        if RtBridge.random_bytes(mut out, n.to_u32()) == 0u32 { return .None }
+        .Some(out)
+    }
+    /// call returns `.Nothing` because binary reactors communicate via `call_bytes`.
+    fn call(_name: str, _args: str) -> js.Reply { .Nothing }
+    /// call_bytes forwards zero-copy binary host calls to `user_tir.wasm`'s native Wasm imports.
+    fn call_bytes(name: str, mut data: [u8]) -> u32 {
+        let nb: [u8] = name
+        RtBridge.host_call_named(nb, nb.len().to_u32(), mut data, data.len().to_u32())
+    }
+    /// call_aot dispatches native scalar TIR functions to `user_tir.wasm`.
+    fn call_aot(slot: u32, argc: u32, a0: f64, a1: f64, a2: f64, a3: f64) -> f64 {
+        RtBridge.call_aot(slot, argc, a0, a1, a2, a3)
+    }
+    /// call_aot_bytes dispatches native zero-copy `Uint8Array` TIR functions to `user_tir.wasm`.
+    fn call_aot_bytes(slot: u32, mut buf: [u8], argc: u32, a0: f64, a1: f64) -> f64 {
+        RtBridge.call_aot_bytes(slot, mut buf, buf.len().to_u32(), argc, a0, a1)
+    }
+    /// call_aot_f64s dispatches native flattened-struct TIR functions to `user_tir.wasm`.
+    fn call_aot_f64s(slot: u32, args: [f64]) -> f64 {
+        RtBridge.call_aot_f64s(slot, args, args.len().to_u32())
+    }
+}
+
+/// read_u16_le reads an unsigned 16-bit little-endian integer from `buf` at `pos` and advances `pos`.
+priv fn read_u16_le(buf: [u8], mut pos: u64) -> u32 {
+    // Decode two little-endian bytes when within bounds.
+    if pos + 2 > buf.len() { return 0u32 }
+    let lo = buf[pos].to_u32()
+    let hi = buf[pos + 1].to_u32()
+    pos += 2
+    lo | (hi << 8u32)
+}
+
+/// read_u8_at reads one unsigned byte from `buf` at `pos` and advances `pos`.
+priv fn read_u8_at(buf: [u8], mut pos: u64) -> u8 {
+    if pos >= buf.len() { return 0u8 }
+    let v = buf[pos]
+    pos += 1
+    v
+}
+
+/// read_str_le reads a `u16`-length-prefixed UTF-8 string from `buf` at `pos` and advances `pos`.
+priv fn read_str_le(buf: [u8], mut pos: u64) -> str {
+    // Read `u16` byte length and decode the following UTF-8 slice.
+    let n = read_u16_le(buf, mut pos).to_u64()
+    if pos + n > buf.len() { return "" }
+    let slice = buf[pos..pos + n]
+    pos += n
+    (try str.from_utf8(slice.to_vec())).ok() ?? ""
+}
+
+/// load_bytecode copies the packed bytecode payload out of `user_tir.wasm`.
+priv fn load_bytecode() -> Vec<u8> needs { RtBridge } {
+    // Allocate a zeroed buffer of exact bytecode length and copy via `aot.bytecode_copy`.
+    let n = RtBridge.bytecode_len().to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0u8) }
+    if n > 0 { RtBridge.bytecode_copy(mut out, n.to_u32()) }
+    out
+}
+
+/// load_meta copies the compact metadata payload out of `user_tir.wasm`.
+priv fn load_meta() -> Vec<u8> needs { RtBridge } {
+    // Allocate a zeroed buffer of exact metadata length and copy via `aot.meta_copy`.
+    let n = RtBridge.meta_len().to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0u8) }
+    if n > 0 { RtBridge.meta_copy(mut out, n.to_u32()) }
+    out
+}
+
+/// bind_native_entries parses native-function descriptors from `meta[pos..]` and binds them on `rt`.
+priv fn bind_native_entries(mut rt: js.AotRuntime, meta: [u8], mut pos: u64) {
+    // Read native count and register each scalar, bytes, or struct native slot.
+    let n_natives = read_u16_le(meta, mut pos).to_u64()
+    for _ in 0..n_natives {
+        let fname = read_str_le(meta, mut pos)
+        let slot = read_u16_le(meta, mut pos)
+        let argc = read_u8_at(meta, mut pos).to_u32()
+        let ret_kind = read_u8_at(meta, mut pos)
+        let call_kind = read_u8_at(meta, mut pos)
+        if call_kind == 2u8 {
+            let n_params = read_u8_at(meta, mut pos).to_u64()
+            let specs: Vec<Vec<str>> = []
+            for _ in 0..n_params {
+                let nf = read_u8_at(meta, mut pos).to_u64()
+                let fields: Vec<str> = []
+                for _ in 0..nf { fields.push(read_str_le(meta, mut pos)) }
+                specs.push(move fields)
+            }
+            let _ = rt.bind_aot_struct(fname, slot, ret_kind, specs)
+        } else {
+            let _ = rt.bind_aot_kind(fname, slot, argc, ret_kind, call_kind)
+        }
+    }
+}
+
+/// ensure_reactor lazily initializes `AotRuntime`, runs packed bytecode, binds natives, and caches exports.
+priv fn ensure_reactor() -> u64 needs { RtBridge } {
+    // Return cached handle if already initialized.
+    let h = RtBridge.reactor_get()
+    if h != 0u64 { return h }
+
+    // Create full `AotRuntime` and register all ambient host bytes imports from `meta`.
+    let rt = js.AotRuntime.new(js.Limits {})
+    let meta = load_meta()
+    let pos: u64 = 0
+    let n_imports = read_u16_le(meta, mut pos).to_u64()
+    for i in 0..n_imports {
+        let iname = read_str_le(meta, mut pos)
+        let arity = read_u8_at(meta, mut pos)
+        let nb: [u8] = iname
+        RtBridge.register_import(i.to_u32(), nb, nb.len().to_u32())
+        rt.define_bytes_fn(iname, arity)
+    }
+
+    // Parse export names before executing bytecode so `pos` advances to native descriptors.
+    let n_exports = read_u16_le(meta, mut pos).to_u64()
+    let export_names: Vec<str> = []
+    for _ in 0..n_exports { export_names.push(read_str_le(meta, mut pos)) }
+
+    // Execute packed module top-level code under `ReactorHost` and bind native TIR functions.
+    let bc = load_bytecode()
+    provide { ReactorHost } { let _ = rt.run_packed(bc) }
+    bind_native_entries(mut rt, meta, mut pos)
+
+    // Resolve and root every exported JS function handle, then store boxed `ReactorState`.
+    let exports: Vec<js.Value> = []
+    for en in export_names {
+        let fv = provide { ReactorHost } { rt.lookup_global(en) }
+        exports.push(fv)
+    }
+    let nh = std.hot.box_new<ReactorState>(ReactorState { rt: move rt, reply: [], exports: move exports })
+    RtBridge.reactor_set(nh)
+    nh
+}
+
+/// bloodjs_initialize is the Wasm reactor `_initialize` entrypoint.
+@export("_initialize")
+pub fn bloodjs_initialize() {
+    provide { RtBridge } { let _ = ensure_reactor() }
+}
+
+/// bloodjs_rt_run initializes and runs a non-reactor dynamic script, returning `0`.
+@export("__bloodjs_rt_run")
+pub fn bloodjs_rt_run() -> i64 {
+    provide { RtBridge } { let _ = ensure_reactor() }
+    0i64
+}
+
+/// bloodjs_rt_call_export invokes cached export `export_idx` with `size` and returns `(addr << 32) | len`.
+@export("__bloodjs_rt_call_export")
+pub fn bloodjs_rt_call_export(export_idx: u32, size: u32) -> u64 {
+    provide { RtBridge } {
+        // Take the boxed `ReactorState` and guard its return with `defer`.
+        let h = ensure_reactor()
+        let .Some(s) = std.hot.try_box_take<ReactorState>(h) else { return 0u64 }
+        defer { std.hot.box_put<ReactorState>(h, move s) }
+        if export_idx.to_u64() >= s.exports.len() { return 0u64 }
+
+        // Invoke the cached JS export and copy its returned `Uint8Array` into `s.reply`.
+        let mark = s.rt.root_mark()
+        let fv = s.exports[export_idx.to_u64()]
+        provide { ReactorHost } {
+            let res = s.rt.call_value(fv, [.Num(size.to_f64())])
+            if res is .Some(rv) {
+                if !s.rt.read_bytes_into(rv, mut s.reply) { s.reply.clear() }
+            } else {
+                s.reply.clear()
+            }
+        }
+
+        // Release per-call GC roots and return packed `(addr << 32) | len`.
+        s.rt.root_release(mark)
+        let n = s.reply.len().to_u32()
+        if n == 0u32 { return 0u64 }
+        let addr = RtBridge.bytes_addr(s.reply)
+        (addr.to_u64() << 32u64) | n.to_u64()
+    }
+}

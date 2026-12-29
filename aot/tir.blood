@@ -1060,6 +1060,7 @@ priv fn expr_pure_native(m: TirModule, eid: TirExprId, ok: [bool]) -> bool {
     if !(e.ty == T_F64 || e.ty == T_I32 || e.ty == T_BOOL || is_f64_copy_struct(m, e.ty)) { return false }
     match e.kind {
         .Num(_) | .Int(_) | .Bool(_) | .Var(_) => true
+        .ToF64(arg) | .ToI32(arg) => expr_pure_native(m, arg, ok)
         .FieldGet { obj, .. } => is_f64_copy_struct(m, m.exprs[obj.at].ty) && expr_pure_native(m, obj, ok)
         .NewStruct { fields, .. } => {
             if !is_f64_copy_struct(m, e.ty) { return false }

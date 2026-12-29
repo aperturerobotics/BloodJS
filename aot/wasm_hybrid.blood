@@ -1,0 +1,1501 @@
+/// Direct hybrid WebAssembly user-module emitter (`user_tir.wasm`, `caps: []`).
+/// Emits a merge-ready Wasm32 module that imports `"rt" "memory"` and `"rt"` reactor hooks,
+/// stores precompiled bytecode and compact metadata in passive bulk-memory segments (`memory.init`),
+/// declares native Wasm host imports directly (eliminating `reactor.c` and `clang`), and compiles
+/// pure-typed native helper functions to register-only Wasm with O(1) `br_table` dispatchers.
+namespace js
+
+/// HybridUserWasmOutput holds the emitted `user_tir.wasm` bytes and diagnostic counters.
+pub struct HybridUserWasmOutput {
+    /// bytes is the complete, valid `user_tir.wasm` binary ready for `wasm-merge` with `bloodjs-rt.wasm`.
+    pub bytes: Vec<u8>
+    /// imports_count is the number of ambient host imports emitted directly as Wasm imports.
+    pub imports_count: u64
+    /// exports_count is the number of prefixed reactor export wrappers emitted.
+    pub exports_count: u64
+    /// native_count is the number of native TIR functions compiled directly to Wasm.
+    pub native_count: u64
+    /// bytecode_bytes is the byte length of the embedded passive packed-bytecode segment.
+    pub bytecode_bytes: u64
+    /// opt_stats records TIR optimization pass counts when enabled.
+    pub opt_stats: TirOptStats
+}
+
+/// HybridNativeSlot describes one native-eligible function compiled inside `user_tir.wasm`.
+@derive(Copy)
+priv struct HybridNativeSlot {
+    /// tir_idx indexes into `TirModule.funcs`.
+    priv tir_idx: u32
+    /// slot is the dense AOT dispatch slot index bound on `AotRuntime`.
+    priv slot: u32
+    /// wasm_fn_idx is the local Wasm function index in `user_tir.wasm`.
+    priv wasm_fn_idx: u32
+    /// call_kind is `0` (scalar), `1` (leading zero-copy `Uint8Array`), or `2` (flattened `Copy` structs).
+    priv call_kind: u8
+    /// ret_kind is `0` (`f64`), `1` (`bool`), `2` (`void`), or `3` (`i32`).
+    priv ret_kind: u8
+}
+
+/// HybridFnEmit tracks Wasm local bindings inside one native hybrid function body.
+priv struct HybridFnEmit {
+    /// w accumulates encoded Wasm instructions.
+    priv w: WasmBody
+    /// param_count is the number of flattened Wasm parameter locals (`0..param_count`).
+    priv param_count: u32
+    /// locals lists non-parameter Wasm local types.
+    priv locals: Vec<u8>
+    /// scalar_vars maps scalar TIR variable names to `(wasm_local_idx, tir_type)`.
+    priv scalar_vars: Map<str, (u32, TirTypeId)>
+    /// bytes_vars maps `Uint8Array` TIR parameter names to `(ptr_local, len_local)`.
+    priv bytes_vars: Map<str, (u32, u32)>
+    /// struct_vars maps `Copy`-struct TIR variable names to `(struct_id, field_f64_locals)`.
+    priv struct_vars: Map<str, (u32, Vec<u32>)>
+    /// block_depth tracks active Wasm control blocks.
+    priv block_depth: u32
+    /// loop_stack holds `(break_depth, continue_depth)` pairs for enclosing loops.
+    priv loop_stack: Vec<(u32, u32)>
+    /// ret_ty is the enclosing function's TIR return type.
+    priv ret_ty: TirTypeId
+    /// sin_fn is the optional pure-Wasm `$js_sin` helper index.
+    priv sin_fn: Option<u32>
+    /// cos_fn is the optional pure-Wasm `$js_cos` helper index.
+    priv cos_fn: Option<u32>
+    /// native_wasm_by_tir maps `TirModule.funcs` indices to local Wasm function indices.
+    priv native_wasm_by_tir: Map<u32, u32>
+}
+
+/// compile_to_hybrid_user_wasm parses, lowers, compiles bytecode, and emits `user_tir.wasm` (`caps: []`).
+pub fn compile_to_hybrid_user_wasm(
+    source: str, is_module: bool, opts: DirectWasmOptions
+) -> HybridUserWasmOutput fails { SyntaxError } {
+    // Parse typed AST, lower to TIR, and precompile module bytecode.
+    let ast = parse_typed(source, MAX_NESTING, is_module)?
+    let tir = lower_tir(ast)
+    let compiled = compile_ts(source, MAX_NESTING.to_u64() * 8192, is_module)?
+    let packed = pack_module(compiled)
+    emit_hybrid_user_wasm(move tir, packed, opts)
+}
+
+/// emit_hybrid_user_wasm directly encodes a merge-ready `user_tir.wasm` module from `m` and `packed`.
+pub fn emit_hybrid_user_wasm(move m: TirModule, packed: [u8], opts: DirectWasmOptions) -> HybridUserWasmOutput {
+    // Optionally run TIR optimization passes before selecting native-eligible functions.
+    let (tir, opt_stats) = if opts.run_tir_opt {
+        optimize_tir_with_stats(move m)
+    } else {
+        (move m, TirOptStats {})
+    }
+    let native_tir_ids = filter_wasm_hybrid_natives(tir, hybrid_native_funcs(tir))
+
+    // Configure builder importing `"rt" "memory"`, `"rt"` entrypoints, and ambient host imports.
+    let b = WasmModuleBuilder.new()
+    b.set_import_memory("rt", "memory", 1u32)
+    let rt_call_ty = b.add_type([WASM_I32, WASM_I32], [WASM_I64])
+    let rt_call_fn = b.add_import_func("rt", "__bloodjs_rt_call_export", rt_call_ty)
+    let rt_run_ty = b.add_type([], [WASM_I64])
+    let rt_run_fn = b.add_import_func("rt", "__bloodjs_rt_run", rt_run_ty)
+    let imp_mod = opts.import_module ?? "env"
+    let host_imp_fns = reserve_hybrid_host_imports(mut b, tir, imp_mod)
+
+    // Emit optional pure-Wasm trig helpers only when a native hybrid function calls `sin`/`cos`.
+    let need_trig = hybrid_natives_need_trig(tir, native_tir_ids)
+    let sin_fn: Option<u32> = if need_trig { .Some(emit_rt_sin(mut b)) } else { .None }
+    let cos_fn: Option<u32> = if sin_fn is .Some(sf) { .Some(emit_rt_cos(mut b, sf)) } else { .None }
+
+    // Reserve native Wasm function indices and compile every native hybrid TIR function body.
+    let (slots, native_wasm_by_tir) = reserve_hybrid_native_slots(mut b, tir, native_tir_ids)
+    for sl in slots {
+        compile_hybrid_native_fn(mut b, tir, sl, sin_fn, cos_fn, native_wasm_by_tir)
+    }
+
+    // Collect exported JS function names and attach passive bytecode (`seg 0`) and metadata (`seg 1`).
+    let export_names = collect_export_names(tir)
+    let meta_bytes = encode_hybrid_meta(tir, export_names, slots)
+    let bc_seg = b.add_passive_data(packed)
+    let meta_seg = b.add_passive_data(meta_bytes)
+
+    // Emit all `"aot"` hooks required by `bloodjs-rt.wasm` (`bytecode_*`, `meta_*`, `host_call`, `call_aot*`).
+    emit_passive_blob_exports(mut b, "bytecode_len", "bytecode_copy", packed.len().to_u32(), bc_seg)
+    emit_passive_blob_exports(mut b, "meta_len", "meta_copy", meta_bytes.len().to_u32(), meta_seg)
+    emit_hybrid_host_call_dispatch(mut b, tir, host_imp_fns)
+    emit_hybrid_call_aot_dispatch(mut b, tir, slots)
+    emit_hybrid_call_aot_bytes_dispatch(mut b, tir, slots)
+    emit_hybrid_call_aot_f64s_dispatch(mut b, tir, slots)
+
+    // Emit prefixed reactor exports (`<prefix><en>`) or script wrapper (`run`).
+    emit_hybrid_export_wrappers(mut b, export_names, opts.export_prefix, opts.script_export, rt_call_fn, rt_run_fn)
+    HybridUserWasmOutput {
+        bytes: b.finish()
+        imports_count: tir.imports.len()
+        exports_count: export_names.len()
+        native_count: slots.len()
+        bytecode_bytes: packed.len()
+        opt_stats
+    }
+}
+
+/// collect_export_names collects the ordered list of JS export names declared in `m`.
+priv fn collect_export_names(m: TirModule) -> Vec<str> {
+    let names: Vec<str> = []
+    for f in m.funcs {
+        if f.export_name is .Some(en) { names.push(en.clone()) }
+    }
+    names
+}
+
+/// filter_wasm_hybrid_natives filters `candidates` to functions whose `Math` calls are supported directly in Wasm.
+priv fn filter_wasm_hybrid_natives(m: TirModule, candidates: [u32]) -> Vec<u32> {
+    // Keep only candidates whose bodies use inline/pure-Wasm `Math` ops and supported expressions.
+    let ok: Vec<bool> = [false for _ in 0..m.funcs.len()]
+    for fi in candidates {
+        if stmts_hybrid_wasm_ok(m, m.funcs[fi].body) { ok[fi] = true }
+    }
+
+    // Fixed-point prune any candidate calling a rejected callee.
+    let changed = true
+    while changed {
+        changed = false
+        for fi in candidates {
+            if !ok[fi] { continue }
+            if !stmts_calls_in_set(m, m.funcs[fi].body, ok) {
+                ok[fi] = false
+                changed = true
+            }
+        }
+    }
+    let out: Vec<u32> = []
+    for fi in candidates { if ok[fi] { out.push(fi) } }
+    out
+}
+
+/// stmts_hybrid_wasm_ok reports whether `stmts` uses only operations emitted by `wasm_hybrid.blood`.
+priv fn stmts_hybrid_wasm_ok(m: TirModule, stmts: [TirStmt]) -> bool {
+    for s in stmts {
+        let good = match s {
+            .Empty | .Break | .Continue => true
+            .Let { init, .. } => expr_hybrid_wasm_ok(m, init)
+            .Expr(e) => expr_hybrid_wasm_ok(m, e)
+            .Return(opt) => if opt is .Some(e) { expr_hybrid_wasm_ok(m, e) } else { true }
+            .Block(list) | .Multi(list) => stmts_hybrid_wasm_ok(m, list)
+            .If { cond, yes, no } => expr_hybrid_wasm_ok(m, cond) && stmts_hybrid_wasm_ok(m, yes) && stmts_hybrid_wasm_ok(m, no)
+            .While { cond, body } | .DoWhile { body, cond } => expr_hybrid_wasm_ok(m, cond) && stmts_hybrid_wasm_ok(m, body)
+            .For { init, cond, update, body } => {
+                stmts_hybrid_wasm_ok(m, init)
+                    && (if cond is .Some(c) { expr_hybrid_wasm_ok(m, c) } else { true })
+                    && (if update is .Some(u) { expr_hybrid_wasm_ok(m, u) } else { true })
+                    && stmts_hybrid_wasm_ok(m, body)
+            }
+            _ => false
+        }
+        if !good { return false }
+    }
+    true
+}
+
+/// expr_hybrid_wasm_ok reports whether `eid` uses only `Math` calls supported directly in pure Wasm.
+priv fn expr_hybrid_wasm_ok(m: TirModule, eid: TirExprId) -> bool {
+    match m.exprs[eid.at].kind {
+        .Num(_) | .Int(_) | .Bool(_) | .Var(_) => true
+        .Unary { arg, .. } | .Update { arg, .. } | .ToF64(arg) | .ToI32(arg) | .FieldGet { obj: arg, .. } | .Len(arg) => {
+            expr_hybrid_wasm_ok(m, arg)
+        }
+        .Binary { left, right, .. } | .Logical { left, right, .. } | .IndexGet { obj: left, idx: right }
+        | .Assign { target: left, value: right, .. } => {
+            expr_hybrid_wasm_ok(m, left) && expr_hybrid_wasm_ok(m, right)
+        }
+        .Cond { cond, yes, no } => {
+            expr_hybrid_wasm_ok(m, cond) && expr_hybrid_wasm_ok(m, yes) && expr_hybrid_wasm_ok(m, no)
+        }
+        .NewStruct { fields, .. } => {
+            for fi in fields { if !expr_hybrid_wasm_ok(m, fi.value) { return false } }
+            true
+        }
+        .Call { args, .. } => {
+            for a in args { if !expr_hybrid_wasm_ok(m, a) { return false } }
+            true
+        }
+        .MathCall { name, args } => {
+            let ok1 = args.len() == 1 && (name == "sqrt" || name == "sin" || name == "cos" || name == "round"
+                || name == "floor" || name == "ceil" || name == "abs" || name == "trunc" || name == "sign")
+            let ok2 = args.len() == 2 && (name == "min" || name == "max" || name == "imul" || name == "hypot")
+            if !ok1 && !ok2 { return false }
+            for a in args { if !expr_hybrid_wasm_ok(m, a) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// stmts_calls_in_set reports whether every `.Call` in `stmts` targets a function with `ok[id] == true`.
+priv fn stmts_calls_in_set(m: TirModule, stmts: [TirStmt], ok: [bool]) -> bool {
+    for s in stmts {
+        let good = match s {
+            .Let { init, .. } => expr_calls_in_set(m, init, ok)
+            .Expr(e) | .Return(.Some(e)) => expr_calls_in_set(m, e, ok)
+            .Block(list) | .Multi(list) => stmts_calls_in_set(m, list, ok)
+            .If { cond, yes, no } => expr_calls_in_set(m, cond, ok) && stmts_calls_in_set(m, yes, ok) && stmts_calls_in_set(m, no, ok)
+            .While { cond, body } | .DoWhile { body, cond } => expr_calls_in_set(m, cond, ok) && stmts_calls_in_set(m, body, ok)
+            .For { init, cond, update, body } => {
+                stmts_calls_in_set(m, init, ok)
+                    && (if cond is .Some(c) { expr_calls_in_set(m, c, ok) } else { true })
+                    && (if update is .Some(u) { expr_calls_in_set(m, u, ok) } else { true })
+                    && stmts_calls_in_set(m, body, ok)
+            }
+            _ => true
+        }
+        if !good { return false }
+    }
+    true
+}
+
+/// expr_calls_in_set reports whether every `.Call` in `eid` targets a function with `ok[id] == true`.
+priv fn expr_calls_in_set(m: TirModule, eid: TirExprId, ok: [bool]) -> bool {
+    match m.exprs[eid.at].kind {
+        .Unary { arg, .. } | .Update { arg, .. } | .ToF64(arg) | .ToI32(arg) | .FieldGet { obj: arg, .. } | .Len(arg) => {
+            expr_calls_in_set(m, arg, ok)
+        }
+        .Binary { left, right, .. } | .Logical { left, right, .. } | .IndexGet { obj: left, idx: right }
+        | .Assign { target: left, value: right, .. } => {
+            expr_calls_in_set(m, left, ok) && expr_calls_in_set(m, right, ok)
+        }
+        .Cond { cond, yes, no } => {
+            expr_calls_in_set(m, cond, ok) && expr_calls_in_set(m, yes, ok) && expr_calls_in_set(m, no, ok)
+        }
+        .NewStruct { fields, .. } => {
+            for fi in fields { if !expr_calls_in_set(m, fi.value, ok) { return false } }
+            true
+        }
+        .MathCall { args, .. } => {
+            for a in args { if !expr_calls_in_set(m, a, ok) { return false } }
+            true
+        }
+        .Call { func_id, args } => {
+            if func_id.to_u64() >= ok.len() || !ok[func_id] { return false }
+            for a in args { if !expr_calls_in_set(m, a, ok) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+/// hybrid_natives_need_trig reports whether any selected native function invokes `Math.sin` or `Math.cos`.
+priv fn hybrid_natives_need_trig(m: TirModule, native_ids: [u32]) -> bool {
+    for fi in native_ids {
+        if stmts_use_trig(m, m.funcs[fi].body) { return true }
+    }
+    false
+}
+
+/// stmts_use_trig reports whether `stmts` contains a `Math.sin` or `Math.cos` call.
+priv fn stmts_use_trig(m: TirModule, stmts: [TirStmt]) -> bool {
+    for s in stmts {
+        let hit = match s {
+            .Let { init, .. } => expr_uses_trig(m, init)
+            .Expr(e) | .Return(.Some(e)) => expr_uses_trig(m, e)
+            .Block(list) | .Multi(list) => stmts_use_trig(m, list)
+            .If { cond, yes, no } => expr_uses_trig(m, cond) || stmts_use_trig(m, yes) || stmts_use_trig(m, no)
+            .While { cond, body } | .DoWhile { body, cond } => expr_uses_trig(m, cond) || stmts_use_trig(m, body)
+            .For { init, cond, update, body } => {
+                stmts_use_trig(m, init)
+                    || (if cond is .Some(c) { expr_uses_trig(m, c) } else { false })
+                    || (if update is .Some(u) { expr_uses_trig(m, u) } else { false })
+                    || stmts_use_trig(m, body)
+            }
+            _ => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// expr_uses_trig reports whether `eid` contains a `Math.sin` or `Math.cos` call.
+priv fn expr_uses_trig(m: TirModule, eid: TirExprId) -> bool {
+    match m.exprs[eid.at].kind {
+        .MathCall { name, args } => {
+            if name == "sin" || name == "cos" { return true }
+            for a in args { if expr_uses_trig(m, a) { return true } }
+            false
+        }
+        .Unary { arg, .. } | .Update { arg, .. } | .ToF64(arg) | .ToI32(arg) | .FieldGet { obj: arg, .. } | .Len(arg) => {
+            expr_uses_trig(m, arg)
+        }
+        .Binary { left, right, .. } | .Logical { left, right, .. } | .IndexGet { obj: left, idx: right }
+        | .Assign { target: left, value: right, .. } => expr_uses_trig(m, left) || expr_uses_trig(m, right)
+        .Cond { cond, yes, no } => expr_uses_trig(m, cond) || expr_uses_trig(m, yes) || expr_uses_trig(m, no)
+        .NewStruct { fields, .. } => {
+            for fi in fields { if expr_uses_trig(m, fi.value) { return true } }
+            false
+        }
+        .Call { args, .. } => {
+            for a in args { if expr_uses_trig(m, a) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// reserve_hybrid_host_imports adds one native Wasm import per ambient host import in `m.imports`.
+priv fn reserve_hybrid_host_imports(mut b: WasmModuleBuilder, m: TirModule, imp_mod: str) -> Vec<u32> {
+    // Reactor ambient imports take `(ptr: i32, len: i32)` and return `i32` (or void).
+    let ids: Vec<u32> = []
+    for imp in m.imports {
+        let res: Vec<u8> = if imp.ret == T_VOID { [] } else { [WASM_I32] }
+        let ty = b.add_type([WASM_I32, WASM_I32], res)
+        ids.push(b.add_import_func(imp_mod, imp.name, ty))
+    }
+    ids
+}
+
+/// reserve_hybrid_native_slots reserves Wasm function slots for each native hybrid function.
+priv fn reserve_hybrid_native_slots(
+    mut b: WasmModuleBuilder, m: TirModule, native_ids: [u32]
+) -> (Vec<HybridNativeSlot>, Map<u32, u32>) {
+    // Classify each function into scalar (0), bytes0 (1), or struct (2) and flatten Wasm parameter types.
+    let slots: Vec<HybridNativeSlot> = []
+    let wasm_by_tir: Map<u32, u32> = Map.new()
+    for si in 0..native_ids.len() {
+        let fi = native_ids[si]
+        let f = m.funcs[fi]
+        let is_bytes0 = f.params.len() > 0 && f.params[0].ty == T_BYTES
+        let has_struct = false
+        let wparams: Vec<u8> = []
+        for pi in 0..f.params.len() {
+            let pty = f.params[pi].ty
+            if pi == 0 && is_bytes0 {
+                wparams.push(WASM_I32)
+                wparams.push(WASM_I32)
+            } else if is_f64_copy_struct(m, pty) {
+                has_struct = true
+                if m.types[pty.at] is .Struct(sid) {
+                    for _ in 0..m.structs[sid].fields.len() { wparams.push(WASM_F64) }
+                }
+            } else {
+                wparams.push(wasm_val_type(m, pty))
+            }
+        }
+        let wret: Vec<u8> = if f.ret == T_VOID { [] } else { [wasm_val_type(m, f.ret)] }
+        let ty = b.add_type(wparams, wret)
+        let wfn = b.reserve_func(ty)
+        let call_kind: u8 = if has_struct { 2u8 } else if is_bytes0 { 1u8 } else { 0u8 }
+        let ret_kind: u8 = if f.ret == T_BOOL { 1u8 } else if f.ret == T_VOID { 2u8 } else if f.ret == T_I32 { 3u8 } else { 0u8 }
+        slots.push(HybridNativeSlot { tir_idx: fi, slot: si.to_u32(), wasm_fn_idx: wfn, call_kind, ret_kind })
+        wasm_by_tir.insert(fi, wfn)
+    }
+    (slots, wasm_by_tir)
+}
+
+/// push_u16_le appends an unsigned 16-bit little-endian value to `out`.
+priv fn push_u16_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+}
+
+/// push_str_le appends a `u16`-length-prefixed UTF-8 string to `out`.
+priv fn push_str_le(mut out: Vec<u8>, s: str) {
+    let raw: [u8] = s
+    push_u16_le(mut out, raw.len().to_u32())
+    for c in raw { out.push(c) }
+}
+
+/// encode_hybrid_meta serializes imports, exports, and native bindings for `bloodjs-rt.wasm`.
+priv fn encode_hybrid_meta(m: TirModule, export_names: [str], slots: [HybridNativeSlot]) -> Vec<u8> {
+    // Encode ambient host import names and arities.
+    let out: Vec<u8> = []
+    push_u16_le(mut out, m.imports.len().to_u32())
+    for imp in m.imports {
+        push_str_le(mut out, imp.name)
+        out.push(imp.params.len().to_u8())
+    }
+
+    // Encode exported JS function names.
+    push_u16_le(mut out, export_names.len().to_u32())
+    for en in export_names { push_str_le(mut out, en) }
+
+    // Encode native TIR function descriptors (`slot`, `argc`, `ret_kind`, `call_kind`, and struct field specs).
+    push_u16_le(mut out, slots.len().to_u32())
+    for sl in slots {
+        let f = m.funcs[sl.tir_idx]
+        push_str_le(mut out, f.name)
+        push_u16_le(mut out, sl.slot)
+        out.push(f.params.len().to_u8())
+        out.push(sl.ret_kind)
+        out.push(sl.call_kind)
+        if sl.call_kind == 2u8 {
+            out.push(f.params.len().to_u8())
+            for p in f.params {
+                if is_f64_copy_struct(m, p.ty) && m.types[p.ty.at] is .Struct(sid) {
+                    let s = m.structs[sid]
+                    out.push(s.fields.len().to_u8())
+                    for sf in s.fields { push_str_le(mut out, sf.name) }
+                } else {
+                    out.push(0u8)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// emit_passive_blob_exports emits `<len_name>() -> i32` and `<copy_name>(dst, len)` using `memory.init seg_idx`.
+priv fn emit_passive_blob_exports(mut b: WasmModuleBuilder, len_name: str, copy_name: str, byte_len: u32, seg_idx: u32) {
+    // Emit length accessor.
+    let len_ty = b.add_type([], [WASM_I32])
+    let lw = WasmBody.new()
+    lw.i32_const(byte_len.to_i32())
+    let lfn = b.add_func(len_ty, [], move lw.buf)
+    b.add_export(len_name, WASM_EXPORT_FUNC, lfn)
+
+    // Emit passive `memory.init` copy accessor.
+    let cp_ty = b.add_type([WASM_I32, WASM_I32], [])
+    let cw = WasmBody.new()
+    cw.local_get(0u32)
+    cw.i32_const(0i32)
+    cw.local_get(1u32)
+    cw.memory_init(seg_idx)
+    let cfn = b.add_func(cp_ty, [], move cw.buf)
+    b.add_export(copy_name, WASM_EXPORT_FUNC, cfn)
+}
+
+/// emit_hybrid_host_call_dispatch emits `"aot" "host_call"(idx, ptr, len) -> i32` using `br_table`.
+priv fn emit_hybrid_host_call_dispatch(mut b: WasmModuleBuilder, m: TirModule, host_imp_fns: [u32]) {
+    // Return `0` immediately when no ambient host imports are declared.
+    let ty = b.add_type([WASM_I32, WASM_I32, WASM_I32], [WASM_I32])
+    let w = WasmBody.new()
+    let n = host_imp_fns.len()
+    if n == 0 {
+        w.i32_const(0i32)
+        let f = b.add_func(ty, [], move w.buf)
+        b.add_export("host_call", WASM_EXPORT_FUNC, f)
+        return
+    }
+
+    // Emit nested blocks + O(1) `br_table` dispatching `idx in 0..n` to native Wasm imports.
+    for _ in 0..(n + 1) { w.block(WASM_VOID) }
+    w.local_get(0u32)
+    let targets: Vec<u32> = [i.to_u32() for i in 0..n]
+    w.br_table(targets, n.to_u32())
+    for i in 0..n {
+        w.end_op()
+        w.local_get(1u32)
+        w.local_get(2u32)
+        w.call(host_imp_fns[i])
+        if m.imports[i].ret == T_VOID { w.i32_const(0i32) }
+        w.ret()
+    }
+
+    // Close default arm returning `0` and export as `"host_call"`.
+    w.end_op()
+    w.i32_const(0i32)
+    let f = b.add_func(ty, [], move w.buf)
+    b.add_export("host_call", WASM_EXPORT_FUNC, f)
+}
+
+/// emit_hybrid_call_aot_dispatch emits `"aot" "call_aot"(slot, argc, a0..a3) -> f64` via `br_table`.
+priv fn emit_hybrid_call_aot_dispatch(mut b: WasmModuleBuilder, m: TirModule, slots: [HybridNativeSlot]) {
+    // Collect scalar (`call_kind == 0`) slots.
+    let ty = b.add_type([WASM_I32, WASM_I32, WASM_F64, WASM_F64, WASM_F64, WASM_F64], [WASM_F64])
+    let w = WasmBody.new()
+    let scalar_slots: Vec<HybridNativeSlot> = []
+    for sl in slots { if sl.call_kind == 0u8 { scalar_slots.push(sl) } }
+    if scalar_slots.len() == 0 {
+        w.f64_const(0.0)
+        let f = b.add_func(ty, [], move w.buf)
+        b.add_export("call_aot", WASM_EXPORT_FUNC, f)
+        return
+    }
+
+    // Dispatch on `slot` via O(1) `br_table` indexed across `0..slots.len()`.
+    let total = slots.len()
+    let arm_for_slot: Vec<u32> = [scalar_slots.len().to_u32() for _ in 0..total]
+    for ai in 0..scalar_slots.len() { arm_for_slot[scalar_slots[ai].slot.to_u64()] = ai.to_u32() }
+    for _ in 0..(scalar_slots.len() + 1) { w.block(WASM_VOID) }
+    w.local_get(0u32)
+    w.br_table(arm_for_slot, scalar_slots.len().to_u32())
+
+    // Emit each scalar native call arm, coercing parameter and return types to `f64`.
+    for sl in scalar_slots {
+        w.end_op()
+        let f = m.funcs[sl.tir_idx]
+        for pi in 0..f.params.len() {
+            w.local_get(2u32 + pi.to_u32())
+            if f.params[pi].ty == T_I32 { emit_js_to_i32_top(mut w) }
+            else if f.params[pi].ty == T_BOOL { w.f64_const(0.0); w.emit(0x62u8) }
+        }
+        w.call(sl.wasm_fn_idx)
+        emit_hybrid_box_ret(mut w, f.ret)
+        w.ret()
+    }
+    w.end_op()
+    w.f64_const(0.0)
+    let fn_idx = b.add_func(ty, [], move w.buf)
+    b.add_export("call_aot", WASM_EXPORT_FUNC, fn_idx)
+}
+
+/// emit_hybrid_call_aot_bytes_dispatch emits `"aot" "call_aot_bytes"(slot, ptr, len, argc, a0, a1) -> f64`.
+priv fn emit_hybrid_call_aot_bytes_dispatch(mut b: WasmModuleBuilder, m: TirModule, slots: [HybridNativeSlot]) {
+    // Collect leading-bytes (`call_kind == 1`) slots.
+    let ty = b.add_type([WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_F64, WASM_F64], [WASM_F64])
+    let w = WasmBody.new()
+    let byte_slots: Vec<HybridNativeSlot> = []
+    for sl in slots { if sl.call_kind == 1u8 { byte_slots.push(sl) } }
+    if byte_slots.len() == 0 {
+        w.f64_const(0.0)
+        let f = b.add_func(ty, [], move w.buf)
+        b.add_export("call_aot_bytes", WASM_EXPORT_FUNC, f)
+        return
+    }
+
+    // Dispatch on `slot` via O(1) `br_table` passing `(ptr, len)` plus trailing scalar params.
+    let total = slots.len()
+    let arm_for_slot: Vec<u32> = [byte_slots.len().to_u32() for _ in 0..total]
+    for ai in 0..byte_slots.len() { arm_for_slot[byte_slots[ai].slot.to_u64()] = ai.to_u32() }
+    for _ in 0..(byte_slots.len() + 1) { w.block(WASM_VOID) }
+    w.local_get(0u32)
+    w.br_table(arm_for_slot, byte_slots.len().to_u32())
+
+    // Emit each zero-copy bytes native call arm.
+    for sl in byte_slots {
+        w.end_op()
+        let f = m.funcs[sl.tir_idx]
+        w.local_get(1u32)
+        w.local_get(2u32)
+        for pi in 1..f.params.len() {
+            w.local_get(4u32 + (pi - 1).to_u32())
+            if f.params[pi].ty == T_I32 { emit_js_to_i32_top(mut w) }
+            else if f.params[pi].ty == T_BOOL { w.f64_const(0.0); w.emit(0x62u8) }
+        }
+        w.call(sl.wasm_fn_idx)
+        emit_hybrid_box_ret(mut w, f.ret)
+        w.ret()
+    }
+    w.end_op()
+    w.f64_const(0.0)
+    let fn_idx = b.add_func(ty, [], move w.buf)
+    b.add_export("call_aot_bytes", WASM_EXPORT_FUNC, fn_idx)
+}
+
+/// emit_hybrid_call_aot_f64s_dispatch emits `"aot" "call_aot_f64s"(slot, args_ptr, count) -> f64`.
+priv fn emit_hybrid_call_aot_f64s_dispatch(mut b: WasmModuleBuilder, m: TirModule, slots: [HybridNativeSlot]) {
+    // Collect flattened-struct (`call_kind == 2`) slots.
+    let ty = b.add_type([WASM_I32, WASM_I32, WASM_I32], [WASM_F64])
+    let w = WasmBody.new()
+    let struct_slots: Vec<HybridNativeSlot> = []
+    for sl in slots { if sl.call_kind == 2u8 { struct_slots.push(sl) } }
+    if struct_slots.len() == 0 {
+        w.f64_const(0.0)
+        let f = b.add_func(ty, [], move w.buf)
+        b.add_export("call_aot_f64s", WASM_EXPORT_FUNC, f)
+        return
+    }
+
+    // Dispatch on `slot` via O(1) `br_table` loading flattened `f64` fields from `args_ptr`.
+    let total = slots.len()
+    let arm_for_slot: Vec<u32> = [struct_slots.len().to_u32() for _ in 0..total]
+    for ai in 0..struct_slots.len() { arm_for_slot[struct_slots[ai].slot.to_u64()] = ai.to_u32() }
+    for _ in 0..(struct_slots.len() + 1) { w.block(WASM_VOID) }
+    w.local_get(0u32)
+    w.br_table(arm_for_slot, struct_slots.len().to_u32())
+
+    // Emit each flattened-struct native call arm.
+    for sl in struct_slots {
+        w.end_op()
+        let f = m.funcs[sl.tir_idx]
+        let flat_i: u32 = 0u32
+        for p in f.params {
+            if is_f64_copy_struct(m, p.ty) && m.types[p.ty.at] is .Struct(sid) {
+                for _ in 0..m.structs[sid].fields.len() {
+                    w.local_get(1u32)
+                    w.f64_load(flat_i * 8u32)
+                    flat_i += 1u32
+                }
+            } else {
+                w.local_get(1u32)
+                w.f64_load(flat_i * 8u32)
+                if p.ty == T_I32 { emit_js_to_i32_top(mut w) }
+                else if p.ty == T_BOOL { w.f64_const(0.0); w.emit(0x62u8) }
+                flat_i += 1u32
+            }
+        }
+        w.call(sl.wasm_fn_idx)
+        emit_hybrid_box_ret(mut w, f.ret)
+        w.ret()
+    }
+    w.end_op()
+    w.f64_const(0.0)
+    let fn_idx = b.add_func(ty, [], move w.buf)
+    b.add_export("call_aot_f64s", WASM_EXPORT_FUNC, fn_idx)
+}
+
+/// emit_hybrid_box_ret normalizes a native function's return value to `f64` for the `Host.call_aot*` ABI.
+priv fn emit_hybrid_box_ret(mut w: WasmBody, ret_ty: TirTypeId) {
+    if ret_ty == T_VOID { w.f64_const(0.0) }
+    else if ret_ty == T_I32 || ret_ty == T_BOOL { w.emit(0xB7u8) }
+}
+
+/// emit_hybrid_export_wrappers emits `<prefix><en>(size: i32) -> i64` wrappers (or script `run()`).
+priv fn emit_hybrid_export_wrappers(
+    mut b: WasmModuleBuilder, export_names: [str], export_prefix: str, script_export: Option<str>, rt_call_fn: u32, rt_run_fn: u32
+) {
+    // Emit one 3-instruction wrapper per exported reactor function.
+    let exp_ty = b.add_type([WASM_I32], [WASM_I64])
+    for ei in 0..export_names.len() {
+        let w = WasmBody.new()
+        w.i32_const(ei.to_i32())
+        w.local_get(0u32)
+        w.call(rt_call_fn)
+        let f = b.add_func(exp_ty, [], move w.buf)
+        b.add_export("$export_prefix${export_names[ei]}", WASM_EXPORT_FUNC, f)
+    }
+
+    // For non-reactor dynamic scripts, emit `<script_export>() -> i64` calling `rt.__bloodjs_rt_run`.
+    if export_names.len() == 0 {
+        if script_export is .Some(se) {
+            let run_ty = b.add_type([], [WASM_I64])
+            let w = WasmBody.new()
+            w.call(rt_run_fn)
+            let f = b.add_func(run_ty, [], move w.buf)
+            b.add_export(se, WASM_EXPORT_FUNC, f)
+        }
+    }
+}
+
+/// hybrid_alloc_local allocates one Wasm local inside `fe` and returns its local index.
+priv fn hybrid_alloc_local(mut fe: HybridFnEmit, val_type: u8) -> u32 {
+    let idx = fe.param_count + fe.locals.len().to_u32()
+    fe.locals.push(val_type)
+    idx
+}
+
+/// compile_hybrid_native_fn lowers one native hybrid function body into pure register-only Wasm.
+priv fn compile_hybrid_native_fn(
+    mut b: WasmModuleBuilder, m: TirModule, sl: HybridNativeSlot,
+    sin_fn: Option<u32>, cos_fn: Option<u32>, native_wasm_by_tir: Map<u32, u32>
+) {
+    // Bind scalar, `(ptr, len)` bytes0, and scalarized `Copy`-struct parameters to Wasm locals.
+    let f = m.funcs[sl.tir_idx]
+    let scalar_vars: Map<str, (u32, TirTypeId)> = Map.new()
+    let bytes_vars: Map<str, (u32, u32)> = Map.new()
+    let struct_vars: Map<str, (u32, Vec<u32>)> = Map.new()
+    let p_idx: u32 = 0u32
+    let is_bytes0 = f.params.len() > 0 && f.params[0].ty == T_BYTES
+
+    // Walk parameters in order, allocating flat Wasm local indices for each parameter kind.
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        if pi == 0 && is_bytes0 {
+            bytes_vars.insert(p.name.clone(), (p_idx, p_idx + 1u32))
+            p_idx += 2u32
+        } else if is_f64_copy_struct(m, p.ty) && m.types[p.ty.at] is .Struct(sid) {
+            let flocs: Vec<u32> = []
+            for _ in 0..m.structs[sid].fields.len() {
+                flocs.push(p_idx)
+                p_idx += 1u32
+            }
+            struct_vars.insert(p.name.clone(), (sid, move flocs))
+        } else {
+            scalar_vars.insert(p.name.clone(), (p_idx, p.ty))
+            p_idx += 1u32
+        }
+    }
+
+    // Lower function statements and attach fallback return value.
+    let fe = HybridFnEmit {
+        w: WasmBody.new(), param_count: p_idx, locals: [], scalar_vars: move scalar_vars
+        bytes_vars: move bytes_vars, struct_vars: move struct_vars
+        block_depth: 0u32, loop_stack: [], ret_ty: f.ret, sin_fn, cos_fn
+        native_wasm_by_tir: native_wasm_by_tir.clone()
+    }
+    emit_hn_stmts(mut fe, m, f.body)
+    if f.ret != T_VOID { emit_zero_value(mut fe.w, m, f.ret) }
+    b.set_func_body(sl.wasm_fn_idx, move fe.locals, move fe.w.buf)
+}
+
+/// emit_hn_stmts lowers a slice of [[TirStmt]] inside a native hybrid function.
+priv fn emit_hn_stmts(mut fe: HybridFnEmit, m: TirModule, stmts: [TirStmt]) {
+    for s in stmts { emit_hn_stmt(mut fe, m, s) }
+}
+
+/// emit_hn_stmt lowers one [[TirStmt]] inside a native hybrid function.
+priv fn emit_hn_stmt(mut fe: HybridFnEmit, m: TirModule, st: TirStmt) {
+    match st {
+        .Empty => {}
+        .Let { name, ty, init } => emit_hn_let(mut fe, m, name, ty, init)
+        .Expr(eid) => emit_hn_expr_stmt(mut fe, m, eid)
+        .Return(opt) => {
+            if opt is .Some(eid) && fe.ret_ty != T_VOID { emit_hn_expr_as(mut fe, m, eid, fe.ret_ty) }
+            fe.w.ret()
+        }
+        .Break => {
+            if fe.loop_stack.len() > 0 {
+                let target = fe.loop_stack[fe.loop_stack.len() - 1].0
+                fe.w.br(fe.block_depth - target)
+            }
+        }
+        .Continue => {
+            if fe.loop_stack.len() > 0 {
+                let target = fe.loop_stack[fe.loop_stack.len() - 1].1
+                fe.w.br(fe.block_depth - target)
+            }
+        }
+        .Block(list) | .Multi(list) => emit_hn_stmts(mut fe, m, list)
+        .If { cond, yes, no } => emit_hn_if(mut fe, m, cond, yes, no)
+        .While { cond, body } => emit_hn_while(mut fe, m, cond, body)
+        .DoWhile { body, cond } => emit_hn_dowhile(mut fe, m, body, cond)
+        .For { init, cond, update, body } => emit_hn_for(mut fe, m, init, cond, update, body)
+        _ => {}
+    }
+}
+
+/// emit_hn_let binds a scalar or scalarized `Copy`-struct local variable.
+priv fn emit_hn_let(mut fe: HybridFnEmit, m: TirModule, name: str, ty: TirTypeId, init: TirExprId) {
+    // Handle scalarized `Copy`-struct locals (zero heap allocation).
+    if is_f64_copy_struct(m, ty) && m.types[ty.at] is .Struct(sid) {
+        let flocs: Vec<u32> = [hybrid_alloc_local(mut fe, WASM_F64) for _ in 0..m.structs[sid].fields.len()]
+        emit_hn_struct_into(mut fe, m, sid, init, flocs)
+        fe.struct_vars.insert(name.clone(), (sid, move flocs))
+        return
+    }
+
+    // Handle scalar local (`f64`, `i32`, `bool`).
+    let loc = hybrid_alloc_local(mut fe, wasm_val_type(m, ty))
+    fe.scalar_vars.insert(name.clone(), (loc, ty))
+    emit_hn_expr_as(mut fe, m, init, ty)
+    fe.w.local_set(loc)
+}
+
+/// emit_hn_struct_into evaluates `eid` (a `Copy` struct value) into `dst_flocs`.
+priv fn emit_hn_struct_into(mut fe: HybridFnEmit, m: TirModule, sid: u32, eid: TirExprId, dst_flocs: [u32]) {
+    // Copy from another scalarized struct local or initialize fields directly from `NewStruct`.
+    match m.exprs[eid.at].kind {
+        .Var(v) => {
+            if fe.struct_vars.get_cloned(v) is .Some((_, src_flocs)) {
+                for i in 0..dst_flocs.len() {
+                    if i < src_flocs.len() {
+                        fe.w.local_get(src_flocs[i])
+                        fe.w.local_set(dst_flocs[i])
+                    }
+                }
+            }
+        }
+        .NewStruct { fields, .. } => {
+            let s = m.structs[sid]
+            for fi in fields {
+                for i in 0..s.fields.len() {
+                    if s.fields[i].name == fi.name && i < dst_flocs.len() {
+                        emit_hn_expr_as(mut fe, m, fi.value, T_F64)
+                        fe.w.local_set(dst_flocs[i])
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// emit_hn_expr_stmt lowers an expression statement without leaving unused values on the stack.
+priv fn emit_hn_expr_stmt(mut fe: HybridFnEmit, m: TirModule, eid: TirExprId) {
+    // Emit plain/compound assignments directly in void context, otherwise evaluate and drop.
+    let e = m.exprs[eid.at]
+    if e.kind is .Assign { op, target, value } {
+        emit_hn_assign(mut fe, m, op, target, value, e.ty, false)
+        return
+    }
+    emit_hn_expr(mut fe, m, eid)
+    if e.ty != T_VOID { fe.w.drop() }
+}
+
+/// emit_hn_if lowers `if (cond) { yes } else { no }`.
+priv fn emit_hn_if(mut fe: HybridFnEmit, m: TirModule, cond: TirExprId, yes: [TirStmt], no: [TirStmt]) {
+    // Evaluate condition and open structured Wasm `if`.
+    emit_hn_cond_i32(mut fe, m, cond)
+    fe.w.if_op(WASM_VOID)
+    fe.block_depth += 1u32
+    emit_hn_stmts(mut fe, m, yes)
+
+    // Emit optional `else` branch and close block.
+    if no.len() > 0 {
+        fe.w.else_op()
+        emit_hn_stmts(mut fe, m, no)
+    }
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_hn_while lowers `while (cond) { body }`.
+priv fn emit_hn_while(mut fe: HybridFnEmit, m: TirModule, cond: TirExprId, body: [TirStmt]) {
+    // Open `block $brk` and `loop $lp` and push labels.
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+    fe.loop_stack.push((brk_d, lp_d))
+
+    // Test condition, run body, branch back, and close loop blocks.
+    emit_hn_cond_i32(mut fe, m, cond)
+    fe.w.emit(0x45u8)
+    fe.w.br_if(fe.block_depth - brk_d)
+    emit_hn_stmts(mut fe, m, body)
+    fe.w.br(fe.block_depth - lp_d)
+    let _ = fe.loop_stack.try_pop()
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+
+    // Close break block.
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_hn_dowhile lowers `do { body } while (cond)`.
+priv fn emit_hn_dowhile(mut fe: HybridFnEmit, m: TirModule, body: [TirStmt], cond: TirExprId) {
+    // Open `block $brk`, `loop $lp`, and `block $cont`.
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+    fe.block_depth += 1u32
+    let lp_d = fe.block_depth
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+
+    // Run body inside `$cont`, test condition, and close blocks.
+    let cont_d = fe.block_depth
+    fe.loop_stack.push((brk_d, cont_d))
+    emit_hn_stmts(mut fe, m, body)
+    let _ = fe.loop_stack.try_pop()
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    emit_hn_cond_i32(mut fe, m, cond)
+    fe.w.br_if(fe.block_depth - lp_d)
+
+    // Close `loop` and `block`.
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_hn_for lowers `for (init; cond; update) { body }`.
+priv fn emit_hn_for(
+    mut fe: HybridFnEmit, m: TirModule, init: [TirStmt], cond: Option<TirExprId>, update: Option<TirExprId>, body: [TirStmt]
+) {
+    // Emit initializer and open `block $brk` and `loop $lp`.
+    let saved_scalars = fe.scalar_vars.clone()
+    let saved_structs = fe.struct_vars.clone()
+    emit_hn_stmts(mut fe, m, init)
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let brk_d = fe.block_depth
+    fe.w.loop_op(WASM_VOID)
+    fe.block_depth += 1u32
+
+    // Emit exit condition and open `block $cont` for `body`.
+    let lp_d = fe.block_depth
+    if cond is .Some(c) {
+        emit_hn_cond_i32(mut fe, m, c)
+        fe.w.emit(0x45u8)
+        fe.w.br_if(fe.block_depth - brk_d)
+    }
+    fe.w.block(WASM_VOID)
+    fe.block_depth += 1u32
+    let cont_d = fe.block_depth
+
+    // Emit loop body, `update`, backedge, and restore scopes.
+    fe.loop_stack.push((brk_d, cont_d))
+    emit_hn_stmts(mut fe, m, body)
+    let _ = fe.loop_stack.try_pop()
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    if update is .Some(u) { emit_hn_expr_stmt(mut fe, m, u) }
+    fe.w.br(fe.block_depth - lp_d)
+    fe.w.end_op()
+
+    // Close break block and restore outer variable maps.
+    fe.block_depth -= 1u32
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+    fe.scalar_vars = move saved_scalars
+    fe.struct_vars = move saved_structs
+}
+
+/// emit_hn_cond_i32 evaluates `eid` as a 0/1 `i32` condition.
+priv fn emit_hn_cond_i32(mut fe: HybridFnEmit, m: TirModule, eid: TirExprId) {
+    // Keep bitwise conditions directly in `i32`.
+    let ty = m.exprs[eid.at].ty
+    if ty == T_F64 {
+        let ek = m.exprs[eid.at].kind.clone()
+        if ek is .Binary { op, left, right } && (op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr) {
+            emit_hn_binary(mut fe, m, op, left, right, T_I32)
+            fe.w.i32_const(0i32)
+            fe.w.emit(0x47u8)
+            return
+        }
+    }
+
+    // Evaluate general condition and coerce to `0`/`1`.
+    emit_hn_expr(mut fe, m, eid)
+    if ty == T_BOOL { return }
+    if ty == T_F64 { fe.w.f64_const(0.0); fe.w.emit(0x62u8); return }
+    fe.w.i32_const(0i32)
+    fe.w.emit(0x47u8)
+}
+
+/// emit_hn_expr_as evaluates `eid` and coerces `i32`/`bool`/`f64` to `want_ty`, avoiding redundant roundtrips.
+priv fn emit_hn_expr_as(mut fe: HybridFnEmit, m: TirModule, eid: TirExprId, want_ty: TirTypeId) {
+    // Emit `i32`-native subexpressions directly when `want_ty == T_I32`.
+    let have_ty = m.exprs[eid.at].ty
+    if want_ty == T_I32 && have_ty == T_F64 {
+        match m.exprs[eid.at].kind {
+            .Num(n) => {
+                if n >= -2147483648.0 && n <= 2147483647.0 && n == n.to_i32().to_f64() {
+                    fe.w.i32_const(n.to_i32())
+                    return
+                }
+            }
+            .Binary { op, left, right } => {
+                if op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr {
+                    emit_hn_binary(mut fe, m, op, left, right, T_I32)
+                    return
+                }
+            }
+            .Unary { op: .BitNot, arg } => {
+                emit_hn_expr_as(mut fe, m, arg, T_I32)
+                fe.w.i32_const(-1i32)
+                fe.w.emit(0x73u8)
+                return
+            }
+            .IndexGet { obj, idx } => {
+                if m.exprs[obj.at].kind is .Var(v) && fe.bytes_vars.get_cloned(v) is .Some((ptr_loc, _)) {
+                    fe.w.local_get(ptr_loc)
+                    emit_hn_expr_as(mut fe, m, idx, T_I32)
+                    fe.w.emit(0x6Au8)
+                    fe.w.i32_load8_u(0u32)
+                    return
+                }
+            }
+            .Len(obj) => {
+                if m.exprs[obj.at].kind is .Var(v) && fe.bytes_vars.get_cloned(v) is .Some((_, len_loc)) {
+                    fe.w.local_get(len_loc)
+                    return
+                }
+            }
+            .ToF64(inner) => {
+                if m.exprs[inner.at].ty == T_I32 {
+                    emit_hn_expr(mut fe, m, inner)
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Evaluate general expression and convert between `i32`/`bool`/`f64` as needed.
+    emit_hn_expr(mut fe, m, eid)
+    if want_ty == T_F64 && (have_ty == T_I32 || have_ty == T_BOOL) {
+        fe.w.emit(0xB7u8)
+    } else if want_ty == T_I32 && have_ty == T_F64 {
+        emit_js_to_i32_top(mut fe.w)
+    } else if want_ty == T_BOOL && have_ty == T_F64 {
+        fe.w.f64_const(0.0)
+        fe.w.emit(0x62u8)
+    }
+}
+
+/// emit_hn_expr lowers one [[TirExpr]] inside a native hybrid function.
+priv fn emit_hn_expr(mut fe: HybridFnEmit, m: TirModule, eid: TirExprId) {
+    let e = m.exprs[eid.at]
+    let ty = e.ty
+    match e.kind {
+        .Num(n) => if ty == T_I32 { fe.w.i32_const(n.to_i32()) } else { fe.w.f64_const(n) }
+        .Int(i) => if ty == T_F64 { fe.w.f64_const(i.to_f64()) } else { fe.w.i32_const(i) }
+        .Bool(bv) => fe.w.i32_const(if bv { 1i32 } else { 0i32 })
+        .Var(v) => {
+            if fe.scalar_vars.get_cloned(v) is .Some((loc, vty)) {
+                fe.w.local_get(loc)
+                if ty == T_F64 && (vty == T_I32 || vty == T_BOOL) { fe.w.emit(0xB7u8) }
+                else if ty == T_I32 && vty == T_F64 { emit_js_to_i32_top(mut fe.w) }
+            } else {
+                emit_zero_value(mut fe.w, m, ty)
+            }
+        }
+        .ToF64(arg) => {
+            emit_hn_expr(mut fe, m, arg)
+            if m.exprs[arg.at].ty != T_F64 { fe.w.emit(0xB7u8) }
+        }
+        .ToI32(arg) => {
+            emit_hn_expr(mut fe, m, arg)
+            if m.exprs[arg.at].ty == T_F64 { emit_js_to_i32_top(mut fe.w) }
+        }
+        .Unary { op, arg } => emit_hn_unary(mut fe, m, op, arg)
+        .Binary { op, left, right } => emit_hn_binary(mut fe, m, op, left, right, ty)
+        .Logical { op, left, right } => emit_hn_logical(mut fe, m, op, left, right)
+        .Cond { cond, yes, no } => emit_hn_cond_expr(mut fe, m, cond, yes, no, ty)
+        .Update { inc, prefix, arg } => emit_hn_update(mut fe, m, inc, prefix, arg, ty)
+        .Assign { op, target, value } => emit_hn_assign(mut fe, m, op, target, value, ty, true)
+        .FieldGet { obj, struct_id, field } => emit_hn_field_get(mut fe, m, obj, struct_id, field)
+        .IndexGet { obj, idx } => emit_hn_bytes_get(mut fe, m, obj, idx, ty)
+        .Len(obj) => {
+            if m.exprs[obj.at].kind is .Var(v) && fe.bytes_vars.get_cloned(v) is .Some((_, len_loc)) {
+                fe.w.local_get(len_loc)
+                if ty == T_F64 { fe.w.emit(0xB7u8) }
+            } else {
+                emit_zero_value(mut fe.w, m, ty)
+            }
+        }
+        .Call { func_id, args } => emit_hn_call(mut fe, m, func_id, args)
+        .MathCall { name, args } => emit_hn_math(mut fe, m, name, args)
+        _ => emit_zero_value(mut fe.w, m, ty)
+    }
+}
+
+/// emit_hn_field_get reads one `f64` field from a scalarized `Copy`-struct variable or `NewStruct`.
+priv fn emit_hn_field_get(mut fe: HybridFnEmit, m: TirModule, obj: TirExprId, struct_id: u32, field: str) {
+    // Handle direct read from a scalarized struct local or inline `NewStruct` literal.
+    match m.exprs[obj.at].kind {
+        .Var(v) => {
+            if fe.struct_vars.get_cloned(v) is .Some((sid, flocs)) {
+                let s = m.structs[sid]
+                for i in 0..s.fields.len() {
+                    if s.fields[i].name == field && i < flocs.len() {
+                        fe.w.local_get(flocs[i])
+                        return
+                    }
+                }
+            }
+        }
+        .NewStruct { fields, .. } => {
+            for fi in fields {
+                if fi.name == field {
+                    emit_hn_expr_as(mut fe, m, fi.value, T_F64)
+                    return
+                }
+            }
+        }
+        _ => {}
+    }
+    let _ = struct_id
+    fe.w.f64_const(0.0)
+}
+
+/// emit_hn_bytes_get reads `buf[idx]` directly from `(ptr_loc, len_loc)` with zero-copy bounds safety.
+priv fn emit_hn_bytes_get(mut fe: HybridFnEmit, m: TirModule, obj: TirExprId, idx: TirExprId, res_ty: TirTypeId) {
+    // Load `ptr_loc + idx` unsigned byte and convert to `f64` if requested.
+    if m.exprs[obj.at].kind is .Var(v) && fe.bytes_vars.get_cloned(v) is .Some((ptr_loc, _)) {
+        fe.w.local_get(ptr_loc)
+        emit_hn_expr_as(mut fe, m, idx, T_I32)
+        fe.w.emit(0x6Au8)
+        fe.w.i32_load8_u(0u32)
+        if res_ty == T_F64 { fe.w.emit(0xB7u8) }
+        return
+    }
+    emit_zero_value(mut fe.w, m, res_ty)
+}
+
+/// emit_hn_unary lowers unary `-`, `+`, `!`, and `~`.
+priv fn emit_hn_unary(mut fe: HybridFnEmit, m: TirModule, op: UnaryOp, arg: TirExprId) {
+    let aty = m.exprs[arg.at].ty
+    match op {
+        .Neg => {
+            if aty == T_I32 {
+                fe.w.i32_const(0i32)
+                emit_hn_expr(mut fe, m, arg)
+                fe.w.emit(0x6Bu8)
+            } else {
+                emit_hn_expr_as(mut fe, m, arg, T_F64)
+                fe.w.emit(0x9Au8)
+            }
+        }
+        .Plus => emit_hn_expr_as(mut fe, m, arg, T_F64)
+        .Not => {
+            if aty == T_F64 {
+                let tmp = hybrid_alloc_local(mut fe, WASM_F64)
+                emit_hn_expr(mut fe, m, arg)
+                fe.w.local_tee(tmp)
+                fe.w.f64_const(0.0)
+                fe.w.emit(0x61u8)
+                fe.w.local_get(tmp)
+                fe.w.local_get(tmp)
+                fe.w.emit(0x62u8)
+                fe.w.emit(0x72u8)
+            } else {
+                emit_hn_expr(mut fe, m, arg)
+                fe.w.emit(0x45u8)
+            }
+        }
+        .BitNot => {
+            emit_hn_expr_as(mut fe, m, arg, T_I32)
+            fe.w.i32_const(-1i32)
+            fe.w.emit(0x73u8)
+            fe.w.emit(0xB7u8)
+        }
+        _ => emit_hn_expr(mut fe, m, arg)
+    }
+}
+
+/// emit_hn_binary lowers arithmetic, comparison, and 32-bit bitwise binary operators.
+priv fn emit_hn_binary(mut fe: HybridFnEmit, m: TirModule, op: BinaryOp, left: TirExprId, right: TirExprId, res_ty: TirTypeId) {
+    // Handle ECMAScript 32-bit bitwise ops directly in Wasm `i32`.
+    if op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr {
+        emit_hn_expr_as(mut fe, m, left, T_I32)
+        emit_hn_expr_as(mut fe, m, right, T_I32)
+        if op is .Shl | .Shr | .UShr {
+            fe.w.i32_const(31i32)
+            fe.w.emit(0x71u8)
+        }
+        match op {
+            .BitAnd => fe.w.emit(0x71u8)
+            .BitOr => fe.w.emit(0x72u8)
+            .BitXor => fe.w.emit(0x73u8)
+            .Shl => fe.w.emit(0x74u8)
+            .Shr => fe.w.emit(0x75u8)
+            .UShr => fe.w.emit(0x76u8)
+            _ => {}
+        }
+        if res_ty == T_F64 { fe.w.emit(if op == .UShr { 0xB8u8 } else { 0xB7u8 }) }
+        return
+    }
+
+    // Handle native `i32` / `bool` ops when both operands are `i32` or `bool`.
+    let lty = m.exprs[left.at].ty
+    let rty = m.exprs[right.at].ty
+    if (lty == T_I32 && rty == T_I32) || (lty == T_BOOL && rty == T_BOOL) {
+        emit_hn_expr(mut fe, m, left)
+        emit_hn_expr(mut fe, m, right)
+        match op {
+            .Add => fe.w.emit(0x6Au8)
+            .Sub => fe.w.emit(0x6Bu8)
+            .Mul => fe.w.emit(0x6Cu8)
+            .Div => fe.w.emit(0x6Du8)
+            .Mod => fe.w.emit(0x6Fu8)
+            .Lt => fe.w.emit(0x48u8)
+            .Le => fe.w.emit(0x4Cu8)
+            .Gt => fe.w.emit(0x4Au8)
+            .Ge => fe.w.emit(0x4Eu8)
+            .Eq | .StrictEq => fe.w.emit(0x46u8)
+            .Ne | .StrictNe => fe.w.emit(0x47u8)
+            _ => fe.w.emit(0x6Au8)
+        }
+        if res_ty == T_F64 { fe.w.emit(0xB7u8) }
+        return
+    }
+
+    // Handle IEEE-754 `f64` remainder `a - trunc(a / b) * b`.
+    if op == .Mod {
+        let la = hybrid_alloc_local(mut fe, WASM_F64)
+        let lb = hybrid_alloc_local(mut fe, WASM_F64)
+        let prod = hybrid_alloc_local(mut fe, WASM_F64)
+        emit_hn_expr_as(mut fe, m, left, T_F64)
+        fe.w.local_tee(la)
+        emit_hn_expr_as(mut fe, m, right, T_F64)
+        fe.w.local_tee(lb)
+        fe.w.emit(0xA3u8)
+        fe.w.emit(0x9Du8)
+        fe.w.local_get(lb)
+        fe.w.emit(0xA2u8)
+        fe.w.local_set(prod)
+        fe.w.local_get(la)
+        fe.w.local_get(prod)
+        fe.w.emit(0xA1u8)
+        return
+    }
+
+    // Standard `f64` arithmetic and comparisons.
+    emit_hn_expr_as(mut fe, m, left, T_F64)
+    emit_hn_expr_as(mut fe, m, right, T_F64)
+    match op {
+        .Add => fe.w.emit(0xA0u8)
+        .Sub => fe.w.emit(0xA1u8)
+        .Mul => fe.w.emit(0xA2u8)
+        .Div => fe.w.emit(0xA3u8)
+        .Lt => fe.w.emit(0x63u8)
+        .Le => fe.w.emit(0x65u8)
+        .Gt => fe.w.emit(0x64u8)
+        .Ge => fe.w.emit(0x66u8)
+        .Eq | .StrictEq => fe.w.emit(0x61u8)
+        .Ne | .StrictNe => fe.w.emit(0x62u8)
+        _ => fe.w.emit(0xA0u8)
+    }
+}
+
+/// emit_hn_logical lowers short-circuit `&&` and `||`.
+priv fn emit_hn_logical(mut fe: HybridFnEmit, m: TirModule, op: LogicalOp, left: TirExprId, right: TirExprId) {
+    // Evaluate `left` and branch on truthiness inside `if (result i32)`.
+    emit_hn_cond_i32(mut fe, m, left)
+    fe.w.if_op(WASM_I32)
+    fe.block_depth += 1u32
+    if op == .And {
+        emit_hn_cond_i32(mut fe, m, right)
+        fe.w.else_op()
+        fe.w.i32_const(0i32)
+    } else {
+        fe.w.i32_const(1i32)
+        fe.w.else_op()
+        emit_hn_cond_i32(mut fe, m, right)
+    }
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_hn_cond_expr lowers `cond ? yes : no`.
+priv fn emit_hn_cond_expr(
+    mut fe: HybridFnEmit, m: TirModule, cond: TirExprId, yes: TirExprId, no: TirExprId, res_ty: TirTypeId
+) {
+    // Emit typed `if`/`else`/`end` expression.
+    let bt = if res_ty == T_VOID { WASM_VOID } else { wasm_val_type(m, res_ty) }
+    emit_hn_cond_i32(mut fe, m, cond)
+    fe.w.if_op(bt)
+    fe.block_depth += 1u32
+    if res_ty == T_VOID { emit_hn_expr(mut fe, m, yes) } else { emit_hn_expr_as(mut fe, m, yes, res_ty) }
+
+    // Emit false branch and close block.
+    fe.w.else_op()
+    if res_ty == T_VOID { emit_hn_expr(mut fe, m, no) } else { emit_hn_expr_as(mut fe, m, no, res_ty) }
+    fe.w.end_op()
+    fe.block_depth -= 1u32
+}
+
+/// emit_hn_update lowers `++x`, `x++`, `--x`, `x--` on scalar locals.
+priv fn emit_hn_update(mut fe: HybridFnEmit, m: TirModule, inc: bool, prefix: bool, arg: TirExprId, res_ty: TirTypeId) {
+    // Load local, apply +/- 1, store back, and push old or updated value.
+    let .Var(v) = m.exprs[arg.at].kind else { emit_zero_value(mut fe.w, m, res_ty); return }
+    let .Some((loc, vty)) = fe.scalar_vars.get_cloned(v) else { emit_zero_value(mut fe.w, m, res_ty); return }
+    let old = hybrid_alloc_local(mut fe, wasm_val_type(m, vty))
+    fe.w.local_get(loc)
+    fe.w.local_tee(old)
+    if vty == T_I32 {
+        fe.w.i32_const(if inc { 1i32 } else { -1i32 })
+        fe.w.emit(0x6Au8)
+    } else {
+        fe.w.f64_const(if inc { 1.0 } else { -1.0 })
+        fe.w.emit(0xA0u8)
+    }
+
+    // Commit updated value and leave prefix/postfix result on stack.
+    fe.w.local_set(loc)
+    fe.w.local_get(if prefix { loc } else { old })
+}
+
+/// emit_hn_assign lowers assignments to scalar locals and `bytes0[idx]`.
+priv fn emit_hn_assign(
+    mut fe: HybridFnEmit, m: TirModule, op: AssignOp, target: TirExprId, value: TirExprId, res_ty: TirTypeId, push_val: bool
+) {
+    // Handle `bytes0[idx] = val & 255`.
+    if m.exprs[target.at].kind is .IndexGet { obj, idx } {
+        if m.exprs[obj.at].kind is .Var(v) && fe.bytes_vars.get_cloned(v) is .Some((ptr_loc, _)) {
+            let addr = hybrid_alloc_local(mut fe, WASM_I32)
+            let bv = hybrid_alloc_local(mut fe, WASM_I32)
+            fe.w.local_get(ptr_loc)
+            emit_hn_expr_as(mut fe, m, idx, T_I32)
+            fe.w.emit(0x6Au8)
+            fe.w.local_set(addr)
+            emit_hn_expr_as(mut fe, m, value, T_I32)
+            fe.w.i32_const(255i32)
+            fe.w.emit(0x71u8)
+            fe.w.local_set(bv)
+            fe.w.local_get(addr)
+            fe.w.local_get(bv)
+            fe.w.i32_store8(0u32)
+            if push_val { fe.w.local_get(bv); fe.w.emit(0xB7u8) }
+            return
+        }
+    }
+
+    // Handle scalar local assignment.
+    let .Var(v) = m.exprs[target.at].kind else {
+        if push_val { emit_zero_value(mut fe.w, m, res_ty) }
+        return
+    }
+    let .Some((loc, vty)) = fe.scalar_vars.get_cloned(v) else {
+        if push_val { emit_zero_value(mut fe.w, m, res_ty) }
+        return
+    }
+    match op {
+        .Plain => emit_hn_expr_as(mut fe, m, value, vty)
+        .Binary(bop) => {
+            fe.w.local_get(loc)
+            emit_hn_compound_rhs(mut fe, m, bop, vty, value)
+        }
+        _ => emit_hn_expr_as(mut fe, m, value, vty)
+    }
+    if push_val { fe.w.local_tee(loc) } else { fe.w.local_set(loc) }
+}
+
+/// emit_hn_compound_rhs applies compound assignment operator `op` to `(cur, value)`.
+priv fn emit_hn_compound_rhs(mut fe: HybridFnEmit, m: TirModule, op: BinaryOp, tty: TirTypeId, value: TirExprId) {
+    // Handle bitwise compound assignments in `i32`.
+    if op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr {
+        if tty == T_F64 { emit_js_to_i32_top(mut fe.w) }
+        emit_hn_expr_as(mut fe, m, value, T_I32)
+        if op is .Shl | .Shr | .UShr { fe.w.i32_const(31i32); fe.w.emit(0x71u8) }
+        match op {
+            .BitAnd => fe.w.emit(0x71u8)
+            .BitOr => fe.w.emit(0x72u8)
+            .BitXor => fe.w.emit(0x73u8)
+            .Shl => fe.w.emit(0x74u8)
+            .Shr => fe.w.emit(0x75u8)
+            .UShr => fe.w.emit(0x76u8)
+            _ => {}
+        }
+        if tty == T_F64 { fe.w.emit(if op == .UShr { 0xB8u8 } else { 0xB7u8 }) }
+        return
+    }
+
+    // Handle arithmetic compound assignments in `i32` or `f64`.
+    emit_hn_expr_as(mut fe, m, value, tty)
+    if tty == T_I32 {
+        match op {
+            .Add => fe.w.emit(0x6Au8)
+            .Sub => fe.w.emit(0x6Bu8)
+            .Mul => fe.w.emit(0x6Cu8)
+            .Div => fe.w.emit(0x6Du8)
+            _ => fe.w.emit(0x6Au8)
+        }
+    } else {
+        match op {
+            .Add => fe.w.emit(0xA0u8)
+            .Sub => fe.w.emit(0xA1u8)
+            .Mul => fe.w.emit(0xA2u8)
+            .Div => fe.w.emit(0xA3u8)
+            _ => fe.w.emit(0xA0u8)
+        }
+    }
+}
+
+/// emit_hn_call lowers a direct call to another native hybrid function inside `user_tir.wasm`.
+priv fn emit_hn_call(mut fe: HybridFnEmit, m: TirModule, func_id: u32, args: [TirExprId]) {
+    // Push flattened arguments (bytes0 `(ptr, len)`, scalarized struct fields, or scalars) and call.
+    let f = m.funcs[func_id]
+    let is_bytes0 = f.params.len() > 0 && f.params[0].ty == T_BYTES
+    for pi in 0..args.len() {
+        let want = if pi < f.params.len() { f.params[pi].ty } else { m.exprs[args[pi].at].ty }
+        if pi == 0 && is_bytes0 {
+            if m.exprs[args[0].at].kind is .Var(v) && fe.bytes_vars.get_cloned(v) is .Some((pl, ll)) {
+                fe.w.local_get(pl)
+                fe.w.local_get(ll)
+            } else {
+                fe.w.i32_const(0i32)
+                fe.w.i32_const(0i32)
+            }
+        } else if is_f64_copy_struct(m, want) && m.types[want.at] is .Struct(sid) {
+            emit_hn_push_struct_args(mut fe, m, sid, args[pi])
+        } else {
+            emit_hn_expr_as(mut fe, m, args[pi], want)
+        }
+    }
+    if fe.native_wasm_by_tir.get_cloned(func_id) is .Some(wfn) {
+        fe.w.call(wfn)
+    } else if f.ret != T_VOID {
+        emit_zero_value(mut fe.w, m, f.ret)
+    }
+}
+
+/// emit_hn_push_struct_args pushes all `f64` fields of `eid` in struct field order.
+priv fn emit_hn_push_struct_args(mut fe: HybridFnEmit, m: TirModule, sid: u32, eid: TirExprId) {
+    // Push fields from a scalarized local or directly from a `NewStruct` literal.
+    let s = m.structs[sid]
+    match m.exprs[eid.at].kind {
+        .Var(v) => {
+            if fe.struct_vars.get_cloned(v) is .Some((_, flocs)) {
+                for l in flocs { fe.w.local_get(l) }
+                return
+            }
+        }
+        .NewStruct { fields, .. } => {
+            for sf in s.fields {
+                let emitted = for fi in fields {
+                    if fi.name == sf.name {
+                        emit_hn_expr_as(mut fe, m, fi.value, T_F64)
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !emitted { fe.w.f64_const(0.0) }
+            }
+            return
+        }
+        _ => {}
+    }
+    for _ in 0..s.fields.len() { fe.w.f64_const(0.0) }
+}
+
+/// emit_hn_math lowers supported `Math.*` calls directly to Wasm instructions or pure-Wasm trig helpers.
+priv fn emit_hn_math(mut fe: HybridFnEmit, m: TirModule, name: str, args: [TirExprId]) {
+    // Handle 1-argument `Math` calls.
+    if args.len() == 1 {
+        emit_hn_expr_as(mut fe, m, args[0], T_F64)
+        if name == "sqrt" { fe.w.emit(0x9Fu8); return }
+        if name == "floor" { fe.w.emit(0x9Cu8); return }
+        if name == "ceil" { fe.w.emit(0x9Bu8); return }
+        if name == "abs" { fe.w.emit(0x99u8); return }
+        if name == "trunc" { fe.w.emit(0x9Du8); return }
+        if name == "round" { fe.w.f64_const(0.5); fe.w.emit(0xA0u8); fe.w.emit(0x9Cu8); return }
+        if name == "sin" { if fe.sin_fn is .Some(sf) { fe.w.call(sf); return } }
+        if name == "cos" { if fe.cos_fn is .Some(cf) { fe.w.call(cf); return } }
+        if name == "sign" { emit_hn_math_sign(mut fe); return }
+        fe.w.drop()
+        fe.w.f64_const(0.0)
+        return
+    }
+
+    // Handle 2-argument `Math` calls (`imul`, `min`, `max`, `hypot`).
+    if args.len() == 2 {
+        if name == "imul" {
+            emit_hn_expr_as(mut fe, m, args[0], T_I32)
+            emit_hn_expr_as(mut fe, m, args[1], T_I32)
+            fe.w.emit(0x6Cu8)
+            fe.w.emit(0xB7u8)
+            return
+        }
+        emit_hn_expr_as(mut fe, m, args[0], T_F64)
+        emit_hn_expr_as(mut fe, m, args[1], T_F64)
+        if name == "min" { fe.w.emit(0xA4u8); return }
+        if name == "max" { fe.w.emit(0xA5u8); return }
+        if name == "hypot" { emit_hn_math_hypot(mut fe); return }
+        fe.w.drop()
+        fe.w.drop()
+    }
+    fe.w.f64_const(0.0)
+}
+
+/// emit_hn_math_sign computes `Math.sign(x)` from top-of-stack `f64` (`-1`, `0`, `1`, or `x` for NaN/`-0`).
+priv fn emit_hn_math_sign(mut fe: HybridFnEmit) {
+    // Return `1.0` for `x > 0`, `-1.0` for `x < 0`, else `x` (preserving `0`, `-0`, and `NaN`).
+    let x = hybrid_alloc_local(mut fe, WASM_F64)
+    fe.w.local_tee(x)
+    fe.w.f64_const(0.0)
+    fe.w.emit(0x64u8)
+    fe.w.if_op(WASM_F64)
+    fe.w.f64_const(1.0)
+    fe.w.else_op()
+    fe.w.local_get(x)
+
+    // Test `x < 0.0` for `-1.0` vs fallback `x`.
+    fe.w.f64_const(0.0)
+    fe.w.emit(0x63u8)
+    fe.w.if_op(WASM_F64)
+    fe.w.f64_const(-1.0)
+    fe.w.else_op()
+    fe.w.local_get(x)
+    fe.w.end_op()
+    fe.w.end_op()
+}
+
+/// emit_hn_math_hypot computes `sqrt(a*a + b*b)` from top-of-stack `(a, b)`.
+priv fn emit_hn_math_hypot(mut fe: HybridFnEmit) {
+    // Pop `(a, b)` into locals and compute `sqrt(a*a + b*b)`.
+    let b = hybrid_alloc_local(mut fe, WASM_F64)
+    let a = hybrid_alloc_local(mut fe, WASM_F64)
+    fe.w.local_set(b)
+    fe.w.local_set(a)
+    fe.w.local_get(a)
+    fe.w.local_get(a)
+    fe.w.emit(0xA2u8)
+    fe.w.local_get(b)
+
+    // Add `b*b` and take square root.
+    fe.w.local_get(b)
+    fe.w.emit(0xA2u8)
+    fe.w.emit(0xA0u8)
+    fe.w.emit(0x9Fu8)
+}

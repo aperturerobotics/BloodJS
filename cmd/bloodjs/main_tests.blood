@@ -94,3 +94,17 @@ test "parse_aot_args parses direct Wasm flags" {
     std.test.assert_eq("wasi enabled", parsed.wasi, true)
     std.test.assert_eq("wasm_opt level", parsed.wasm_opt, .Some("O3"))
 }
+
+test "parse_aot_args parses --runtime-wasm and --wasm-opt off" {
+    let .Ok(parsed) = parse_aot_args([
+        "wasm", "mod.ts", "-o", "mod.wasm", "--direct", "--no-intl",
+        "--runtime-wasm", "/opt/bloodjs-rt-core.wasm", "--wasm-opt", "off"
+    ]) else {
+        std.test.assert_eq("parse_aot_args hybrid direct succeeded", true, false)
+        return
+    }
+    std.test.assert_eq("direct enabled", parsed.direct, true)
+    std.test.assert_eq("no_intl enabled", parsed.no_intl, true)
+    std.test.assert_eq("runtime_wasm path", parsed.runtime_wasm, .Some("/opt/bloodjs-rt-core.wasm"))
+    std.test.assert_eq("wasm_opt disabled by off", parsed.wasm_opt, .None)
+}

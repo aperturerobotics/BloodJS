@@ -61,10 +61,12 @@ pub struct WasmExportDef {
     pub index: u32
 }
 
-/// WasmDataSeg represents one active linear-memory data segment.
+/// WasmDataSeg represents one active or passive linear-memory data segment.
 pub struct WasmDataSeg {
-    /// offset is the linear-memory byte address where `bytes` is placed.
+    /// offset is the linear-memory byte address for active segments (ignored when `is_passive` is true).
     pub offset: u32
+    /// is_passive selects a passive bulk-memory segment (`0x01`) copied via `memory.init`.
+    pub is_passive: bool = false
     /// bytes is the raw segment payload.
     pub bytes: Vec<u8>
 }
@@ -89,6 +91,8 @@ pub struct WasmModuleBuilder {
     pub funcs: Vec<WasmFuncDef>
     /// has_memory controls whether a linear memory section is emitted.
     pub has_memory: bool = true
+    /// import_memory optionally imports a linear memory `(module, name, min_pages)` instead of defining one.
+    pub import_memory: Option<(str, str, u32)> = .None
     /// min_pages is the initial linear memory size in 64 KiB pages.
     pub min_pages: u32 = 2u32
     /// max_pages is an optional upper bound on linear memory pages.
@@ -104,7 +108,7 @@ pub struct WasmModuleBuilder {
 /// new creates an empty [[WasmModuleBuilder]] with a default 2-page linear memory.
 pub fn WasmModuleBuilder.new() -> WasmModuleBuilder {
     WasmModuleBuilder {
-        types: [], imports: [], funcs: [], has_memory: true, min_pages: 2u32, max_pages: .None
+        types: [], imports: [], funcs: [], has_memory: true, import_memory: .None, min_pages: 2u32, max_pages: .None
         globals: [], exports: [], data_segs: []
     }
 }
@@ -174,7 +178,20 @@ pub fn WasmModuleBuilder.add_export(mut m: WasmModuleBuilder, name: str, kind: u
 
 /// add_data appends an active linear-memory data segment at `offset`.
 pub fn WasmModuleBuilder.add_data(mut m: WasmModuleBuilder, offset: u32, bytes: [u8]) {
-    m.data_segs.push(WasmDataSeg { offset, bytes: bytes.to_vec() })
+    m.data_segs.push(WasmDataSeg { offset, is_passive: false, bytes: bytes.to_vec() })
+}
+
+/// add_passive_data appends a passive bulk-memory data segment and returns its segment index.
+pub fn WasmModuleBuilder.add_passive_data(mut m: WasmModuleBuilder, bytes: [u8]) -> u32 {
+    let idx = m.data_segs.len().to_u32()
+    m.data_segs.push(WasmDataSeg { offset: 0u32, is_passive: true, bytes: bytes.to_vec() })
+    idx
+}
+
+/// set_import_memory switches the module from defining memory 0 to importing `(mod_name, field_name)`.
+pub fn WasmModuleBuilder.set_import_memory(mut m: WasmModuleBuilder, mod_name: str, field_name: str, min_pages: u32) {
+    m.has_memory = false
+    m.import_memory = .Some((mod_name.clone(), field_name.clone(), min_pages))
 }
 
 /// finish serializes the complete Wasm32 binary module.
@@ -184,13 +201,18 @@ pub fn WasmModuleBuilder.finish(m: WasmModuleBuilder) -> Vec<u8> {
 
     // Emit Type (1), Import (2), Function (3), Memory (5), Global (6), and Export (7) sections.
     if m.types.len() > 0 { write_section(mut out, 1u8, encode_type_section(m.types)) }
-    if m.imports.len() > 0 { write_section(mut out, 2u8, encode_import_section(m.imports)) }
+    if m.imports.len() > 0 || m.import_memory is .Some(_) {
+        write_section(mut out, 2u8, encode_import_section(m.imports, m.import_memory))
+    }
     if m.funcs.len() > 0 { write_section(mut out, 3u8, encode_func_section(m.funcs)) }
     if m.has_memory { write_section(mut out, 5u8, encode_memory_section(m.min_pages, m.max_pages)) }
     if m.globals.len() > 0 { write_section(mut out, 6u8, encode_global_section(m.globals)) }
     if m.exports.len() > 0 { write_section(mut out, 7u8, encode_export_section(m.exports)) }
 
-    // Emit Code (10) and Data (11) sections.
+    // Emit DataCount (12) before Code (10) whenever any passive segment is present, then Code (10) and Data (11).
+    let has_passive = false
+    for s in m.data_segs { if s.is_passive { has_passive = true } }
+    if has_passive { write_section(mut out, 12u8, encode_datacount_section(m.data_segs.len().to_u32())) }
     if m.funcs.len() > 0 { write_section(mut out, 10u8, encode_code_section(m.funcs)) }
     if m.data_segs.len() > 0 { write_section(mut out, 11u8, encode_data_section(m.data_segs)) }
     out
@@ -268,16 +290,32 @@ priv fn encode_type_section(types: [WasmFuncType]) -> Vec<u8> {
     out
 }
 
-/// encode_import_section encodes Wasm Section 2 (Import).
-priv fn encode_import_section(imports: [WasmImportFunc]) -> Vec<u8> {
+/// encode_import_section encodes Wasm Section 2 (Import) for function imports and optional imported memory.
+priv fn encode_import_section(imports: [WasmImportFunc], import_mem: Option<(str, str, u32)>) -> Vec<u8> {
+    // Emit total import count, optional imported memory, and all function imports.
+    let total = imports.len().to_u32() + (if import_mem is .Some(_) { 1u32 } else { 0u32 })
     let out: Vec<u8> = []
-    encode_u32_leb(mut out, imports.len().to_u32())
+    encode_u32_leb(mut out, total)
+    if import_mem is .Some((mod_name, field_name, min_pages)) {
+        encode_wasm_str(mut out, mod_name)
+        encode_wasm_str(mut out, field_name)
+        out.push(0x02u8)
+        out.push(0x00u8)
+        encode_u32_leb(mut out, min_pages)
+    }
     for imp in imports {
         encode_wasm_str(mut out, imp.module_name)
         encode_wasm_str(mut out, imp.field_name)
         out.push(0x00u8)
         encode_u32_leb(mut out, imp.type_idx)
     }
+    out
+}
+
+/// encode_datacount_section encodes Wasm Section 12 (DataCount) required by `memory.init`.
+priv fn encode_datacount_section(count: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode_u32_leb(mut out, count)
     out
 }
 
@@ -366,15 +404,20 @@ priv fn encode_func_body(f: WasmFuncDef) -> Vec<u8> {
     fb
 }
 
-/// encode_data_section encodes Wasm Section 11 (Data) with active linear-memory segments.
+/// encode_data_section encodes Wasm Section 11 (Data) with active (`0x00`) and passive (`0x01`) segments.
 priv fn encode_data_section(segs: [WasmDataSeg]) -> Vec<u8> {
+    // Emit segment count followed by active or passive segment headers and payloads.
     let out: Vec<u8> = []
     encode_u32_leb(mut out, segs.len().to_u32())
     for s in segs {
-        out.push(0x00u8)
-        out.push(0x41u8)
-        encode_i32_leb(mut out, s.offset.to_i32())
-        out.push(0x0Bu8)
+        if s.is_passive {
+            out.push(0x01u8)
+        } else {
+            out.push(0x00u8)
+            out.push(0x41u8)
+            encode_i32_leb(mut out, s.offset.to_i32())
+            out.push(0x0Bu8)
+        }
         encode_u32_leb(mut out, s.bytes.len().to_u32())
         for c in s.bytes { out.push(c) }
     }

@@ -40,6 +40,8 @@ priv struct AotCliArgs {
     priv wasm_opt: Option<str> = .None
     /// run_tir_opt enables TIR-level tuning passes in `--direct` mode (disabled by `--no-tir-opt`).
     priv run_tir_opt: bool = true
+    /// runtime_wasm is the prebuilt `bloodjs-rt.wasm` or `bloodjs-rt-core.wasm` base path for hybrid `--direct` merge.
+    priv runtime_wasm: Option<str> = .None
     /// emit_main controls whether Stage 1 emits `pub fn main()`.
     priv emit_main: bool = true
     /// script_export is an optional `--script-export` symbol override.
@@ -107,7 +109,7 @@ priv fn parse_aot_flag(mut parsed: AotCliArgs, args: [str], i: u64) -> Result<u6
     if a == "-o" || a == "--aot" || a == "--package" || a == "--import-module"
         || a == "--export-prefix" || a == "--script-export" || a == "--blood-bin"
         || a == "--target" || a == "--emit" || a == "--opt" || a == "--lto"
-        || a == "--workspace" || a == "--keep-blood" || a == "--wasm-opt" {
+        || a == "--workspace" || a == "--keep-blood" || a == "--wasm-opt" || a == "--runtime-wasm" {
         if i + 1 >= args.len() { return .Err("bloodjs aot: missing value for $a") }
         let val = args[i + 1].clone()
         apply_aot_value_flag(mut parsed, a, move val)
@@ -133,6 +135,7 @@ priv fn apply_aot_value_flag(mut parsed: AotCliArgs, flag: str, move val: str) {
     else if flag == "--wasm-opt" {
         if val == "none" || val == "off" { parsed.wasm_opt = .None } else { parsed.wasm_opt = .Some(val) }
     }
+    else if flag == "--runtime-wasm" { parsed.runtime_wasm = .Some(val) }
 }
 
 /// is_js_source_path returns whether `path` has a JavaScript or TypeScript source extension.
@@ -160,7 +163,7 @@ priv fn mode_label(mode: js.BloodEmitMode) -> str {
 }
 
 /// run_aot_cli parses and dispatches `bloodjs aot ...` subcommands.
-priv fn run_aot_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn run_aot_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     // Parse subcommand flags and verify that an input path was given.
     let parsed = match parse_aot_args(args) {
         .Ok(p) => p
@@ -286,7 +289,7 @@ priv fn resolve_output_path(raw_out: str, cwd: str) -> str {
 }
 
 /// run_aot_wasm runs Stage 2 (Blood package -> Wasm) or composed Stage 1 -> Stage 2 (JS/TS -> Wasm).
-priv fn run_aot_wasm(args: AotCliArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn run_aot_wasm(args: AotCliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     // Resolve the output `.wasm` path to an absolute path even when the file does not exist yet.
     let raw_out = args.out_path ?? "out.wasm"
     let cwd = (try std.sys.Fs.resolve(".")).ok() ?? "."
@@ -441,34 +444,41 @@ priv fn write_wasm_package(out_dir: str, pkg: js.WasmPackage) -> u8 needs { std.
     0
 }
 
-/// run_aot_wasm_direct compiles JS/TS directly from `TirModule` to Wasm32 bytes without Blood as an intermediate.
-priv fn run_aot_wasm_direct(args: AotCliArgs, abs_out: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    // Read source and emit tuned Wasm32 binary directly via `js.compile_to_wasm`.
+/// run_aot_wasm_direct compiles JS/TS directly from `TirModule` to Wasm32 without Blood as an intermediate.
+/// Pure-typed programs emit a standalone linear-memory Wasm binary; dynamic or reactor programs emit
+/// `user_tir.wasm` and merge it with a prebuilt `bloodjs-rt[-core].wasm` base via `wasm-merge`.
+priv fn run_aot_wasm_direct(args: AotCliArgs, abs_out: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // Parse and lower source into `TirModule` to decide pure-typed vs hybrid reactor direct emission.
     let .Some(source) = read_aot_source(args) else { return 2 }
     let is_mod = args.is_module || source.contains("export ") || source.contains("import ")
+    let ast = js.parse_typed(source, js.MAX_NESTING, is_mod) catch { e => {
+        let (line, col) = js.line_col(source, e.pos)
+        std.sys.Stdio.eprintln("$line:$col: ${e.message}")
+        return 1
+    } }
+    let tir = js.lower_tir(ast)
     let se: Option<str> = if args.script_export is .Some(s) { .Some(s.clone()) } else { .Some("run") }
     let opts = js.DirectWasmOptions {
         script_export: se
         import_module: args.import_module.clone(), export_prefix: args.export_prefix.clone()
         wasi: args.wasi, run_tir_opt: args.run_tir_opt
     }
-    let out = js.compile_to_wasm(source, is_mod, opts) catch { e => {
-        let (line, col) = js.line_col(source, e.pos)
-        std.sys.Stdio.eprintln("$line:$col: ${e.message}")
-        return 1
-    } }
-    if out.dyn_count > 0 {
-        std.sys.Stdio.eprintln("bloodjs aot wasm --direct: pure-typed mode encountered dyn=${out.dyn_count}; hybrid direct merge required")
-        return 1
+
+    // Dispatch to hybrid runtime-base merge when dynamic features or the reactor ABI are present.
+    if tir.dyn_count > 0 || js.has_reactor_abi(tir) || args.wasm_cdylib {
+        return run_aot_wasm_direct_hybrid(args, source, is_mod, move tir, opts, abs_out)
     }
 
-    // Write raw `.wasm` binary to `abs_out` and optionally polish with Binaryen `wasm-opt`.
+    // Emit pure-typed standalone Wasm32 bytes and write `abs_out`.
+    let out = js.emit_wasm_direct(move tir, opts)
     let out_parent = (try std.path.parent(abs_out)).ok() ?? "."
     if (try std.sys.Fs.make_dir_all(out_parent)) is .Err(_) {}
     if !((try std.sys.Fs.write(abs_out, out.bytes)) is .Ok(_)) {
         std.sys.Stdio.eprintln("bloodjs: cannot write $abs_out")
         return 1
     }
+
+    // Optionally polish with `wasm-opt` and report optimization counts.
     if args.wasm_opt is .Some(level) {
         let opt_rc = invoke_wasm_opt(abs_out, level)
         if opt_rc != 0 { return opt_rc }
@@ -476,6 +486,102 @@ priv fn run_aot_wasm_direct(args: AotCliArgs, abs_out: str) -> u8 needs { std.sy
     let st = out.opt_stats
     let summary = "inlined=${st.inlined_calls} sroa=${st.sroa_fields} folded=${st.folded_consts} fused=${st.fused_hofs} i32=${st.narrowed_i32}"
     std.sys.Stdio.eprintln("bloodjs aot (direct wasm): ${out.bytes.len()} bytes ($summary) -> $abs_out")
+    0
+}
+
+/// resolve_runtime_wasm locates `bloodjs-rt-core.wasm` (when `--no-intl`) or `bloodjs-rt.wasm`.
+priv fn resolve_runtime_wasm(args: AotCliArgs) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    // Check explicit `--runtime-wasm` flag first.
+    if args.runtime_wasm is .Some(p) && p.len() > 0 { return .Some(p.clone()) }
+
+    // Check `BLOODJS_RT_CORE_WASM` (when `--no-intl`) or `BLOODJS_RT_WASM` environment variables.
+    let fname = if args.no_intl { "bloodjs-rt-core.wasm" } else { "bloodjs-rt.wasm" }
+    if args.no_intl {
+        if std.sys.Env.var("BLOODJS_RT_CORE_WASM") is .Some(p) && p.len() > 0 { return .Some(p) }
+    }
+    if std.sys.Env.var("BLOODJS_RT_WASM") is .Some(p) && p.len() > 0 { return .Some(p) }
+
+    // Check `<workspace>/runtime/<fname>` when `--workspace` is supplied.
+    if args.workspace_dir is .Some(ws) {
+        let cand = std.path.join(std.path.join(ws, "runtime"), fname)
+        if (try std.sys.Fs.exists(cand)).ok() ?? false { return .Some(cand) }
+    }
+    .None
+}
+
+/// run_aot_wasm_direct_hybrid emits `user_tir.wasm`, merges it with `bloodjs-rt[-core].wasm`, and optimizes.
+priv fn run_aot_wasm_direct_hybrid(
+    args: AotCliArgs, source: str, is_mod: bool, move tir: js.TirModule, opts: js.DirectWasmOptions, abs_out: str
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // Locate the prebuilt `bloodjs-rt[-core].wasm` runtime base before emitting `user_tir.wasm`.
+    let .Some(rt_wasm) = resolve_runtime_wasm(args) else {
+        let pkg = if args.no_intl { "bloodjs_rt_core" } else { "bloodjs_rt" }
+        std.sys.Stdio.eprintln("bloodjs aot wasm --direct: missing prebuilt runtime base (pass --runtime-wasm PATH or build '$pkg')")
+        return 1
+    }
+
+    // Compile precompiled bytecode and emit merge-ready `user_tir.wasm` directly in pure Blood.
+    let compiled = js.compile_ts(source, js.MAX_NESTING.to_u64() * 8192, is_mod) catch { e => {
+        let (line, col) = js.line_col(source, e.pos)
+        std.sys.Stdio.eprintln("$line:$col: ${e.message}")
+        return 1
+    } }
+    let packed = js.pack_module(compiled)
+    let out = js.emit_hybrid_user_wasm(move tir, packed, opts)
+
+    // Write temporary `user_tir.wasm`, optionally optimize user Wasm in place, merge with `rt_wasm`, and clean up.
+    let out_parent = (try std.path.parent(abs_out)).ok() ?? "."
+    if (try std.sys.Fs.make_dir_all(out_parent)) is .Err(_) {}
+    let user_path = "$abs_out.user_tir.wasm"
+    if !((try std.sys.Fs.write(user_path, out.bytes)) is .Ok(_)) {
+        std.sys.Stdio.eprintln("bloodjs: cannot write $user_path")
+        return 1
+    }
+    if args.wasm_opt is .Some(level) {
+        let opt_rc = invoke_wasm_opt(user_path, level)
+        if opt_rc != 0 {
+            if (try std.sys.Fs.remove(user_path)) is .Err(_) {}
+            return opt_rc
+        }
+    }
+    let merge_rc = invoke_wasm_merge(rt_wasm, user_path, abs_out)
+    if (try std.sys.Fs.remove(user_path)) is .Err(_) {}
+    if merge_rc != 0 { return merge_rc }
+
+    // Report merged hybrid diagnostics.
+    let info = "user=${out.bytes.len()}B natives=${out.native_count} bytecode=${out.bytecode_bytes}B"
+    std.sys.Stdio.eprintln("bloodjs aot (direct hybrid wasm): $info + $rt_wasm -> $abs_out")
+    0
+}
+
+/// invoke_wasm_merge merges `rt_wasm` (as module `rt`) and `user_wasm` (as module `aot`) into `out_path`.
+priv fn invoke_wasm_merge(rt_wasm: str, user_wasm: str, out_path: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    // Configure deterministic core Wasm32 feature flags matching Modlock/Wasmtime.
+    let cmd = std.sys.command("wasm-merge")
+    std.sys.arg(mut cmd, "--enable-bulk-memory")
+    std.sys.arg(mut cmd, "--enable-nontrapping-float-to-int")
+    std.sys.arg(mut cmd, "--enable-multivalue")
+    std.sys.arg(mut cmd, "--enable-simd")
+    std.sys.arg(mut cmd, "--enable-sign-ext")
+
+    // Attach runtime base, user TIR module, and merged output path.
+    std.sys.arg(mut cmd, rt_wasm)
+    std.sys.arg(mut cmd, "rt")
+    std.sys.arg(mut cmd, user_wasm)
+    std.sys.arg(mut cmd, "aot")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out_path)
+
+    // Execute `wasm-merge` and forward any stderr on failure.
+    let res = std.sys.Process.run_status(cmd) catch { e => {
+        std.sys.Stdio.eprintln("bloodjs aot wasm --direct: failed to run 'wasm-merge': $e")
+        return 1
+    } }
+    if res.status != (std.sys.Exit.Code { code: 0 }) {
+        if res.stderr.len() > 0 { std.sys.Stdio.eprintln(res.stderr) }
+        std.sys.Stdio.eprintln("bloodjs aot wasm --direct: 'wasm-merge' exited with ${res.status}")
+        return 1
+    }
     0
 }
 
@@ -488,8 +594,10 @@ priv fn invoke_wasm_opt(wasm_path: str, level: str) -> u8 needs { std.sys.Proces
     std.sys.arg(mut cmd, "--enable-bulk-memory")
     std.sys.arg(mut cmd, "--enable-nontrapping-float-to-int")
     std.sys.arg(mut cmd, "--enable-multivalue")
+    std.sys.arg(mut cmd, "--enable-simd")
 
-    // Attach input and in-place output paths.
+    // Attach sign-ext plus input and in-place output paths.
+    std.sys.arg(mut cmd, "--enable-sign-ext")
     std.sys.arg(mut cmd, wasm_path)
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, wasm_path)

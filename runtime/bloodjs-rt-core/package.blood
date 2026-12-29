@@ -1,0 +1,30 @@
+/// Prebuilt no-Intl core BloodJS WebAssembly reactor runtime base (`bloodjs-rt-core.wasm`).
+/// Omits CLDR/IANA timezone tables via `AotRuntime.new_no_intl` + `Host.intl_enabled() -> false`.
+Package {
+    name: "bloodjs_rt_core"
+    version: "0.1.0"
+    deps: [Dep { name: "js" }]
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "_initialize",
+            "__bloodjs_rt_call_export",
+            "__bloodjs_rt_run",
+            "bloodjs_reactor_get",
+            "bloodjs_reactor_set",
+            "bloodjs_bytes_addr",
+            "bloodjs_now_ms",
+            "bloodjs_random_bytes",
+            "bloodjs_bytecode_len",
+            "bloodjs_bytecode_copy",
+            "bloodjs_meta_len",
+            "bloodjs_meta_copy",
+            "bloodjs_register_import",
+            "bloodjs_host_call_named",
+            "bloodjs_call_aot",
+            "bloodjs_call_aot_bytes",
+            "bloodjs_call_aot_f64s"
+        ]
+        common: Link { c_sources: ["rt_bridge.c"] }
+    }
+}

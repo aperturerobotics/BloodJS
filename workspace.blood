@@ -1,4 +1,4 @@
-/// BloodJS: the engine, its command line, and its examples.
+/// BloodJS: the engine, its command line, its examples, and its prebuilt Wasm runtime bases.
 Workspace {
-    members: [".", "cmd/bloodjs", "examples/*"]
+    members: [".", "cmd/bloodjs", "examples/*", "runtime/*"]
 }

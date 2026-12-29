@@ -730,3 +730,38 @@ export function compute(x: number, y: number): number {
     std.test.assert_eq("wasm version 1", out.bytes[4], 0x01u8)
     std.test.assert_eq("compact binary < 1 KB", out.bytes.len() < 1024, true)
 }
+
+test "compile_to_hybrid_user_wasm emits merge-ready Wasm32 user module with native functions and passive bytecode" {
+    let src = r#"
+declare function host_call(data: Uint8Array): number;
+declare function host_read(data: Uint8Array): void;
+function addScalar(a: number, b: number): number { return a + b * 2; }
+function sumBytes(buf: Uint8Array, n: number): number {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += buf[i];
+    return s;
+}
+interface Vec3 { x: number; y: number; z: number }
+function dot3(a: Vec3, b: Vec3): number { return a.x * b.x + a.y * b.y + a.z * b.z; }
+export function event(size: number): Uint8Array {
+    const req = new Uint8Array(size);
+    host_read(req);
+    const k = addScalar(sumBytes(req, req.length), dot3({ x: 1, y: 2, z: 3 }, { x: 4, y: 5, z: 6 }));
+    return new Uint8Array([k & 255]);
+}
+"#
+    let out = compile_to_hybrid_user_wasm(src, true, DirectWasmOptions {
+        import_module: .Some("modlock"), export_prefix: "modlock_"
+    }) catch { e => {
+        std.test.assert_eq("compile_to_hybrid_user_wasm failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("wasm magic byte 0", out.bytes[0], 0x00u8)
+    std.test.assert_eq("wasm magic byte 1", out.bytes[1], 0x61u8)
+    std.test.assert_eq("wasm magic byte 2", out.bytes[2], 0x73u8)
+    std.test.assert_eq("wasm magic byte 3", out.bytes[3], 0x6Du8)
+    std.test.assert_eq("2 host imports", out.imports_count, 2)
+    std.test.assert_eq("1 reactor export", out.exports_count, 1)
+    std.test.assert_eq("3 native functions (scalar + bytes + struct)", out.native_count, 3)
+    std.test.assert_eq("non-empty passive bytecode", out.bytecode_bytes > 0, true)
+}

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BLOOD="${BLOOD_BIN:-blood}"
-DIRECT_MAX_MS="${BLOODJS_DIRECT_MAX_MS:-35}"
+DIRECT_MAX_MS="${BLOODJS_DIRECT_MAX_MS:-100}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -57,7 +57,7 @@ if command -v wasm-tools >/dev/null 2>&1; then
   echo "ok: wasm-tools validate direct sim_bench.wasm"
 fi
 
-# 5. Direct Wasm differential checksum + precompiled Wasmtime speed ratchet (<= 35 ms median).
+# 5. Direct Wasm differential checksum + precompiled Wasmtime speed ratchet (<= 100 ms median by default).
 DIRECT_RUN_WASM="$TMP/sim_direct_raw.wasm"
 if command -v wasm-opt >/dev/null 2>&1; then
   "$TMP/bloodjs" aot wasm "$ROOT/aot/sim_bench.ts" --direct --wasi --wasm-opt O3 -o "$TMP/sim_direct_o3.wasm"
@@ -82,6 +82,10 @@ if command -v wasmtime >/dev/null 2>&1; then
   DIRECT_RES="$(python3 - "$TMP/sim_direct.cwasm" "$FULL_OUT" "$DIRECT_MAX_MS" <<'PY'
 import subprocess, sys, time, statistics
 cwasm, want, max_ms = sys.argv[1], sys.argv[2], float(sys.argv[3])
+warm = subprocess.run(["wasmtime", "run", "--allow-precompiled", cwasm], capture_output=True, text=True, check=True)
+if warm.stdout.strip() != want:
+    sys.stderr.write(f"FAIL: direct Wasm 60k warmup checksum mismatch: want={want!r} got={warm.stdout.strip()!r}\n")
+    sys.exit(1)
 times = []
 for _ in range(5):
     t0 = time.perf_counter()

@@ -29,7 +29,13 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
+          sudo apt-get install -y --no-install-recommends clang lld binaryen
+
+      - name: Install Wasmtime and wasm-tools for direct Wasm ratchets
+        run: |
+          set -euo pipefail
+          curl -fsSL https://wasmtime.dev/install.sh | bash
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |

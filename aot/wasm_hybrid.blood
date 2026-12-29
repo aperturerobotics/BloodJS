@@ -217,7 +217,8 @@ priv fn expr_hybrid_wasm_ok(m: TirModule, eid: TirExprId) -> bool {
             let ok1 = args.len() == 1 && (name == "sqrt" || name == "sin" || name == "cos" || name == "round"
                 || name == "floor" || name == "ceil" || name == "abs" || name == "trunc" || name == "sign")
             let ok2 = args.len() == 2 && (name == "min" || name == "max" || name == "imul" || name == "hypot")
-            if !ok1 && !ok2 { return false }
+            let ok3 = args.len() == 3 && name == "hypot"
+            if !ok1 && !ok2 && !ok3 { return false }
             for a in args { if !expr_hybrid_wasm_ok(m, a) { return false } }
             true
         }
@@ -1199,6 +1200,16 @@ priv fn emit_hn_binary(mut fe: HybridFnEmit, m: TirModule, op: BinaryOp, left: T
         return
     }
 
+    // Vectorize `(a0 * b0) + (a1 * b1)` (such as 2D/3D dot products and squared lengths) with deterministic `f64x2.mul`.
+    if op == .Add {
+        if m.exprs[left.at].kind is .Binary { op: .Mul, left: a0, right: b0 }
+            && m.exprs[right.at].kind is .Binary { op: .Mul, left: a1, right: b1 }
+        {
+            emit_hn_f64x2_dot2(mut fe, m, a0, b0, a1, b1)
+            return
+        }
+    }
+
     // Standard `f64` arithmetic and comparisons.
     emit_hn_expr_as(mut fe, m, left, T_F64)
     emit_hn_expr_as(mut fe, m, right, T_F64)
@@ -1455,6 +1466,15 @@ priv fn emit_hn_math(mut fe: HybridFnEmit, m: TirModule, name: str, args: [TirEx
         fe.w.drop()
         fe.w.drop()
     }
+
+    // Handle 3-argument `Math.hypot(a, b, c)` using deterministic `f64x2.mul` + `f64.sqrt`.
+    if args.len() == 3 && name == "hypot" {
+        emit_hn_expr_as(mut fe, m, args[0], T_F64)
+        emit_hn_expr_as(mut fe, m, args[1], T_F64)
+        emit_hn_expr_as(mut fe, m, args[2], T_F64)
+        emit_hn_math_hypot3(mut fe)
+        return
+    }
     fe.w.f64_const(0.0)
 }
 
@@ -1481,20 +1501,77 @@ priv fn emit_hn_math_sign(mut fe: HybridFnEmit) {
     fe.w.end_op()
 }
 
-/// emit_hn_math_hypot computes `sqrt(a*a + b*b)` from top-of-stack `(a, b)`.
-priv fn emit_hn_math_hypot(mut fe: HybridFnEmit) {
-    // Pop `(a, b)` into locals and compute `sqrt(a*a + b*b)`.
-    let b = hybrid_alloc_local(mut fe, WASM_F64)
-    let a = hybrid_alloc_local(mut fe, WASM_F64)
-    fe.w.local_set(b)
-    fe.w.local_set(a)
-    fe.w.local_get(a)
-    fe.w.local_get(a)
-    fe.w.emit(0xA2u8)
-    fe.w.local_get(b)
+/// emit_hn_f64x2_dot2 computes `(a0 * b0) + (a1 * b1)` using deterministic Wasm SIMD128 `f64x2.mul`.
+priv fn emit_hn_f64x2_dot2(
+    mut fe: HybridFnEmit, m: TirModule, a0: TirExprId, b0: TirExprId, a1: TirExprId, b1: TirExprId
+) {
+    // Pack `[a0, a1]` and `[b0, b1]` into two `v128` lanes and multiply lane-wise with `f64x2.mul`.
+    let prod = hybrid_alloc_local(mut fe, WASM_V128)
+    emit_hn_expr_as(mut fe, m, a0, T_F64)
+    fe.w.f64x2_splat()
+    emit_hn_expr_as(mut fe, m, a1, T_F64)
+    fe.w.f64x2_replace_lane(1u8)
+    emit_hn_expr_as(mut fe, m, b0, T_F64)
+    fe.w.f64x2_splat()
+    emit_hn_expr_as(mut fe, m, b1, T_F64)
 
-    // Add `b*b` and take square root.
+    // Extract lane 0 and lane 1 in left-to-right IEEE-754 addition order.
+    fe.w.f64x2_replace_lane(1u8)
+    fe.w.f64x2_mul()
+    fe.w.local_tee(prod)
+    fe.w.f64x2_extract_lane(0u8)
+    fe.w.local_get(prod)
+    fe.w.f64x2_extract_lane(1u8)
+    fe.w.emit(0xA0u8)
+}
+
+/// emit_hn_math_hypot computes `sqrt(a*a + b*b)` from top-of-stack `(a, b)` via deterministic `f64x2.mul`.
+priv fn emit_hn_math_hypot(mut fe: HybridFnEmit) {
+    // Pack `[a, b]` into a `v128`, square both lanes via `f64x2.mul`, sum, and take `f64.sqrt`.
+    let b = hybrid_alloc_local(mut fe, WASM_F64)
+    let v = hybrid_alloc_local(mut fe, WASM_V128)
+    fe.w.local_set(b)
+    fe.w.f64x2_splat()
     fe.w.local_get(b)
+    fe.w.f64x2_replace_lane(1u8)
+    fe.w.local_tee(v)
+    fe.w.local_get(v)
+
+    // Multiply `[a, b] * [a, b]`, add lane 0 + lane 1, and take square root.
+    fe.w.f64x2_mul()
+    fe.w.local_tee(v)
+    fe.w.f64x2_extract_lane(0u8)
+    fe.w.local_get(v)
+    fe.w.f64x2_extract_lane(1u8)
+    fe.w.emit(0xA0u8)
+    fe.w.emit(0x9Fu8)
+}
+
+/// emit_hn_math_hypot3 computes `sqrt(a*a + b*b + c*c)` from top-of-stack `(a, b, c)` via deterministic `f64x2.mul`.
+priv fn emit_hn_math_hypot3(mut fe: HybridFnEmit) {
+    // Pop `(c, b)`, pack `[a, b]` into `v128`, and square `[a, b]` via `f64x2.mul`.
+    let c = hybrid_alloc_local(mut fe, WASM_F64)
+    let b = hybrid_alloc_local(mut fe, WASM_F64)
+    let v = hybrid_alloc_local(mut fe, WASM_V128)
+    fe.w.local_set(c)
+    fe.w.local_set(b)
+    fe.w.f64x2_splat()
+    fe.w.local_get(b)
+    fe.w.f64x2_replace_lane(1u8)
+
+    // Compute `a*a + b*b`, then add `c*c` and take `f64.sqrt`.
+    fe.w.local_tee(v)
+    fe.w.local_get(v)
+    fe.w.f64x2_mul()
+    fe.w.local_tee(v)
+    fe.w.f64x2_extract_lane(0u8)
+    fe.w.local_get(v)
+    fe.w.f64x2_extract_lane(1u8)
+    fe.w.emit(0xA0u8)
+
+    // Add `c * c` and finish with `f64.sqrt`.
+    fe.w.local_get(c)
+    fe.w.local_get(c)
     fe.w.emit(0xA2u8)
     fe.w.emit(0xA0u8)
     fe.w.emit(0x9Fu8)

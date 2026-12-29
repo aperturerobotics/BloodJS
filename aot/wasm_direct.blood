@@ -2219,6 +2219,23 @@ priv fn emit_math_call(mut em: DirectEmitter, mut fe: FnEmit, name: str, args: [
         fe.w.drop()
         fe.w.drop()
     }
+    if args.len() == 3 && name == "hypot" {
+        let c = alloc_local(mut fe, WASM_F64)
+        let b = alloc_local(mut fe, WASM_F64)
+        let a = alloc_local(mut fe, WASM_F64)
+        emit_wasm_expr_as(mut em, mut fe, args[0], T_F64)
+        fe.w.local_set(a)
+        emit_wasm_expr_as(mut em, mut fe, args[1], T_F64)
+        fe.w.local_set(b)
+        emit_wasm_expr_as(mut em, mut fe, args[2], T_F64)
+        fe.w.local_set(c)
+        fe.w.local_get(a); fe.w.local_get(a); fe.w.emit(0xA2u8)
+        fe.w.local_get(b); fe.w.local_get(b); fe.w.emit(0xA2u8)
+        fe.w.emit(0xA0u8)
+        fe.w.local_get(c); fe.w.local_get(c); fe.w.emit(0xA2u8)
+        fe.w.emit(0xA0u8); fe.w.emit(0x9Fu8)
+        return
+    }
     fe.w.f64_const(0.0)
 }
 

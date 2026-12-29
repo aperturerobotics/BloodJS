@@ -765,3 +765,34 @@ export function event(size: number): Uint8Array {
     std.test.assert_eq("3 native functions (scalar + bytes + struct)", out.native_count, 3)
     std.test.assert_eq("non-empty passive bytecode", out.bytecode_bytes > 0, true)
 }
+
+test "unannotated JS vector helpers infer Copy structs and emit deterministic f64x2 SIMD128" {
+    let src = r#"
+declare function host_read(data: Uint8Array): void;
+function dot(a, b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+function distance(a, b) {
+    return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+function flatDistance(a, b) {
+    return Math.hypot(a.x - b.x, a.y - b.y);
+}
+export function event(size: number): Uint8Array {
+    const req = new Uint8Array(size);
+    host_read(req);
+    const v = dot({ x: 1, y: 2, z: 3 }, { x: 4, y: 5, z: 6 }) + distance({ x: 0, y: 0, z: 0 }, { x: 3, y: 4, z: 12 }) + flatDistance({ x: 0, y: 0 }, { x: 3, y: 4 });
+    return new Uint8Array([v & 255]);
+}
+"#
+    let out = compile_to_hybrid_user_wasm(src, true, DirectWasmOptions {
+        import_module: .Some("modlock"), export_prefix: "modlock_"
+    }) catch { e => {
+        std.test.assert_eq("compile_to_hybrid_user_wasm failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("inferred all 3 unannotated vector helpers as native", out.native_count, 3)
+    // Verify deterministic SIMD128 prefix `0xFD` appears in the emitted user_tir.wasm.
+    let has_simd = for b in out.bytes { if b == 0xFDu8 { break true } } else { false }
+    std.test.assert_eq("emitted deterministic SIMD128 f64x2 ops", has_simd, true)
+}

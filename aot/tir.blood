@@ -874,6 +874,7 @@ priv fn expr_passes_mut_ident(l: TirLower, ast: Ast, eid: ExprId, pname: str) ->
 priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner: Option<u32>) {
     let spec_f64 = owner is .None && l.out.funcs[idx].export_name is .None && l.out.funcs[idx].params.len() <= 4
     let spec_bytes0 = false
+    let spec_param_tys: Vec<Option<TirTypeId>> = [.None for _ in 0..l.out.funcs[idx].params.len()]
     if spec_f64 {
         let any_dyn = false
         for pi in 0..l.out.funcs[idx].params.len() {
@@ -887,7 +888,7 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
                 }
             } else if pi == 0 && p.ty == T_BYTES && l.out.funcs[idx].params.len() <= 3 {
                 spec_bytes0 = true
-            } else if p.ty != T_F64 {
+            } else if p.ty != T_F64 && !is_f64_copy_struct(l.out, p.ty) {
                 spec_f64 = false
             }
         }
@@ -898,6 +899,16 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
         {
             spec_bytes0 = true
         }
+        if spec_f64 && !spec_bytes0 {
+            // Speculatively infer all-`f64` `Copy` struct types for unannotated params that only read 1..=4 fields.
+            for pi in 0..l.out.funcs[idx].params.len() {
+                if l.out.funcs[idx].params[pi].ty == T_DYN {
+                    if body_param_member_fields(ast, ast.funcs[fid.at].body, l.out.funcs[idx].params[pi].name) is .Some(fnames) {
+                        spec_param_tys[pi] = .Some(intern_f64_copy_struct(mut l, fnames))
+                    }
+                }
+            }
+        }
     }
     let saved_vars = l.vars.clone()
     let saved_this = l.this_struct
@@ -906,7 +917,13 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
     l.this_struct = owner
     for pi in 0..l.out.funcs[idx].params.len() {
         let pty = if spec_f64 && l.out.funcs[idx].params[pi].ty == T_DYN {
-            if pi == 0 && spec_bytes0 { T_BYTES } else { T_F64 }
+            if pi == 0 && spec_bytes0 {
+                T_BYTES
+            } else if spec_param_tys[pi] is .Some(sty) {
+                sty
+            } else {
+                T_F64
+            }
         } else {
             l.out.funcs[idx].params[pi].ty
         }
@@ -925,7 +942,13 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
     if spec_f64 && fn_dyn == 0u32 {
         for pi in 0..l.out.funcs[idx].params.len() {
             if l.out.funcs[idx].params[pi].ty == T_DYN {
-                l.out.funcs[idx].params[pi].ty = if pi == 0 && spec_bytes0 { T_BYTES } else { T_F64 }
+                l.out.funcs[idx].params[pi].ty = if pi == 0 && spec_bytes0 {
+                    T_BYTES
+                } else if spec_param_tys[pi] is .Some(sty) {
+                    sty
+                } else {
+                    T_F64
+                }
             }
         }
     }
@@ -941,6 +964,114 @@ priv fn body_uses_bytes_param(ast: Ast, stmts: [StmtId], pname: str) -> bool {
         if stmt_uses_bytes_param(ast, sid, pname) { return true }
     }
     false
+}
+
+/// intern_f64_copy_struct reuses or creates an anonymous all-`f64` `Copy` struct with `fnames`.
+priv fn intern_f64_copy_struct(mut l: TirLower, fnames: [str]) -> TirTypeId {
+    // Reuse an existing anonymous all-`f64` `Copy` struct with matching field names in order.
+    for i in 0..l.out.structs.len() {
+        let s = l.out.structs[i]
+        if !s.is_class && s.is_copy && s.fields.len() == fnames.len() {
+            let same = true
+            for fi in 0..fnames.len() {
+                if s.fields[fi].name != fnames[fi] || s.fields[fi].ty != T_F64 { same = false }
+            }
+            if same { return add_tir_type(mut l, .Struct(i.to_u32())) }
+        }
+    }
+
+    // Create a fresh anonymous all-`f64` `Copy` struct.
+    let sid = l.out.structs.len().to_u32()
+    let seq = l.anon_seq
+    l.anon_seq += 1
+    let fields: Vec<TirField> = [TirField { name: fn_.clone(), ty: T_F64 } for fn_ in fnames]
+    l.out.structs.push(TirStruct { name: "Anon$seq", blood_name: "S_Anon$seq", fields: move fields, is_copy: true, is_class: false })
+    add_tir_type(mut l, .Struct(sid))
+}
+
+/// body_param_member_fields returns `Some(fields)` when `pname` is only accessed via 1..=4 member reads (`pname.x`).
+priv fn body_param_member_fields(ast: Ast, stmts: [StmtId], pname: str) -> Option<Vec<str>> {
+    // Collect distinct member field names while rejecting non-member uses, method calls, or writes.
+    let fields: Vec<str> = []
+    let ok = true
+    for sid in stmts {
+        scan_param_fields_stmt(ast, sid, pname, mut fields, mut ok)
+        if !ok { return .None }
+    }
+    if fields.len() == 0 || fields.len() > 4 { return .None }
+    .Some(move fields)
+}
+
+/// scan_param_fields_stmt scans one AST statement for member reads on `pname`.
+priv fn scan_param_fields_stmt(ast: Ast, sid: StmtId, pname: str, mut fields: Vec<str>, mut ok: bool) {
+    if !ok { return }
+    match ast.stmts[sid.at] {
+        .Expr(e) | .Return(.Some(e)) => scan_param_fields_expr(ast, e, pname, mut fields, mut ok)
+        .Decl { list, .. } => {
+            for d in list { if d.init is .Some(e) { scan_param_fields_expr(ast, e, pname, mut fields, mut ok) } }
+        }
+        .Block(list) => { for s in list { scan_param_fields_stmt(ast, s, pname, mut fields, mut ok) } }
+        .If { cond, yes, no } => {
+            scan_param_fields_expr(ast, cond, pname, mut fields, mut ok)
+            scan_param_fields_stmt(ast, yes, pname, mut fields, mut ok)
+            if no is .Some(ns) { scan_param_fields_stmt(ast, ns, pname, mut fields, mut ok) }
+        }
+        .While { cond, body } | .DoWhile { body, cond } => {
+            scan_param_fields_expr(ast, cond, pname, mut fields, mut ok)
+            scan_param_fields_stmt(ast, body, pname, mut fields, mut ok)
+        }
+        .For { init, cond, update, body } => {
+            if init is .Some(i) { scan_param_fields_stmt(ast, i, pname, mut fields, mut ok) }
+            if cond is .Some(c) { scan_param_fields_expr(ast, c, pname, mut fields, mut ok) }
+            if update is .Some(u) { scan_param_fields_expr(ast, u, pname, mut fields, mut ok) }
+            scan_param_fields_stmt(ast, body, pname, mut fields, mut ok)
+        }
+        _ => {}
+    }
+}
+
+/// scan_param_fields_expr scans one AST expression for read-only member accesses on `pname`.
+priv fn scan_param_fields_expr(ast: Ast, eid: ExprId, pname: str, mut fields: Vec<str>, mut ok: bool) {
+    if !ok { return }
+    match ast.exprs[eid.at] {
+        .Ident(n) => { if ast.name(n) == pname { ok = false } }
+        .Member { object, name, .. } => {
+            if ast.exprs[object.at] is .Ident(on) && ast.name(on) == pname {
+                let fname = ast.name(name).to_owned()
+                let seen = for ex in fields { if ex == fname { break true } } else { false }
+                if !seen { fields.push(move fname) }
+                return
+            }
+            scan_param_fields_expr(ast, object, pname, mut fields, mut ok)
+        }
+        .Call { callee, args, .. } => {
+            // Reject method calls directly on `pname` (`pname.foo(...)`).
+            if ast.exprs[callee.at] is .Member { object, .. } {
+                if ast.exprs[object.at] is .Ident(on) && ast.name(on) == pname { ok = false; return }
+            }
+            scan_param_fields_expr(ast, callee, pname, mut fields, mut ok)
+            for a in args { scan_param_fields_expr(ast, a, pname, mut fields, mut ok) }
+        }
+        .Assign { target, value, .. } => {
+            // Reject mutations to `pname` or `pname.field`.
+            if ast.exprs[target.at] is .Member { object, .. } {
+                if ast.exprs[object.at] is .Ident(on) && ast.name(on) == pname { ok = false; return }
+            }
+            scan_param_fields_expr(ast, target, pname, mut fields, mut ok)
+            scan_param_fields_expr(ast, value, pname, mut fields, mut ok)
+        }
+        .Binary { left, right, .. } | .Logical { left, right, .. } | .Index { object: left, key: right } => {
+            scan_param_fields_expr(ast, left, pname, mut fields, mut ok)
+            scan_param_fields_expr(ast, right, pname, mut fields, mut ok)
+        }
+        .Unary { arg, .. } | .Paren(arg) | .Update { arg, .. } => scan_param_fields_expr(ast, arg, pname, mut fields, mut ok)
+        .Cond { cond, yes, no } => {
+            scan_param_fields_expr(ast, cond, pname, mut fields, mut ok)
+            scan_param_fields_expr(ast, yes, pname, mut fields, mut ok)
+            scan_param_fields_expr(ast, no, pname, mut fields, mut ok)
+        }
+        _ => {}
+    }
 }
 
 priv fn stmt_uses_bytes_param(ast: Ast, sid: StmtId, pname: str) -> bool {
@@ -1098,7 +1229,8 @@ priv fn expr_pure_native(m: TirModule, eid: TirExprId, ok: [bool]) -> bool {
         .MathCall { name, args } => {
             let ok1 = args.len() == 1 && (name == "sqrt" || name == "sin" || name == "cos" || name == "tan" || name == "round" || name == "floor" || name == "ceil" || name == "abs" || name == "trunc" || name == "sign" || name == "log" || name == "exp")
             let ok2 = args.len() == 2 && (name == "min" || name == "max" || name == "pow" || name == "atan2" || name == "imul" || name == "hypot")
-            if !ok1 && !ok2 { return false }
+            let ok3 = args.len() == 3 && name == "hypot"
+            if !ok1 && !ok2 && !ok3 { return false }
             for a in args { if m.exprs[a.at].ty != T_F64 || !expr_pure_native(m, a, ok) { return false } }
             true
         }

@@ -967,6 +967,12 @@ priv fn emit_math(mut e: Emitter, m: TirModule, name: str, args: [TirExprId]) ->
         if name == "imul" { return "((js_to_i32($a) * js_to_i32($b)).to_f64())" }
         if name == "hypot" { return "std.f64.sqrt(($a) * ($a) + ($b) * ($b))" }
     }
+    if args.len() == 3 && name == "hypot" {
+        let a = emit_expr(mut e, m, args[0])
+        let b = emit_expr(mut e, m, args[1])
+        let c = emit_expr(mut e, m, args[2])
+        return "std.f64.sqrt(($a) * ($a) + ($b) * ($b) + ($c) * ($c))"
+    }
     "0.0"
 }
 

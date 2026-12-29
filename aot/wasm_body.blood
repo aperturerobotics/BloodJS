@@ -175,3 +175,21 @@ pub fn WasmBody.v128_store(mut b: WasmBody, offset: u32) {
     encode_u32_leb(mut b.buf, 3u32)
     encode_u32_leb(mut b.buf, offset)
 }
+
+/// f64x2_splat emits deterministic `f64x2.splat` (`0xFD 0x14`).
+pub fn WasmBody.f64x2_splat(mut b: WasmBody) { b.buf.push(0xFDu8); encode_u32_leb(mut b.buf, 0x14u32) }
+
+/// f64x2_extract_lane emits deterministic `f64x2.extract_lane <lane>` (`0xFD 0x21 <lane>`).
+pub fn WasmBody.f64x2_extract_lane(mut b: WasmBody, lane: u8) { b.buf.push(0xFDu8); encode_u32_leb(mut b.buf, 0x21u32); b.buf.push(lane) }
+
+/// f64x2_replace_lane emits deterministic `f64x2.replace_lane <lane>` (`0xFD 0x22 <lane>`).
+pub fn WasmBody.f64x2_replace_lane(mut b: WasmBody, lane: u8) { b.buf.push(0xFDu8); encode_u32_leb(mut b.buf, 0x22u32); b.buf.push(lane) }
+
+/// f64x2_add emits deterministic `f64x2.add` (`0xFD 0xF0`).
+pub fn WasmBody.f64x2_add(mut b: WasmBody) { b.buf.push(0xFDu8); encode_u32_leb(mut b.buf, 0xF0u32) }
+
+/// f64x2_sub emits deterministic `f64x2.sub` (`0xFD 0xF1`).
+pub fn WasmBody.f64x2_sub(mut b: WasmBody) { b.buf.push(0xFDu8); encode_u32_leb(mut b.buf, 0xF1u32) }
+
+/// f64x2_mul emits deterministic `f64x2.mul` (`0xFD 0xF2`).
+pub fn WasmBody.f64x2_mul(mut b: WasmBody) { b.buf.push(0xFDu8); encode_u32_leb(mut b.buf, 0xF2u32) }

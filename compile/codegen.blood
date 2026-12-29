@@ -159,7 +159,7 @@ priv fn foreign_name(mut g: Gen, link: u32, move name: str) -> ExportFrom {
 /// The number of the link to the module `from` names.
 priv fn link_of(mut g: Gen, ast: Ast, from: TextId) -> u32 {
     let s = ast.text(from).to_utf8()
-    if g.link_index.get_view_str(s) is .Some(at) { return at.to_owned() }
+    if g.link_index.get_view_str(s) is .Some(at) { return at + 0 }
     let at = g.out.links.len().to_u32()
     g.out.links.push(s.clone())
     g.link_index.insert(s, at)
@@ -391,7 +391,7 @@ priv fn new_slot(mut g: Gen) -> u32 {
 
 /// The program's entry for name `s`.
 priv fn name_entry(mut g: Gen, s: str) -> u32 {
-    if g.name_index.get_view_str(s) is .Some(at) { return at.to_owned() }
+    if g.name_index.get_view_str(s) is .Some(at) { return at + 0 }
     let at = g.from.names + g.out.names.len().to_u32()
     g.out.names.push(s.clone())
     g.name_index.insert(s.clone(), at)
@@ -402,7 +402,7 @@ priv fn name_of(mut g: Gen, ast: Ast, n: NameId) -> u32 { name_entry(mut g, ast.
 
 priv fn text_const(mut g: Gen, t: Text) -> u32 {
     if t is .Ascii(s) {
-        if g.text_index.get_view_str(s) is .Some(at) { return at.to_owned() }
+        if g.text_index.get_view_str(s) is .Some(at) { return at + 0 }
         g.text_index.insert(s.clone(), g.from.consts + g.out.consts.len().to_u32())
     }
     add_const(mut g, .Text(t.clone()))

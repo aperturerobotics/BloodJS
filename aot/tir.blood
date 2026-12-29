@@ -324,7 +324,7 @@ priv fn resolve_type(mut l: TirLower, ast: Ast, tid: TypeId) -> TirTypeId {
                 return add_tir_type(mut l, .Map { key: kt, val: vt })
             }
             if l.struct_by_name.get_view_str(s) is .Some(sid) {
-                return add_tir_type(mut l, .Struct(sid.to_owned()))
+                return add_tir_type(mut l, .Struct(sid + 0))
             }
             T_DYN
         }
@@ -382,7 +382,7 @@ pub fn lower_tir(ast: Ast) -> TirModule {
                     let .Some(nid) = ast.funcs[fid.at].name else { continue }
                     let name = ast.name(nid).to_owned()
                     let .Some(idx_v) = l.func_by_name.get_view_str(name) else { continue }
-                    let idx = idx_v.to_owned()
+                    let idx = idx_v + 0
                     for pi in 0..l.out.funcs[idx].params.len() {
                         let pty = l.out.funcs[idx].params[pi].ty
                         let pname = l.out.funcs[idx].params[pi].name.clone()
@@ -450,7 +450,7 @@ priv fn populate_structs(mut l: TirLower, ast: Ast, body: [StmtId]) {
         if ast.type_info.aliases.get_cloned(nid) is .Some(tid) {
             let name = ast.names[i].clone()
             let .Some(sid_v) = l.struct_by_name.get_view_str(name) else { continue }
-            let sid = sid_v.to_owned()
+            let sid = sid_v + 0
             let fields: Vec<TirField> = []
             if ast.type_info.types[tid.at] is .Record(rfields) {
                 for rf in rfields {
@@ -467,7 +467,7 @@ priv fn populate_structs(mut l: TirLower, ast: Ast, body: [StmtId]) {
         let .Some(cnid) = ast.classes[cid.at].name else { continue }
         let cname = ast.name(cnid).to_owned()
         let .Some(sid_v) = l.struct_by_name.get_view_str(cname) else { continue }
-        let sid = sid_v.to_owned()
+        let sid = sid_v + 0
         let fields: Vec<TirField> = []
         if ast.classes[cid.at].ctor is .Some(ctor_id) {
             for pe in ast.funcs[ctor_id.at].params {
@@ -651,7 +651,7 @@ priv fn register_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
                 let .Some(cnid) = ast.classes[cid.at].name else { continue }
                 let cname = ast.name(cnid).to_owned()
                 let .Some(sid_v) = l.struct_by_name.get_view_str(cname) else { continue }
-                let sid = sid_v.to_owned()
+                let sid = sid_v + 0
                 for m in ast.classes[cid.at].members {
                     if m.is_static || m.kind != .Method { continue }
                     let .Some(.Name(mnid)) = m.key else { continue }
@@ -699,7 +699,7 @@ priv fn lower_all_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
             let .Some(nid) = ast.funcs[fid.at].name else { continue }
             let name = ast.name(nid).to_owned()
             let .Some(idx_v) = l.func_by_name.get_view_str(name) else { continue }
-            let idx = idx_v.to_owned()
+            let idx = idx_v + 0
             for pi in 0..l.out.funcs[idx].params.len() {
                 if l.out.funcs[idx].params[pi].ty == T_BYTES && !l.out.funcs[idx].params[pi].is_mut {
                     if calls_mut_bytes(l, ast, ast.funcs[fid.at].body, l.out.funcs[idx].params[pi].name) {
@@ -716,20 +716,20 @@ priv fn lower_all_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
                 let .Some(nid) = ast.funcs[fid.at].name else { continue }
                 let name = ast.name(nid).to_owned()
                 let .Some(idx_v) = l.func_by_name.get_view_str(name) else { continue }
-                lower_func_body(mut l, ast, fid, idx_v.to_owned(), .None)
+                lower_func_body(mut l, ast, fid, idx_v + 0, .None)
             }
             .Class(cid) => {
                 let .Some(cnid) = ast.classes[cid.at].name else { continue }
                 let cname = ast.name(cnid).to_owned()
                 let .Some(sid_v) = l.struct_by_name.get_view_str(cname) else { continue }
-                let sid = sid_v.to_owned()
+                let sid = sid_v + 0
                 for m in ast.classes[cid.at].members {
                     if m.is_static || m.kind != .Method { continue }
                     let .Some(.Name(mnid)) = m.key else { continue }
                     let .Some(mfid) = m.func else { continue }
                     let key = "$cname.${ast.name(mnid)}"
                     let .Some(idx_v) = l.method_by_name.get_view_str(key) else { continue }
-                    lower_func_body(mut l, ast, mfid, idx_v.to_owned(), .Some(sid))
+                    lower_func_body(mut l, ast, mfid, idx_v + 0, .Some(sid))
                 }
             }
             _ => {}
@@ -760,7 +760,7 @@ priv fn expr_passes_mut_ident(l: TirLower, ast: Ast, eid: ExprId, pname: str) ->
             if ast.exprs[callee.at] is .Ident(cn) {
                 let cname = ast.name(cn).to_owned()
                 if l.func_by_name.get_view_str(cname) is .Some(fid_v) {
-                    let fid = fid_v.to_owned()
+                    let fid = fid_v + 0
                     for i in 0..args.len() {
                         if i < l.out.funcs[fid].params.len() && l.out.funcs[fid].params[i].is_mut {
                             if ast.exprs[args[i].at] is .Ident(n) && ast.name(n) == pname { return true }
@@ -1083,7 +1083,7 @@ priv fn lower_new(mut l: TirLower, ast: Ast, eid: ExprId, callee: ExprId, args: 
         return add_tir_expr(mut l, mty, .NewMap { key_ty: kt, val_ty: vt })
     }
     if l.struct_by_name.get_view_str(cname) is .Some(sid_v) {
-        let sid = sid_v.to_owned()
+        let sid = sid_v + 0
         let inits: Vec<TirFieldInit> = []
         let n = std.num.min(args.len(), l.out.structs[sid].fields.len())
         for i in 0..n {
@@ -1202,7 +1202,7 @@ priv fn lower_call(mut l: TirLower, ast: Ast, callee: ExprId, args: [ExprId]) ->
             .Struct(sid) => {
                 let key = "${l.out.structs[sid].name}.$mname"
                 if l.method_by_name.get_view_str(key) is .Some(fid_v) {
-                    let fid = fid_v.to_owned()
+                    let fid = fid_v + 0
                     let largs: Vec<TirExprId> = []
                     for i in 0..args.len() {
                         let exp: Option<TirTypeId> = if i < l.out.funcs[fid].params.len() && l.out.funcs[fid].params[i].ty != T_DYN { .Some(l.out.funcs[fid].params[i].ty) } else { .None }
@@ -1225,7 +1225,7 @@ priv fn lower_call(mut l: TirLower, ast: Ast, callee: ExprId, args: [ExprId]) ->
     if ast.exprs[callee.at] is .Ident(nid) {
         let fname = ast.name(nid).to_owned()
         if l.import_by_name.get_view_str(fname) is .Some(iid_v) {
-            let iid = iid_v.to_owned()
+            let iid = iid_v + 0
             let largs: Vec<TirExprId> = []
             for i in 0..args.len() {
                 let exp: Option<TirTypeId> = if i < l.out.imports[iid].params.len() { .Some(l.out.imports[iid].params[i].ty) } else { .None }
@@ -1234,7 +1234,7 @@ priv fn lower_call(mut l: TirLower, ast: Ast, callee: ExprId, args: [ExprId]) ->
             return add_tir_expr(mut l, l.out.imports[iid].ret, .ImportCall { import_id: iid, args: move largs })
         }
         if l.func_by_name.get_view_str(fname) is .Some(fid_v) {
-            let fid = fid_v.to_owned()
+            let fid = fid_v + 0
             let largs: Vec<TirExprId> = []
             for i in 0..args.len() {
                 let exp: Option<TirTypeId> = if i < l.out.funcs[fid].params.len() && l.out.funcs[fid].params[i].ty != T_DYN { .Some(l.out.funcs[fid].params[i].ty) } else { .None }

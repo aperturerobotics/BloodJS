@@ -65,7 +65,7 @@ priv fn new_names() -> Names {
 }
 
 priv fn intern_name(mut n: Names, s: str) -> NameId {
-    if n.index.get_view_str(s) is .Some(at) { return NameId { at: at.to_owned() } }
+    if n.index.get_view_str(s) is .Some(at) { return NameId { at: at + 0 } }
     let at = n.list.len().to_u32()
     n.list.push(s.clone())
     n.index.insert(s.clone(), at)

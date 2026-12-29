@@ -176,6 +176,7 @@ priv fn set_private(mut vm: Vm, code: Code, target: Value, name: Value, v: Value
     }
     if !has(flags, WRITABLE) { fail type_error(mut vm, code, "Cannot assign to private method ${private_text(vm, name)}.") }
     let row = vm.heap.objs.index(o)
+    wb_obj_val(mut vm.heap, row, v)
     vm.heap.objs.slots[row].value.slots[at] = v
 }
 

@@ -180,7 +180,7 @@ priv fn make_table(mut vm: Vm, code: Code, a: Args, t: Table) -> Value needs { H
     if a.target is .Undefined { fail type_error(mut vm, code, "Constructor $name requires 'new'${if t is .WeakMap | .WeakSet { "." } else { "" }}") }
     let other = match t { .Map => vm.realm.map, .Set => vm.realm.set, .WeakMap => vm.realm.weak_map, .WeakSet => vm.realm.weak_set }
     let proto = target_proto(mut vm, code, a.target, other)?
-    let row = vm.heap.maps.add(std.Default.default())
+    let row = vm.heap.maps.add(MapData { gc: if t is .WeakMap | .WeakSet { MAP_WEAK } else { 0 }, ..std.Default.default() })
     let o = hold_obj(mut vm, add_obj(mut vm.heap, .Some(proto), match t { .Map => .Map(row), .Set => .Set(row), .WeakMap => .WeakMap(row), .WeakSet => .WeakSet(row) }))
     let from = arg(vm, a, 0)
     if is_nullish(from) { return .Object(o) }
@@ -263,6 +263,7 @@ priv fn table_put(mut vm: Vm, row: u32, k: Value, v: Value) {
     let key: Value = if k is .Num(n) && n == 0.0 { .Num(0.0) } else { k }
     let i = ident(mut vm.heap, key)
     charge(mut vm.heap, 3)
+    wb_map_row(mut vm.heap, row, key, v)
     map_put(mut vm.heap.maps.rows[row], i, key, v)
 }
 
@@ -381,8 +382,10 @@ priv fn set_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
 
 priv fn table_iterator(mut vm: Vm, a: Args, row: u32, mode: IterMode, is_map: bool) -> Value {
     vm.heap.maps.rows[row].open += 1
-    let it = add_obj(mut vm.heap, .Some(if is_map { vm.realm.map_iter } else { vm.realm.set_iter }), if is_map { .MapIter { at: 0, mode } } else { .SetIter { at: 0, mode } })
-    set_items(mut vm.heap, it, [this_of(vm, a)])
+    let shape = if is_map { vm.realm.map_iter_shape } else { vm.realm.set_iter_shape }
+    let kind: Kind = if is_map { .MapIter { at: 0, mode } } else { .SetIter { at: 0, mode } }
+    let it = add_shaped(mut vm.heap, shape, kind)
+    push_item(mut vm.heap, it, this_of(vm, a))
     .Object(it)
 }
 
@@ -787,6 +790,7 @@ priv fn finalization_registry_constructor(mut vm: Vm, code: Code, a: Args) -> Va
 }
 
 priv fn finalization_registry_register(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
+    // Validate target, heldValue, and optional unregister token before appending a registration cell.
     let row = this_registry(mut vm, code, a, "register")?
     let target = arg(vm, a, 0)
     let held = arg(vm, a, 1)
@@ -805,6 +809,7 @@ priv fn finalization_registry_register(mut vm: Vm, code: Code, a: Args) -> Value
 }
 
 priv fn finalization_registry_unregister(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Validate receiver and token, charge scan work, and mark matching registrations dead.
     let row = this_registry(mut vm, code, a, "unregister")?
     let .Object(reg_obj) = this_of(vm, a) else { fail type_error(mut vm, code, "FinalizationRegistry.prototype.unregister called on incompatible receiver.") }
     let tok = arg(vm, a, 0)

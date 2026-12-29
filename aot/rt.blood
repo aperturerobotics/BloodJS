@@ -149,7 +149,7 @@ pub fn AotRuntime.run_packed(mut rt: AotRuntime, bytes: [u8]) -> Ending needs { 
     let export_pairs: Vec<(Key, u32)> = []
     let cells: Vec<CellId> = []
     if has_mod_exports {
-        for _ in 0..module.cells { cells.push(rt.vm.heap.cells.add(.Hole)) }
+        for _ in 0..module.cells { cells.push(add_cell(mut rt.vm.heap, .Hole)) }
         for e in module.exports {
             if e.from is .Cell(ci) {
                 export_pairs.push((name(mut rt.vm.heap, e.name), ci))

@@ -230,6 +230,7 @@ priv fn take_items(mut vm: Vm, o: ObjId) -> Vec<Value> {
 
 priv fn put_items(mut vm: Vm, o: ObjId, move items: Vec<Value>) {
     let row = vm.heap.objs.index(o)
+    wb_obj_row(mut vm.heap, row)
     vm.heap.objs.slots[row].value.items = move items
 }
 
@@ -325,6 +326,7 @@ priv fn array_push(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let n = vm.heap.objs.slots[row].value.items.len()
     if n + a.count.to_u64() > vm.limits.array { fail range_error(mut vm, code, "Invalid array length") }
     charge(mut vm.heap, a.count.to_u64())
+    wb_obj_row(mut vm.heap, row)
     for i in 0..a.count { vm.heap.objs.slots[row].value.items.push(vm.stack[a.base + i]) }
     .Num((n + a.count.to_u64()).to_f64())
 }
@@ -442,6 +444,7 @@ priv fn array_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
         spend(mut vm.heap, std.num.max(n.to_u64() / 64, (to - from) / 16))
         tick(mut vm, code)?
         let row = vm.heap.objs.index(o)
+        wb_obj_val(mut vm.heap, row, v)
         for i in from..to { vm.heap.objs.slots[row].value.items[i] = v }
         return .Object(o)
     }
@@ -643,9 +646,20 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
     // Copy dense or sparse plain arrays directly into a new ordinary array.
     if kind_of(vm.heap, o) is .Array {
         let end = std.num.min(to, vm.heap.objs.get(o).items.len())
-        if from < end { take_room(mut vm, end - from)? }
-        let part: Vec<Value> = if from < end { vm.heap.objs.get(o).items.view_of()[from..end].to_vec() } else { [] }
-        return .Object(new_array(mut vm, move part))
+        if from < end {
+            let cnt = end - from
+            take_room(mut vm, cnt)?
+            let out = add_shaped(mut vm.heap, vm.realm.array_shape, .Array)
+            let dst = vm.heap.objs.index(out)
+            let src = vm.heap.objs.index(o)
+            vm.heap.objs.slots[dst].value.items.reserve(cnt)
+            for i in from..end {
+                let x = vm.heap.objs.slots[src].value.items[i]
+                vm.heap.objs.slots[dst].value.items.push(x)
+            }
+            return .Object(out)
+        }
+        return .Object(add_shaped(mut vm.heap, vm.realm.array_shape, .Array))
     }
     if kind_of(vm.heap, o) is .Sparse { .. } {
         let out = blank_list(mut vm, count)?
@@ -712,6 +726,7 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
                     take_room(mut vm, n.to_u64())?
                     let items = vm.heap.objs.get(o).items.clone()
                     let row = vm.heap.objs.index(out)
+                    wb_obj_row(mut vm.heap, row)
                     vm.heap.objs.slots[row].value.items.append_move(move items)
                     continue
                 }
@@ -1023,9 +1038,11 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
     if n > 0 && kind_of(vm.heap, o) is .Array {
         let cap = std.num.min(std.num.min(n, vm.heap.objs.get(o).items.len()), 256)
         if cap > 0 && has_room(vm, cap) {
-            let orow = vm.heap.objs.index(out)
-            vm.heap.objs.slots[orow].value.items.reserve(cap)
             grow(mut vm.heap, cap * 16)
+            let orow = vm.heap.objs.index(out)
+            if cap > vm.heap.objs.slots[orow].value.items.cap() {
+                vm.heap.objs.slots[orow].value.items.reserve(cap)
+            }
         }
     }
 
@@ -1124,6 +1141,7 @@ priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
 }
 
 priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value needs { Host } fails { Fault } {
+    // Resolve receiver, callback, length, and initial accumulator.
     let o = this_object(mut vm, code, a, name)?
     let f = arg_fn(mut vm, code, a, 0, "${list_name(vm, o)}.$name")?
     let n = length_of(mut vm, code, o)?.to_u64()
@@ -1137,6 +1155,8 @@ priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value ne
         }
         if acc is .Hole { fail type_error(mut vm, code, "${list_name(vm, o)}.$name of an empty array with no initial value.") }
     }
+
+    // Fold remaining elements in the requested direction.
     let floor = vm.roots.len()
     while k < n {
         if !back && kind_of(vm.heap, o) is .Array {
@@ -1198,7 +1218,11 @@ priv fn array_includes(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     while k < limit {
         tick(mut vm, code)?
         if dense_item(vm, o, k) is .Some(x) {
-            if same_zero(mut vm, x, v) { return .Bool(true) }
+            if v is .Num(nv) && nv.is_nan() {
+                if x is .Num(nx) && nx.is_nan() { return .Bool(true) }
+            } else if same_fast(mut vm, x, v) {
+                return .Bool(true)
+            }
             k += 1
             continue
         }

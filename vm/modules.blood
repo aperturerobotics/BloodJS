@@ -349,7 +349,7 @@ priv fn add_module(mut vm: Vm, mut code: Code, full: str) -> u32 needs { Host } 
     exports.sort_by { (a: ModuleExport, b: ModuleExport) -> Ordering => a.key.bits.cmp(b.key.bits) }
     let cells: Vec<CellId> = []
     charge(mut vm.heap, module.cells.to_u64())
-    for _ in 0..module.cells { cells.push(vm.heap.cells.add(.Hole)) }
+    for _ in 0..module.cells { cells.push(add_cell(mut vm.heap, .Hole)) }
     let stars = module.stars.clone()
     let at = vm.modules.len().to_u32()
     let unit = code.units.len().to_u32()

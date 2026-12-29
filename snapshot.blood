@@ -12,7 +12,7 @@ namespace js
 /// SNAPSHOT_FORMAT versions the packed snapshot layout. Raise this when an instruction changes its place or its
 /// meaning, or when what is packed here does, or when a row of the tables for locales, zones or collation does,
 /// which formatters refer to by number. The digest shows a change in the built-ins by itself.
-priv const SNAPSHOT_FORMAT: u64 = 7
+priv const SNAPSHOT_FORMAT: u64 = 8
 
 priv const SNAPSHOT_MAGIC: [u8; 8] = [66, 76, 79, 79, 68, 74, 83, 0]
 /// The magic, the digest of the build and the digest of what follows.
@@ -149,6 +149,7 @@ priv fn unpack_machine(bytes: [u8]) -> Session fails { std.Malformed, bind.TooLa
     vm.dyn_code = read_part(bytes, mut r)?
     vm.dyn_templates = read_part(bytes, mut r)?
     bind.finished(bytes, r)?
+    vm.minor_ready = true
     pace(mut vm, heap_bytes(vm.heap) + vm_bytes(vm))
     Session { vm: move vm, code: move code }
 }

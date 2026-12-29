@@ -709,7 +709,7 @@ priv fn big_value(mut vm: Vm, code: Code, move b: std.bigint.BigInt) -> Value fa
 priv fn add_big(mut vm: Vm, move b: std.bigint.BigInt) -> Value {
     charge(mut vm.heap, 1 + b.bit_len() / 64)
     grow(mut vm.heap, big_bytes(b))
-    .BigInt(vm.heap.bigs.add(Big { n: move b }))
+    .BigInt(add_big_slot(mut vm.heap, move b))
 }
 
 /// Spends steps for work on every pair of words of two bigints, of `n` and `m` words.

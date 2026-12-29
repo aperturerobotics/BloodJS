@@ -175,13 +175,13 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .Box(s) => {
                     let v = vm.stack[base + s]
                     charge(mut vm.heap, 1)
-                    vm.stack[base + s] = .Cell(vm.heap.cells.add(v))
+                    vm.stack[base + s] = .Cell(add_cell(mut vm.heap, v))
                 }
                 .Rebox(s) => {
                     if vm.stack[base + s] is .Cell(c) {
                         let v: Value = vm.heap.cells.slots[c.slot].value
                         charge(mut vm.heap, 1)
-                        vm.stack[base + s] = .Cell(vm.heap.cells.add(v))
+                        vm.stack[base + s] = .Cell(add_cell(mut vm.heap, v))
                     }
                 }
                 .GetCell(s) => {
@@ -986,6 +986,7 @@ priv fn rotate(mut vm: Vm, n: u64) {
 @inline(always)
 priv fn set_cell(mut vm: Vm, c: CellId, v: Value) {
     let at = vm.heap.cells.index(c)
+    wb_cell_val(mut vm.heap, at, v)
     vm.heap.cells.slots[at].value = v
 }
 
@@ -1213,6 +1214,21 @@ priv fn ic_get(vm: Vm, o: ObjId, ic: u32) -> Option<Value> {
                 return .Some(.Num(view_len(vm.heap, vm.heap.views.rows[vi]).to_f64()))
             }
         }
+        if c.slot == IC_TYPED_BUF && c.epoch == vm.heap.epoch {
+            if vm.heap.objs.slots[row].value.kind is .TypedArray(_) && !vm.heap.objs.slots[row].value.items.is_empty() {
+                return .Some(vm.heap.objs.slots[row].value.items[0])
+            }
+        }
+        if c.slot == IC_TYPED_BLEN && c.epoch == vm.heap.epoch {
+            if vm.heap.objs.slots[row].value.kind is .TypedArray(vi) {
+                return .Some(.Num(view_byte_len(vm.heap, vm.heap.views.rows[vi]).to_f64()))
+            }
+        }
+        if c.slot == IC_TYPED_BOFF && c.epoch == vm.heap.epoch {
+            if vm.heap.objs.slots[row].value.kind is .TypedArray(vi) {
+                return .Some(.Num(view_byte_offset(vm.heap, vm.heap.views.rows[vi]).to_f64()))
+            }
+        }
         return .None
     }
 
@@ -1235,16 +1251,22 @@ priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
             vm.heap.objs.slots[row].value.shape = c.to
             touch_proto(mut vm.heap, row)
             charge(mut vm.heap, 1)
-            vm.heap.objs.slots[row].value.slots.push(in_parts(v))
+            let pv = in_parts(v)
+            wb_obj_val(mut vm.heap, row, pv)
+            vm.heap.objs.slots[row].value.slots.push(pv)
             return true
         }
-        vm.heap.objs.slots[row].value.slots[c.slot] = in_parts(v)
+        let pv = in_parts(v)
+        wb_obj_val(mut vm.heap, row, pv)
+        vm.heap.objs.slots[row].value.slots[c.slot] = pv
         return true
     }
 
     // Check secondary own-data shape for 2-entry polymorphic overwrites.
     if shape == c.shape2 && c.shape2 != 0 {
-        vm.heap.objs.slots[row].value.slots[c.slot2] = in_parts(v)
+        let pv = in_parts(v)
+        wb_obj_val(mut vm.heap, row, pv)
+        vm.heap.objs.slots[row].value.slots[c.slot2] = pv
         return true
     }
     false
@@ -1335,21 +1357,21 @@ priv fn find_holder(mut vm: Vm, code: Code, o: ObjId, key: Key) -> HolderResult 
     .Absent
 }
 
-/// typed_length_plain reports whether `o`'s prototype chain resolves `length` directly to the intrinsic `.TypedLength` getter.
-priv fn typed_length_plain(mut vm: Vm, code: Code, o: ObjId) -> bool {
-    // Reject typed arrays with an own `length` property or non-shared shape.
+/// typed_getter_plain reports whether `o`'s prototype chain resolves `key` directly to intrinsic accessor `want`.
+priv fn typed_getter_plain(mut vm: Vm, code: Code, o: ObjId, key: Key, want: Native) -> bool {
+    // Reject typed arrays with an own `key` property or non-shared shape.
     let shape = vm.heap.objs.get(o).shape
-    if !vm.heap.shapes[shape].shared || shape_find(vm.heap.shapes[shape], K_LENGTH) is .Some(_) { return false }
+    if !vm.heap.shapes[shape].shared || shape_find(vm.heap.shapes[shape], key) is .Some(_) { return false }
 
-    // Walk prototypes until the intrinsic `.TypedLength` accessor is found.
+    // Walk prototypes until the intrinsic `want` accessor is found.
     let at = proto_of(vm.heap, o) ?? return false
     while true {
-        match own(mut vm, code, at, K_LENGTH) {
+        match own(mut vm, code, at, key) {
             .Missing => {}
             .Slot { at: i, flags } => {
                 if !has(flags, ACCESSOR) { return false }
                 let .Object(pair) = slot_value(vm, at, i) else { return false }
-                return item(vm.heap, pair, 0) is .Object(g) && kind_of(vm.heap, g) is .Native(.TypedLength)
+                return item(vm.heap, pair, 0) is .Object(g) && kind_of(vm.heap, g) is .Native(n) && n == want
             }
             _ => return false
         }
@@ -1376,7 +1398,7 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
                     }
                     .Sparse { length } => Value.Num(length.to_f64())
                     .TypedArray(vi) => {
-                        if typed_length_plain(mut vm, code, o) {
+                        if typed_getter_plain(mut vm, code, o, K_LENGTH, .TypedLength) {
                             let shape = vm.heap.objs.slots[row].value.shape
                             vm.ics[ic] = Ic { shape, to: 0, slot: IC_TYPED_LEN, epoch: vm.heap.epoch, holder: .None, shape2: 0, slot2: 0 }
                             Value.Num(view_len(vm.heap, vm.heap.views.rows[vi]).to_f64())
@@ -1385,6 +1407,27 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
                         }
                     }
                     _ => cached_get(mut vm, code, v, o, key, ic)?
+                }
+            } else if key == K_BUFFER || key == K_BYTE_LENGTH || key == K_BYTE_OFFSET {
+                let row = vm.heap.objs.index(o)
+                if vm.heap.objs.slots[row].value.kind is .TypedArray(vi) {
+                    let want: Native = if key == K_BUFFER { .TypedBuffer } else if key == K_BYTE_LENGTH { .TypedByteLength } else { .TypedByteOffset }
+                    if typed_getter_plain(mut vm, code, o, key, want) {
+                        let shape = vm.heap.objs.slots[row].value.shape
+                        let tag = if key == K_BUFFER { IC_TYPED_BUF } else if key == K_BYTE_LENGTH { IC_TYPED_BLEN } else { IC_TYPED_BOFF }
+                        vm.ics[ic] = Ic { shape, to: 0, slot: tag, epoch: vm.heap.epoch, holder: .None, shape2: 0, slot2: 0 }
+                        if key == K_BUFFER {
+                            item(vm.heap, o, 0)
+                        } else if key == K_BYTE_LENGTH {
+                            Value.Num(view_byte_len(vm.heap, vm.heap.views.rows[vi]).to_f64())
+                        } else {
+                            Value.Num(view_byte_offset(vm.heap, vm.heap.views.rows[vi]).to_f64())
+                        }
+                    } else {
+                        cached_get(mut vm, code, v, o, key, ic)?
+                    }
+                } else {
+                    cached_get(mut vm, code, v, o, key, ic)?
                 }
             } else {
                 cached_get(mut vm, code, v, o, key, ic)?
@@ -1539,6 +1582,7 @@ priv fn set_elem_fast(mut vm: Vm, target: Value, k: Value, v: Value) -> bool {
             let i = n.to_u64()
             if i.to_f64() == n && vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) == 0 && vm.heap.objs.slots[row].value.flags & O_EXTENSIBLE != 0 {
                 if i < vm.heap.objs.slots[row].value.items.len() && !(vm.heap.objs.slots[row].value.items[i] is .Hole) {
+                    wb_obj_val(mut vm.heap, row, v)
                     vm.heap.objs.slots[row].value.items[i] = v
                     return true
                 }
@@ -1561,11 +1605,13 @@ priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
                     let len = vm.heap.objs.slots[row].value.items.len()
                     if i < len {
                         if !(vm.heap.objs.slots[row].value.items[i] is .Hole) {
+                            wb_obj_val(mut vm.heap, row, v)
                             vm.heap.objs.slots[row].value.items[i] = v
                             return
                         }
                     } else if i == len && i < vm.limits.array && appends_plainly(mut vm, o) {
                         charge(mut vm.heap, 1)
+                        wb_obj_val(mut vm.heap, row, v)
                         vm.heap.objs.slots[row].value.items.push(v)
                         return
                     }
@@ -1724,6 +1770,7 @@ priv fn template_object(mut vm: Vm, code: Code, at: u32) -> ObjId {
         add_prop(mut vm.heap, strings, K_RAW, .Object(raws), F_NONE)
         restrict(mut vm, code, strings, true, true)
         vm.dyn_templates[idx] = .Some(strings)
+        vm.heap.extra_roots.push(strings)
         return strings
     }
     if vm.templates[at] is .Some(o) { return o }
@@ -1738,6 +1785,7 @@ priv fn template_object(mut vm: Vm, code: Code, at: u32) -> ObjId {
     add_prop(mut vm.heap, strings, K_RAW, .Object(raws), F_NONE)
     restrict(mut vm, code, strings, true, true)
     vm.templates[at] = .Some(strings)
+    vm.heap.extra_roots.push(strings)
     strings
 }
 

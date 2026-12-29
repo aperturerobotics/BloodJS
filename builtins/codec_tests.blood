@@ -13,3 +13,55 @@ test "codec base64 and hex ops stay exact and respect step and memory limits" {
     let mem_hex = "const a = new Uint8Array(600000); const h = a.toHex(); return [a.length, h.length]"
     assert eval(mem_hex, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
 }
+
+test "TextEncoder and TextDecoder single-shot ASCII and UTF-8 fast paths" {
+    check(r#"
+        const enc = new TextEncoder()
+        const dec = new TextDecoder()
+        const decBom = new TextDecoder("utf-8", { ignoreBOM: true })
+        const decFatal = new TextDecoder("utf-8", { fatal: true })
+
+        const empty = enc.encode("")
+        const ascii = enc.encode("hello world")
+        const one = enc.encode("Z")
+        const wide = enc.encode("hé😀")
+
+        const ab = new ArrayBuffer(12)
+        const u8 = new Uint8Array(ab)
+        u8.set(enc.encode("xxabcdefyy"))
+        const sub = u8.subarray(2, 8)
+        const dv = new DataView(ab, 2, 6)
+
+        // UTF-8 BOM handling and fatal invalid UTF-8.
+        const withBom = new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0x62])
+        const bad = new Uint8Array([0xff, 0xfe])
+        let fatalErr = "ok"
+        try { decFatal.decode(bad) } catch (e) { fatalErr = e.name }
+
+        // Streaming split multibyte codepoint must work across chunks.
+        const streamDec = new TextDecoder()
+        const p1 = streamDec.decode(new Uint8Array([0xc3]), { stream: true })
+        const p2 = streamDec.decode(new Uint8Array([0xa9]))
+
+        // Detached buffer decodes as empty string.
+        const detAb = new ArrayBuffer(4)
+        new Uint8Array(detAb).set([65, 66, 67, 68])
+        const detView = new Uint8Array(detAb)
+        detAb.transfer()
+
+        return [
+            empty.length,
+            dec.decode(empty),
+            dec.decode(one),
+            dec.decode(ascii),
+            dec.decode(wide),
+            dec.decode(sub),
+            dec.decode(dv),
+            dec.decode(withBom),
+            decBom.decode(withBom).charCodeAt(0),
+            fatalErr,
+            p1 + p2,
+            dec.decode(detView),
+        ]
+    "#, r#"[0,"","Z","hello world","hé😀","abcdef","abcdef","ab",65279,"TypeError","é",""]"#)
+}

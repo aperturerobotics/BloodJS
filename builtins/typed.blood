@@ -15,6 +15,7 @@ priv fn install_typed(mut vm: Vm) {
     let object = vm.realm.object
     let ab = proto_object(mut vm, object)
     vm.realm.array_buffer = ab
+    vm.realm.array_buffer_shape = root_shape(mut vm.heap, .Some(ab), .ArrayBuffer(0))
     let c = constructor(mut vm, "ArrayBuffer", 1, .ArrayBufferConstructor, ab)
     methods(mut vm, c, [("isView", 1, .ArrayBufferIsView)])
     getter(mut vm, ab, name(mut vm.heap, "byteLength"), "byteLength", .ArrayBufferByteLength)
@@ -29,6 +30,7 @@ priv fn install_typed(mut vm: Vm) {
 
     let dv = proto_object(mut vm, object)
     vm.realm.data_view = dv
+    vm.realm.data_view_shape = root_shape(mut vm.heap, .Some(dv), .DataView(0))
     let _ = constructor(mut vm, "DataView", 1, .DataViewConstructor, dv)
     for g in [("buffer", Native.DataViewBuffer), ("byteLength", Native.DataViewByteLength), ("byteOffset", Native.DataViewByteOffset)] {
         getter(mut vm, dv, name(mut vm.heap, g.0), g.0, g.1)
@@ -68,6 +70,7 @@ priv fn install_typed(mut vm: Vm) {
     for i in 0..ELEMS.len() {
         let proto = proto_object(mut vm, p)
         vm.realm.typed_protos[i] = proto
+        vm.realm.typed_shapes[i] = root_shape(mut vm.heap, .Some(proto), .TypedArray(0))
         let s = "${ELEMS[i].1}Array"
         let f = constructor(mut vm, s, 3, .TypedConstructor, proto)
         push_item(mut vm.heap, f, .Num(i.to_f64()))
@@ -102,7 +105,11 @@ priv fn new_buffer_with_max(mut vm: Vm, code: Code, n: f64, max_len: Option<u64>
     charge(mut vm.heap, size / 16)
     vm.heap.buffer_bytes += size
     let row = vm.heap.buffers.add(ByteData { bytes: Vec.filled(size, 0), max_len, detached: false })
-    add_obj(mut vm.heap, .Some(proto), .ArrayBuffer(row))
+    if proto == vm.realm.array_buffer {
+        add_shaped(mut vm.heap, vm.realm.array_buffer_shape, .ArrayBuffer(row))
+    } else {
+        add_obj(mut vm.heap, .Some(proto), .ArrayBuffer(row))
+    }
 }
 
 /// A new fixed-length ArrayBuffer of `n` zero bytes.
@@ -115,8 +122,15 @@ priv fn new_view_opt(mut vm: Vm, buffer: ObjId, elem: Elem, from: u64, len: Opti
     let .ArrayBuffer(row) = kind_of(vm.heap, buffer) else { return buffer }
     let view_n = len ?? AUTO_LEN
     let at = vm.heap.views.add(View { elem, row, from, len: view_n })
-    let o = add_obj(mut vm.heap, .Some(proto), if is_data { .DataView(at) } else { .TypedArray(at) })
-    set_items(mut vm.heap, o, [.Object(buffer)])
+    let kind: Kind = if is_data { .DataView(at) } else { .TypedArray(at) }
+    let o = if is_data && proto == vm.realm.data_view {
+        add_shaped(mut vm.heap, vm.realm.data_view_shape, kind)
+    } else if !is_data && proto == vm.realm.typed_protos[elem_index(elem)] {
+        add_shaped(mut vm.heap, vm.realm.typed_shapes[elem_index(elem)], kind)
+    } else {
+        add_obj(mut vm.heap, .Some(proto), kind)
+    }
+    push_item(mut vm.heap, o, .Object(buffer))
     o
 }
 
@@ -407,7 +421,12 @@ priv const OUTSIDE: str = "Offset is outside the bounds of the DataView"
 
 priv fn data_view_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let e = captured_elem(vm, a)
-    let (_, w) = this_data_view(mut vm, code, a, "get${elem_name(e)}")?
+    let v = this_of(vm, a)
+    let w = if v is .Object(o) && kind_of(vm.heap, o) is .DataView(at) {
+        vm.heap.views.rows[at]
+    } else {
+        this_data_view(mut vm, code, a, "get${elem_name(e)}")?.1
+    }
     let at = to_index(mut vm, code, arg(vm, a, 0), OUTSIDE)?
     if view_oob(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform DataView.prototype.get${elem_name(e)} on a detached or out-of-bounds ArrayBuffer") }
     let size = elem_size(e)
@@ -419,7 +438,12 @@ priv fn data_view_get(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
 
 priv fn data_view_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let e = captured_elem(vm, a)
-    let (_, w) = this_data_view(mut vm, code, a, "set${elem_name(e)}")?
+    let v = this_of(vm, a)
+    let w = if v is .Object(o) && kind_of(vm.heap, o) is .DataView(at) {
+        vm.heap.views.rows[at]
+    } else {
+        this_data_view(mut vm, code, a, "set${elem_name(e)}")?.1
+    }
     let at = to_index(mut vm, code, arg(vm, a, 0), OUTSIDE)?
     let bits = to_elem(mut vm, code, e, arg(vm, a, 1))?
     if view_oob(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform DataView.prototype.set${elem_name(e)} on a detached or out-of-bounds ArrayBuffer") }
@@ -436,26 +460,30 @@ priv fn typed_abstract(mut vm: Vm, code: Code, _a: Args) -> Value fails { Fault 
 
 priv fn typed_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let e = captured_elem(vm, a)
-    let class = "${elem_name(e)}Array"
-    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor $class requires 'new'.") }
+    if a.target is .Undefined { fail type_error(mut vm, code, "Constructor ${elem_name(e)}Array requires 'new'.") }
     let usual = vm.realm.typed_protos[elem_index(e)]
     let proto = hold_obj(mut vm, target_proto(mut vm, code, a.target, usual)?)
     let .Object(src) = arg(vm, a, 0) else {
-        let n = to_index(mut vm, code, arg(vm, a, 0), "Invalid typed array length: ${key_text(mut vm, arg(vm, a, 0))}")?
+        let a0 = arg(vm, a, 0)
+        let n = if a0 is .Num(x) && x >= 0.0 && x <= MAX_SAFE_INTEGER && x.trunc() == x {
+            x
+        } else {
+            to_index(mut vm, code, a0, "Invalid typed array length: ${key_text(mut vm, a0)}")?
+        }
         return .Object(new_typed(mut vm, code, e, n, proto)?.0)
     }
     if kind_of(vm.heap, src) is .ArrayBuffer(row) {
         let size = elem_size(e).to_f64()
         let from = to_index(mut vm, code, arg(vm, a, 1), "Invalid typed array offset")?
-        if from % size != 0.0 { fail range_error(mut vm, code, "start offset of $class should be a multiple of ${elem_size(e)}") }
+        if from % size != 0.0 { fail range_error(mut vm, code, "start offset of ${elem_name(e)}Array should be a multiple of ${elem_size(e)}") }
         let want: Option<f64> = if arg(vm, a, 2) is .Undefined { .None } else { .Some(to_index(mut vm, code, arg(vm, a, 2), "Invalid typed array length: ${key_text(mut vm, arg(vm, a, 2))}")?) }
-        if buffer_detached(vm.heap, row) { fail type_error(mut vm, code, "Cannot construct a $class over a detached ArrayBuffer") }
+        if buffer_detached(vm.heap, row) { fail type_error(mut vm, code, "Cannot construct a ${elem_name(e)}Array over a detached ArrayBuffer") }
         let all = vm.heap.buffers.rows[row].bytes.len().to_f64()
         let len_opt: Option<u64> = .None
         if want is .None {
             if from > all { fail range_error(mut vm, code, "Start offset ${num_to_str(from)} is outside the bounds of the buffer") }
             if !buffer_resizable(vm.heap, row) {
-                if all % size != 0.0 { fail range_error(mut vm, code, "byte length of $class should be a multiple of ${elem_size(e)}") }
+                if all % size != 0.0 { fail range_error(mut vm, code, "byte length of ${elem_name(e)}Array should be a multiple of ${elem_size(e)}") }
                 len_opt = .Some(((all - from) / size).to_u64())
             }
         } else if want is .Some(cnt) {
@@ -465,7 +493,7 @@ priv fn typed_constructor(mut vm: Vm, code: Code, a: Args) -> Value needs { Host
         return .Object(new_view_opt(mut vm, src, e, from.to_u64(), len_opt, proto, false))
     }
     if typed_view(vm.heap, src) is .Some(w) {
-        if view_oob(vm.heap, w) { fail type_error(mut vm, code, "Cannot construct a $class from a detached or out-of-bounds ArrayBuffer") }
+        if view_oob(vm.heap, w) { fail type_error(mut vm, code, "Cannot construct a ${elem_name(e)}Array from a detached or out-of-bounds ArrayBuffer") }
         let (o, to) = new_typed(mut vm, code, e, view_len(vm.heap, w).to_f64(), proto)?
         copy_elems(mut vm, code, w, to, 0)?
         return .Object(o)
@@ -582,20 +610,19 @@ priv fn typed_shared(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
 priv fn typed_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
     let (_, to) = this_typed_live(mut vm, code, a, "set")?
     let at = arg_int(mut vm, code, a, 1)?
-    let far = "${elem_name(to.elem)}Array.set: the source does not fit at that offset."
-    if at < 0.0 { fail range_error(mut vm, code, far) }
+    if at < 0.0 { fail range_error(mut vm, code, "${elem_name(to.elem)}Array.set: the source does not fit at that offset.") }
     let src = hold_obj(mut vm, to_object(mut vm, code, arg(vm, a, 0))?)
     if view_oob(vm.heap, to) { fail type_error(mut vm, code, "Cannot perform %TypedArray%.prototype.set on a detached or out-of-bounds ArrayBuffer") }
     let to_len = view_len(vm.heap, to).to_f64()
     if typed_view(vm.heap, src) is .Some(w) {
         if view_oob(vm.heap, w) { fail type_error(mut vm, code, "Cannot perform %TypedArray%.prototype.set with a detached or out-of-bounds source ArrayBuffer") }
-        if at + view_len(vm.heap, w).to_f64() > to_len { fail range_error(mut vm, code, far) }
+        if at + view_len(vm.heap, w).to_f64() > to_len { fail range_error(mut vm, code, "${elem_name(to.elem)}Array.set: the source does not fit at that offset.") }
         copy_elems(mut vm, code, w, to, at.to_u64())?
         return .Undefined
     }
     let n = length_of(mut vm, code, src)?
     if view_oob(vm.heap, to) { fail type_error(mut vm, code, "Cannot perform %TypedArray%.prototype.set on a detached or out-of-bounds ArrayBuffer") }
-    if at + n > view_len(vm.heap, to).to_f64() { fail range_error(mut vm, code, far) }
+    if at + n > view_len(vm.heap, to).to_f64() { fail range_error(mut vm, code, "${elem_name(to.elem)}Array.set: the source does not fit at that offset.") }
     fill_from(mut vm, code, src, to, at.to_u64(), n.to_u64())?
     .Undefined
 }

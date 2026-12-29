@@ -355,6 +355,7 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
                 if !has(flags, WRITABLE) { return .ReadOnly }
                 if recv is .Object(r) && r == at {
                     let row = vm.heap.objs.index(at)
+                    wb_obj_val(mut vm.heap, row, v)
                     vm.heap.objs.slots[row].value.slots[slot] = v
                     return .Done
                 }
@@ -451,6 +452,7 @@ priv fn add_elem(mut vm: Vm, o: ObjId, i: u64, v: Value) -> bool fails { Fault }
     let row = vm.heap.objs.index(o)
     let n = vm.heap.objs.slots[row].value.items.len()
     if i < n {
+        wb_obj_val(mut vm.heap, row, v)
         vm.heap.objs.slots[row].value.items[i] = v
         return true
     }
@@ -462,6 +464,7 @@ priv fn add_elem(mut vm: Vm, o: ObjId, i: u64, v: Value) -> bool fails { Fault }
     if i > n { take_room(mut vm, i - n)? }
     charge(mut vm.heap, 1)
     for _ in n..i { vm.heap.objs.slots[row].value.items.push(.Hole) }
+    wb_obj_val(mut vm.heap, row, v)
     vm.heap.objs.slots[row].value.items.push(v)
     true
 }
@@ -597,6 +600,7 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
             }
             set_flags(mut vm.heap, o, at, next)
             let row = vm.heap.objs.index(o)
+            wb_obj_val(mut vm.heap, row, v)
             vm.heap.objs.slots[row].value.slots[at] = v
             if accessor { touch_proto(mut vm.heap, row) }
             return true
@@ -809,6 +813,7 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
                 {
                     spend(mut vm.heap, n)
                     charge(mut vm.heap, n)
+                    wb_obj_row(mut vm.heap, orow)
                     vm.heap.objs.slots[orow].value.shape = shape
                     vm.heap.objs.slots[orow].value.slots.reserve(n)
                     for i in 0..n {

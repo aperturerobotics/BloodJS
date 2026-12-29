@@ -1,0 +1,157 @@
+/// Generational minor GC, write-barrier, ephemeron, and memory-limit invariants.
+namespace js
+
+test "generational write barriers preserve young references stored into old containers" {
+    let want = r#"["obj-overwrite-1","100000000000000000000","obj-ic-add-2","obj-define-3","proto-4","arr-idx-5","arr-splice-7","arr-push-6","#
+    want.push(r#""sparse-8","cell-9","cap-9","map-v1-10","map-v2-11","set-v-12","wm-oldk-13","wm-youngk-14",true,"priv-15","prom-16","gen-17"]"#)
+    check(r#"
+        function churn(n) {
+            let acc = 0
+            for (let i = 0; i < n; i++) {
+                const tmp = { a: i, b: "tmp-" + i, c: [i, i + 1] }
+                acc += tmp.a
+            }
+            return acc
+        }
+
+        // Allocate long-lived containers and promote them to old generation via minor GC.
+        const oldObj = { x: 0 }
+        const oldArr = [0, 1]
+        const oldSparse = []
+        oldSparse[50000] = 1
+        const oldMap = new Map()
+        const oldSet = new Set()
+        const oldWm = new WeakMap()
+        const oldWs = new WeakSet()
+        const oldKey = { k: "old" }
+        let captured = null
+        const setCap = v => { captured = v }
+        const getCap = () => captured
+        class Box {
+            #v = null
+            setV(x) { this.#v = x }
+            getV() { return this.#v }
+        }
+        const oldBox = new Box()
+        let resolveOld
+        const oldPromise = new Promise(r => { resolveOld = r })
+        function* genFn() {
+            const local = yield 1
+            return local
+        }
+        const oldGen = genFn()
+        oldGen.next()
+        const oldProtoTarget = {}
+
+        // Trigger multiple minor collections so all containers above are promoted to old gen.
+        churn(8000)
+
+        // Mutate every old container with freshly allocated young objects, strings, and BigInts.
+        oldObj.x = { tag: "obj-overwrite-" + 1, big: 100000000000000000000n }
+        oldObj.added = { tag: "obj-ic-add-" + 2 }
+        Object.defineProperty(oldObj, "defined", { value: { tag: "obj-define-" + 3 }, enumerable: true, configurable: true })
+        Object.setPrototypeOf(oldProtoTarget, { inherited: "proto-" + 4 })
+        oldArr[0] = { tag: "arr-idx-" + 5 }
+        oldArr.push({ tag: "arr-push-" + 6 })
+        oldArr.splice(1, 0, { tag: "arr-splice-" + 7 })
+        oldSparse[50000] = { tag: "sparse-" + 8 }
+        setCap({ tag: "cell-" + 9, s: "cap-" + 9 })
+        const youngKey = { k: "young-live" }
+        oldMap.set("k1", { tag: "map-v1-" + 10 })
+        oldMap.set(youngKey, { tag: "map-v2-" + 11 })
+        oldSet.add({ tag: "set-v-" + 12 })
+        oldWm.set(oldKey, { tag: "wm-oldk-" + 13 })
+        oldWm.set(youngKey, { tag: "wm-youngk-" + 14 })
+        oldWs.add(youngKey)
+        oldBox.setV({ tag: "priv-" + 15 })
+        resolveOld({ tag: "prom-" + 16 })
+
+        // Also insert unreachable young keys into old WeakMap/WeakSet to verify minor ephemeron pruning.
+        for (let i = 0; i < 200; i++) {
+            const dead = { d: i }
+            oldWm.set(dead, { payload: "dead-" + i })
+            oldWs.add(dead)
+        }
+
+        // Trigger several more minor GCs so any missing write barrier would sweep the young targets.
+        churn(12000)
+
+        const resolved = await oldPromise
+        const genDone = oldGen.next({ tag: "gen-" + 17 })
+        const setFirst = [...oldSet][0]
+        return [
+            oldObj.x.tag,
+            String(oldObj.x.big),
+            oldObj.added.tag,
+            oldObj.defined.tag,
+            oldProtoTarget.inherited,
+            oldArr[0].tag,
+            oldArr[1].tag,
+            oldArr[3].tag,
+            oldSparse[50000].tag,
+            getCap().tag,
+            getCap().s,
+            oldMap.get("k1").tag,
+            oldMap.get(youngKey).tag,
+            setFirst.tag,
+            oldWm.get(oldKey).tag,
+            oldWm.get(youngKey).tag,
+            oldWs.has(youngKey),
+            oldBox.getV().tag,
+            resolved.tag,
+            genDone.value.tag,
+        ]
+    "#, want)
+}
+
+test "minor GC reclaims short-lived garbage within tight memory limits and enforces growth limits" {
+    // 25,000 temporary allocations (~10 MB total churn) must succeed inside a 2 MiB budget.
+    let churn_ok = r#"
+        let sum = 0
+        for (let i = 0; i < 25000; i++) {
+            const o = { a: i, s: "s" + i, arr: [i, i + 1] }
+            sum += o.a
+        }
+        return sum
+    "#
+    assert eval(churn_ok, Limits { memory: 2 * 1024 * 1024 }) == "312487500"
+
+    // Growing an already-promoted old array past the memory budget must still halt.
+    let old_grow = r#"
+        const kept = []
+        for (let i = 0; i < 5000; i++) { const tmp = { a: i } }
+        kept.length = 200000
+        return kept.length
+    "#
+    assert eval(old_grow, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
+
+    // Dead young WeakMap entries must be reclaimed so repeated churn does not exhaust memory.
+    let wm_churn = r#"
+        const wm = new WeakMap()
+        for (let i = 0; i < 15000; i++) {
+            wm.set({ i }, { payload: "p" + i, data: [i, i + 1, i + 2] })
+        }
+        const live = {}
+        wm.set(live, 42)
+        return wm.get(live)
+    "#
+    assert eval(wm_churn, Limits { memory: 2 * 1024 * 1024 }) == "42"
+}
+
+test "session snapshot round-trip preserves generational heap state" {
+    let s = Session.new()
+    assert !(turn(mut s, r#"
+        const old = { arr: [1], map: new Map() }
+        for (let i = 0; i < 6000; i++) { const t = { i, s: "x" + i } }
+        old.fresh = { label: "after-minor-" + 1 }
+        old.arr.push({ label: "arr-after-" + 2 })
+        old.map.set("k", { label: "map-after-" + 3 })
+        0
+    "#, Limits {}).starts_with("threw"))
+    let bytes = s.save()
+    let .Some(restored) = (try Session.restore(bytes)).ok() else { assert false; return }
+    assert turn(mut restored, r#"
+        for (let i = 0; i < 6000; i++) { const t = { i, s: "y" + i } }
+        [old.fresh.label, old.arr[1].label, old.map.get("k").label]
+    "#, Limits {}) == r#"["after-minor-1","arr-after-2","map-after-3"]"#
+}

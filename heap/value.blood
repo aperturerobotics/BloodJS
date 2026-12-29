@@ -90,7 +90,9 @@ pub const MAX_STRING: u64 = 16_777_216
 priv fn add_str(mut h: Heap, move t: Text) -> StrId {
     charge(mut h, 1 + t.len() / 16)
     grow(mut h, STR_BYTES)
-    h.strs.add(Str { body: .Flat(move t), atom: .None })
+    let id = h.strs.add(Str { body: .Flat(move t), atom: .None })
+    h.young_strs.push(id.slot)
+    id
 }
 
 /// The length of a string in units, without flattening it.
@@ -148,7 +150,9 @@ priv fn concat(mut h: Heap, a: StrId, b: StrId) -> StrId {
     if n + m >= ROPE_MIN {
         charge(mut h, 1)
         grow(mut h, STR_BYTES)
-        return h.strs.add(Str { body: .Rope { left: a, right: b, len: (n + m).to_u32() }, atom: .None })
+        let id = h.strs.add(Str { body: .Rope { left: a, right: b, len: (n + m).to_u32() }, atom: .None })
+        h.young_strs.push(id.slot)
+        return id
     }
     let out = TextBuilder.new()
     out.push_text(text_of(h, a))
@@ -193,6 +197,8 @@ priv fn entry_slot(e: u64) -> u32 { e.to_u32() - 1 }
 /// Makes flat string `s` the interned one with its text, at free place `i`.
 priv fn take_place(mut h: Heap, i: u64, hash: u32, s: StrId) {
     grow(mut h, 32)
+    h.old_debt += 4 + str_len(h, s) / 16
+    h.strs.slots[s.slot].gc |= GC_OLD
     h.strs.slots[s.slot].value.atom = .Some(s)
     h.atoms.table[i] = hash.to_u64() << 32 | (s.slot + 1).to_u64()
     h.atoms.count += 1
@@ -238,6 +244,7 @@ priv fn rehash_atoms(mut h: Heap, size: u64) {
 }
 
 priv fn place_atom(mut h: Heap, entry: u64) {
+    // Insert `entry` into the next open slot of the atom hash table.
     let mask = h.atoms.table.len() - 1
     let i = (entry >> 32) & mask
     while h.atoms.table[i] != 0 { i = (i + 1) & mask }
@@ -280,7 +287,10 @@ priv fn symbol_show(h: Heap, s: SymbolId) -> str {
 }
 
 priv fn add_symbol(mut h: Heap, move text: Option<Text>) -> SymbolId {
-    grow(mut h, 48 + (if text is .Some(t) { text_bytes(t) } else { 0 }))
+    // Account for tenured symbol storage and reuse a freed slot when available.
+    let bytes = 48 + (if text is .Some(t) { text_bytes(t) } else { 0 })
+    grow(mut h, bytes)
+    h.old_debt += bytes / 16
     if (try h.free_symbols.pop()) is .Ok(at) {
         h.symbols[at] = Symbol { text: move text, registered: false, live: true }
         return SymbolId { at }

@@ -19,6 +19,8 @@ priv fn install_iterators(mut vm: Vm) {
     vm.realm.array_iter = iter_proto(mut vm, "Array Iterator")
     vm.realm.map_iter = iter_proto(mut vm, "Map Iterator")
     vm.realm.set_iter = iter_proto(mut vm, "Set Iterator")
+    vm.realm.map_iter_shape = root_shape(mut vm.heap, .Some(vm.realm.map_iter), .MapIter { at: 0, mode: .Values })
+    vm.realm.set_iter_shape = root_shape(mut vm.heap, .Some(vm.realm.set_iter), .SetIter { at: 0, mode: .Values })
     vm.realm.string_iter = iter_proto(mut vm, "String Iterator")
     vm.realm.regexp_iter = iter_proto(mut vm, "RegExp String Iterator")
     vm.realm.helper = iter_proto(mut vm, "Iterator Helper")

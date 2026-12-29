@@ -429,6 +429,83 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
         .MathFloor => {
             if argc >= 1 && vm.stack[base] is .Num(x) { return .Some(.Num(x.floor())) }
         }
+        .MathRound => {
+            if argc >= 1 && vm.stack[base] is .Num(x) {
+                if x.is_nan() || x.is_infinite() || x.abs() >= 4503599627370496.0 { return .Some(.Num(x)) }
+                if x < 0.0 && x >= -0.5 { return .Some(.Num(-0.0)) }
+                let f = x.floor()
+                return .Some(.Num(if x - f >= 0.5 { f + 1.0 } else if f == 0.0 { x * 0.0 } else { f }))
+            }
+        }
+        .ReturnThis => return .Some(vm.stack[base - 1])
+        .BigIntConstructor => {
+            if argc >= 1 {
+                match vm.stack[base] {
+                    .BigInt(b) => return .Some(.BigInt(b))
+                    .Num(x) => {
+                        if x.trunc() == x && x.abs() <= MAX_SAFE_INTEGER {
+                            return .Some(add_big(mut vm, std.bigint.BigInt.from_i64(x.to_i64())))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .NumberConstructor => {
+            if argc >= 1 {
+                match vm.stack[base] {
+                    .Num(x) => return .Some(.Num(x))
+                    .BigInt(b) => return .Some(.Num(big_of(vm.heap, b).to_f64()))
+                    _ => {}
+                }
+            }
+        }
+        .ArrayIsArray => {
+            if argc >= 1 {
+                match vm.stack[base] {
+                    .Object(o) => match kind_of(vm.heap, o) {
+                        .Array | .Sparse { .. } => return .Some(.Bool(true))
+                        .Proxy { .. } => {}
+                        _ => return .Some(.Bool(false))
+                    }
+                    _ => return .Some(.Bool(false))
+                }
+            }
+        }
+        .MapDelete => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Map(row) {
+                let k: Value = if argc > 0 { vm.stack[base] } else { .Undefined }
+                return .Some(.Bool(table_delete(mut vm, row, k)))
+            }
+        }
+        .MapClearAll => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Map(row) {
+                map_clear(mut vm.heap.maps.rows[row])
+                return .Some(.Undefined)
+            }
+        }
+        .MapValues | .MapEntries | .MapKeys => {
+            let this_v = vm.stack[base - 1]
+            if this_v is .Object(o) && kind_of(vm.heap, o) is .Map(row) {
+                vm.heap.maps.rows[row].open += 1
+                let mode: IterMode = if n == .MapValues { .Values } else if n == .MapEntries { .Entries } else { .Keys }
+                let it = add_shaped(mut vm.heap, vm.realm.map_iter_shape, .MapIter { at: 0, mode })
+                push_item(mut vm.heap, it, this_v)
+                return .Some(.Object(it))
+            }
+        }
+        .SetValues => {
+            let this_v = vm.stack[base - 1]
+            if this_v is .Object(o) && kind_of(vm.heap, o) is .Set(row) {
+                vm.heap.maps.rows[row].open += 1
+                let it = add_shaped(mut vm.heap, vm.realm.set_iter_shape, .SetIter { at: 0, mode: .Values })
+                push_item(mut vm.heap, it, this_v)
+                return .Some(.Object(it))
+            }
+        }
+        .TypedSubarray | .TypedSet | .TypedSlice | .DataViewGet | .DataViewSet => {
+            return try_fast_typed_native(mut vm, n, base, argc)
+        }
         .PerfNow => {
             if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Performance {
                 return .Some(.Num(perf_now_ms(mut vm, o)))
@@ -441,7 +518,9 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
                     let len = vm.heap.objs.slots[row].value.items.len()
                     if len < vm.limits.array {
                         charge(mut vm.heap, 1)
-                        vm.heap.objs.slots[row].value.items.push(vm.stack[base])
+                        let v = vm.stack[base]
+                        wb_obj_val(mut vm.heap, row, v)
+                        vm.heap.objs.slots[row].value.items.push(v)
                         return .Some(.Num((len + 1).to_f64()))
                     }
                 }
@@ -462,8 +541,12 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
         }
         .HostBytesCall => {
             if vm.deadline is .None && vm.heap.fuel > 0 {
-                let name = if vm.stack[base - 2] is .Object(f) && item(vm.heap, f, 0) is .Str(s) {
-                    flat_text(mut vm, s).to_utf8()
+                let name: str = if vm.stack[base - 2] is .Object(f) && item(vm.heap, f, 0) is .Str(s) {
+                    flatten(mut vm.heap, s)
+                    match text_of(vm.heap, s) {
+                        .Ascii(raw) => raw.clone()
+                        other => other.to_utf8()
+                    }
                 } else {
                     ""
                 }
@@ -489,6 +572,222 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
     .None
 }
 
+/// try_fast_typed_native handles TypedArray and DataView fast paths out of line to keep `enter_native` compact.
+@inline(never)
+priv fn try_fast_typed_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<Value> {
+    match n {
+        .TypedSubarray => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .TypedArray(vi) {
+                let w = vm.heap.views.rows[vi]
+                if !buffer_detached(vm.heap, w.row) && !view_is_auto(w)
+                    && (argc == 0 || vm.stack[base] is .Num(_))
+                    && (argc <= 1 || vm.stack[base + 1] is .Num(_) | .Undefined)
+                {
+                    let len = view_len(vm.heap, w)
+                    let nf = len.to_f64()
+                    let from_f = if argc >= 1 && vm.stack[base] is .Num(x) {
+                        let ix = to_integer(x)
+                        if ix < 0.0 { std.f64.max(nf + ix, 0.0) } else { std.f64.min(ix, nf) }
+                    } else { 0.0 }
+                    let to_f = if argc >= 2 && vm.stack[base + 1] is .Num(y) {
+                        let iy = to_integer(y)
+                        let clamped = if iy < 0.0 { std.f64.max(nf + iy, 0.0) } else { std.f64.min(iy, nf) }
+                        std.f64.max(clamped, from_f)
+                    } else { nf }
+                    let es = elem_size(w.elem)
+                    let sub_from = w.from + from_f.to_u64() * es
+                    let cnt = (to_f - from_f).to_u64()
+                    let cur_all = vm.heap.buffers.rows[w.row].bytes.len()
+                    if sub_from <= cur_all && cnt * es <= cur_all - sub_from {
+                        let buf_v = item(vm.heap, o, 0)
+                        let at = vm.heap.views.add(View { elem: w.elem, row: w.row, from: sub_from, len: cnt })
+                        let sub = add_shaped(mut vm.heap, vm.realm.typed_shapes[elem_index(w.elem)], .TypedArray(at))
+                        push_item(mut vm.heap, sub, buf_v)
+                        return .Some(.Object(sub))
+                    }
+                }
+            }
+        }
+        .TypedSlice => {
+            if !vm.limits.stress && vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .TypedArray(vi) {
+                let w = vm.heap.views.rows[vi]
+                if !view_oob(vm.heap, w) && (argc == 0 || vm.stack[base] is .Num(_) | .Undefined) && (argc <= 1 || vm.stack[base + 1] is .Num(_) | .Undefined) {
+                    let len = view_len(vm.heap, w)
+                    let nf = len.to_f64()
+                    let from_f = if argc >= 1 && vm.stack[base] is .Num(x) {
+                        let ix = to_integer(x)
+                        if ix < 0.0 { std.f64.max(nf + ix, 0.0) } else { std.f64.min(ix, nf) }
+                    } else { 0.0 }
+                    let to_f = if argc >= 2 && vm.stack[base + 1] is .Num(y) {
+                        let iy = to_integer(y)
+                        let clamped = if iy < 0.0 { std.f64.max(nf + iy, 0.0) } else { std.f64.min(iy, nf) }
+                        std.f64.max(clamped, from_f)
+                    } else { nf }
+                    let cnt = (to_f - from_f).to_u64()
+                    let es = elem_size(w.elem)
+                    let byte_len = cnt * es
+                    let start = w.from + from_f.to_u64() * es
+                    if byte_len.to_f64() <= MAX_BUFFER && vm.heap.buffer_bytes + byte_len <= vm.limits.memory
+                        && start + byte_len <= vm.heap.buffers.rows[w.row].bytes.len()
+                    {
+                        let copied = vm.heap.buffers.rows[w.row].bytes[start..start + byte_len].to_vec()
+                        charge(mut vm.heap, byte_len / 16)
+                        vm.heap.buffer_bytes += byte_len
+                        let row = vm.heap.buffers.add(ByteData { bytes: move copied, max_len: .None, detached: false })
+                        let ab = add_shaped(mut vm.heap, vm.realm.array_buffer_shape, .ArrayBuffer(row))
+                        let at = vm.heap.views.add(View { elem: w.elem, row, from: 0, len: cnt })
+                        let out = add_shaped(mut vm.heap, vm.realm.typed_shapes[elem_index(w.elem)], .TypedArray(at))
+                        push_item(mut vm.heap, out, .Object(ab))
+                        return .Some(.Object(out))
+                    }
+                }
+            }
+        }
+        .TypedSet => {
+            if argc >= 1 && vm.stack[base - 1] is .Object(o) && vm.stack[base] is .Object(src) {
+                if kind_of(vm.heap, o) is .TypedArray(vi) && kind_of(vm.heap, src) is .TypedArray(si) {
+                    let to = vm.heap.views.rows[vi]
+                    let w = vm.heap.views.rows[si]
+                    if to.elem == w.elem && !view_oob(vm.heap, to) && !view_oob(vm.heap, w) {
+                        let at_ok = argc == 1 || vm.stack[base + 1] is .Undefined | .Num(_)
+                        if at_ok {
+                            let at_f = if argc >= 2 && vm.stack[base + 1] is .Num(x) { to_integer(x) } else { 0.0 }
+                            let wlen = view_len(vm.heap, w)
+                            let tlen = view_len(vm.heap, to)
+                            if at_f >= 0.0 && at_f + wlen.to_f64() <= tlen.to_f64() {
+                                let es = elem_size(w.elem)
+                                copy_bytes(mut vm.heap, w.row, w.from, to.row, to.from + at_f.to_u64() * es, wlen * es)
+                                return .Some(.Undefined)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .DataViewGet => {
+            if argc >= 1 && vm.stack[base - 1] is .Object(o) && vm.stack[base] is .Num(off) {
+                if kind_of(vm.heap, o) is .DataView(vi) && vm.stack[base - 2] is .Object(fn_obj) {
+                    let w = vm.heap.views.rows[vi]
+                    let e = if item(vm.heap, fn_obj, 2) is .Num(en) { ELEMS[en.to_u64()].0 } else { Elem.Uint8 }
+                    let at_f = to_integer(off)
+                    let size = elem_size(e)
+                    if !is_big_elem(e) && at_f >= 0.0 && !view_oob(vm.heap, w) && at_f + size.to_f64() <= view_len(vm.heap, w).to_f64() {
+                        let bits = load_bits(vm.heap.buffers.rows[w.row].bytes, w.from + at_f.to_u64(), size)
+                        let le = argc >= 2 && truthy(vm, vm.stack[base + 1])
+                        if !le { bits = swap_bytes(bits, size) }
+                        return .Some(.Num(bits_to_num(e, bits)))
+                    }
+                }
+            }
+        }
+        .DataViewSet => {
+            if argc >= 2 && vm.stack[base - 1] is .Object(o) && vm.stack[base] is .Num(off) && vm.stack[base + 1] is .Num(val) {
+                if kind_of(vm.heap, o) is .DataView(vi) && vm.stack[base - 2] is .Object(fn_obj) {
+                    let w = vm.heap.views.rows[vi]
+                    let e = if item(vm.heap, fn_obj, 2) is .Num(en) { ELEMS[en.to_u64()].0 } else { Elem.Uint8 }
+                    let at_f = to_integer(off)
+                    let size = elem_size(e)
+                    if !is_big_elem(e) && at_f >= 0.0 && !view_oob(vm.heap, w) && at_f + size.to_f64() <= view_len(vm.heap, w).to_f64() {
+                        let bits = num_to_bits(e, val)
+                        let le = argc >= 3 && truthy(vm, vm.stack[base + 2])
+                        if !le { bits = swap_bytes(bits, size) }
+                        store_bits(mut vm.heap, w.row, w.from + at_f.to_u64(), size, bits)
+                        return .Some(.Undefined)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// try_fast_new handles intrinsic non-subclassed `new DataView(...)` and `new TypedArray(...)` without `call_native` or `target_proto`.
+@inline(never)
+priv fn try_fast_new(mut vm: Vm, n: Native, base: u64, argc: u64, target: Value) -> Option<Value> {
+    if vm.limits.stress || !is_same_obj(target, vm.stack[base - 2]) { return .None }
+    match n {
+        .DataViewConstructor => {
+            if argc >= 1 && vm.stack[base] is .Object(ab) && kind_of(vm.heap, ab) is .ArrayBuffer(row) {
+                if !buffer_detached(vm.heap, row) && !buffer_resizable(vm.heap, row) {
+                    let all = vm.heap.buffers.rows[row].bytes.len()
+                    let from_ok = argc == 1 || vm.stack[base + 1] is .Undefined | .Num(_)
+                    let len_ok = argc <= 2 || vm.stack[base + 2] is .Undefined | .Num(_)
+                    if from_ok && len_ok {
+                        let from_f = if argc >= 2 && vm.stack[base + 1] is .Num(x) { to_integer(x) } else { 0.0 }
+                        if from_f >= 0.0 && from_f <= all.to_f64() {
+                            let from = from_f.to_u64()
+                            let want = if argc >= 3 && vm.stack[base + 2] is .Num(y) {
+                                let iy = to_integer(y)
+                                if iy < 0.0 || from_f + iy > all.to_f64() { return .None }
+                                iy.to_u64()
+                            } else {
+                                all - from
+                            }
+                            let at = vm.heap.views.add(View { elem: .Uint8, row, from, len: want })
+                            let o = add_shaped(mut vm.heap, vm.realm.data_view_shape, .DataView(at))
+                            push_item(mut vm.heap, o, .Object(ab))
+                            return .Some(.Object(o))
+                        }
+                    }
+                }
+            }
+        }
+        .TypedConstructor => {
+            if vm.stack[base - 2] is .Object(fn_obj) {
+                let ei: u64 = if item(vm.heap, fn_obj, 2) is .Num(en) { en.to_u64() } else { return .None }
+                let e = ELEMS[ei].0
+                let es = elem_size(e)
+                if argc == 0 || vm.stack[base] is .Undefined | .Num(_) {
+                    let n_f = if argc >= 1 && vm.stack[base] is .Num(x) { to_integer(x) } else { 0.0 }
+                    if n_f >= 0.0 && n_f <= MAX_SAFE_INTEGER {
+                        let count = n_f.to_u64()
+                        let byte_len = count * es
+                        if byte_len.to_f64() <= MAX_BUFFER && vm.heap.buffer_bytes + byte_len <= vm.limits.memory {
+                            charge(mut vm.heap, byte_len / 16)
+                            vm.heap.buffer_bytes += byte_len
+                            let row = vm.heap.buffers.add(ByteData { bytes: Vec.filled(byte_len, 0), max_len: .None, detached: false })
+                            let ab = add_shaped(mut vm.heap, vm.realm.array_buffer_shape, .ArrayBuffer(row))
+                            let at = vm.heap.views.add(View { elem: e, row, from: 0, len: count })
+                            let o = add_shaped(mut vm.heap, vm.realm.typed_shapes[ei], .TypedArray(at))
+                            push_item(mut vm.heap, o, .Object(ab))
+                            return .Some(.Object(o))
+                        }
+                    }
+                } else if vm.stack[base] is .Object(ab) && kind_of(vm.heap, ab) is .ArrayBuffer(row) {
+                    if !buffer_detached(vm.heap, row) && !buffer_resizable(vm.heap, row) {
+                        let all = vm.heap.buffers.rows[row].bytes.len()
+                        let from_ok = argc == 1 || vm.stack[base + 1] is .Undefined | .Num(_)
+                        let len_ok = argc <= 2 || vm.stack[base + 2] is .Undefined | .Num(_)
+                        if from_ok && len_ok {
+                            let from_f = if argc >= 2 && vm.stack[base + 1] is .Num(x) { to_integer(x) } else { 0.0 }
+                            if from_f >= 0.0 && from_f <= all.to_f64() {
+                                let from = from_f.to_u64()
+                                if from % es == 0 {
+                                    let count_ok = if argc >= 3 && vm.stack[base + 2] is .Num(y) {
+                                        let iy = to_integer(y)
+                                        if iy < 0.0 || from_f + iy * es.to_f64() > all.to_f64() { return .None }
+                                        iy.to_u64()
+                                    } else {
+                                        if all % es != 0 { return .None }
+                                        (all - from) / es
+                                    }
+                                    let at = vm.heap.views.add(View { elem: e, row, from, len: count_ok })
+                                    let o = add_shaped(mut vm.heap, vm.realm.typed_shapes[ei], .TypedArray(at))
+                                    push_item(mut vm.heap, o, .Object(ab))
+                                    return .Some(.Object(o))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
 /// Runs a built-in on the arguments on the stack and leaves its result in their place.
 priv fn enter_native(mut vm: Vm, code: Code, n: Native, argc: u64, target: Value) needs { Host } fails { Fault } {
     // Calls in a row, without a loop, stop here for the limits and the collector. On the way out would count
@@ -501,6 +800,10 @@ priv fn enter_native(mut vm: Vm, code: Code, n: Native, argc: u64, target: Value
             cut_stack(mut vm, base - 1)
             return
         }
+    } else if try_fast_new(mut vm, n, base, argc, target) is .Some(r) {
+        vm.stack[base - 2] = r
+        cut_stack(mut vm, base - 1)
+        return
     }
     let floor = vm.roots.len()
     let r = call_native(mut vm, code, n, Args { base: base.to_u32(), count: argc.to_u32(), target })?
@@ -641,12 +944,21 @@ priv fn not_constructor(mut vm: Vm, code: Code, f: Value) -> Fault {
 priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered needs { Host } fails { Fault } {
     let at = vm.stack.len() - argc - 2
     let callee = vm.stack[at]
-    if !is_constructor(vm, code, callee) { fail not_constructor(mut vm, code, callee) }
-    let .Object(f) = callee else { fail not_callable(mut vm, code) }
+    let .Object(f) = callee else { fail not_constructor(mut vm, code, callee) }
     match kind_of(vm.heap, f) {
+        .Native(n) => {
+            if !native_constructs(n) { fail not_constructor(mut vm, code, callee) }
+            enter_native(mut vm, code, n, argc, target)?
+            .Value
+        }
         .Function(row) => {
             let p = vm.heap.closures.rows[row].proto
-            if proto_kind(vm, code, p) != .DerivedConstructor {
+            let pk = proto_kind(vm, code, p)
+            let ok = pk is .Constructor | .DerivedConstructor
+                || (vm.limits.function_constructors && pk == .Normal
+                    && !proto_is_async(vm, code, p) && !proto_is_generator(vm, code, p))
+            if !ok { fail not_constructor(mut vm, code, callee) }
+            if pk != .DerivedConstructor {
                 let usual = vm.realm.object
                 let proto = target_proto(mut vm, code, target, usual)?
                 let o = add_obj(mut vm.heap, .Some(proto), .Plain)
@@ -656,15 +968,12 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
             push_frame(mut vm, code, p, row, argc, target)?
             .Frame
         }
-        .Native(n) => {
-            enter_native(mut vm, code, n, argc, target)?
-            .Value
-        }
         .Bound => {
+            if !is_constructor(vm, code, callee) { fail not_constructor(mut vm, code, callee) }
             let to = unwrap_bound(mut vm, code, argc, .Some(target))?
             enter_new(mut vm, code, vm.stack.len() - at - 2, to)?
         }
-        _ => {
+        .Proxy { constructs, .. } if constructs => {
             tick(mut vm, code)?
             let args = vm.stack.view_of()[at + 2..].to_vec()
             let r = ascend(mut vm, vm.roots.len(), proxy_construct(mut vm, code, f, move args, target)?)
@@ -672,12 +981,18 @@ priv fn enter_new(mut vm: Vm, code: Code, argc: u64, target: Value) -> Entered n
             push(mut vm, r)
             .Value
         }
+        _ => fail not_constructor(mut vm, code, callee)
     }
 }
 
 /// The prototype for what `target` constructs: its own `prototype`, or `other` when that is no object.
 priv fn target_proto(mut vm: Vm, code: Code, target: Value, other: ObjId) -> ObjId needs { Host } fails { Fault } {
     let .Object(t) = target else { return other }
+    if !obj_has(vm.heap, t, O_LAZY) && kind_of(vm.heap, t) is .Function(_) {
+        if find_own_data(vm, t, K_PROTOTYPE) is .Some(pv) {
+            return if pv is .Object(p) { p } else { other }
+        }
+    }
     if get(mut vm, code, target, t, K_PROTOTYPE)? is .Object(p) { p } else { other }
 }
 
@@ -769,7 +1084,10 @@ priv fn make_dyn_closure(mut vm: Vm, proto: u32, parent: ObjId) -> ObjId {
 /// Makes `o` the object `super` starts from in function `f`.
 priv fn set_home(mut vm: Vm, f: Value, o: ObjId) {
     if f is .Object(x) {
-        if kind_of(vm.heap, x) is .Function(row) { vm.heap.closures.rows[row].home = .Some(o) }
+        if kind_of(vm.heap, x) is .Function(row) {
+            wb_obj_row(mut vm.heap, vm.heap.objs.index(x))
+            vm.heap.closures.rows[row].home = .Some(o)
+        }
     }
 }
 
@@ -794,7 +1112,10 @@ priv fn name_function(mut vm: Vm, code: Code, f: Value, k: Value) {
     if shape_find(vm.heap.shapes[shape], K_NAME) is .Some(i) {
         // A class may have a static member called `name` by now, which stays.
         if vm.heap.objs.slots[at].value.slots[i] is .Str(old) {
-            if name_key(old) == pname { vm.heap.objs.slots[at].value.slots[i] = v }
+            if name_key(old) == pname {
+                wb_obj_val(mut vm.heap, at, v)
+                vm.heap.objs.slots[at].value.slots[i] = v
+            }
         }
     }
 }

@@ -287,10 +287,28 @@ pub struct Heap {
     priv blank: Text
     /// Allocation since the last collection, in slots, with long text and arrays counted by length.
     priv debt: u64
+    /// old_debt counts old-generation growth since the last major collection, in slots.
+    priv old_debt: u64
     /// What the program may still do before the machine checks its limits: work and allocation spend it.
     priv fuel: i64
     /// Changes when a prototype's keys do, which outdates inline caches.
     priv epoch: u32
+    /// young_objs lists object slot indices allocated in the young generation since the last collection.
+    priv young_objs: Vec<u32>
+    /// young_strs lists string slot indices allocated in the young generation since the last collection.
+    priv young_strs: Vec<u32>
+    /// young_cells lists cell slot indices allocated in the young generation since the last collection.
+    priv young_cells: Vec<u32>
+    /// young_bigs lists BigInt slot indices allocated in the young generation since the last collection.
+    priv young_bigs: Vec<u32>
+    /// rem_objs lists old-generation object slots mutated since the last minor collection.
+    priv rem_objs: Vec<u32>
+    /// rem_cells lists old-generation cell slots mutated since the last minor collection.
+    priv rem_cells: Vec<u32>
+    /// rem_maps lists old-generation map/set rows mutated since the last minor collection.
+    priv rem_maps: Vec<u32>
+    /// extra_roots lists young objects referenced from long-lived structures (shape prototypes, cached templates).
+    priv extra_roots: Vec<ObjId>
 }
 
 impl std.Default for Value { fn default() -> Self { .Undefined } }
@@ -301,7 +319,9 @@ pub fn Heap.new() -> Heap {
         closures: Pool.new(), maps: Pool.new(), promises: Pool.new(), coroutines: Pool.new(), regexps: Pool.new(), formats: Pool.new()
         buffers: Pool.new(), views: Pool.new(), weak_refs: Pool.new(), registries: Pool.new(), pending_finalizers: [], pending_finalizer_head: 0, pending_finalizer_live: 0, buffer_bytes: 0
         shapes: [std.Default.default()], free_shapes: [], retired: [], symbols: [], free_symbols: []
-        atoms: Atoms { table: Vec.filled(1024, 0), count: 0 }, units: [], blank: .Ascii(""), debt: 0, fuel: 0, epoch: 1
+        atoms: Atoms { table: Vec.filled(1024, 0), count: 0 }, units: [], blank: .Ascii(""), debt: 0, old_debt: 0, fuel: 0, epoch: 1
+        young_objs: [], young_strs: [], young_cells: [], young_bigs: []
+        rem_objs: [], rem_cells: [], rem_maps: [], extra_roots: []
     }
     for u in 0..128u64 {
         let s = ""
@@ -311,6 +331,75 @@ pub fn Heap.new() -> Heap {
     for w in WORDS { let _ = intern(mut h, Text.of(w)) }
     for s in SYMBOLS { let _ = add_symbol(mut h, .Some(Text.of("Symbol.$s"))) }
     h
+}
+
+/// wb_needs reports whether storing `v` into an old container can create an old-to-young reference.
+@inline(always)
+priv fn wb_needs(v: Value) -> bool {
+    v is .Object(_) | .Str(_) | .BigInt(_) | .Cell(_)
+}
+
+/// wb_obj_row records old object slot `row` in the generational remembered set at most once per minor cycle.
+@inline(always)
+priv fn wb_obj_row(mut h: Heap, row: u32) {
+    let gc = h.objs.slots[row].gc
+    if gc & (GC_OLD | GC_REM) == GC_OLD {
+        h.objs.slots[row].gc = gc | GC_REM
+        h.rem_objs.push(row)
+    }
+}
+
+/// wb_obj_val records old object slot `row` when storing a heap reference `v`.
+@inline(always)
+priv fn wb_obj_val(mut h: Heap, row: u32, v: Value) {
+    if wb_needs(v) { wb_obj_row(mut h, row) }
+}
+
+/// wb_cell_val records old cell slot `row` when storing a heap reference `v`.
+@inline(always)
+priv fn wb_cell_val(mut h: Heap, row: u32, v: Value) {
+    if wb_needs(v) {
+        let gc = h.cells.slots[row].gc
+        if gc & (GC_OLD | GC_REM) == GC_OLD {
+            h.cells.slots[row].gc = gc | GC_REM
+            h.rem_cells.push(row)
+        }
+    }
+}
+
+/// wb_map_row records old map/set row `row` in `rem_maps` when storing a heap reference key or value.
+@inline(always)
+priv fn wb_map_row(mut h: Heap, row: u32, k: Value, v: Value) {
+    if wb_needs(k) || wb_needs(v) {
+        let mgc = h.maps.rows[row].gc
+        if mgc & (MAP_OLD | MAP_REM) == MAP_OLD {
+            h.maps.rows[row].gc = mgc | MAP_REM
+            h.rem_maps.push(row)
+        }
+    }
+}
+
+/// add_cell allocates a captured variable cell in the young generation.
+@inline
+priv fn add_cell(mut h: Heap, v: Value) -> CellId {
+    let id = h.cells.add(v)
+    h.young_cells.push(id.slot)
+    id
+}
+
+/// add_big_slot allocates a BigInt slot in the young generation.
+@inline
+priv fn add_big_slot(mut h: Heap, move n: std.bigint.BigInt) -> BigId {
+    let id = h.bigs.add(Big { n: move n })
+    h.young_bigs.push(id.slot)
+    id
+}
+
+/// add_old_big allocates a tenured BigInt slot for immutable linked code constants.
+priv fn add_old_big(mut h: Heap, move n: std.bigint.BigInt) -> BigId {
+    let id = h.bigs.add(Big { n: move n })
+    h.bigs.slots[id.slot].gc = GC_OLD
+    id
 }
 
 /// Counts an allocation of `n` slots.
@@ -332,6 +421,7 @@ priv fn spend(mut h: Heap, n: u64) { h.fuel -= n.to_i64() }
 // Shapes.
 
 priv fn add_shape(mut h: Heap, move s: Shape) -> u32 {
+    h.old_debt += 8
     if h.free_shapes.try_pop() is .Some(at) {
         h.shapes[at] = move s
         return at
@@ -399,6 +489,7 @@ priv fn shape_reindex(mut s: Shape) {
 
 /// The empty shape of objects of `kind` whose prototype is `proto`.
 priv fn root_shape(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> u32 {
+    // Reuse an existing root shape on `proto` when one matches `kind`'s read class.
     let reads = reads_of(kind)
     let .Some(p) = proto else {
         return add_shape(mut h, Shape { shared: true, live: true, reads, ..std.Default.default() })
@@ -410,7 +501,10 @@ priv fn root_shape(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> u32 {
         if h.shapes[have].reads == reads { return have }
         have = h.shapes[have].sibling
     }
+
+    // Create and link a new root shape on `proto`, rooting a young prototype across minor GC.
     let s = add_shape(mut h, Shape { proto, shared: true, live: true, reads, sibling: first, ..std.Default.default() })
+    if h.objs.slots[at].gc & GC_OLD == 0 { h.extra_roots.push(p) }
     h.objs.slots[at].value.root = s
     h.objs.slots[at].value.flags |= O_PROTO
     s
@@ -424,7 +518,9 @@ priv fn shape_add(mut h: Heap, from: u32, key: Key, flags: Flags) -> u32 {
     let s = Shape { proto: h.shapes[from].proto, props: h.shapes[from].props.clone(), index: h.shapes[from].index.clone(), indexed: h.shapes[from].indexed, shared: true, live: true, ..std.Default.default() }
     shape_push(mut s, key, flags)
     let to = add_shape(mut h, move s)
-    grow(mut h, shape_bytes(h.shapes[to]))
+    let sb = shape_bytes(h.shapes[to])
+    grow(mut h, sb)
+    h.old_debt += sb / 16
     spend(mut h, h.shapes[from].next.len() / 16)
     h.shapes[from].next.push(Transition { key, flags, to })
     to
@@ -471,15 +567,17 @@ priv fn add_shaped(mut h: Heap, shape: u32, kind: Kind) -> ObjId {
     if h.objs.free.try_pop() is .Some(at) {
         let gen = (h.objs.slots[at].gen + 1) & GEN_MASK
         h.objs.slots[at].gen = gen
-        h.objs.slots[at].marked = false
+        h.objs.slots[at].gc = 0
         h.objs.slots[at].value.shape = shape
         h.objs.slots[at].value.root = 0
         h.objs.slots[at].value.flags = O_EXTENSIBLE
         h.objs.slots[at].value.kind = kind
+        h.young_objs.push(at)
         return ObjId.of(at, gen)
     }
     let at = h.objs.slots.len().to_u32()
-    h.objs.slots.push(Slot<Obj> { gen: 1, marked: false, value: Obj { shape, root: 0, flags: O_EXTENSIBLE, kept: false, kind, slots: [], items: [] } })
+    h.objs.slots.push(Slot<Obj> { gen: 1, gc: 0, value: Obj { shape, root: 0, flags: O_EXTENSIBLE, kept: false, kind, slots: [], items: [] } })
+    h.young_objs.push(at)
     ObjId.of(at, 1)
 }
 
@@ -503,17 +601,20 @@ priv fn item(h: Heap, id: ObjId, i: u64) -> Value {
 
 @inline(always) priv fn set_item(mut h: Heap, id: ObjId, i: u64, v: Value) {
     let at = h.objs.index(id)
+    wb_obj_val(mut h, at, v)
     h.objs.slots[at].value.items[i] = v
 }
 
 @inline(always) priv fn push_item(mut h: Heap, id: ObjId, v: Value) {
     let at = h.objs.index(id)
+    wb_obj_val(mut h, at, v)
     h.objs.slots[at].value.items.push(v)
 }
 
 priv fn set_items(mut h: Heap, id: ObjId, move items: Vec<Value>) {
     let at = h.objs.index(id)
     charge(mut h, items.len() / 4)
+    wb_obj_row(mut h, at)
     h.objs.slots[at].value.items = move items
 }
 
@@ -533,6 +634,7 @@ priv fn set_proto(mut h: Heap, id: ObjId, proto: Option<ObjId>) {
     if proto is .Some(p) {
         let i = h.objs.index(p)
         h.objs.slots[i].value.flags |= O_PROTO
+        if h.objs.slots[i].gc & GC_OLD == 0 { h.extra_roots.push(p) }
     }
     touch_proto(mut h, at)
     let s = h.objs.slots[at].value.shape
@@ -561,6 +663,7 @@ priv fn add_prop(mut h: Heap, id: ObjId, key: Key, v: Value, flags: Flags) {
         shape_push(mut h.shapes[s], key, flags)
     }
     touch_proto(mut h, at)
+    wb_obj_val(mut h, at, v)
     h.objs.slots[at].value.slots.push(v)
 }
 

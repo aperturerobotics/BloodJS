@@ -79,6 +79,16 @@ priv struct Realm {
     function_shape: u32
     iter_result_shape: u32
     promise_shape: u32
+    /// array_buffer_shape caches the empty shared shape for intrinsic ArrayBuffer instances.
+    array_buffer_shape: u32
+    /// data_view_shape caches the empty shared shape for intrinsic DataView instances.
+    data_view_shape: u32
+    /// typed_shapes caches the empty shared shapes for each intrinsic TypedArray constructor.
+    typed_shapes: Vec<u32>
+    /// map_iter_shape caches the empty shared shape for intrinsic MapIterator instances.
+    map_iter_shape: u32
+    /// set_iter_shape caches the empty shared shape for intrinsic SetIterator instances.
+    set_iter_shape: u32
 }
 
 priv fn blank_realm(o: ObjId) -> Realm {
@@ -92,6 +102,7 @@ priv fn blank_realm(o: ObjId) -> Realm {
         text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined, array_ctor: .Undefined, array_species_pair: .Undefined
         array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, set_has: .Undefined, set_values: .Undefined, iter_next: .Undefined, generator_next: .Undefined
         object_shape: 0, array_shape: 0, function_shape: 0, iter_result_shape: 0, promise_shape: 0
+        array_buffer_shape: 0, data_view_shape: 0, typed_shapes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], map_iter_shape: 0, set_iter_shape: 0
     }
 }
 

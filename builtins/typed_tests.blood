@@ -69,3 +69,81 @@ test "TypedArray length IC invalidates when prototype length getter is redefined
         }
     "#, r#"[32,999,999]"#)
 }
+
+test "TypedArray buffer, byteLength, and byteOffset ICs respect shadowing, overrides, and detachment" {
+    check(r#"
+        const ab = new ArrayBuffer(16)
+        const u = new Uint8Array(ab, 4, 8)
+        function readAll(x) { return [x.buffer === ab, x.byteLength, x.byteOffset] }
+        let warm = null
+        for (let i = 0; i < 8; i++) warm = readAll(u)
+
+        // Own-property shadowing must bypass the TypedArray getter ICs.
+        const shadowed = new Uint8Array(ab, 4, 8)
+        Object.defineProperty(shadowed, "byteLength", { value: 777, configurable: true })
+        Object.defineProperty(shadowed, "byteOffset", { value: 888, configurable: true })
+        Object.defineProperty(shadowed, "buffer", { value: null, configurable: true })
+        const sh = readAll(shadowed)
+
+        // Detaching the backing ArrayBuffer must report 0 for byteLength/byteOffset via the warm IC.
+        const ab2 = new ArrayBuffer(16)
+        const u2 = new Uint8Array(ab2, 4, 8)
+        for (let i = 0; i < 6; i++) readAll(u2)
+        ab2.transfer()
+        const detached = [u2.buffer === ab2, u2.byteLength, u2.byteOffset]
+
+        // Prototype getter redefinition must invalidate the TypedArray getter ICs via realm epoch.
+        const taProto = Object.getPrototypeOf(Uint8Array.prototype)
+        const origBlen = Object.getOwnPropertyDescriptor(taProto, "byteLength")
+        const origBoff = Object.getOwnPropertyDescriptor(taProto, "byteOffset")
+        const origBuf = Object.getOwnPropertyDescriptor(taProto, "buffer")
+        Object.defineProperty(taProto, "byteLength", { get() { return 111 }, configurable: true })
+        Object.defineProperty(taProto, "byteOffset", { get() { return 222 }, configurable: true })
+        Object.defineProperty(taProto, "buffer", { get() { return ab }, configurable: true })
+        try {
+            const after = readAll(u)
+            return [warm, sh, detached, after]
+        } finally {
+            Object.defineProperty(taProto, "byteLength", origBlen)
+            Object.defineProperty(taProto, "byteOffset", origBoff)
+            Object.defineProperty(taProto, "buffer", origBuf)
+        }
+    "#, r#"[[true,8,4],[false,777,888],[true,0,0],[true,111,222]]"#)
+}
+
+test "TypedArray and DataView fast constructors and methods preserve subclassing, endianness, and bounds" {
+    check(r#"
+        class SubU8 extends Uint8Array {}
+        class SubDV extends DataView {}
+        const ab = new ArrayBuffer(12)
+        const sub = new SubU8(ab, 2, 4)
+        const sdv = new SubDV(ab, 2, 4)
+        const u = new Uint8Array(ab)
+        u.set(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), 2)
+        // Overlapping same-buffer copy via fast TypedSet.
+        u.set(u.subarray(2, 6), 4)
+        const sl = u.slice(-6, -2)
+        const dv = new DataView(ab, 0, 8)
+        dv.setUint32(0, 0x12345678, false)
+        const be = dv.getUint32(0, false)
+        const le = dv.getUint32(0, true)
+        dv.setFloat32(4, 3.5, true)
+        const f32 = dv.getFloat32(4, true)
+        const err = fn => { try { fn(); return "ok" } catch (e) { return e.name } }
+        return [
+            sub instanceof SubU8,
+            sdv instanceof SubDV,
+            Array.from(sl),
+            be === 0x12345678,
+            le === 0x78563412,
+            f32,
+            err(() => dv.getUint32(6, true)),
+            err(() => dv.setUint32(-1, 0, true)),
+            err(() => new DataView(ab, 20)),
+            err(() => new Int32Array(ab, 2)),
+            err(() => u.set(new Uint8Array(4), 10)),
+        ]
+    "#, r#"[true,true,[3,4,7,8],true,true,3.5,"RangeError","RangeError","RangeError","RangeError","RangeError"]"#)
+
+    assert eval("const a = new Uint8Array(400000); return a.slice().length", Limits { memory: 512 * 1024 }) == "halted HaltKind.Memory"
+}

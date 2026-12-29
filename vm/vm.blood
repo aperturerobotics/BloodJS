@@ -191,8 +191,14 @@ priv const IC_MISSING: u32 = 0xffff_ffff
 priv const IC_ARRAY_LEN: u32 = 0xffff_fffe
 /// IC_TYPED_LEN marks an epoch-guarded `TypedArray.prototype.length` read.
 priv const IC_TYPED_LEN: u32 = 0xffff_fffd
+/// IC_TYPED_BUF marks an epoch-guarded `TypedArray.prototype.buffer` read.
+priv const IC_TYPED_BUF: u32 = 0xffff_fffc
+/// IC_TYPED_BLEN marks an epoch-guarded `TypedArray.prototype.byteLength` read.
+priv const IC_TYPED_BLEN: u32 = 0xffff_fffb
+/// IC_TYPED_BOFF marks an epoch-guarded `TypedArray.prototype.byteOffset` read.
+priv const IC_TYPED_BOFF: u32 = 0xffff_fffa
 /// IC_SENTINEL is the lowest special inline-cache slot tag.
-priv const IC_SENTINEL: u32 = 0xffff_fffd
+priv const IC_SENTINEL: u32 = 0xffff_fffa
 
 /// What an inline cache remembers about the last object its instruction saw.
 @derive(Copy)
@@ -284,6 +290,10 @@ pub struct Vm {
     priv deadline: Option<f64>
     /// Slots allocated since the last collection that bring on the next.
     priv threshold: u64
+    /// major_threshold counts old-generation growth slots that trigger a full major collection.
+    priv major_threshold: u64
+    /// minor_ready records whether the startup heap has been tenured so minor collections are sound.
+    priv minor_ready: bool
     /// The functions `JSON.stringify` and `join` are inside, to find cycles.
     priv visiting: Vec<ObjId>
     priv iter_guard: IterGuard
@@ -398,7 +408,7 @@ priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
         max_depth: levels_in(limits.stack)
         heap: move heap, aot_slots: [], aot_struct_specs: [], aot_struct_scratch: [], stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
-        threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, species_guard: NO_SPECIES_GUARD, live: 0, far: no_far()
+        threshold: 1 << 18, major_threshold: 1 << 18, minor_ready: false, visiting: [], iter_guard: NO_GUARD, species_guard: NO_SPECIES_GUARD, live: 0, far: no_far()
         append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false
         tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }
@@ -537,7 +547,7 @@ priv fn add_dyn_unit(mut vm: Vm, move module: Module, unit_name: str, source: st
     for c in module.consts {
         let v: Value = match c {
             .Text(t) => .Str(intern(mut vm.heap, t))
-            .BigInt(b) => .BigInt(vm.heap.bigs.add(Big { n: b.clone() }))
+            .BigInt(b) => .BigInt(add_old_big(mut vm.heap, b.clone()))
         }
         vm.dyn_code.consts.push(v)
     }
@@ -571,7 +581,7 @@ priv fn add_unit(mut vm: Vm, mut code: Code, move module: Module, unit_name: str
     for c in module.consts {
         let v: Value = match c {
             .Text(t) => .Str(intern(mut vm.heap, t))
-            .BigInt(b) => .BigInt(vm.heap.bigs.add(Big { n: b.clone() }))
+            .BigInt(b) => .BigInt(add_old_big(mut vm.heap, b.clone()))
         }
         code.consts.push(v)
     }
@@ -1064,8 +1074,120 @@ priv fn refuel(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
     if vm.deadline is .Some(t) {
         if Host.now_ms() > t { fail .Halt(.Timeout) }
     }
-    if vm.limits.stress || vm.heap.debt > vm.threshold { collect(mut vm, code) }
+    if vm.limits.stress {
+        collect(mut vm, code)
+    } else if vm.heap.debt > vm.threshold {
+        collect_auto(mut vm, code)
+    }
     check_heap(mut vm, code)?
+}
+
+/// collect_auto runs a fast generational minor collection when safe and within old-gen growth budget, else a full major collection.
+@inline(never)
+priv fn collect_auto(mut vm: Vm, code: Code) {
+    let can_minor = vm.minor_ready
+        && !vm.over
+        && vm.heap.old_debt <= vm.major_threshold
+        && vm.heap.weak_refs.rows.len() == vm.heap.weak_refs.free.len()
+        && vm.heap.registries.rows.len() == vm.heap.registries.free.len()
+    if !can_minor {
+        collect(mut vm, code)
+        return
+    }
+    collect_minor(mut vm, code)
+    if vm.live > vm.base + vm.limits.memory {
+        collect(mut vm, code)
+    }
+}
+
+/// collect_minor frees unreachable young-generation slots without scanning tenured memory.
+@inline(never)
+priv fn collect_minor(mut vm: Vm, code: Code) {
+    // Seed the young worklist from stack, roots, frames, and active jobs.
+    let gray_cap = std.num.min(vm.heap.young_objs.len() / 8 + 64, 2048)
+    let m = Marker { gray: Vec.with_capacity(gray_cap), ropes: [], weak_tables: [], marked_objs: [], marked_syms: [], tracking: false }
+    mark_young_all(mut vm.heap, mut m, vm.stack)
+    mark_young_all(mut vm.heap, mut m, vm.roots)
+    for f in vm.frames {
+        mark_young(mut vm.heap, mut m, f.new_target)
+        mark_young_maybe(mut vm.heap, mut m, f.co)
+    }
+    for o in vm.visiting { mark_young_obj(mut vm.heap, mut m, o) }
+    for i in 0..vm.jobs.len() {
+        if vm.jobs.get(i) is .Some(j) { mark_job_young(mut vm.heap, mut m, j) }
+    }
+
+    // Mark session scope bindings, modules, imports, timers, and extra young root bridges.
+    mark_young_all(mut vm.heap, mut m, vm.kept_objects)
+    if vm.scope.len() > 0 {
+        vm.scope.for_each { (_k: u64, b: Binding) -> () => mark_young_cell(mut vm.heap, mut m, b.cell) }
+    }
+    for b in vm.staged { mark_young_cell(mut vm.heap, mut m, b.cell) }
+    match vm.turn {
+        .Body(p) => mark_young_obj(mut vm.heap, mut m, p)
+        .Result(v) => mark_young(mut vm.heap, mut m, v)
+        .Over | .Start => {}
+    }
+    for x in vm.modules {
+        for c in x.cells { mark_young_cell(mut vm.heap, mut m, c) }
+        mark_young_maybe(mut vm.heap, mut m, x.scope)
+        mark_young_maybe(mut vm.heap, mut m, x.done)
+    }
+    for x in vm.imports { mark_young_obj(mut vm.heap, mut m, x.promise) }
+    if vm.pending.len() > 0 {
+        vm.pending.for_each { (_id: u64, w: Waiter) -> () =>
+            match w {
+                .Promise(o) | .Timer(o) => mark_young_obj(mut vm.heap, mut m, o)
+                .Interval { callback, .. } => mark_young_obj(mut vm.heap, mut m, callback)
+            }
+        }
+    }
+
+    // Mark pending finalizers, realm import.meta, and deferred extra_roots.
+    for i in vm.heap.pending_finalizer_head..vm.heap.pending_finalizers.len() {
+        if !vm.heap.pending_finalizers[i].live { continue }
+        mark_young_obj(mut vm.heap, mut m, vm.heap.pending_finalizers[i].registry)
+        mark_young(mut vm.heap, mut m, vm.heap.pending_finalizers[i].held)
+    }
+    mark_young(mut vm.heap, mut m, vm.realm.import_meta)
+    let er = std.mem.take(mut vm.heap.extra_roots)
+    for o in er { mark_young_obj(mut vm.heap, mut m, o) }
+    er.clear()
+    vm.heap.extra_roots = move er
+
+    // Scan remembered old-generation containers, drain young worklist/ephemerons, and sweep young slots.
+    let debt_bytes = vm.heap.debt * 16
+    scan_remembered(mut vm.heap, mut m)
+    mark_drain_young(mut vm.heap, mut m)
+    let (promoted, freed) = sweep_minor(mut vm.heap, m.weak_tables)
+    let net_growth = if debt_bytes > freed { debt_bytes - freed } else { 0 }
+    let growth = std.num.max(promoted, net_growth)
+    vm.heap.old_debt += growth / 16
+    vm.live += growth
+}
+
+/// mark_job_young marks young heap references held by queued job `j`.
+priv fn mark_job_young(mut h: Heap, mut m: Marker, j: Job) {
+    match j {
+        .React { with, value, .. } => {
+            mark_young(mut h, mut m, value)
+            match with {
+                .Then { ok, err, to } => {
+                    mark_young(mut h, mut m, ok)
+                    mark_young(mut h, mut m, err)
+                    mark_young_obj(mut h, mut m, to)
+                }
+                .Await(c) => mark_young_obj(mut h, mut m, c)
+            }
+        }
+        .Adopt { to, from, then } => {
+            mark_young_obj(mut h, mut m, to)
+            mark_young_obj(mut h, mut m, from)
+            mark_young(mut h, mut m, then)
+        }
+        .Run(f) => mark_young(mut h, mut m, f)
+        .Interval { callback, .. } => mark_young_obj(mut h, mut m, callback)
+    }
 }
 
 /// Measures what a program that has ended still holds, if that could be more than it may. A short one may
@@ -1154,6 +1276,7 @@ priv fn collect(mut vm: Vm, code: Code) {
     vm.far = no_far()
     let bytes = hbytes + vm_bytes(vm)
     vm.over = bytes > vm.base + vm.limits.memory
+    vm.minor_ready = true
     pace(mut vm, bytes)
 }
 
@@ -1172,16 +1295,20 @@ priv const JOB_BYTES: u64 = 64
 /// The most a machine may allocate past its memory limit before the collector looks, unless half the limit
 /// is less.
 priv const MEMORY_SLACK: u64 = 1 << 22
+/// MINOR_BYTES sets the target young-generation allocation budget (2 MiB) before a fast minor collection runs.
+priv const MINOR_BYTES: u64 = 2_097_152
 
 /// Sets how much a machine that holds `bytes` may allocate before the next collection: as much again, but
 /// no more than what the limit leaves and [[MEMORY_SLACK]], or a program near it could go far beyond.
 priv fn pace(mut vm: Vm, bytes: u64) {
-    // Allow up to 2x live bytes before the next collection, capped by half the remaining memory headroom.
+    // Allow up to 2x live bytes before the next major collection, capped by half the remaining memory headroom.
     vm.live = bytes
     let most = vm.base + vm.limits.memory
     let room = if most > bytes { most - bytes } else { 0 }
     let grow_target = std.num.min(bytes * 2, room / 2)
-    vm.threshold = std.num.max(std.num.min(MEMORY_SLACK, vm.limits.memory / 2), grow_target) / 16
+    let major = std.num.max(std.num.min(MEMORY_SLACK, vm.limits.memory / 2), grow_target) / 16
+    vm.major_threshold = major
+    vm.threshold = if vm.minor_ready { std.num.min(major, MINOR_BYTES / 16) } else { major }
 }
 
 /// Queues `j` to run once the current job ends.

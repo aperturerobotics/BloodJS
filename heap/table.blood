@@ -6,6 +6,13 @@ namespace js
 
 @derive(Copy, bind.Pack) priv struct Entry { id: Ident, key: Value, value: Value, live: bool }
 
+/// MAP_OLD marks a map/set row owned by a tenured object.
+priv const MAP_OLD: u8 = 1
+/// MAP_REM marks an old map/set row already recorded in `Heap.rem_maps`.
+priv const MAP_REM: u8 = 2
+/// MAP_WEAK marks a `WeakMap` or `WeakSet` row so minor GC handles it as an ephemeron table.
+priv const MAP_WEAK: u8 = 4
+
 @derive(bind.Pack)
 priv struct MapData {
     entries: Vec<Entry>
@@ -15,10 +22,12 @@ priv struct MapData {
     /// Iterators part way through. While there are any, a removed entry keeps its place, so that they
     /// keep theirs.
     open: u32
+    /// gc stores generational flags (`MAP_OLD`, `MAP_REM`, `MAP_WEAK`).
+    gc: u8
 }
 
 impl std.Default for MapData {
-    fn default() -> Self { MapData { entries: [], table: [], live: 0, open: 0 } }
+    fn default() -> Self { MapData { entries: [], table: [], live: 0, open: 0, gc: 0 } }
 }
 
 /// bigint_ident returns a compact 64-bit [[Ident]] for small `BigInt`s, falling back to interned decimal text for wider values.

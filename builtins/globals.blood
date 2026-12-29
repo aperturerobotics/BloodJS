@@ -356,6 +356,9 @@ priv fn console_count(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
         n = vm.console.counts[i].1 + 1.0
         vm.console.counts[i].1 = n
     } else {
+        let bytes = 40 + label.len()
+        grow(mut vm.heap, bytes)
+        vm.heap.old_debt += bytes / 16
         vm.console.counts.push((label.clone(), n))
     }
     console_push(vm, "", "$label: ${num_to_str(n)}")
@@ -373,6 +376,9 @@ priv fn console_time(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     if label_at(vm.console.timers, label) is .Some(_) {
         console_push(vm, "[warn] ", "Label '$label' already exists for console.time()")
     } else {
+        let bytes = 40 + label.len()
+        grow(mut vm.heap, bytes)
+        vm.heap.old_debt += bytes / 16
         vm.console.timers.push((label, Host.now_ms()))
     }
     .Undefined

@@ -19,6 +19,7 @@ priv fn settle(mut vm: Vm, p: ObjId, state: Settled, v: Value) {
     let .Some(row) = promise_row(vm, .Object(p)) else { return }
     if vm.heap.promises.rows[row].state != .Pending { return }
     vm.heap.promises.rows[row].state = state
+    wb_obj_val(mut vm.heap, vm.heap.objs.index(p), v)
     vm.heap.promises.rows[row].value = v
     let waiting = std.mem.take(mut vm.heap.promises.rows[row].reactions)
     for r in waiting { add_job(mut vm, .React { with: r, state, value: v }) }
@@ -70,6 +71,7 @@ priv fn add_reaction(mut vm: Vm, p: ObjId, r: Reaction) {
     let state = vm.heap.promises.rows[row].state
     if state == .Pending {
         grow(mut vm.heap, REACTION_BYTES)
+        wb_obj_row(mut vm.heap, vm.heap.objs.index(p))
         vm.heap.promises.rows[row].reactions.push(r)
     } else {
         add_job(mut vm, .React { with: r, state, value: vm.heap.promises.rows[row].value })
@@ -246,6 +248,7 @@ priv fn co_row(vm: Vm, co: ObjId) -> u32 {
 /// Moves the running frame into `co`.
 priv fn suspend(mut vm: Vm, co: ObjId, phase: Phase) {
     let row = co_row(vm, co)
+    wb_obj_row(mut vm.heap, vm.heap.objs.index(co))
     let n = vm.frames.len() - 1
     if vm.heap.coroutines.rows[row].frame is .None { vm.heap.coroutines.rows[row].frame = .Some(Frame { entry: false, co: .Some(co), ..vm.frames[n] }) }
     let at = vm.frames[n].base.to_u64() - 2
@@ -441,6 +444,7 @@ priv fn async_gen_request(mut vm: Vm, code: Code, g: ObjId, how: Resume, v: Valu
     let to = new_promise(mut vm)
     let row = co_row(vm, g)
     grow(mut vm.heap, REACTION_BYTES)
+    wb_obj_row(mut vm.heap, vm.heap.objs.index(g))
     vm.heap.coroutines.rows[row].queue.push_back(Request { how, value: v, to })
     let _ = hold_obj(mut vm, to)
     async_gen_drain(mut vm, code, g)?

@@ -82,8 +82,14 @@ priv const K_CATCH: Key = Key { bits: WORD_BASE + 73 }
 
 priv const K_ERROR: Key = Key { bits: WORD_BASE + 74 }
 priv const K_SUPPRESSED: Key = Key { bits: WORD_BASE + 75 }
+/// K_BUFFER interns the `"buffer"` property key.
+priv const K_BUFFER: Key = Key { bits: WORD_BASE + 76 }
+/// K_BYTE_LENGTH interns the `"byteLength"` property key.
+priv const K_BYTE_LENGTH: Key = Key { bits: WORD_BASE + 77 }
+/// K_BYTE_OFFSET interns the `"byteOffset"` property key.
+priv const K_BYTE_OFFSET: Key = Key { bits: WORD_BASE + 78 }
 
-priv const WORDS: [str; 76] = [
+priv const WORDS: [str; 79] = [
     "", "length", "name", "prototype", "constructor", "message", "stack", "cause", "errors", "value",
     "done", "next", "return", "throw", "get", "set", "enumerable", "configurable", "writable", "toString",
     "valueOf", "toJSON", "then", "index", "input", "groups", "lastIndex", "source", "flags", "raw",
@@ -92,7 +98,8 @@ priv const WORDS: [str; 76] = [
     "[object Object]", "fulfilled", "rejected", "status", "reason", "join", "proxy", "revoke",
     "deleteProperty", "ownKeys", "getOwnPropertyDescriptor", "defineProperty", "getPrototypeOf",
     "setPrototypeOf", "isExtensible", "preventExtensions", "apply", "construct", "promise", "resolve",
-    "reject", "indices", "add", "exec", "catch", "error", "suppressed"
+    "reject", "indices", "add", "exec", "catch", "error", "suppressed", "buffer", "byteLength",
+    "byteOffset"
 ]
 
 /// `k`, which must be a name, as a value.

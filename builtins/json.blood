@@ -156,6 +156,7 @@ priv fn put_json(mut vm: Vm, code: Code, p: Open, into: ObjId, v: Value) needs {
         if known_step(vm.heap, from, p.key) is .Some(to) {
             charge(mut vm.heap, 1)
             vm.heap.objs.slots[at].value.shape = to
+            wb_obj_val(mut vm.heap, at, v)
             vm.heap.objs.slots[at].value.slots.push(v)
             return
         }

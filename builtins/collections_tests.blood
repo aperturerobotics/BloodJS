@@ -109,3 +109,46 @@ test "new Set and new Map plain array fast paths enforce step and memory limits"
     let set_mem = "const a = []; for (let i = 0; i < 40000; i++) a.push(i); const s = new Set(a); return s.size"
     assert eval(set_mem, Limits { memory: 1024 * 1024 }) == "halted HaltKind.Memory"
 }
+
+test "fast native Map, Set, Math.round, BigInt, Number, and Array.isArray edge cases" {
+    check(r#"
+        const m = new Map([["a", 1], ["b", 2], ["c", 3]])
+        const delB = m.delete("b")
+        const delMissing = m.delete("z")
+        const entries = [...m.entries()]
+        const keys = [...m.keys()]
+        const vals = [...m.values()]
+        m.clear()
+        const s = new Set([10, 20])
+        const svals = [...s.values()]
+
+        const err = fn => { try { fn(); return "ok" } catch (e) { return e.name } }
+        const proxyArr = Array.isArray(new Proxy([], {}))
+        const proxyObj = Array.isArray(new Proxy({}, {}))
+
+        return [
+            delB,
+            delMissing,
+            entries,
+            keys,
+            vals,
+            m.size,
+            svals,
+            Object.is(Math.round(-0.5), -0),
+            Object.is(Math.round(-0.1), -0),
+            Math.round(0.49999999999999994),
+            Math.round(4503599627370495.5) === 4503599627370496,
+            Number.isNaN(Math.round(NaN)),
+            Math.round(Infinity) === Infinity,
+            String(BigInt(42)),
+            String(BigInt(-0)),
+            err(() => BigInt(1.5)),
+            err(() => BigInt(NaN)),
+            Number(42n),
+            Array.isArray([]),
+            Array.isArray({}),
+            proxyArr,
+            proxyObj,
+        ]
+    "#, r#"[true,false,[["a",1],["c",3]],["a","c"],[1,3],0,[10,20],true,true,0,true,true,true,"42","0","RangeError","RangeError",42,true,false,true,false]"#)
+}

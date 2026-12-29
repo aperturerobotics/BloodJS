@@ -84,23 +84,25 @@ priv fn try_aot_call(mut vm: Vm, entry: u32, argc: u64) -> bool needs { Host } {
     let res = 0.0
     if call_kind == 2u8 {
         if slot.to_u64() >= vm.aot_struct_specs.len() { return false }
-        let spec = vm.aot_struct_specs[slot]
-        if argc != spec.params.len() { return false }
-        let flat: Vec<f64> = []
-        for pi in 0..spec.params.len() {
+        let nparams = vm.aot_struct_specs[slot].params.len()
+        if argc != nparams { return false }
+        vm.aot_struct_scratch.clear()
+        for pi in 0..nparams {
             let v = vm.stack[base + pi]
-            if spec.params[pi].keys.len() == 0 {
+            let nkeys = vm.aot_struct_specs[slot].params[pi].keys.len()
+            if nkeys == 0 {
                 let .Num(n) = v else { return false }
-                flat.push(n)
+                vm.aot_struct_scratch.push(n)
             } else {
                 let .Object(o) = v else { return false }
-                for k in spec.params[pi].keys {
+                for ki in 0..nkeys {
+                    let k = vm.aot_struct_specs[slot].params[pi].keys[ki]
                     let .Some(.Num(n)) = find_data(vm, o, k) else { return false }
-                    flat.push(n)
+                    vm.aot_struct_scratch.push(n)
                 }
             }
         }
-        res = Host.call_aot_f64s(spec.slot, flat)
+        res = Host.call_aot_f64s(vm.aot_struct_specs[slot].slot, vm.aot_struct_scratch)
     } else if call_kind == 1u8 {
         if argc == 0u64 || argc > 3u64 { return false }
         let .Object(o) = vm.stack[base] else { return false }

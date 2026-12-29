@@ -232,6 +232,7 @@ pub struct Vm {
     priv heap: Heap
     priv aot_slots: Vec<u32>
     priv aot_struct_specs: Vec<AotStructSpec>
+    priv aot_struct_scratch: Vec<f64>
     priv stack: Vec<Value>
     priv frames: Vec<Frame>
     priv tries: Vec<Handler>
@@ -366,7 +367,7 @@ pub fn Vm.new_no_intl(move limits: Limits) -> Vm {
 priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
     Vm {
         max_depth: levels_in(limits.stack)
-        heap: move heap, aot_slots: [], aot_struct_specs: [], stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
+        heap: move heap, aot_slots: [], aot_struct_specs: [], aot_struct_scratch: [], stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
         threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: no_far(), append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }

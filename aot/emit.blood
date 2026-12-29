@@ -17,6 +17,8 @@ pub struct EmitOptions {
     pub export_prefix: str = ""
     /// link_runtime forces linking `js` (`AotRuntime`) even when `m.dyn_count == 0`.
     pub link_runtime: bool = false
+    /// no_intl omits `Intl` installation and CLDR/IANA timezone tables so LTO strips them.
+    pub no_intl: bool = false
 }
 
 /// to_blood_options projects [[EmitOptions]] onto Stage 1 [[BloodOptions]].
@@ -24,6 +26,7 @@ priv fn to_blood_options(opts: EmitOptions) -> BloodOptions {
     BloodOptions {
         package_name: opts.package_name.clone(), emit_main: opts.emit_main
         script_export: opts.script_export.clone(), link_runtime: opts.link_runtime
+        no_intl: opts.no_intl
     }
 }
 
@@ -32,7 +35,7 @@ priv fn to_wasm_options(opts: EmitOptions) -> WasmOptions {
     WasmOptions {
         package_name: opts.package_name.clone(), script_export: opts.script_export.clone()
         import_module: opts.import_module.clone(), export_prefix: opts.export_prefix.clone()
-        link_runtime: opts.link_runtime
+        link_runtime: opts.link_runtime, no_intl: opts.no_intl
     }
 }
 

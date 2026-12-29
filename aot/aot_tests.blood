@@ -591,3 +591,36 @@ test "Stage 2 wasm_build_args builds exact blood build flags" {
     ]
     std.test.assert_eq("wasm_build_args exact match", args, expected)
 }
+
+priv layer NoIntlTestHost: Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(_name: str, _args: str) -> Reply { .Nothing }
+    fn intl_enabled() -> bool { false }
+}
+
+test "AotRuntime.new_no_intl runs core JS without Intl and WasmOptions.no_intl emits slim reactor" {
+    let src = "typeof Intl + ':' + [1, 2, 3].map(x => x * 2).join(',')"
+    let module = compile_ts(src, MAX_NESTING.to_u64() * 8192, false) catch { e => {
+        std.test.assert_eq("compile_ts failed: ${e.message}", true, false)
+        return
+    } }
+    let packed = pack_module(module)
+    provide { NoIntlTestHost } {
+        let rt = AotRuntime.new_no_intl(Limits {})
+        match rt.run_packed(packed) {
+            .Returned(s) => std.test.assert_eq("core JS works without Intl", s, "\"undefined:2,4,6\"")
+            _ => std.test.assert_eq("new_no_intl returned normally", true, false)
+        }
+    }
+
+    let rx_src = "declare function host_send(data: Uint8Array): number;\nexport function on_msg(size: number): Uint8Array { return new Uint8Array(size); }\n"
+    let pkg = compile_to_wasm_package(rx_src, true, WasmOptions { package_name: "slim_rx", no_intl: true }) catch { e => {
+        std.test.assert_eq("compile_to_wasm_package failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("emits intl_enabled false", pkg.source.contains("fn intl_enabled() -> bool { false }"), true)
+    std.test.assert_eq("emits AotRuntime.new_no_intl", pkg.source.contains("js.AotRuntime.new_no_intl(js.Limits {})"), true)
+}

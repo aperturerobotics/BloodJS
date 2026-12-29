@@ -30,6 +30,8 @@ priv struct AotCliArgs {
     priv is_module: bool = false
     /// bundle_ts resolves relative TS/JS imports while preserving TypeScript types (`--bundle`).
     priv bundle_ts: bool = false
+    /// no_intl omits `Intl` installation and CLDR/IANA timezone tables (`--no-intl`).
+    priv no_intl: bool = false
     /// emit_main controls whether Stage 1 emits `pub fn main()`.
     priv emit_main: bool = true
     /// script_export is an optional `--script-export` symbol override.
@@ -82,6 +84,7 @@ priv fn parse_aot_flag(mut parsed: AotCliArgs, args: [str], i: u64) -> Result<u6
     if a == "--wasm-cdylib" { parsed.wasm_cdylib = true; return .Ok(1) }
     if a == "--module" { parsed.is_module = true; return .Ok(1) }
     if a == "--bundle" { parsed.bundle_ts = true; return .Ok(1) }
+    if a == "--no-intl" { parsed.no_intl = true; return .Ok(1) }
     if a == "--no-main" { parsed.emit_main = false; return .Ok(1) }
     if a == "--debug" { parsed.build_cfg.release = false; return .Ok(1) }
     if a == "--release" { parsed.build_cfg.release = true; return .Ok(1) }
@@ -174,10 +177,10 @@ priv fn run_aot_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.
 priv fn print_aot_usage() needs { std.sys.Stdio } {
     // Print usage for Stage 1, Stage 2, and legacy AOT forms.
     std.sys.Stdio.eprintln("usage:")
-    std.sys.Stdio.eprintln("  bloodjs aot blood FILE [-o DIR] [--package PKG] [--module] [--no-main]")
+    std.sys.Stdio.eprintln("  bloodjs aot blood FILE [-o DIR] [--package PKG] [--module] [--bundle] [--no-intl] [--no-main]")
     std.sys.Stdio.eprintln("  bloodjs aot wasm (PKG_DIR | FILE) [-o OUT.wasm] [--package PKG] [--workspace DIR]")
-    std.sys.Stdio.eprintln("                  [--blood-bin BIN] [--target TRIPLE] [--opt LEVEL] [--lto MODE] [--keep-blood DIR]")
-    std.sys.Stdio.eprintln("  bloodjs aot FILE [-o DIR|OUT.wasm] [--package PKG] [--wasm-cdylib] [--import-module MOD] [--export-prefix PFX]")
+    std.sys.Stdio.eprintln("                  [--bundle] [--no-intl] [--blood-bin BIN] [--target TRIPLE] [--opt LEVEL] [--lto MODE] [--keep-blood DIR]")
+    std.sys.Stdio.eprintln("  bloodjs aot FILE [-o DIR|OUT.wasm] [--package PKG] [--wasm-cdylib] [--bundle] [--no-intl] [--import-module MOD] [--export-prefix PFX]")
 }
 
 /// read_aot_source reads `args.input`, resolving relative TS/JS imports with preserved types when
@@ -213,7 +216,9 @@ priv fn run_aot_blood(args: AotCliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     } else {
         .None
     }
-    let opts = js.BloodOptions { package_name: pkg_name.clone(), emit_main: args.emit_main, script_export }
+    let opts = js.BloodOptions {
+        package_name: pkg_name.clone(), emit_main: args.emit_main, script_export, no_intl: args.no_intl
+    }
 
     // Compile JS/TS to a pure BloodPackage and write it to `out_dir`.
     let pkg = js.compile_to_blood_package(source, is_mod, opts) catch { e => {
@@ -236,6 +241,7 @@ priv fn run_aot_legacy(args: AotCliArgs, out_dir: str) -> u8 needs { std.sys.Fs,
         let opts = js.WasmOptions {
             package_name: pkg_name.clone(), script_export: args.script_export.clone()
             import_module: args.import_module.clone(), export_prefix: args.export_prefix.clone()
+            no_intl: args.no_intl
         }
         let pkg = js.compile_to_wasm_package(source, is_mod, opts) catch { e => {
             let (line, col) = js.line_col(source, e.pos)
@@ -245,7 +251,9 @@ priv fn run_aot_legacy(args: AotCliArgs, out_dir: str) -> u8 needs { std.sys.Fs,
         return write_wasm_package(out_dir, pkg)
     }
     let script_export: Option<str> = if args.script_export is .Some(se) { .Some(se.clone()) } else { .Some("run") }
-    let opts = js.BloodOptions { package_name: pkg_name.clone(), emit_main: args.emit_main, script_export }
+    let opts = js.BloodOptions {
+        package_name: pkg_name.clone(), emit_main: args.emit_main, script_export, no_intl: args.no_intl
+    }
     let pkg = js.compile_to_blood_package(source, is_mod, opts) catch { e => {
         let (line, col) = js.line_col(source, e.pos)
         std.sys.Stdio.eprintln("$line:$col: ${e.message}")
@@ -301,16 +309,14 @@ priv fn resolve_wasm_package_selector(
 
 /// run_aot_wasm_from_source compiles a JS/TS file through Stage 1 packaging and Stage 2 `blood build`.
 priv fn run_aot_wasm_from_source(args: AotCliArgs, abs_out: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    // Read JS/TS source and emit the Wasm-ready Blood package.
-    let source = std.sys.Fs.read_text(args.input) ?? {
-        std.sys.Stdio.eprintln("bloodjs: cannot read ${args.input}")
-        return 2
-    }
+    // Read JS/TS source (with optional TS-preserving bundling) and emit the Wasm-ready Blood package.
+    let .Some(source) = read_aot_source(args) else { return 2 }
     let is_mod = args.is_module || source.contains("export ") || source.contains("import ")
     let pkg_name = args.pkg_name ?? "aot_mod"
     let opts = js.WasmOptions {
         package_name: pkg_name.clone(), script_export: args.script_export.clone()
         import_module: args.import_module.clone(), export_prefix: args.export_prefix.clone()
+        no_intl: args.no_intl
     }
     let pkg = js.compile_to_wasm_package(source, is_mod, opts) catch { e => {
         let (line, col) = js.line_col(source, e.pos)

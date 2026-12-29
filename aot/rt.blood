@@ -19,6 +19,13 @@ pub fn AotRuntime.new(move limits: Limits) -> AotRuntime {
     AotRuntime { vm: move vm, code: move code }
 }
 
+/// Creates a fresh [[AotRuntime]] without `Intl` (CLDR/IANA tables) for smaller AOT WebAssembly builds.
+pub fn AotRuntime.new_no_intl(move limits: Limits) -> AotRuntime {
+    let vm = Vm.new_no_intl(move limits)
+    let code = Code { units: [], protos: [], names: [], consts: [], templates: [], entry: 0 }
+    AotRuntime { vm: move vm, code: move code }
+}
+
 /// Captures the current GC root-stack watermark; pair with [[AotRuntime.root_release]] on function exit.
 @inline
 pub fn AotRuntime.root_mark(rt: AotRuntime) -> u64 {

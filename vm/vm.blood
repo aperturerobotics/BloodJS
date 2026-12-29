@@ -36,6 +36,9 @@ pub service Host default Host.Null {
     /// Invokes a hybrid AOT-compiled native function `slot` taking flattened unboxed `f64` fields from
     /// typed value-struct and scalar arguments.
     fn call_aot_f64s(_slot: u32, _args: [f64]) -> f64 { 0.0 }
+    /// Whether `Intl` (CLDR 48 locales and IANA time zones) is enabled. Override to `false` to let
+    /// LLVM dead-code-eliminate CLDR/timezone tables in builds that do not use `Intl`.
+    fn intl_enabled() -> bool { true }
     /// Starts a call of the function [[Session.define_async]] made as `name`. After `.Later` the program waits
     /// until [[Session.resume]] is given the reply to call `id`.
     fn start(_id: u64, name: str, _args: str) -> Reply { no_function(name) }
@@ -346,6 +349,16 @@ pub fn Vm.new(move limits: Limits) -> Vm {
     let blank = add_obj(mut heap, .None, .Plain)
     let vm = bare_vm(move heap, blank_realm(blank), move limits)
     install(mut vm)
+    vm
+}
+
+/// Creates a [[Vm]] with core ECMAScript, TypedArrays, Web, and Buffer built-ins, omitting `Intl`
+/// so builds that do not use `Intl` can dead-code-eliminate the CLDR and IANA time-zone tables.
+pub fn Vm.new_no_intl(move limits: Limits) -> Vm {
+    let heap = Heap.new()
+    let blank = add_obj(mut heap, .None, .Plain)
+    let vm = bare_vm(move heap, blank_realm(blank), move limits)
+    install_core(mut vm)
     vm
 }
 

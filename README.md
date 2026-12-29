@@ -314,7 +314,17 @@ BloodJS chooses between two code generation modes automatically:
   (60,000 ticks), the resulting `wasm32-unknown-unknown` module is under 50 KB raw WASM.
 - **Hybrid mode.** When a program uses dynamic JavaScript features or declares a binary reactor ABI,
   `bloodjs aot` precompiles the module to BloodJS bytecode ahead of time and links `js.AotRuntime`
-  with zero runtime parsing.
+  with zero runtime parsing. Numeric scalar, zero-copy `Uint8Array`, and typed all-`number`
+  value-struct functions are additionally lowered to native Blood helpers dispatched directly from
+  the VM.
+
+Useful flags:
+
+- `--bundle` resolves relative `./` and `../` TypeScript/JavaScript imports in topological order
+  while preserving TypeScript interfaces and type annotations for typed AOT lowering (also enabled
+  automatically when the entry file contains relative imports).
+- `--no-intl` omits `Intl` installation and CLDR 48 / IANA time zone tables so LLVM LTO strips them
+  from WebAssembly and native builds that do not use `Intl`.
 
 For WebAssembly reactors (`--wasm-cdylib`):
 

@@ -14,6 +14,8 @@ pub struct WasmOptions {
     pub export_prefix: str = ""
     /// link_runtime forces linking `js` (`AotRuntime`) even when `TirModule.dyn_count == 0`.
     pub link_runtime: bool = false
+    /// no_intl omits `Intl` installation and CLDR/IANA timezone tables so LTO strips them.
+    pub no_intl: bool = false
 }
 
 /// WasmBuildConfig configures the `blood build` invocation that compiles a Blood package to WebAssembly.
@@ -141,6 +143,7 @@ pub fn emit_wasm_package(m: TirModule, packed: Option<Vec<u8>>, opts: WasmOption
     let blood_opts = BloodOptions {
         package_name: opts.package_name.clone(), emit_main: false
         script_export: opts.script_export.clone(), link_runtime: opts.link_runtime
+        no_intl: opts.no_intl
     }
     let pkg = emit_blood_package(m, packed, blood_opts)
     WasmPackage {
@@ -273,10 +276,10 @@ pub fn emit_wasm_reactor_blood(m: TirModule, packed: [u8], opts: WasmOptions) ->
 
     // Emit reactor state struct, extern C bridge, bytecode loader, and host layer.
     emit_reactor_state_and_bridge(mut lines, m)
-    emit_reactor_host_layer(mut lines, m, native_disp, native_bytes_disp, native_struct_disp)
+    emit_reactor_host_layer(mut lines, m, native_disp, native_bytes_disp, native_struct_disp, opts.no_intl)
 
     // Emit lazy initializer, `_initialize`, and each prefixed WASM export.
-    emit_reactor_init_and_exports(mut lines, m, native_binds, opts.export_prefix)
+    emit_reactor_init_and_exports(mut lines, m, native_binds, opts.export_prefix, opts.no_intl)
     "${join_strs(lines, "\n")}\n"
 }
 
@@ -322,9 +325,12 @@ priv fn emit_reactor_state_and_bridge(mut lines: Vec<str>, m: TirModule) {
 }
 
 /// emit_reactor_host_layer appends the `ReactorHost` implementation of `js.Host` to `lines`.
-priv fn emit_reactor_host_layer(mut lines: Vec<str>, m: TirModule, native_disp: [str], native_bytes_disp: [str], native_struct_disp: [str]) {
+priv fn emit_reactor_host_layer(
+    mut lines: Vec<str>, m: TirModule, native_disp: [str], native_bytes_disp: [str], native_struct_disp: [str], no_intl: bool
+) {
     // Emit clock and random methods backed by WASI via `ReactorBridge`.
     lines.push("priv layer ReactorHost: js.Host needs { ReactorBridge } {")
+    if no_intl { lines.push("    fn intl_enabled() -> bool { false }") }
     lines.push("    fn log(_line: str) {}")
     lines.push("    fn now_ms() -> f64 { ReactorBridge.now_ms() }")
     lines.push("    fn random() -> f64 {")
@@ -380,12 +386,15 @@ priv fn emit_reactor_host_layer(mut lines: Vec<str>, m: TirModule, native_disp: 
 }
 
 /// emit_reactor_init_and_exports appends `ensure_reactor`, `_initialize`, and exported reactor entrypoints.
-priv fn emit_reactor_init_and_exports(mut lines: Vec<str>, m: TirModule, native_binds: [str], export_prefix: str) {
+priv fn emit_reactor_init_and_exports(
+    mut lines: Vec<str>, m: TirModule, native_binds: [str], export_prefix: str, no_intl: bool
+) {
     // Emit `ensure_reactor()` that initializes `AotRuntime`, binds native helpers, and caches exports.
+    let rt_ctor = if no_intl { "js.AotRuntime.new_no_intl" } else { "js.AotRuntime.new" }
     lines.push("priv fn ensure_reactor() -> u64 needs { ReactorBridge } {")
     lines.push("    let h = ReactorBridge.reactor_get()")
     lines.push("    if h != 0u64 { return h }")
-    lines.push("    let rt = js.AotRuntime.new(js.Limits {})")
+    lines.push("    let rt = $rt_ctor(js.Limits {})")
     for imp in m.imports { lines.push("    rt.define_bytes_fn(\"${imp.name}\", ${imp.params.len()}u8)") }
     lines.push("    provide { ReactorHost } {")
     lines.push("        let _ = rt.run_packed(bytecode())")

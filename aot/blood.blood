@@ -22,6 +22,8 @@ pub struct BloodOptions {
     pub script_export: Option<str> = .Some("run")
     /// link_runtime forces linking `js` (`AotRuntime`) even when `TirModule.dyn_count == 0`.
     pub link_runtime: bool = false
+    /// no_intl omits `Intl` installation and CLDR/IANA timezone tables so LTO strips them.
+    pub no_intl: bool = false
 }
 
 /// BloodPackage is the Stage 1 output artifact representing one self-contained Blood package.
@@ -212,12 +214,28 @@ priv fn emit_inline_bytecode_fn(mut lines: Vec<str>, packed: [u8]) {
 
 /// emit_hybrid_entrypoints appends the optional `@export` runner and `pub fn main()` for a hybrid Blood package.
 priv fn emit_hybrid_entrypoints(mut lines: Vec<str>, opts: BloodOptions) {
+    let host_name = if opts.no_intl {
+        lines.push("priv layer NoIntlHost: js.Host {")
+        lines.push("    fn log(_line: str) {}")
+        lines.push("    fn now_ms() -> f64 { 0.0 }")
+        lines.push("    fn random() -> f64 { 0.5 }")
+        lines.push("    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }")
+        lines.push("    fn call(_name: str, _args: str) -> js.Reply { .Nothing }")
+        lines.push("    fn intl_enabled() -> bool { false }")
+        lines.push("}")
+        lines.push("")
+        "NoIntlHost"
+    } else {
+        "js.Host.Null"
+    }
+    let rt_ctor = if opts.no_intl { "js.AotRuntime.new_no_intl" } else { "js.AotRuntime.new" }
+
     // Emit optional `@export` runner when `emit_main` is disabled.
     if opts.script_export is .Some(se) && !opts.emit_main {
         lines.push("@export(\"$se\")")
         lines.push("pub fn $se() -> i64 {")
-        lines.push("    provide { js.Host.Null } {")
-        lines.push("        let rt = js.AotRuntime.new(js.Limits {})")
+        lines.push("    provide { $host_name } {")
+        lines.push("        let rt = $rt_ctor(js.Limits {})")
         lines.push("        match rt.run_packed(bytecode()) { .Returned(s) => s.len().to_i64(), _ => -1 }")
         lines.push("    }")
         lines.push("}")
@@ -226,8 +244,8 @@ priv fn emit_hybrid_entrypoints(mut lines: Vec<str>, opts: BloodOptions) {
     // Emit native CLI `main()` entrypoint when requested.
     if opts.emit_main {
         lines.push("pub fn main() needs { std.sys.Stdio } {")
-        lines.push("    provide { js.Host.Null } {")
-        lines.push("        let rt = js.AotRuntime.new(js.Limits {})")
+        lines.push("    provide { $host_name } {")
+        lines.push("        let rt = $rt_ctor(js.Limits {})")
         lines.push("        match rt.run_packed(bytecode()) {")
         lines.push("            .Returned(s) => std.sys.Stdio.write_out(\"$$s\\n\") ?? ()")
         lines.push("            .Threw { text, .. } => std.sys.Stdio.eprintln(\"Uncaught $$text\")")

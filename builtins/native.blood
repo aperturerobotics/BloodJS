@@ -764,10 +764,18 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .BroadcastChannelAddListener => broadcast_channel_add_listener(mut vm, code, a)?
         .BroadcastChannelRemoveListener => broadcast_channel_remove_listener(mut vm, code, a)?
         .BroadcastChannelDeliver => broadcast_channel_deliver(mut vm, code, a)?
-        .IntlExtraSupportedLocalesOf => intl_extra_supported_locales_of(mut vm, code, a)?
-        .DnConstructor => dn_constructor(mut vm, code, a)?
-        .DnOf => dn_of(mut vm, code, a)?
-        .DnResolvedOptions => dn_resolved_options(mut vm, code, a)?
+        .IntlExtraSupportedLocalesOf | .DnConstructor | .DnOf | .DnResolvedOptions
+        | .SegmenterConstructor | .SegmenterSupportedLocalesOf | .SegmenterSegment | .SegmenterResolvedOptions
+        | .SegmentsContaining | .SegmentsIterator | .SegmentIterNext
+        | .IntlGetCanonicalLocales | .FormatConstructor | .FormatSupported | .FormatOptions | .FormatText
+        | .FormatParts | .FormatBinder | .FormatBound | .PluralSelect | .PluralSelectRange | .IntlSupportedValuesOf
+        | .IntlLocaleBaseName | .IntlLocaleCalendar | .IntlLocaleCaseFirst | .IntlLocaleCollation
+        | .IntlLocaleConstructor | .IntlLocaleHourCycle | .IntlLocaleLanguage | .IntlLocaleMaximize
+        | .IntlLocaleMinimize | .IntlLocaleNumberingSystem | .IntlLocaleNumeric | .IntlLocaleRegion
+        | .IntlLocaleScript | .IntlLocaleToString => {
+            if !Host.intl_enabled() { fail type_error(mut vm, code, "Intl is disabled in this build.") }
+            call_intl_native(mut vm, code, n, a)?
+        }
         .MessageChannelConstructor => message_channel_constructor(mut vm, code, a)?
         .MessageChannelPort => message_channel_port(mut vm, code, a)?
         .MessagePortConstructor => message_port_constructor(mut vm, code, a)?
@@ -779,13 +787,6 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .MessagePortAddListener => message_port_add_listener(mut vm, code, a)?
         .MessagePortRemoveListener => message_port_remove_listener(mut vm, code, a)?
         .MessagePortDrain => message_port_drain(mut vm, code, a)?
-        .SegmenterConstructor => segmenter_constructor(mut vm, code, a)?
-        .SegmenterSupportedLocalesOf => segmenter_supported_locales_of(mut vm, code, a)?
-        .SegmenterSegment => segmenter_segment(mut vm, code, a)?
-        .SegmenterResolvedOptions => segmenter_resolved_options(mut vm, code, a)?
-        .SegmentsContaining => segments_containing(mut vm, code, a)?
-        .SegmentsIterator => segments_iterator(mut vm, code, a)?
-        .SegmentIterNext => segment_iter_next(mut vm, code, a)?
         .ParamsConstructor => params_constructor(mut vm, code, a)?
         .ParamsSize => params_size(mut vm, code, a)?
         .ParamsAppend => params_append(mut vm, code, a)?
@@ -861,31 +862,6 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .SubtleImportKey => subtle_import_key(mut vm, code, a)?
         .SubtleSign => subtle_sign(mut vm, code, a)?
         .SubtleVerify => subtle_verify(mut vm, code, a)?
-        .IntlGetCanonicalLocales => intl_get_canonical_locales(mut vm, code, a)?
-        .FormatConstructor => format_constructor(mut vm, code, a)?
-        .FormatSupported => format_supported(mut vm, code, a)?
-        .FormatOptions => format_options(mut vm, code, a)?
-        .FormatText => format_text(mut vm, code, a)?
-        .FormatParts => format_parts(mut vm, code, a)?
-        .FormatBinder => format_binder(mut vm, code, a)?
-        .FormatBound => format_bound(mut vm, code, a)?
-        .PluralSelect => plural_select(mut vm, code, a)?
-        .PluralSelectRange => plural_select_range(mut vm, code, a)?
-        .IntlSupportedValuesOf => intl_supported_values_of(mut vm, code, a)?
-        .IntlLocaleBaseName => intl_locale_base_name(mut vm, code, a)?
-        .IntlLocaleCalendar => intl_locale_slot(mut vm, code, a, "calendar", 3)?
-        .IntlLocaleCaseFirst => intl_locale_slot(mut vm, code, a, "caseFirst", 7)?
-        .IntlLocaleCollation => intl_locale_slot(mut vm, code, a, "collation", 5)?
-        .IntlLocaleConstructor => intl_locale_constructor(mut vm, code, a)?
-        .IntlLocaleHourCycle => intl_locale_slot(mut vm, code, a, "hourCycle", 6)?
-        .IntlLocaleLanguage => intl_locale_slot(mut vm, code, a, "language", 0)?
-        .IntlLocaleMaximize => intl_locale_maximize(mut vm, code, a)?
-        .IntlLocaleMinimize => intl_locale_minimize(mut vm, code, a)?
-        .IntlLocaleNumberingSystem => intl_locale_slot(mut vm, code, a, "numberingSystem", 4)?
-        .IntlLocaleNumeric => intl_locale_slot(mut vm, code, a, "numeric", 8)?
-        .IntlLocaleRegion => intl_locale_slot(mut vm, code, a, "region", 2)?
-        .IntlLocaleScript => intl_locale_slot(mut vm, code, a, "script", 1)?
-        .IntlLocaleToString => intl_locale_to_string(mut vm, code, a)?
         .TextDecoderConstructor => text_decoder_constructor(mut vm, code, a)?
         .TextDecoderDecode => text_decoder_decode(mut vm, code, a)?
         .TextDecoderEncoding => text_decoder_encoding(mut vm, code, a)?
@@ -954,6 +930,50 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 }
 
 /// Whether `new` applies to `n`.
+/// Dispatches `Intl` built-in native functions; isolated so LLVM can dead-code-eliminate
+/// CLDR/timezone tables when `Host.intl_enabled()` is statically `false`.
+priv fn call_intl_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs { Host } fails { Fault } {
+    match n {
+        .IntlExtraSupportedLocalesOf => intl_extra_supported_locales_of(mut vm, code, a)?
+        .DnConstructor => dn_constructor(mut vm, code, a)?
+        .DnOf => dn_of(mut vm, code, a)?
+        .DnResolvedOptions => dn_resolved_options(mut vm, code, a)?
+        .SegmenterConstructor => segmenter_constructor(mut vm, code, a)?
+        .SegmenterSupportedLocalesOf => segmenter_supported_locales_of(mut vm, code, a)?
+        .SegmenterSegment => segmenter_segment(mut vm, code, a)?
+        .SegmenterResolvedOptions => segmenter_resolved_options(mut vm, code, a)?
+        .SegmentsContaining => segments_containing(mut vm, code, a)?
+        .SegmentsIterator => segments_iterator(mut vm, code, a)?
+        .SegmentIterNext => segment_iter_next(mut vm, code, a)?
+        .IntlGetCanonicalLocales => intl_get_canonical_locales(mut vm, code, a)?
+        .FormatConstructor => format_constructor(mut vm, code, a)?
+        .FormatSupported => format_supported(mut vm, code, a)?
+        .FormatOptions => format_options(mut vm, code, a)?
+        .FormatText => format_text(mut vm, code, a)?
+        .FormatParts => format_parts(mut vm, code, a)?
+        .FormatBinder => format_binder(mut vm, code, a)?
+        .FormatBound => format_bound(mut vm, code, a)?
+        .PluralSelect => plural_select(mut vm, code, a)?
+        .PluralSelectRange => plural_select_range(mut vm, code, a)?
+        .IntlSupportedValuesOf => intl_supported_values_of(mut vm, code, a)?
+        .IntlLocaleBaseName => intl_locale_base_name(mut vm, code, a)?
+        .IntlLocaleCalendar => intl_locale_slot(mut vm, code, a, "calendar", 3)?
+        .IntlLocaleCaseFirst => intl_locale_slot(mut vm, code, a, "caseFirst", 7)?
+        .IntlLocaleCollation => intl_locale_slot(mut vm, code, a, "collation", 5)?
+        .IntlLocaleConstructor => intl_locale_constructor(mut vm, code, a)?
+        .IntlLocaleHourCycle => intl_locale_slot(mut vm, code, a, "hourCycle", 6)?
+        .IntlLocaleLanguage => intl_locale_slot(mut vm, code, a, "language", 0)?
+        .IntlLocaleMaximize => intl_locale_maximize(mut vm, code, a)?
+        .IntlLocaleMinimize => intl_locale_minimize(mut vm, code, a)?
+        .IntlLocaleNumberingSystem => intl_locale_slot(mut vm, code, a, "numberingSystem", 4)?
+        .IntlLocaleNumeric => intl_locale_slot(mut vm, code, a, "numeric", 8)?
+        .IntlLocaleRegion => intl_locale_slot(mut vm, code, a, "region", 2)?
+        .IntlLocaleScript => intl_locale_slot(mut vm, code, a, "script", 1)?
+        .IntlLocaleToString => intl_locale_to_string(mut vm, code, a)?
+        _ => .Undefined
+    }
+}
+
 priv fn native_constructs(n: Native) -> bool {
     n is .ObjectConstructor | .ArrayConstructor | .StringConstructor | .NumberConstructor | .BooleanConstructor | .SymbolConstructor | .ErrorConstructor | .AggregateErrorConstructor | .SuppressedErrorConstructor | .MapConstructor | .SetConstructor | .WeakMapConstructor | .WeakSetConstructor | .WeakRefConstructor | .FinalizationRegistryConstructor | .DisposableStackConstructor | .AsyncDisposableStackConstructor | .PromiseConstructor | .IteratorConstructor | .RegExpConstructor | .DateConstructor | .ProxyConstructor | .FunctionConstructor | .AsyncFunctionConstructor | .GeneratorFunctionConstructor | .AsyncGeneratorFunctionConstructor | .ArrayBufferConstructor | .DataViewConstructor | .TypedConstructor | .TypedAbstract | .TextEncoderConstructor | .TextDecoderConstructor | .BlobConstructor | .FileConstructor | .FormDataConstructor | .BufferFrom | .UrlConstructor | .ParamsConstructor | .HeadersConstructor | .DomExceptionConstructor | .EventConstructor | .EventTargetConstructor | .AbortSignalConstructor | .AbortControllerConstructor | .CryptoIllegalConstructor | .IntlLocaleConstructor | .FormatConstructor | .UrlPatternConstructor | .PerfMarkConstructor | .PerfIllegalConstructor | .ResponseConstructor | .RequestConstructor | .CountQueuingStrategyConstructor | .ByteLengthQueuingStrategyConstructor | .ReadableStreamConstructor | .ReadableReaderConstructor | .WritableStreamConstructor | .WritableWriterConstructor | .TransformStreamConstructor | .StreamIllegalConstructor | .BroadcastChannelConstructor | .DnConstructor | .MessageChannelConstructor | .MessagePortConstructor | .SegmenterConstructor
 }

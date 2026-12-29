@@ -85,6 +85,8 @@ pub struct TirFunc {
     pub ret: TirTypeId
     /// Number of dynamic (`T_DYN`) fallbacks inside this function's body.
     pub dyn_count: u32 = 0
+    /// Whether any parameter has a default-value initializer or destructuring pattern.
+    pub has_complex_params: bool = false
     /// Body statements.
     pub body: Vec<TirStmt>
 }
@@ -647,9 +649,13 @@ priv fn register_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
                     T_DYN
                 }
                 let idx = l.out.funcs.len().to_u32()
+                let has_complex = false
+                for pe in f.params {
+                    if !(ast.exprs[pe.at] is .Ident(_)) { has_complex = true }
+                }
                 let exp = exports.get_cloned(name)
                 l.func_by_name.insert(name.clone(), idx)
-                l.out.funcs.push(TirFunc { name: name.clone(), blood_name: "js_$name", export_name: exp, owner_struct: .None, params: move params, ret, body: [] })
+                l.out.funcs.push(TirFunc { name: name.clone(), blood_name: "js_$name", export_name: exp, owner_struct: .None, params: move params, ret, has_complex_params: has_complex, body: [] })
             }
             .Class(cid) => {
                 let .Some(cnid) = ast.classes[cid.at].name else { continue }
@@ -880,23 +886,24 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
 pub fn hybrid_native_funcs(m: TirModule) -> Vec<u32> {
     let ok: Vec<bool> = []
     for f in m.funcs {
-        let good = f.dyn_count == 0u32 && f.owner_struct is .None && f.export_name is .None
+        let good = f.dyn_count == 0u32 && !f.has_complex_params && f.owner_struct is .None && f.export_name is .None
             && f.params.len() <= 4 && f.body.len() > 0
-            && (f.ret == T_F64 || f.ret == T_I32 || f.ret == T_BOOL || f.ret == T_VOID)
+            && (f.ret == T_F64 || f.ret == T_I32 || f.ret == T_BOOL)
+            && (f.body[f.body.len() - 1] is .Return(.Some(_)))
         if good {
             for p in f.params {
-                if p.is_mut || !(p.ty == T_F64 || p.ty == T_I32 || p.ty == T_BOOL) { good = false }
+                if p.is_mut || !(p.ty == T_F64 || p.ty == T_I32) { good = false }
             }
         }
         ok.push(good)
     }
-    // Fixed-point prune any function that calls a non-eligible function or touches dynamic/console ops.
+    // Fixed-point prune any function that calls a non-eligible function or touches unsupported ops.
     let changed = true
     while changed {
         changed = false
         for i in 0..m.funcs.len() {
             if !ok[i] { continue }
-            if !stmts_pure_native(m, m.funcs[i].body, ok) {
+            if !stmts_pure_native(m, m.funcs[i].body, ok, m.funcs[i].ret) {
                 ok[i] = false
                 changed = true
             }
@@ -907,21 +914,21 @@ pub fn hybrid_native_funcs(m: TirModule) -> Vec<u32> {
     out
 }
 
-priv fn stmts_pure_native(m: TirModule, stmts: [TirStmt], ok: [bool]) -> bool {
+priv fn stmts_pure_native(m: TirModule, stmts: [TirStmt], ok: [bool], ret_ty: TirTypeId) -> bool {
     for st in stmts {
         let good = match st {
             .Empty | .Break | .Continue => true
             .Let { ty, init, .. } => (ty == T_F64 || ty == T_I32 || ty == T_BOOL) && expr_pure_native(m, init, ok)
             .Expr(e) => expr_pure_native(m, e, ok)
-            .Return(opt) => if opt is .Some(e) { expr_pure_native(m, e, ok) } else { true }
-            .Block(list) | .Multi(list) => stmts_pure_native(m, list, ok)
-            .If { cond, yes, no } => expr_pure_native(m, cond, ok) && stmts_pure_native(m, yes, ok) && stmts_pure_native(m, no, ok)
-            .While { cond, body } | .DoWhile { body, cond } => expr_pure_native(m, cond, ok) && stmts_pure_native(m, body, ok)
+            .Return(opt) => if opt is .Some(e) { m.exprs[e.at].ty == ret_ty && expr_pure_native(m, e, ok) } else { false }
+            .Block(list) | .Multi(list) => stmts_pure_native(m, list, ok, ret_ty)
+            .If { cond, yes, no } => m.exprs[cond.at].ty == T_BOOL && expr_pure_native(m, cond, ok) && stmts_pure_native(m, yes, ok, ret_ty) && stmts_pure_native(m, no, ok, ret_ty)
+            .While { cond, body } | .DoWhile { body, cond } => m.exprs[cond.at].ty == T_BOOL && expr_pure_native(m, cond, ok) && stmts_pure_native(m, body, ok, ret_ty)
             .For { init, cond, update, body } => {
-                stmts_pure_native(m, init, ok)
-                    && (if cond is .Some(c) { expr_pure_native(m, c, ok) } else { true })
+                stmts_pure_native(m, init, ok, ret_ty)
+                    && (if cond is .Some(c) { m.exprs[c.at].ty == T_BOOL && expr_pure_native(m, c, ok) } else { true })
                     && (if update is .Some(u) { expr_pure_native(m, u, ok) } else { true })
-                    && stmts_pure_native(m, body, ok)
+                    && stmts_pure_native(m, body, ok, ret_ty)
             }
             _ => false
         }
@@ -932,15 +939,33 @@ priv fn stmts_pure_native(m: TirModule, stmts: [TirStmt], ok: [bool]) -> bool {
 
 priv fn expr_pure_native(m: TirModule, eid: TirExprId, ok: [bool]) -> bool {
     let e = m.exprs[eid.at]
-    if !(e.ty == T_F64 || e.ty == T_I32 || e.ty == T_BOOL || e.ty == T_VOID) { return false }
+    if !(e.ty == T_F64 || e.ty == T_I32 || e.ty == T_BOOL) { return false }
     match e.kind {
         .Num(_) | .Int(_) | .Bool(_) | .Var(_) => true
-        .Unary { arg, .. } | .Update { arg, .. } => expr_pure_native(m, arg, ok)
-        .Binary { left, right, .. } | .Logical { left, right, .. } => expr_pure_native(m, left, ok) && expr_pure_native(m, right, ok)
-        .Assign { target, value, .. } => expr_pure_native(m, target, ok) && expr_pure_native(m, value, ok)
-        .Cond { cond, yes, no } => expr_pure_native(m, cond, ok) && expr_pure_native(m, yes, ok) && expr_pure_native(m, no, ok)
-        .MathCall { args, .. } => {
-            for a in args { if !expr_pure_native(m, a, ok) { return false } }
+        .Unary { op, arg } => (op is .Neg | .Plus | .Not | .BitNot) && expr_pure_native(m, arg, ok)
+        .Update { arg, .. } => (m.exprs[arg.at].kind is .Var(_)) && expr_pure_native(m, arg, ok)
+        .Binary { op, left, right } => {
+            let op_ok = op is .Add | .Sub | .Mul | .Div | .Mod | .Lt | .Le | .Gt | .Ge | .Eq | .StrictEq | .Ne | .StrictNe | .BitOr | .BitAnd | .BitXor | .Shl | .Shr | .UShr
+            op_ok && m.exprs[left.at].ty == m.exprs[right.at].ty && expr_pure_native(m, left, ok) && expr_pure_native(m, right, ok)
+        }
+        .Logical { op, left, right } => {
+            (op is .And | .Or) && m.exprs[left.at].ty == T_BOOL && m.exprs[right.at].ty == T_BOOL
+                && expr_pure_native(m, left, ok) && expr_pure_native(m, right, ok)
+        }
+        .Assign { op, target, value } => {
+            let op_ok = op is .Plain | .Binary(.Add | .Sub | .Mul | .Div | .BitOr | .BitAnd | .BitXor | .Shl | .Shr | .UShr)
+            op_ok && (m.exprs[target.at].kind is .Var(_)) && m.exprs[target.at].ty == m.exprs[value.at].ty
+                && expr_pure_native(m, target, ok) && expr_pure_native(m, value, ok)
+        }
+        .Cond { cond, yes, no } => {
+            m.exprs[cond.at].ty == T_BOOL && m.exprs[yes.at].ty == m.exprs[no.at].ty
+                && expr_pure_native(m, cond, ok) && expr_pure_native(m, yes, ok) && expr_pure_native(m, no, ok)
+        }
+        .MathCall { name, args } => {
+            let ok1 = args.len() == 1 && (name == "sqrt" || name == "sin" || name == "cos" || name == "round" || name == "floor" || name == "ceil" || name == "abs")
+            let ok2 = args.len() == 2 && (name == "min" || name == "max")
+            if !ok1 && !ok2 { return false }
+            for a in args { if m.exprs[a.at].ty != T_F64 || !expr_pure_native(m, a, ok) { return false } }
             true
         }
         .Call { func_id, args } => {

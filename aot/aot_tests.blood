@@ -401,3 +401,30 @@ globalThis.runArr = () => sumBytes([1, 2, 3, 4], 4);
         std.test.assert_eq("plain Array call fell back to bytecode", rt.unbox_f64(arr_res), 10.0)
     }
 }
+
+test "hybrid emitter discovers and emits zero-copy Uint8Array native functions inside IIFE bundles" {
+    let src = r#"
+declare function host_send(data: Uint8Array): number;
+var __mod = (() => {
+    function readU16(buf, off) {
+        return buf[off] | (buf[off + 1] << 8);
+    }
+    return { readU16 };
+})();
+export function on_msg(size: number): Uint8Array {
+    return new Uint8Array(size);
+}
+"#
+    let ast = parse_typed(src, MAX_NESTING, true) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    let tir = lower_tir(ast)
+    let native_ids = hybrid_native_funcs(tir)
+    std.test.assert_eq("discovered 1 bytes-first native function", native_ids.len(), 1)
+    std.test.assert_eq("discovered readU16", tir.funcs[native_ids[0]].name, "readU16")
+    let code = emit_hybrid_blood(tir, [1u8], EmitOptions { package_name: "bytes_hybrid", script_export: .None, emit_main: false })
+    std.test.assert_eq("emits call_aot_bytes handler", code.contains("fn call_aot_bytes("), true)
+    std.test.assert_eq("emits bind_aot_kind with call_kind 1", code.contains("bind_aot_kind(\"readU16\", 0u32, 2u32, 0u8, 1u8)"), true)
+    std.test.assert_eq("emits zero-copy [u8] slice param", code.contains("mut buf: [u8]"), true)
+}

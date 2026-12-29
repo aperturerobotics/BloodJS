@@ -832,6 +832,7 @@ priv fn expr_passes_mut_ident(l: TirLower, ast: Ast, eid: ExprId, pname: str) ->
 /// with `T_F64` params (guarded at runtime by `try_aot_call`'s `.Num` check) if that yields zero `dyn`.
 priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner: Option<u32>) {
     let spec_f64 = owner is .None && l.out.funcs[idx].export_name is .None && l.out.funcs[idx].params.len() <= 4
+    let spec_bytes0 = false
     if spec_f64 {
         let any_dyn = false
         for pi in 0..l.out.funcs[idx].params.len() {
@@ -843,11 +844,19 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
                 } else {
                     any_dyn = true
                 }
+            } else if pi == 0 && p.ty == T_BYTES && l.out.funcs[idx].params.len() <= 3 {
+                spec_bytes0 = true
             } else if p.ty != T_F64 {
                 spec_f64 = false
             }
         }
-        if !any_dyn { spec_f64 = false }
+        if !any_dyn && !spec_bytes0 { spec_f64 = false }
+        if spec_f64 && !spec_bytes0 && l.out.funcs[idx].params.len() > 0 && l.out.funcs[idx].params.len() <= 3
+            && l.out.funcs[idx].params[0].ty == T_DYN
+            && body_uses_bytes_param(ast, ast.funcs[fid.at].body, l.out.funcs[idx].params[0].name)
+        {
+            spec_bytes0 = true
+        }
     }
     let saved_vars = l.vars.clone()
     let saved_this = l.this_struct
@@ -855,7 +864,11 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
     l.vars = Map.new()
     l.this_struct = owner
     for pi in 0..l.out.funcs[idx].params.len() {
-        let pty = if spec_f64 && l.out.funcs[idx].params[pi].ty == T_DYN { T_F64 } else { l.out.funcs[idx].params[pi].ty }
+        let pty = if spec_f64 && l.out.funcs[idx].params[pi].ty == T_DYN {
+            if pi == 0 && spec_bytes0 { T_BYTES } else { T_F64 }
+        } else {
+            l.out.funcs[idx].params[pi].ty
+        }
         l.vars.insert(l.out.funcs[idx].params[pi].name.clone(), pty)
     }
     let out_stmts: Vec<TirStmt> = []
@@ -871,7 +884,7 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
     if spec_f64 && fn_dyn == 0u32 {
         for pi in 0..l.out.funcs[idx].params.len() {
             if l.out.funcs[idx].params[pi].ty == T_DYN {
-                l.out.funcs[idx].params[pi].ty = T_F64
+                l.out.funcs[idx].params[pi].ty = if pi == 0 && spec_bytes0 { T_BYTES } else { T_F64 }
             }
         }
     }
@@ -881,17 +894,69 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
     l.this_struct = saved_this
 }
 
-/// Returns indices of functions in `m.funcs` that are pure-scalar (`f64`/`i32`/`bool`/`void`),
-/// have zero dynamic fallbacks, take <= 4 parameters, and call only other eligible native functions.
+/// Returns whether `stmts` indexes `pname[...]` (suggesting a `Uint8Array` buffer parameter).
+priv fn body_uses_bytes_param(ast: Ast, stmts: [StmtId], pname: str) -> bool {
+    for sid in stmts {
+        if stmt_uses_bytes_param(ast, sid, pname) { return true }
+    }
+    false
+}
+
+priv fn stmt_uses_bytes_param(ast: Ast, sid: StmtId, pname: str) -> bool {
+    match ast.stmts[sid.at] {
+        .Expr(e) => expr_uses_bytes_param(ast, e, pname)
+        .Return(.Some(e)) => expr_uses_bytes_param(ast, e, pname)
+        .Decl { list, .. } => {
+            for d in list { if d.init is .Some(e) && expr_uses_bytes_param(ast, e, pname) { return true } }
+            false
+        }
+        .Block(list) => body_uses_bytes_param(ast, list, pname)
+        .If { cond, yes, no } => expr_uses_bytes_param(ast, cond, pname) || stmt_uses_bytes_param(ast, yes, pname) || (if no is .Some(ns) { stmt_uses_bytes_param(ast, ns, pname) } else { false })
+        .While { cond, body } | .DoWhile { body, cond } => expr_uses_bytes_param(ast, cond, pname) || stmt_uses_bytes_param(ast, body, pname)
+        .For { init, cond, update, body } => {
+            (if init is .Some(i) { stmt_uses_bytes_param(ast, i, pname) } else { false })
+                || (if cond is .Some(c) { expr_uses_bytes_param(ast, c, pname) } else { false })
+                || (if update is .Some(u) { expr_uses_bytes_param(ast, u, pname) } else { false })
+                || stmt_uses_bytes_param(ast, body, pname)
+        }
+        _ => false
+    }
+}
+
+priv fn expr_uses_bytes_param(ast: Ast, eid: ExprId, pname: str) -> bool {
+    match ast.exprs[eid.at] {
+        .Index { object, key } => {
+            if ast.exprs[object.at] is .Ident(n) && ast.name(n) == pname { return true }
+            expr_uses_bytes_param(ast, object, pname) || expr_uses_bytes_param(ast, key, pname)
+        }
+        .Binary { left, right, .. } | .Logical { left, right, .. } => expr_uses_bytes_param(ast, left, pname) || expr_uses_bytes_param(ast, right, pname)
+        .Assign { target, value, .. } => expr_uses_bytes_param(ast, target, pname) || expr_uses_bytes_param(ast, value, pname)
+        .Unary { arg, .. } | .Paren(arg) | .Update { arg, .. } => expr_uses_bytes_param(ast, arg, pname)
+        .Cond { cond, yes, no } => expr_uses_bytes_param(ast, cond, pname) || expr_uses_bytes_param(ast, yes, pname) || expr_uses_bytes_param(ast, no, pname)
+        .Call { callee, args, .. } => {
+            if expr_uses_bytes_param(ast, callee, pname) { return true }
+            for a in args { if expr_uses_bytes_param(ast, a, pname) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Returns indices of functions in `m.funcs` that are pure-scalar (`f64`/`i32`/`bool`) or zero-copy
+/// `Uint8Array`-first (`(Uint8Array, f64?, f64?) -> f64|i32|bool`), have zero dynamic fallbacks, and
+/// call only other eligible native functions.
 pub fn hybrid_native_funcs(m: TirModule) -> Vec<u32> {
     let ok: Vec<bool> = []
     for f in m.funcs {
+        let is_bytes0 = f.params.len() > 0 && f.params.len() <= 3 && f.params[0].ty == T_BYTES
         let good = f.dyn_count == 0u32 && !f.has_complex_params && f.owner_struct is .None && f.export_name is .None
             && f.params.len() <= 4 && f.body.len() > 0
             && (f.ret == T_F64 || f.ret == T_I32 || f.ret == T_BOOL)
             && (f.body[f.body.len() - 1] is .Return(.Some(_)))
         if good {
-            for p in f.params {
+            for pi in 0..f.params.len() {
+                let p = f.params[pi]
+                if pi == 0 && is_bytes0 { continue }
                 if p.is_mut || !(p.ty == T_F64 || p.ty == T_I32) { good = false }
             }
         }
@@ -953,10 +1018,19 @@ priv fn expr_pure_native(m: TirModule, eid: TirExprId, ok: [bool]) -> bool {
                 && expr_pure_native(m, left, ok) && expr_pure_native(m, right, ok)
         }
         .Assign { op, target, value } => {
+            if op == .Plain {
+                if m.exprs[target.at].kind is .IndexGet { obj, idx } {
+                    if m.exprs[obj.at].ty == T_BYTES && m.exprs[obj.at].kind is .Var(_) {
+                        return expr_pure_native(m, idx, ok) && m.exprs[value.at].ty == T_F64 && expr_pure_native(m, value, ok)
+                    }
+                }
+            }
             let op_ok = op is .Plain | .Binary(.Add | .Sub | .Mul | .Div | .BitOr | .BitAnd | .BitXor | .Shl | .Shr | .UShr)
             op_ok && (m.exprs[target.at].kind is .Var(_)) && m.exprs[target.at].ty == m.exprs[value.at].ty
                 && expr_pure_native(m, target, ok) && expr_pure_native(m, value, ok)
         }
+        .Len(obj) => m.exprs[obj.at].ty == T_BYTES && (m.exprs[obj.at].kind is .Var(_))
+        .IndexGet { obj, idx } => m.exprs[obj.at].ty == T_BYTES && (m.exprs[obj.at].kind is .Var(_)) && expr_pure_native(m, idx, ok)
         .Cond { cond, yes, no } => {
             m.exprs[cond.at].ty == T_BOOL && m.exprs[yes.at].ty == m.exprs[no.at].ty
                 && expr_pure_native(m, cond, ok) && expr_pure_native(m, yes, ok) && expr_pure_native(m, no, ok)

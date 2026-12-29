@@ -160,9 +160,14 @@ priv fn emit_func(mut e: Emitter, m: TirModule, idx: u32) {
     if f.owner_struct is .Some(sid) {
         pstrs.push("this_v: ${m.structs[sid].blood_name}")
     }
-    for p in f.params {
-        let bty = blood_type(e, m, p.ty)
-        if p.is_mut {
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        let bty = if !e.uses_dyn && f.export_name is .None && pi == 0 && p.ty == T_BYTES {
+            "[u8]"
+        } else {
+            blood_type(e, m, p.ty)
+        }
+        if p.is_mut || (!e.uses_dyn && f.export_name is .None && pi == 0 && p.ty == T_BYTES) {
             pstrs.push("mut ${p.name}: $bty")
         } else {
             pstrs.push("_p_${p.name}: $bty")
@@ -179,8 +184,9 @@ priv fn emit_func(mut e: Emitter, m: TirModule, idx: u32) {
     if e.uses_dyn && f.export_name is .None {
         emit_line(mut e, "let __rm = __rt.root_mark()")
     }
-    for p in f.params {
-        if !p.is_mut {
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        if !p.is_mut && !(!e.uses_dyn && f.export_name is .None && pi == 0 && p.ty == T_BYTES) {
             emit_line(mut e, "let ${p.name} = _p_${p.name}")
         }
     }
@@ -870,13 +876,15 @@ pub fn emit_hybrid_manifest(m: TirModule, opts: EmitOptions) -> str {
     "Package {\n    name: \"${opts.package_name}\"\n    version: \"0.1.0\"\n${entry_line}    deps: [Dep { name: \"js\" }]\n    caps: $caps\n${ffi_line}}\n"
 }
 
-/// Emits native Blood functions for `native_ids` and returns `(helper_lines, dispatch_lines, bind_lines)`
-/// for hybrid per-function AOT dispatch via `Host.call_aot`.
-priv fn emit_hybrid_native_helpers(m: TirModule, native_ids: [u32]) -> (Vec<str>, Vec<str>, Vec<str>) {
+/// Emits native Blood functions for `native_ids` and returns
+/// `(helper_lines, scalar_dispatch_lines, bytes_dispatch_lines, bind_lines)`
+/// for hybrid per-function AOT dispatch via `Host.call_aot` and `Host.call_aot_bytes`.
+priv fn emit_hybrid_native_helpers(m: TirModule, native_ids: [u32]) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>) {
     let fn_lines: Vec<str> = []
     let disp_lines: Vec<str> = []
+    let bytes_disp_lines: Vec<str> = []
     let bind_lines: Vec<str> = []
-    if native_ids.len() == 0 { return (fn_lines, disp_lines, bind_lines) }
+    if native_ids.len() == 0 { return (fn_lines, disp_lines, bytes_disp_lines, bind_lines) }
     let e = Emitter { buf: [], indent: 0, tmp_seq: 0, uses_dyn: false }
     emit_helpers(mut e, false)
     for idx in native_ids {
@@ -885,13 +893,18 @@ priv fn emit_hybrid_native_helpers(m: TirModule, native_ids: [u32]) -> (Vec<str>
     for line in e.buf { fn_lines.push(line.clone()) }
     for slot in 0..native_ids.len() {
         let f = m.funcs[native_ids[slot]]
+        let is_bytes0 = f.params.len() > 0 && f.params[0].ty == T_BYTES
         let args: Vec<str> = []
         for pi in 0..f.params.len() {
             let pty = f.params[pi].ty
-            let an = "a$pi"
-            if pty == T_I32 { args.push("js_to_i32($an)") }
-            else if pty == T_BOOL { args.push("($an != 0.0)") }
-            else { args.push(an) }
+            if pi == 0 && is_bytes0 {
+                args.push("mut buf")
+            } else {
+                let an = if is_bytes0 { "a${pi - 1}" } else { "a$pi" }
+                if pty == T_I32 { args.push("js_to_i32($an)") }
+                else if pty == T_BOOL { args.push("($an != 0.0)") }
+                else { args.push(an) }
+            }
         }
         let call = "${f.blood_name}(${join_strs(args, ", ")})"
         let ret_expr = if f.ret == T_VOID {
@@ -903,19 +916,24 @@ priv fn emit_hybrid_native_helpers(m: TirModule, native_ids: [u32]) -> (Vec<str>
         } else {
             call
         }
-        disp_lines.push("        if slot == ${slot}u32 { return $ret_expr }")
         let rk = if f.ret == T_BOOL { 1u8 } else if f.ret == T_VOID { 2u8 } else if f.ret == T_I32 { 3u8 } else { 0u8 }
-        bind_lines.push("    let _ = rt.bind_aot(\"${f.name}\", ${slot}u32, ${f.params.len()}u32, ${rk}u8)")
+        if is_bytes0 {
+            bytes_disp_lines.push("        if slot == ${slot}u32 { return $ret_expr }")
+            bind_lines.push("    let _ = rt.bind_aot_kind(\"${f.name}\", ${slot}u32, ${f.params.len()}u32, ${rk}u8, 1u8)")
+        } else {
+            disp_lines.push("        if slot == ${slot}u32 { return $ret_expr }")
+            bind_lines.push("    let _ = rt.bind_aot_kind(\"${f.name}\", ${slot}u32, ${f.params.len()}u32, ${rk}u8, 0u8)")
+        }
     }
-    (fn_lines, disp_lines, bind_lines)
+    (fn_lines, disp_lines, bytes_disp_lines, bind_lines)
 }
 
 /// Emits a standalone Blood module embedding precompiled `Module` bytecode (`packed`) executed via
 /// [[AotRuntime.run_packed]] with zero runtime parsing or compilation, plus native Blood functions
-/// for pure-scalar functions discovered by [[hybrid_native_funcs]].
+/// for pure-scalar and zero-copy `Uint8Array` functions discovered by [[hybrid_native_funcs]].
 pub fn emit_hybrid_blood(m: TirModule, packed: [u8], opts: EmitOptions) -> str {
     let native_ids = hybrid_native_funcs(m)
-    let (native_fns, native_disp, native_binds) = emit_hybrid_native_helpers(m, native_ids)
+    let (native_fns, native_disp, native_bytes_disp, native_binds) = emit_hybrid_native_helpers(m, native_ids)
     let lines: Vec<str> = [
         "/// Generated by BloodJS AOT (hybrid precompiled bytecode + ${native_ids.len()} native functions)."
         "namespace ${opts.package_name}"
@@ -985,6 +1003,12 @@ pub fn emit_hybrid_blood(m: TirModule, packed: [u8], opts: EmitOptions) -> str {
         if native_disp.len() > 0 {
             lines.push("    fn call_aot(slot: u32, _argc: u32, a0: f64, a1: f64, a2: f64, a3: f64) -> f64 {")
             for dl in native_disp { lines.push(dl.clone()) }
+            lines.push("        0.0")
+            lines.push("    }")
+        }
+        if native_bytes_disp.len() > 0 {
+            lines.push("    fn call_aot_bytes(slot: u32, mut buf: [u8], _argc: u32, a0: f64, a1: f64) -> f64 {")
+            for bdl in native_bytes_disp { lines.push(bdl.clone()) }
             lines.push("        0.0")
             lines.push("    }")
         }

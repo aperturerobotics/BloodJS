@@ -1,0 +1,34 @@
+/// Tests for BloodJS opt-in type retention, Typed IR lowering, and Blood/WASM emission.
+namespace js
+
+test "parse_typed retains interfaces, class parameter properties, and annotations" {
+    let src = r#"
+class Vec {
+  constructor(public x: number, public y: number, public z: number) {}
+  sub(o: Vec): Vec { return new Vec(this.x - o.x, this.y - o.y, this.z - o.z); }
+  len(): number { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); }
+}
+interface Player { slot: number; pos: Vec; health: number }
+interface Cursor { pos: number }
+const scores = new Map<number, number>();
+function add(a: number, b: number): number { return a + b; }
+"#
+    let ast = parse_typed(src, MAX_NESTING, false) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("retained type_info non-empty", ast.type_info.types.len() > 0, true)
+    std.test.assert_eq("retained aliases count", ast.type_info.aliases.len() >= 2, true)
+    std.test.assert_eq("retained field_types count", ast.type_info.field_types.len() >= 3, true)
+    std.test.assert_eq("retained return_types count", ast.type_info.return_types.len() >= 3, true)
+
+    let tir = lower_tir(ast)
+    std.test.assert_eq("tir structs >= 3", tir.structs.len() >= 3, true)
+    std.test.assert_eq("tir funcs >= 3", tir.funcs.len() >= 3, true)
+    std.test.assert_eq("zero dyn fallbacks on typed sample", tir.dyn_count, 0)
+
+    let code = emit_blood(tir, EmitOptions { package_name: "sample" })
+    std.test.assert_eq("emitted struct S_Vec", code.contains("priv struct S_Vec"), true)
+    std.test.assert_eq("emitted method m_Vec_sub", code.contains("priv fn m_Vec_sub"), true)
+    std.test.assert_eq("emitted function js_add", code.contains("priv fn js_add"), true)
+}

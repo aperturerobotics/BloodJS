@@ -1,0 +1,1151 @@
+/// Typed intermediate representation (TIR) for ahead-of-time compilation of TypeScript and
+/// JavaScript to Blood and WebAssembly. Uses flat arenas (`types`, `exprs`, `structs`, `funcs`)
+/// mirroring `syntax/ast.blood`, retaining static types where provable and degrading cleanly to
+/// `.Dyn` (`js.Value`).
+namespace js
+
+/// Index into [[TirModule.types]].
+@derive(Copy, Eq, Show)
+pub struct TirTypeId { pub at: u32 }
+
+/// Index into [[TirModule.exprs]].
+@derive(Copy, Eq, Show)
+pub struct TirExprId { pub at: u32 }
+
+/// Static type assigned to a TIR local, field, parameter, or expression.
+pub enum TirType {
+    /// Dynamic JavaScript value (`js.Value` fallback).
+    Dyn
+    /// No return value.
+    Void
+    /// Unboxed boolean.
+    Bool
+    /// Unboxed 32-bit signed integer.
+    I32
+    /// Unboxed 64-bit IEEE-754 floating-point number.
+    F64
+    /// Owned UTF-8 string.
+    Str
+    /// Dense `Uint8Array` byte buffer (`Vec<u8>`).
+    Bytes
+    /// Concrete class or record struct index into [[TirModule.structs]].
+    Struct(u32)
+    /// Dense homogeneous array (`Vec<T>`).
+    Array(TirTypeId)
+    /// Homogeneous `Map<K, V>`.
+    Map { key: TirTypeId, val: TirTypeId }
+}
+
+/// One field of a [[TirStruct]].
+pub struct TirField {
+    /// Source field name.
+    pub name: str
+    /// Resolved field type.
+    pub ty: TirTypeId
+}
+
+/// A concrete class or record layout emitted as a Blood `struct`.
+pub struct TirStruct {
+    /// Original JS/TS type name.
+    pub name: str
+    /// Emitted Blood identifier.
+    pub blood_name: str
+    /// Ordered fields.
+    pub fields: Vec<TirField>
+    /// True when every field is `Copy`, allowing `@derive(Copy)` value semantics.
+    pub is_copy: bool
+    /// True when this struct comes from a `class` declaration.
+    pub is_class: bool
+}
+
+/// One parameter of a [[TirFunc]].
+pub struct TirParam {
+    /// Parameter name.
+    pub name: str
+    /// Parameter type.
+    pub ty: TirTypeId
+    /// True when the callee mutates this parameter (emitted as `mut` in Blood).
+    pub is_mut: bool
+}
+
+/// One compiled function or class method in TIR.
+pub struct TirFunc {
+    /// Function name.
+    pub name: str
+    /// Emitted Blood function identifier.
+    pub blood_name: str
+    /// Export name when the function is exported by the module.
+    pub export_name: Option<str>
+    /// Owning struct index when this function is a method.
+    pub owner_struct: Option<u32>
+    /// Parameters (excluding implicit `self` for methods).
+    pub params: Vec<TirParam>
+    /// Return type.
+    pub ret: TirTypeId
+    /// Body statements.
+    pub body: Vec<TirStmt>
+}
+
+/// One statement in TIR.
+pub enum TirStmt {
+    /// Empty statement.
+    Empty
+    /// Local variable declaration `let name: ty = init`.
+    Let { name: str, ty: TirTypeId, init: TirExprId }
+    /// Expression statement.
+    Expr(TirExprId)
+    /// Return statement.
+    Return(Option<TirExprId>)
+    /// Conditional statement.
+    If { cond: TirExprId, yes: Vec<TirStmt>, no: Vec<TirStmt> }
+    /// C-style `for` loop.
+    For { init: Vec<TirStmt>, cond: Option<TirExprId>, update: Option<TirExprId>, body: Vec<TirStmt> }
+    /// `for (const item of arr)` over a typed array.
+    ForOfArray { item: str, elem_ty: TirTypeId, arr: TirExprId, mutates_item: bool, body: Vec<TirStmt> }
+    /// `for (const [k, v] of map)` over a typed `Map`.
+    ForOfMap { key_name: Option<str>, val_name: Option<str>, key_ty: TirTypeId, val_ty: TirTypeId, map: TirExprId, body: Vec<TirStmt> }
+    /// `while (cond) { body }`.
+    While { cond: TirExprId, body: Vec<TirStmt> }
+    /// `do { body } while (cond)`.
+    DoWhile { body: Vec<TirStmt>, cond: TirExprId }
+    /// `break`.
+    Break
+    /// `continue`.
+    Continue
+    /// Block of statements (new scope).
+    Block(Vec<TirStmt>)
+    /// Multiple sibling statements in the current scope (e.g. `let a = 0, b = 0`).
+    Multi(Vec<TirStmt>)
+}
+
+/// One field initializer in a struct literal or constructor call.
+pub struct TirFieldInit {
+    /// Field name.
+    pub name: str
+    /// Initializer expression.
+    pub value: TirExprId
+}
+
+/// One typed expression stored in [[TirModule.exprs]].
+pub struct TirExpr {
+    /// Resolved expression type.
+    pub ty: TirTypeId
+    /// Expression kind.
+    pub kind: TirExprKind
+}
+
+/// Expression variants in TIR.
+pub enum TirExprKind {
+    /// Numeric literal.
+    Num(f64)
+    /// Integer literal.
+    Int(i32)
+    /// Boolean literal.
+    Bool(bool)
+    /// String literal.
+    Str(str)
+    /// Local or parameter reference.
+    Var(str)
+    /// `this` receiver inside a class method.
+    This
+    /// Unary operation.
+    Unary { op: UnaryOp, arg: TirExprId }
+    /// Binary operation.
+    Binary { op: BinaryOp, left: TirExprId, right: TirExprId }
+    /// Prefix/postfix increment or decrement (`++` / `--`).
+    Update { inc: bool, prefix: bool, arg: TirExprId }
+    /// Assignment (`=`, `+=`, `|=`, `>>>=`, etc.).
+    Assign { op: AssignOp, target: TirExprId, value: TirExprId }
+    /// Conditional `cond ? yes : no`.
+    Cond { cond: TirExprId, yes: TirExprId, no: TirExprId }
+    /// Logical `&&`, `||`, `??`.
+    Logical { op: LogicalOp, left: TirExprId, right: TirExprId }
+    /// Struct construction (`new Vec(...)` or object literal `{ a, b }`).
+    NewStruct { struct_id: u32, fields: Vec<TirFieldInit> }
+    /// Typed array literal (`[]` or `[a, b]`).
+    NewArray { elem_ty: TirTypeId, items: Vec<TirExprId> }
+    /// `new Uint8Array(len)`.
+    NewBytes(TirExprId)
+    /// `new Map<K, V>()`.
+    NewMap { key_ty: TirTypeId, val_ty: TirTypeId }
+    /// Struct field read `obj.field`.
+    FieldGet { obj: TirExprId, struct_id: u32, field: str }
+    /// Array or bytes index read `obj[idx]`.
+    IndexGet { obj: TirExprId, idx: TirExprId }
+    /// Array/bytes/string `.length`.
+    Len(TirExprId)
+    /// Function call.
+    Call { func_id: u32, args: Vec<TirExprId> }
+    /// Struct method call `obj.method(args)`.
+    MethodCall { obj: TirExprId, func_id: u32, args: Vec<TirExprId> }
+    /// `arr.push(val)`.
+    ArrayPush { arr: TirExprId, val: TirExprId }
+    /// Inlined `arr.filter((param) => body)`.
+    ArrayFilter { arr: TirExprId, elem_ty: TirTypeId, param: str, body: TirExprId }
+    /// Inlined `arr.some((param) => body)`.
+    ArraySome { arr: TirExprId, elem_ty: TirTypeId, param: str, body: TirExprId }
+    /// Inlined `arr.map((param) => body)`.
+    ArrayMap { arr: TirExprId, elem_ty: TirTypeId, out_ty: TirTypeId, param: str, body: TirExprId }
+    /// Inlined `arr.join(sep)`.
+    ArrayJoin { arr: TirExprId, sep: TirExprId }
+    /// `map.get(key)`.
+    MapGet { map: TirExprId, key: TirExprId, val_ty: TirTypeId }
+    /// `map.set(key, val)`.
+    MapSet { map: TirExprId, key: TirExprId, val: TirExprId }
+    /// `Math.<name>(args)`.
+    MathCall { name: str, args: Vec<TirExprId> }
+    /// `JSON.stringify(arg)` on a typed struct or primitive.
+    JsonStringify(TirExprId)
+    /// Template literal `` `a${x}b` ``.
+    Template { quasis: Vec<str>, parts: Vec<TirExprId> }
+    /// `performance.now()`.
+    PerfNow
+    /// `console.log(args...)`.
+    ConsoleLog(Vec<TirExprId>)
+    /// `num.toFixed(digits)`.
+    ToFixed { val: TirExprId, digits: TirExprId }
+    /// Reference/element identity comparison `a === b` or `a !== b` on loop items.
+    IdentityEq { left: str, right: str, is_ne: bool }
+    /// Dynamic fallback marker for expressions that cannot be statically specialized.
+    DynUnsupported(str)
+}
+
+/// Complete lowered TIR module ready for Blood code generation.
+pub struct TirModule {
+    /// Interned type table. Indices 0..7 are fixed primitives.
+    pub types: Vec<TirType>
+    /// Flat expression arena.
+    pub exprs: Vec<TirExpr>
+    /// Concrete class and record structs.
+    pub structs: Vec<TirStruct>
+    /// Compiled functions and methods.
+    pub funcs: Vec<TirFunc>
+    /// Top-level script statements.
+    pub top_stmts: Vec<TirStmt>
+    /// Count of expressions that fell back to `.Dyn`.
+    pub dyn_count: u32
+}
+
+/// Fixed primitive type ids in [[TirModule.types]].
+pub const T_DYN: TirTypeId = TirTypeId { at: 0 }
+pub const T_VOID: TirTypeId = TirTypeId { at: 1 }
+pub const T_BOOL: TirTypeId = TirTypeId { at: 2 }
+pub const T_I32: TirTypeId = TirTypeId { at: 3 }
+pub const T_F64: TirTypeId = TirTypeId { at: 4 }
+pub const T_STR: TirTypeId = TirTypeId { at: 5 }
+pub const T_BYTES: TirTypeId = TirTypeId { at: 6 }
+
+/// Mutable lowering state while translating an [[Ast]] into a [[TirModule]].
+priv struct TirLower {
+    /// Output TIR module.
+    out: TirModule
+    /// Struct index by JS/TS type name.
+    struct_by_name: Map<str, u32>
+    /// Function index by JS/TS function name.
+    func_by_name: Map<str, u32>
+    /// Method index by `ClassName.methodName`.
+    method_by_name: Map<str, u32>
+    /// Current lexical scope variable types.
+    vars: Map<str, TirTypeId>
+    /// Current `this` struct id when lowering a class method.
+    this_struct: Option<u32>
+    /// Active loop element variable names mapped to their array source name for `a !== b` identity.
+    loop_items: Map<str, str>
+    /// Counter for anonymous record structs.
+    anon_seq: u32
+}
+
+/// Creates a fresh [[TirLower]] with fixed primitive types registered at 0..7.
+priv fn new_tir_lower() -> TirLower {
+    let types: Vec<TirType> = [.Dyn, .Void, .Bool, .I32, .F64, .Str, .Bytes]
+    TirLower {
+        out: TirModule { types, exprs: [], structs: [], funcs: [], top_stmts: [], dyn_count: 0 }
+        struct_by_name: Map.new()
+        func_by_name: Map.new()
+        method_by_name: Map.new()
+        vars: Map.new()
+        this_struct: .None
+        loop_items: Map.new()
+        anon_seq: 0
+    }
+}
+
+/// Interns a compound [[TirType]] in `l.out.types`.
+priv fn add_tir_type(mut l: TirLower, move t: TirType) -> TirTypeId {
+    let id = TirTypeId { at: l.out.types.len().to_u32() }
+    l.out.types.push(move t)
+    id
+}
+
+/// Appends one [[TirExpr]] to `l.out.exprs` and returns its [[TirExprId]].
+priv fn add_tir_expr(mut l: TirLower, ty: TirTypeId, move kind: TirExprKind) -> TirExprId {
+    let id = TirExprId { at: l.out.exprs.len().to_u32() }
+    l.out.exprs.push(TirExpr { ty, kind: move kind })
+    id
+}
+
+/// Resolves a retained [[TypeId]] from `ast.type_info` into a [[TirTypeId]].
+priv fn resolve_type(mut l: TirLower, ast: Ast, tid: TypeId) -> TirTypeId {
+    if tid.at.to_u64() >= ast.type_info.types.len() { return T_DYN }
+    match ast.type_info.types[tid.at] {
+        .Any | .Null | .Undefined | .BigInt => T_DYN
+        .Void => T_VOID
+        .Bool => T_BOOL
+        .Number => T_F64
+        .Str => T_STR
+        .Bytes(_) => T_BYTES
+        .Array(elem) => {
+            let et = resolve_type(mut l, ast, elem)
+            add_tir_type(mut l, .Array(et))
+        }
+        .Named { name, args } => {
+            let s = ast.name(name).to_owned()
+            if s == "Map" && args.len() == 2 {
+                let kt = resolve_type(mut l, ast, args[0])
+                let vt = resolve_type(mut l, ast, args[1])
+                return add_tir_type(mut l, .Map { key: kt, val: vt })
+            }
+            if l.struct_by_name.get_view_str(s) is .Some(sid) {
+                return add_tir_type(mut l, .Struct(sid.to_owned()))
+            }
+            T_DYN
+        }
+        .Record(_) | .Union(_) => T_DYN
+    }
+}
+
+/// Returns whether `ty` is a `Copy` type in Blood.
+priv fn tir_is_copy(m: TirModule, ty: TirTypeId) -> bool {
+    match m.types[ty.at] {
+        .Void | .Bool | .I32 | .F64 => true
+        .Struct(sid) => m.structs[sid].is_copy
+        _ => false
+    }
+}
+
+/// Returns whether `ty` is numeric (`I32` or `F64`).
+priv fn tir_is_num(m: TirModule, ty: TirTypeId) -> bool {
+    m.types[ty.at] is .I32 | .F64
+}
+
+/// Lowers a typed [[Ast]] (from [[parse_typed]]) into a [[TirModule]].
+pub fn lower_tir(ast: Ast) -> TirModule {
+    let l = new_tir_lower()
+    let prog = ast.func(ast.program)
+
+    // Pass 1: pre-register class and interface struct names.
+    register_type_names(mut l, ast, prog.body)
+
+    // Pass 2: populate struct fields and compute Copy eligibility.
+    populate_structs(mut l, ast, prog.body)
+
+    // Pass 3: register top-level functions and class method signatures.
+    register_funcs(mut l, ast, prog.body)
+
+    // Pass 4: lower function and method bodies.
+    lower_all_funcs(mut l, ast, prog.body)
+
+    // Pass 5: lower top-level statements and optional script result expression.
+    for sid in prog.body {
+        let st = lower_stmt(mut l, ast, sid)
+        if !(st is .Empty) { l.out.top_stmts.push(st) }
+    }
+    if prog.result is .Some(re) {
+        let e = lower_expr(mut l, ast, re, .None)
+        l.out.top_stmts.push(.Expr(e))
+    }
+    move l.out
+}
+
+/// Pre-registers all class declarations and interface/type-alias records in `l.struct_by_name`.
+priv fn register_type_names(mut l: TirLower, ast: Ast, body: [StmtId]) {
+    for i in 0..ast.names.len() {
+        let nid = i.to_u32()
+        if ast.type_info.aliases.get_cloned(nid) is .Some(tid) {
+            if ast.type_info.types[tid.at] is .Record(_) {
+                let name = ast.names[i].clone()
+                if l.struct_by_name.get_view_str(name) is .None {
+                    let sid = l.out.structs.len().to_u32()
+                    l.struct_by_name.insert(name.clone(), sid)
+                    l.out.structs.push(TirStruct { name: name.clone(), blood_name: "S_$name", fields: [], is_copy: true, is_class: false })
+                }
+            }
+        }
+    }
+
+    for stid in body {
+        if ast.stmts[stid.at] is .Class(cid) {
+            if ast.classes[cid.at].name is .Some(nid) {
+                let name = ast.name(nid).to_owned()
+                if l.struct_by_name.get_view_str(name) is .None {
+                    let sid = l.out.structs.len().to_u32()
+                    l.struct_by_name.insert(name.clone(), sid)
+                    l.out.structs.push(TirStruct { name: name.clone(), blood_name: "S_$name", fields: [], is_copy: true, is_class: true })
+                }
+            }
+        }
+    }
+}
+
+/// Populates fields for every registered interface and class struct and computes `is_copy`.
+priv fn populate_structs(mut l: TirLower, ast: Ast, body: [StmtId]) {
+    for i in 0..ast.names.len() {
+        let nid = i.to_u32()
+        if ast.type_info.aliases.get_cloned(nid) is .Some(tid) {
+            let name = ast.names[i].clone()
+            let .Some(sid_v) = l.struct_by_name.get_view_str(name) else { continue }
+            let sid = sid_v.to_owned()
+            let fields: Vec<TirField> = []
+            if ast.type_info.types[tid.at] is .Record(rfields) {
+                for rf in rfields {
+                    let ft = resolve_type(mut l, ast, rf.ty)
+                    fields.push(TirField { name: ast.name(rf.name).to_owned(), ty: ft })
+                }
+            }
+            l.out.structs[sid].fields = move fields
+        }
+    }
+
+    for stid in body {
+        let .Class(cid) = ast.stmts[stid.at] else { continue }
+        let .Some(cnid) = ast.classes[cid.at].name else { continue }
+        let cname = ast.name(cnid).to_owned()
+        let .Some(sid_v) = l.struct_by_name.get_view_str(cname) else { continue }
+        let sid = sid_v.to_owned()
+        let fields: Vec<TirField> = []
+        if ast.classes[cid.at].ctor is .Some(ctor_id) {
+            for pe in ast.funcs[ctor_id.at].params {
+                let bare = ast.bare(pe)
+                if ast.exprs[bare.at] is .Ident(pnid) {
+                    let key = cid.at.to_u64() << 32 | pnid.at.to_u64()
+                    if ast.type_info.field_types.get_cloned(key) is .Some(ftid) {
+                        let ft = resolve_type(mut l, ast, ftid)
+                        fields.push(TirField { name: ast.name(pnid).to_owned(), ty: ft })
+                    }
+                }
+            }
+        }
+        for m in ast.classes[cid.at].members {
+            if !m.is_static && m.kind == .Init {
+                if m.key is .Some(.Name(fnid)) {
+                    let key = cid.at.to_u64() << 32 | fnid.at.to_u64()
+                    let ft = if ast.type_info.field_types.get_cloned(key) is .Some(ftid) {
+                        resolve_type(mut l, ast, ftid)
+                    } else {
+                        T_DYN
+                    }
+                    fields.push(TirField { name: ast.name(fnid).to_owned(), ty: ft })
+                }
+            }
+        }
+        l.out.structs[sid].fields = move fields
+    }
+
+    for _ in 0..l.out.structs.len() {
+        for sid in 0..l.out.structs.len() {
+            let copy = true
+            for f in l.out.structs[sid].fields {
+                if !tir_is_copy(l.out, f.ty) { copy = false }
+            }
+            l.out.structs[sid].is_copy = copy
+        }
+    }
+}
+
+/// Checks whether `stmts` mutates fields or elements of `pname`.
+priv fn body_mutates_param(ast: Ast, stmts: [StmtId], pname: str) -> bool {
+    for s in stmts { if stmt_mutates_name(ast, s, pname) { return true } }
+    false
+}
+
+/// Returns whether statement `sid` mutates fields or elements of `pname`.
+priv fn stmt_mutates_name(ast: Ast, sid: StmtId, pname: str) -> bool {
+    match ast.stmts[sid.at] {
+        .Expr(e) | .Throw(e) => expr_mutates_name(ast, e, pname)
+        .Return(opt) => if opt is .Some(e) { expr_mutates_name(ast, e, pname) } else { false }
+        .Decl { list, .. } => {
+            for d in list { if d.init is .Some(e) && expr_mutates_name(ast, e, pname) { return true } }
+            false
+        }
+        .If { cond, yes, no } => {
+            expr_mutates_name(ast, cond, pname) || stmt_mutates_name(ast, yes, pname) || (if no is .Some(ns) { stmt_mutates_name(ast, ns, pname) } else { false })
+        }
+        .While { cond, body } | .DoWhile { body, cond } => expr_mutates_name(ast, cond, pname) || stmt_mutates_name(ast, body, pname)
+        .For { init, cond, update, body } => {
+            (if init is .Some(i) { stmt_mutates_name(ast, i, pname) } else { false })
+                || (if cond is .Some(c) { expr_mutates_name(ast, c, pname) } else { false })
+                || (if update is .Some(u) { expr_mutates_name(ast, u, pname) } else { false })
+                || stmt_mutates_name(ast, body, pname)
+        }
+        .ForOf { object, body, .. } | .ForIn { object, body, .. } => expr_mutates_name(ast, object, pname) || stmt_mutates_name(ast, body, pname)
+        .Block(list) => body_mutates_param(ast, list, pname)
+        _ => false
+    }
+}
+
+/// Returns whether expression `eid` mutates fields or elements of `pname`.
+priv fn expr_mutates_name(ast: Ast, eid: ExprId, pname: str) -> bool {
+    match ast.exprs[eid.at] {
+        .Assign { target, value, .. } => target_root_is(ast, target, pname) || expr_mutates_name(ast, value, pname)
+        .Update { arg, .. } => target_root_is(ast, arg, pname)
+        .Binary { left, right, .. } | .Logical { left, right, .. } => expr_mutates_name(ast, left, pname) || expr_mutates_name(ast, right, pname)
+        .Unary { arg, .. } | .Paren(arg) => expr_mutates_name(ast, arg, pname)
+        .Cond { cond, yes, no } => expr_mutates_name(ast, cond, pname) || expr_mutates_name(ast, yes, pname) || expr_mutates_name(ast, no, pname)
+        .Call { callee, args, .. } | .New { callee, args } => {
+            if expr_mutates_name(ast, callee, pname) { return true }
+            if ast.exprs[callee.at] is .Member { object, name, .. } {
+                let mn = ast.name(name)
+                if (mn == "push" || mn == "set") && root_ident_is(ast, object, pname) { return true }
+            }
+            for a in args { if expr_mutates_name(ast, a, pname) { return true } }
+            false
+        }
+        .Member { object, .. } => expr_mutates_name(ast, object, pname)
+        .Index { object, key, .. } => expr_mutates_name(ast, object, pname) || expr_mutates_name(ast, key, pname)
+        .Seq(list) | .Array(list) => {
+            for e in list { if expr_mutates_name(ast, e, pname) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Returns whether an assignment/update target writes through a member or index of `pname`.
+priv fn target_root_is(ast: Ast, eid: ExprId, pname: str) -> bool {
+    match ast.exprs[eid.at] {
+        .Member { object, .. } | .Index { object, .. } => root_ident_is(ast, object, pname)
+        _ => false
+    }
+}
+
+/// Returns whether the root identifier of a member/index chain is `pname`.
+priv fn root_ident_is(ast: Ast, eid: ExprId, pname: str) -> bool {
+    match ast.exprs[eid.at] {
+        .Ident(n) => ast.name(n) == pname
+        .Member { object, .. } | .Index { object, .. } => root_ident_is(ast, object, pname)
+        .Paren(inner) => root_ident_is(ast, inner, pname)
+        _ => false
+    }
+}
+
+/// Registers all top-level function and class method signatures in `l.out.funcs`.
+priv fn register_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
+    let exports: Map<str, str> = Map.new()
+    for ex in ast.exports {
+        if ex.what is .Local(nid) {
+            exports.insert(ast.name(nid).to_owned(), ast.text(ex.name).to_utf8())
+        }
+    }
+
+    for stid in body {
+        match ast.stmts[stid.at] {
+            .Func(fid) => {
+                let f = ast.func(fid)
+                let .Some(nid) = f.name else { continue }
+                let name = ast.name(nid).to_owned()
+                let params = collect_params(mut l, ast, fid)
+                let ret = if ast.type_info.return_types.get_cloned(fid.at) is .Some(rtid) {
+                    resolve_type(mut l, ast, rtid)
+                } else {
+                    T_DYN
+                }
+                let idx = l.out.funcs.len().to_u32()
+                let exp = exports.get_cloned(name)
+                l.func_by_name.insert(name.clone(), idx)
+                l.out.funcs.push(TirFunc { name: name.clone(), blood_name: "js_$name", export_name: exp, owner_struct: .None, params: move params, ret, body: [] })
+            }
+            .Class(cid) => {
+                let .Some(cnid) = ast.classes[cid.at].name else { continue }
+                let cname = ast.name(cnid).to_owned()
+                let .Some(sid_v) = l.struct_by_name.get_view_str(cname) else { continue }
+                let sid = sid_v.to_owned()
+                for m in ast.classes[cid.at].members {
+                    if m.is_static || m.kind != .Method { continue }
+                    let .Some(.Name(mnid)) = m.key else { continue }
+                    let .Some(mfid) = m.func else { continue }
+                    let mname = ast.name(mnid).to_owned()
+                    let params = collect_params(mut l, ast, mfid)
+                    let ret = if ast.type_info.return_types.get_cloned(mfid.at) is .Some(rtid) {
+                        resolve_type(mut l, ast, rtid)
+                    } else {
+                        T_DYN
+                    }
+                    let idx = l.out.funcs.len().to_u32()
+                    let key = "$cname.$mname"
+                    l.method_by_name.insert(key, idx)
+                    l.out.funcs.push(TirFunc { name: mname.clone(), blood_name: "m_${cname}_$mname", export_name: .None, owner_struct: .Some(sid), params: move params, ret, body: [] })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collects parameter names, types, and mutability flags for function `fid`.
+priv fn collect_params(mut l: TirLower, ast: Ast, fid: FuncId) -> Vec<TirParam> {
+    let params: Vec<TirParam> = []
+    let f = ast.func(fid)
+    for pe in f.params {
+        let bare = ast.bare(pe)
+        let pname = if ast.exprs[bare.at] is .Ident(nid) { ast.name(nid).to_owned() } else { "_p" }
+        let pty = if ast.type_info.decl_types.get_cloned(bare.at) is .Some(tid) {
+            resolve_type(mut l, ast, tid)
+        } else {
+            T_DYN
+        }
+        let is_mut = !(l.out.types[pty.at] is .F64 | .I32 | .Bool | .Void) && body_mutates_param(ast, f.body, pname)
+        params.push(TirParam { name: pname, ty: pty, is_mut })
+    }
+    params
+}
+
+/// Lowers every registered function and method body into `l.out.funcs`.
+priv fn lower_all_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
+    for stid in body {
+        if ast.stmts[stid.at] is .Func(fid) {
+            let .Some(nid) = ast.funcs[fid.at].name else { continue }
+            let name = ast.name(nid).to_owned()
+            let .Some(idx_v) = l.func_by_name.get_view_str(name) else { continue }
+            let idx = idx_v.to_owned()
+            for pi in 0..l.out.funcs[idx].params.len() {
+                if l.out.funcs[idx].params[pi].ty == T_BYTES && !l.out.funcs[idx].params[pi].is_mut {
+                    if calls_mut_bytes(l, ast, ast.funcs[fid.at].body, l.out.funcs[idx].params[pi].name) {
+                        l.out.funcs[idx].params[pi].is_mut = true
+                    }
+                }
+            }
+        }
+    }
+
+    for stid in body {
+        match ast.stmts[stid.at] {
+            .Func(fid) => {
+                let .Some(nid) = ast.funcs[fid.at].name else { continue }
+                let name = ast.name(nid).to_owned()
+                let .Some(idx_v) = l.func_by_name.get_view_str(name) else { continue }
+                lower_func_body(mut l, ast, fid, idx_v.to_owned(), .None)
+            }
+            .Class(cid) => {
+                let .Some(cnid) = ast.classes[cid.at].name else { continue }
+                let cname = ast.name(cnid).to_owned()
+                let .Some(sid_v) = l.struct_by_name.get_view_str(cname) else { continue }
+                let sid = sid_v.to_owned()
+                for m in ast.classes[cid.at].members {
+                    if m.is_static || m.kind != .Method { continue }
+                    let .Some(.Name(mnid)) = m.key else { continue }
+                    let .Some(mfid) = m.func else { continue }
+                    let key = "$cname.${ast.name(mnid)}"
+                    let .Some(idx_v) = l.method_by_name.get_view_str(key) else { continue }
+                    lower_func_body(mut l, ast, mfid, idx_v.to_owned(), .Some(sid))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checks if `stmts` passes `pname` into a callee parameter that is already marked `is_mut`.
+priv fn calls_mut_bytes(l: TirLower, ast: Ast, stmts: [StmtId], pname: str) -> bool {
+    for s in stmts {
+        match ast.stmts[s.at] {
+            .Decl { list, .. } => {
+                for d in list { if d.init is .Some(e) && expr_passes_mut_ident(l, ast, e, pname) { return true } }
+            }
+            .Expr(e) => if expr_passes_mut_ident(l, ast, e, pname) { return true }
+            .ForOf { body, .. } | .For { body, .. } | .While { body, .. } => if calls_mut_bytes(l, ast, [body], pname) { return true }
+            .Block(list) => if calls_mut_bytes(l, ast, list, pname) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns whether `eid` calls a function passing `pname` to a `mut` parameter.
+priv fn expr_passes_mut_ident(l: TirLower, ast: Ast, eid: ExprId, pname: str) -> bool {
+    match ast.exprs[eid.at] {
+        .Call { callee, args, .. } => {
+            if ast.exprs[callee.at] is .Ident(cn) {
+                let cname = ast.name(cn).to_owned()
+                if l.func_by_name.get_view_str(cname) is .Some(fid_v) {
+                    let fid = fid_v.to_owned()
+                    for i in 0..args.len() {
+                        if i < l.out.funcs[fid].params.len() && l.out.funcs[fid].params[i].is_mut {
+                            if ast.exprs[args[i].at] is .Ident(n) && ast.name(n) == pname { return true }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Assign { value, .. } => expr_passes_mut_ident(l, ast, value, pname)
+        _ => false
+    }
+}
+
+/// Lowers one function or method body into `l.out.funcs[idx].body`.
+priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner: Option<u32>) {
+    let saved_vars = l.vars.clone()
+    let saved_this = l.this_struct
+    l.vars = Map.new()
+    l.this_struct = owner
+    for p in l.out.funcs[idx].params {
+        l.vars.insert(p.name.clone(), p.ty)
+    }
+    let out_stmts: Vec<TirStmt> = []
+    for sid in ast.funcs[fid.at].body {
+        let st = lower_stmt(mut l, ast, sid)
+        if !(st is .Empty) { out_stmts.push(st) }
+    }
+    l.out.funcs[idx].body = move out_stmts
+    l.vars = move saved_vars
+    l.this_struct = saved_this
+}
+
+/// Lowers one AST statement into a [[TirStmt]].
+priv fn lower_stmt(mut l: TirLower, ast: Ast, sid: StmtId) -> TirStmt {
+    match ast.stmts[sid.at] {
+        .Empty | .Func(_) | .Class(_) | .Import { .. } => .Empty
+        .Expr(e) => .Expr(lower_expr(mut l, ast, e, .None))
+        .Return(opt) => .Return(if opt is .Some(e) { .Some(lower_expr(mut l, ast, e, .None)) } else { .None })
+        .Break(_) => .Break
+        .Continue(_) => .Continue
+        .Block(list) => {
+            let out: Vec<TirStmt> = []
+            for s in list {
+                let st = lower_stmt(mut l, ast, s)
+                if !(st is .Empty) { out.push(st) }
+            }
+            .Block(move out)
+        }
+        .Decl { list, .. } => {
+            let stmts: Vec<TirStmt> = []
+            for d in list {
+                let bare = ast.bare(d.target)
+                let vname = if ast.exprs[bare.at] is .Ident(nid) { ast.name(nid).to_owned() } else { "_tmp" }
+                let ann: Option<TirTypeId> = if ast.type_info.decl_types.get_cloned(bare.at) is .Some(tid) {
+                    .Some(resolve_type(mut l, ast, tid))
+                } else {
+                    .None
+                }
+                let init_id = if d.init is .Some(ie) {
+                    lower_expr(mut l, ast, ie, ann)
+                } else {
+                    add_tir_expr(mut l, ann ?? T_F64, .Num(0.0))
+                }
+                let final_ty = ann ?? l.out.exprs[init_id.at].ty
+                l.vars.insert(vname.clone(), final_ty)
+                stmts.push(.Let { name: vname, ty: final_ty, init: init_id })
+            }
+            if stmts.len() == 1 { return stmts.try_pop() ?? .Empty }
+            .Multi(move stmts)
+        }
+        .If { cond, yes, no } => {
+            let c = lower_expr(mut l, ast, cond, .Some(T_BOOL))
+            let y = lower_stmt_list(mut l, ast, yes)
+            let n: Vec<TirStmt> = if no is .Some(ns) { lower_stmt_list(mut l, ast, ns) } else { [] }
+            .If { cond: c, yes: move y, no: move n }
+        }
+        .While { cond, body } => {
+            let c = lower_expr(mut l, ast, cond, .Some(T_BOOL))
+            let b = lower_stmt_list(mut l, ast, body)
+            .While { cond: c, body: move b }
+        }
+        .DoWhile { body, cond } => {
+            let b = lower_stmt_list(mut l, ast, body)
+            let c = lower_expr(mut l, ast, cond, .Some(T_BOOL))
+            .DoWhile { body: move b, cond: c }
+        }
+        .For { init, cond, update, body } => {
+            let init_s: Vec<TirStmt> = if init is .Some(isid) { lower_stmt_list(mut l, ast, isid) } else { [] }
+            let cond_e: Option<TirExprId> = if cond is .Some(ce) { .Some(lower_expr(mut l, ast, ce, .Some(T_BOOL))) } else { .None }
+            let upd_e: Option<TirExprId> = if update is .Some(ue) { .Some(lower_expr(mut l, ast, ue, .None)) } else { .None }
+            let body_s = lower_stmt_list(mut l, ast, body)
+            .For { init: move init_s, cond: cond_e, update: upd_e, body: move body_s }
+        }
+        .ForOf { target, object, body, .. } => lower_for_of(mut l, ast, target, object, body)
+        _ => .Empty
+    }
+}
+
+/// Lowers a statement into a flat list of [[TirStmt]].
+priv fn lower_stmt_list(mut l: TirLower, ast: Ast, sid: StmtId) -> Vec<TirStmt> {
+    match lower_stmt(mut l, ast, sid) {
+        .Empty => []
+        .Block(list) => list
+        other => [other]
+    }
+}
+
+/// Lowers `for (const x of arr)` and `for (const [k, v] of map)` loops.
+priv fn lower_for_of(mut l: TirLower, ast: Ast, target: ExprId, object: ExprId, body: StmtId) -> TirStmt {
+    let obj_id = lower_expr(mut l, ast, object, .None)
+    let obj_ty = l.out.exprs[obj_id.at].ty
+    match l.out.types[obj_ty.at] {
+        .Array(elem_ty) => {
+            let item = if ast.exprs[target.at] is .Ident(nid) { ast.name(nid).to_owned() } else { "_item" }
+            let mutates = stmt_mutates_name(ast, body, item)
+            let saved = l.vars.clone()
+            l.vars.insert(item.clone(), elem_ty)
+            let b = lower_stmt_list(mut l, ast, body)
+            l.vars = move saved
+            .ForOfArray { item, elem_ty, arr: obj_id, mutates_item: mutates, body: move b }
+        }
+        .Map { key: key_ty, val: val_ty } => {
+            let key_name: Option<str> = .None
+            let val_name: Option<str> = .None
+            if ast.exprs[target.at] is .Array(elems) {
+                if elems.len() > 0 && ast.exprs[elems[0].at] is .Ident(kn) { key_name = .Some(ast.name(kn).to_owned()) }
+                if elems.len() > 1 && ast.exprs[elems[1].at] is .Ident(vn) { val_name = .Some(ast.name(vn).to_owned()) }
+            }
+            let saved = l.vars.clone()
+            if key_name is .Some(kn) { l.vars.insert(kn.clone(), key_ty) }
+            if val_name is .Some(vn) { l.vars.insert(vn.clone(), val_ty) }
+            let b = lower_stmt_list(mut l, ast, body)
+            l.vars = move saved
+            .ForOfMap { key_name, val_name, key_ty, val_ty, map: obj_id, body: move b }
+        }
+        _ => .Empty
+    }
+}
+
+/// Lowers one AST expression into `l.out.exprs`, returning its [[TirExprId]].
+priv fn lower_expr(mut l: TirLower, ast: Ast, eid: ExprId, expected: Option<TirTypeId>) -> TirExprId {
+    match ast.exprs[eid.at] {
+        .Num(n) => add_tir_expr(mut l, T_F64, .Num(n))
+        .True => add_tir_expr(mut l, T_BOOL, .Bool(true))
+        .False => add_tir_expr(mut l, T_BOOL, .Bool(false))
+        .Str(tid) => add_tir_expr(mut l, T_STR, .Str(ast.text(tid).to_utf8()))
+        .Paren(inner) => lower_expr(mut l, ast, inner, expected)
+        .This => {
+            if l.this_struct is .Some(sid) {
+                let st_ty = add_tir_type(mut l, .Struct(sid))
+                return add_tir_expr(mut l, st_ty, .This)
+            }
+            add_tir_expr(mut l, T_DYN, .This)
+        }
+        .Ident(nid) => {
+            let name = ast.name(nid).to_owned()
+            let ty = l.vars.get_cloned(name) ?? T_DYN
+            add_tir_expr(mut l, ty, .Var(name))
+        }
+        .Array(items) => {
+            let elem_ty = if expected is .Some(etid) {
+                if l.out.types[etid.at] is .Array(inner) { inner } else { T_DYN }
+            } else {
+                T_DYN
+            }
+            let out: Vec<TirExprId> = []
+            for it in items {
+                let e = lower_expr(mut l, ast, it, if elem_ty == T_DYN { .None } else { .Some(elem_ty) })
+                if elem_ty == T_DYN { elem_ty = l.out.exprs[e.at].ty }
+                out.push(e)
+            }
+            let arr_ty = add_tir_type(mut l, .Array(elem_ty))
+            add_tir_expr(mut l, arr_ty, .NewArray { elem_ty, items: move out })
+        }
+        .Object(props) => lower_object_literal(mut l, ast, props, expected)
+        .New { callee, args } => lower_new(mut l, ast, eid, callee, args)
+        .Member { object, name, .. } => lower_member(mut l, ast, object, name)
+        .Index { object, key, .. } => {
+            let obj = lower_expr(mut l, ast, object, .None)
+            let idx = lower_expr(mut l, ast, key, .None)
+            let res_ty = match l.out.types[l.out.exprs[obj.at].ty.at] {
+                .Bytes => T_F64
+                .Array(et) => et
+                _ => T_DYN
+            }
+            add_tir_expr(mut l, res_ty, .IndexGet { obj, idx })
+        }
+        .Unary { op, arg } => {
+            let a = lower_expr(mut l, ast, arg, .None)
+            let ty = if op == .Not { T_BOOL } else { T_F64 }
+            add_tir_expr(mut l, ty, .Unary { op, arg: a })
+        }
+        .Update { inc, prefix, arg } => {
+            let a = lower_expr(mut l, ast, arg, .None)
+            let aty = l.out.exprs[a.at].ty
+            add_tir_expr(mut l, aty, .Update { inc, prefix, arg: a })
+        }
+        .Binary { op, left, right } => lower_binary(mut l, ast, op, left, right)
+        .Logical { op, left, right } => {
+            let le = lower_expr(mut l, ast, left, .None)
+            let re = lower_expr(mut l, ast, right, .None)
+            let ty = if op == .Nullish { l.out.exprs[re.at].ty } else { T_BOOL }
+            add_tir_expr(mut l, ty, .Logical { op, left: le, right: re })
+        }
+        .Assign { op, target, value } => {
+            let te = lower_expr(mut l, ast, target, .None)
+            let tty = l.out.exprs[te.at].ty
+            let ve = lower_expr(mut l, ast, value, .Some(tty))
+            add_tir_expr(mut l, tty, .Assign { op, target: te, value: ve })
+        }
+        .Cond { cond, yes, no } => {
+            let c = lower_expr(mut l, ast, cond, .Some(T_BOOL))
+            let y = lower_expr(mut l, ast, yes, expected)
+            let yty = l.out.exprs[y.at].ty
+            let n = lower_expr(mut l, ast, no, .Some(yty))
+            add_tir_expr(mut l, yty, .Cond { cond: c, yes: y, no: n })
+        }
+        .Template { quasis, parts } => {
+            let qs: Vec<str> = []
+            for q in quasis {
+                let s = if q.cooked is .Some(t) { ast.text(t).to_utf8() } else { ast.text(q.raw).to_utf8() }
+                qs.push(s)
+            }
+            let ps: Vec<TirExprId> = []
+            for p in parts { ps.push(lower_expr(mut l, ast, p, .None)) }
+            add_tir_expr(mut l, T_STR, .Template { quasis: move qs, parts: move ps })
+        }
+        .Call { callee, args, .. } => lower_call(mut l, ast, callee, args)
+        _ => {
+            l.out.dyn_count += 1
+            add_tir_expr(mut l, T_DYN, .DynUnsupported("expr"))
+        }
+    }
+}
+
+/// Lowers an object literal `{ a: 1, b }` into a typed `NewStruct`.
+priv fn lower_object_literal(mut l: TirLower, ast: Ast, props: [Prop], expected: Option<TirTypeId>) -> TirExprId {
+    let sid_opt: Option<u32> = if expected is .Some(etid) {
+        if l.out.types[etid.at] is .Struct(sid) { .Some(sid) } else { .None }
+    } else {
+        .None
+    }
+    let inits: Vec<TirFieldInit> = []
+    let anon_fields: Vec<TirField> = []
+    for pr in props {
+        let .Name(fnid) = pr.key else { continue }
+        let fname = ast.name(fnid).to_owned()
+        let fexp: Option<TirTypeId> = if sid_opt is .Some(sid) { find_struct_field(l.out, sid, fname) } else { .None }
+        let val = lower_expr(mut l, ast, pr.value, fexp)
+        anon_fields.push(TirField { name: fname.clone(), ty: l.out.exprs[val.at].ty })
+        inits.push(TirFieldInit { name: fname, value: val })
+    }
+    let sid = match sid_opt {
+        .Some(s) => s
+        .None => {
+            let s = l.out.structs.len().to_u32()
+            let seq = l.anon_seq
+            l.anon_seq += 1
+            let copy = true
+            for f in anon_fields { if !tir_is_copy(l.out, f.ty) { copy = false } }
+            l.out.structs.push(TirStruct { name: "Anon$seq", blood_name: "S_Anon$seq", fields: move anon_fields, is_copy: copy, is_class: false })
+            s
+        }
+    }
+    let st_ty = add_tir_type(mut l, .Struct(sid))
+    add_tir_expr(mut l, st_ty, .NewStruct { struct_id: sid, fields: move inits })
+}
+
+/// Looks up field `fname` on `m.structs[sid]`.
+priv fn find_struct_field(m: TirModule, sid: u32, fname: str) -> Option<TirTypeId> {
+    for f in m.structs[sid].fields { if f.name == fname { return .Some(f.ty) } }
+    .None
+}
+
+/// Lowers `new T(...)` for `Uint8Array`, `Map<K, V>`, and declared classes.
+priv fn lower_new(mut l: TirLower, ast: Ast, eid: ExprId, callee: ExprId, args: [ExprId]) -> TirExprId {
+    let .Ident(nid) = ast.exprs[callee.at] else {
+        l.out.dyn_count += 1
+        return add_tir_expr(mut l, T_DYN, .DynUnsupported("new"))
+    }
+    let cname = ast.name(nid).to_owned()
+    if cname == "Uint8Array" && args.len() == 1 {
+        let len_e = lower_expr(mut l, ast, args[0], .Some(T_F64))
+        return add_tir_expr(mut l, T_BYTES, .NewBytes(len_e))
+    }
+    if cname == "Map" {
+        let kt = T_F64
+        let vt = T_F64
+        if ast.type_info.call_type_args.get_view(eid.at) is .Some(targs) {
+            if targs.len() >= 2 {
+                kt = resolve_type(mut l, ast, targs[0])
+                vt = resolve_type(mut l, ast, targs[1])
+            }
+        }
+        let mty = add_tir_type(mut l, .Map { key: kt, val: vt })
+        return add_tir_expr(mut l, mty, .NewMap { key_ty: kt, val_ty: vt })
+    }
+    if l.struct_by_name.get_view_str(cname) is .Some(sid_v) {
+        let sid = sid_v.to_owned()
+        let inits: Vec<TirFieldInit> = []
+        let n = std.num.min(args.len(), l.out.structs[sid].fields.len())
+        for i in 0..n {
+            let fname = l.out.structs[sid].fields[i].name.clone()
+            let fty = l.out.structs[sid].fields[i].ty
+            let v = lower_expr(mut l, ast, args[i], .Some(fty))
+            inits.push(TirFieldInit { name: fname, value: v })
+        }
+        let st_ty = add_tir_type(mut l, .Struct(sid))
+        return add_tir_expr(mut l, st_ty, .NewStruct { struct_id: sid, fields: move inits })
+    }
+    l.out.dyn_count += 1
+    add_tir_expr(mut l, T_DYN, .DynUnsupported("new $cname"))
+}
+
+/// Lowers `obj.prop` member access.
+priv fn lower_member(mut l: TirLower, ast: Ast, object: ExprId, name: NameId) -> TirExprId {
+    let obj = lower_expr(mut l, ast, object, .None)
+    let obj_ty = l.out.exprs[obj.at].ty
+    let prop = ast.name(name).to_owned()
+    if prop == "length" && (l.out.types[obj_ty.at] is .Array(_) | .Bytes | .Str) {
+        return add_tir_expr(mut l, T_F64, .Len(obj))
+    }
+    if l.out.types[obj_ty.at] is .Struct(sid) {
+        let ft = find_struct_field(l.out, sid, prop) ?? T_DYN
+        return add_tir_expr(mut l, ft, .FieldGet { obj, struct_id: sid, field: prop })
+    }
+    l.out.dyn_count += 1
+    add_tir_expr(mut l, T_DYN, .DynUnsupported("member $prop"))
+}
+
+/// Lowers a binary expression, including identity comparison `a !== b` on loop items.
+priv fn lower_binary(mut l: TirLower, ast: Ast, op: BinaryOp, left: ExprId, right: ExprId) -> TirExprId {
+    if (op is .StrictEq | .StrictNe) && ast.exprs[left.at] is .Ident(ln) && ast.exprs[right.at] is .Ident(rn) {
+        let ls = ast.name(ln).to_owned()
+        let rs = ast.name(rn).to_owned()
+        if l.loop_items.get_view_str(ls) is .Some(la) && l.loop_items.get_view_str(rs) is .Some(ra) {
+            if la == ra {
+                return add_tir_expr(mut l, T_BOOL, .IdentityEq { left: ls, right: rs, is_ne: op == .StrictNe })
+            }
+        }
+    }
+    let le = lower_expr(mut l, ast, left, .None)
+    let re = lower_expr(mut l, ast, right, .None)
+    let ty = match op {
+        .Eq | .Ne | .StrictEq | .StrictNe | .Lt | .Le | .Gt | .Ge => T_BOOL
+        _ => T_F64
+    }
+    add_tir_expr(mut l, ty, .Binary { op, left: le, right: re })
+}
+
+/// Lowers direct function calls, method calls, and specialized standard-library calls.
+priv fn lower_call(mut l: TirLower, ast: Ast, callee: ExprId, args: [ExprId]) -> TirExprId {
+    if ast.exprs[callee.at] is .Member { object, name, .. } {
+        let mname = ast.name(name).to_owned()
+        if ast.exprs[object.at] is .Ident(onid) {
+            let oname = ast.name(onid).to_owned()
+            if oname == "Math" {
+                let largs: Vec<TirExprId> = []
+                for a in args { largs.push(lower_expr(mut l, ast, a, .Some(T_F64))) }
+                return add_tir_expr(mut l, T_F64, .MathCall { name: mname, args: move largs })
+            }
+            if oname == "performance" && mname == "now" {
+                return add_tir_expr(mut l, T_F64, .PerfNow)
+            }
+            if oname == "console" && mname == "log" {
+                let largs: Vec<TirExprId> = []
+                for a in args { largs.push(lower_expr(mut l, ast, a, .None)) }
+                return add_tir_expr(mut l, T_VOID, .ConsoleLog(move largs))
+            }
+            if oname == "JSON" && mname == "stringify" && args.len() == 1 {
+                let a = lower_expr(mut l, ast, args[0], .None)
+                return add_tir_expr(mut l, T_STR, .JsonStringify(a))
+            }
+        }
+        let obj = lower_expr(mut l, ast, object, .None)
+        let obj_ty = l.out.exprs[obj.at].ty
+        if mname == "toFixed" && tir_is_num(l.out, obj_ty) && args.len() == 1 {
+            let d = lower_expr(mut l, ast, args[0], .Some(T_F64))
+            return add_tir_expr(mut l, T_STR, .ToFixed { val: obj, digits: d })
+        }
+        match l.out.types[obj_ty.at] {
+            .Array(elem_ty) => {
+                if mname == "push" && args.len() == 1 {
+                    let v = lower_expr(mut l, ast, args[0], .Some(elem_ty))
+                    return add_tir_expr(mut l, T_F64, .ArrayPush { arr: obj, val: v })
+                }
+                if mname == "join" && args.len() == 1 {
+                    let sep = lower_expr(mut l, ast, args[0], .Some(T_STR))
+                    return add_tir_expr(mut l, T_STR, .ArrayJoin { arr: obj, sep })
+                }
+                if (mname == "filter" || mname == "some" || mname == "map") && args.len() == 1 {
+                    return lower_array_hof(mut l, ast, obj, object, elem_ty, mname, args[0])
+                }
+            }
+            .Map { key: kt, val: vt } => {
+                if mname == "get" && args.len() == 1 {
+                    let k = lower_expr(mut l, ast, args[0], .Some(kt))
+                    return add_tir_expr(mut l, vt, .MapGet { map: obj, key: k, val_ty: vt })
+                }
+                if mname == "set" && args.len() == 2 {
+                    let k = lower_expr(mut l, ast, args[0], .Some(kt))
+                    let v = lower_expr(mut l, ast, args[1], .Some(vt))
+                    return add_tir_expr(mut l, T_VOID, .MapSet { map: obj, key: k, val: v })
+                }
+            }
+            .Struct(sid) => {
+                let key = "${l.out.structs[sid].name}.$mname"
+                if l.method_by_name.get_view_str(key) is .Some(fid_v) {
+                    let fid = fid_v.to_owned()
+                    let largs: Vec<TirExprId> = []
+                    for i in 0..args.len() {
+                        let exp: Option<TirTypeId> = if i < l.out.funcs[fid].params.len() { .Some(l.out.funcs[fid].params[i].ty) } else { .None }
+                        largs.push(lower_expr(mut l, ast, args[i], exp))
+                    }
+                    return add_tir_expr(mut l, l.out.funcs[fid].ret, .MethodCall { obj, func_id: fid, args: move largs })
+                }
+            }
+            _ => {}
+        }
+        l.out.dyn_count += 1
+        return add_tir_expr(mut l, T_DYN, .DynUnsupported("method $mname"))
+    }
+
+    if ast.exprs[callee.at] is .Ident(nid) {
+        let fname = ast.name(nid).to_owned()
+        if l.func_by_name.get_view_str(fname) is .Some(fid_v) {
+            let fid = fid_v.to_owned()
+            let largs: Vec<TirExprId> = []
+            for i in 0..args.len() {
+                let exp: Option<TirTypeId> = if i < l.out.funcs[fid].params.len() { .Some(l.out.funcs[fid].params[i].ty) } else { .None }
+                largs.push(lower_expr(mut l, ast, args[i], exp))
+            }
+            return add_tir_expr(mut l, l.out.funcs[fid].ret, .Call { func_id: fid, args: move largs })
+        }
+    }
+    l.out.dyn_count += 1
+    add_tir_expr(mut l, T_DYN, .DynUnsupported("call"))
+}
+
+/// Lowers `arr.filter((x) => ...)`, `arr.some((x) => ...)`, and `arr.map((x) => ...)` into inlined TIR nodes.
+priv fn lower_array_hof(mut l: TirLower, ast: Ast, arr: TirExprId, arr_ast: ExprId, elem_ty: TirTypeId, kind: str, cb_eid: ExprId) -> TirExprId {
+    let .Func(cfid) = ast.exprs[cb_eid.at] else {
+        l.out.dyn_count += 1
+        return add_tir_expr(mut l, T_DYN, .DynUnsupported(kind.clone()))
+    }
+    let cf = ast.func(cfid)
+    let .Some(body_eid) = cf.result else {
+        l.out.dyn_count += 1
+        return add_tir_expr(mut l, T_DYN, .DynUnsupported(kind.clone()))
+    }
+    let pname = if cf.params.len() > 0 && ast.exprs[cf.params[0].at] is .Ident(pn) { ast.name(pn).to_owned() } else { "_el" }
+    let arr_key = expr_source_key(ast, arr_ast)
+    let saved_vars = l.vars.clone()
+    let saved_items = l.loop_items.clone()
+    l.vars.insert(pname.clone(), elem_ty)
+    l.loop_items.insert(pname.clone(), arr_key)
+    let body = lower_expr(mut l, ast, body_eid, if kind == "map" { .None } else { .Some(T_BOOL) })
+    let body_ty = l.out.exprs[body.at].ty
+    l.vars = move saved_vars
+    l.loop_items = move saved_items
+    if kind == "filter" {
+        let out_ty = add_tir_type(mut l, .Array(elem_ty))
+        return add_tir_expr(mut l, out_ty, .ArrayFilter { arr, elem_ty, param: pname, body })
+    }
+    if kind == "some" {
+        return add_tir_expr(mut l, T_BOOL, .ArraySome { arr, elem_ty, param: pname, body })
+    }
+    let out_ty = add_tir_type(mut l, .Array(body_ty))
+    add_tir_expr(mut l, out_ty, .ArrayMap { arr, elem_ty, out_ty: body_ty, param: pname, body })
+}
+
+/// Returns a canonical key string for an array expression (`players` or `frame.players`).
+priv fn expr_source_key(ast: Ast, eid: ExprId) -> str {
+    match ast.exprs[eid.at] {
+        .Ident(n) => ast.name(n).to_owned()
+        .Member { object, name, .. } => "${expr_source_key(ast, object)}.${ast.name(name)}"
+        .Paren(inner) => expr_source_key(ast, inner)
+        _ => ""
+    }
+}

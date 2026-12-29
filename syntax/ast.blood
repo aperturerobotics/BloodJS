@@ -15,6 +15,57 @@ namespace js
 @derive(Copy, Eq) pub struct NameId { priv at: u32 }
 /// A string constant.
 @derive(Copy, Eq) pub struct TextId { priv at: u32 }
+/// A retained TypeScript type expression, present only when parsed with `keep_types: true`.
+@derive(Copy, Eq) pub struct TypeId { priv at: u32 }
+
+/// One field of a retained TypeScript record or interface type.
+@derive(Copy)
+pub struct TypeField { pub name: NameId, pub ty: TypeId, pub optional: bool }
+
+/// A retained TypeScript type expression used by the AOT Typed IR pass. Complex or unspecialized
+/// TypeScript forms degrade to `.Any` without rejecting the source.
+pub enum TypeExpr {
+    Any
+    Number
+    Bool
+    Str
+    Void
+    Null
+    Undefined
+    BigInt
+    Bytes(NameId)
+    Named { name: NameId, args: Vec<TypeId> }
+    Array(TypeId)
+    Record(Vec<TypeField>)
+    Union(Vec<TypeId>)
+}
+
+/// TypeScript type annotations retained during opt-in typed parsing. Empty during normal execution.
+pub struct TypeInfo {
+    pub types: Vec<TypeExpr>
+    /// Type annotation on a variable declarator or function parameter, keyed by target `ExprId.at`.
+    pub decl_types: Map<u32, TypeId>
+    /// Return type annotation on a function or method, keyed by `FuncId.at`.
+    pub return_types: Map<u32, TypeId>
+    /// Field type annotation on a class member or constructor parameter property, keyed by `(ClassId.at << 32) | NameId.at`.
+    pub field_types: Map<u64, TypeId>
+    /// Declared `interface` or `type` alias, keyed by `NameId.at`.
+    pub aliases: Map<u32, TypeId>
+    /// Type arguments on a `new` expression (such as `new Map<number, number>()`), keyed by `ExprId.at`.
+    pub call_type_args: Map<u32, Vec<TypeId>>
+}
+
+/// Returns an empty [[TypeInfo]] with zero heap allocations for type tables.
+pub fn empty_type_info() -> TypeInfo {
+    TypeInfo {
+        types: []
+        decl_types: Map.new()
+        return_types: Map.new()
+        field_types: Map.new()
+        aliases: Map.new()
+        call_type_args: Map.new()
+    }
+}
 
 @derive(Copy, Eq, Show)
 pub enum UnaryOp { Neg, Plus, Not, BitNot, Typeof, Void, Delete }
@@ -238,6 +289,8 @@ pub struct Ast {
     /// What a module exports by name, and the modules whose every export it passes on.
     pub exports: Vec<ExportName>
     pub stars: Vec<TextId>
+    /// Retained TypeScript types when parsed with `parse_typed`, empty otherwise.
+    pub type_info: TypeInfo
 }
 
 /// A name's numeric form, for building tables keyed by it.

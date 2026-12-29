@@ -29,12 +29,162 @@ priv struct TypeState {
     signature: bool
     /// The last statement that left nothing behind.
     erased: Option<StmtId>
+    /// Whether to retain TypeScript type annotations into `info` for AOT compilation.
+    keep_types: bool
+    /// Retained type table, populated only when `keep_types` is true.
+    info: TypeInfo
+    /// Constructor parameter properties collected while parsing the current class constructor.
+    ctor_fields: Vec<(NameId, TypeId)>
 }
 
 priv const NOWHERE: u32 = 0xffff_ffff
 
-priv fn new_types() -> TypeState {
-    TypeState { args: Map.new(), open: [], trying: false, arrows: Map.new(), start: NOWHERE, middle: NOWHERE, again: 0, casts: Map.new(), cast_end: NOWHERE, signature: false, erased: .None }
+priv fn new_types(keep_types: bool) -> TypeState {
+    TypeState {
+        args: Map.new(), open: [], trying: false, arrows: Map.new(), start: NOWHERE, middle: NOWHERE
+        again: 0, casts: Map.new(), cast_end: NOWHERE, signature: false, erased: .None
+        keep_types, info: empty_type_info(), ctor_fields: []
+    }
+}
+
+/// Adds `ty` to the retained type arena and returns its [[TypeId]].
+priv fn add_type_expr(mut p: Parser, move ty: TypeExpr) -> TypeId {
+    let id = TypeId { at: p.types.info.types.len().to_u32() }
+    p.types.info.types.push(move ty)
+    id
+}
+
+/// Reads `: T` if present, returning its [[TypeId]] when `keep_types` is true.
+priv fn read_annotation(mut p: Parser) -> Option<TypeId> fails { SyntaxError } {
+    if !p.ts || p.tok.kind != .Colon { return .None }
+    advance(mut p)?
+    if !p.types.keep_types {
+        skip_type(mut p, false)?
+        return .None
+    }
+    .Some(read_type_expr(mut p)?)
+}
+
+/// Parses a TypeScript type expression into [[TypeInfo]], falling back to `.Any` via [[skip_type]]
+/// for complex forms (conditional types, mapped types, function types, etc.).
+priv fn read_type_expr(mut p: Parser) -> TypeId fails { SyntaxError } {
+    let start = mark_place(p)
+    let first = read_type_atom(mut p) catch { _ => {
+        go_back(mut p, start)
+        skip_type(mut p, false)?
+        return add_type_expr(mut p, .Any)
+    } }
+    if p.tok.kind == .Or {
+        let arms: Vec<TypeId> = [first]
+        while eat(mut p, .Or)? {
+            let arm = read_type_atom(mut p) catch { _ => {
+                go_back(mut p, start)
+                skip_type(mut p, false)?
+                return add_type_expr(mut p, .Any)
+            } }
+            arms.push(arm)
+        }
+        return add_type_expr(mut p, .Union(move arms))
+    }
+    if p.tok.kind is .And | .Extends {
+        go_back(mut p, start)
+        skip_type(mut p, false)?
+        return add_type_expr(mut p, .Any)
+    }
+    first
+}
+
+/// Parses one non-union type operand for [[read_type_expr]].
+priv fn read_type_atom(mut p: Parser) -> TypeId fails { SyntaxError } {
+    let tid = match p.tok.kind {
+        .Void => {
+            advance(mut p)?
+            add_type_expr(mut p, .Void)
+        }
+        .Null => {
+            advance(mut p)?
+            add_type_expr(mut p, .Null)
+        }
+        .True | .False => {
+            advance(mut p)?
+            add_type_expr(mut p, .Bool)
+        }
+        .LBrace => read_record_type(mut p)?
+        .LParen => {
+            advance(mut p)?
+            let inner = read_type_expr(mut p)?
+            expect(mut p, .RParen, ")")?
+            inner
+        }
+        .Ident => {
+            let word = p.lx.names.list[p.tok.name.at].clone()
+            let name = p.tok.name
+            if word == "readonly" && starts_type(peek_token(mut p)?) {
+                advance(mut p)?
+                return read_type_atom(mut p)?
+            }
+            advance(mut p)?
+            if word == "number" { add_type_expr(mut p, .Number) }
+            else if word == "boolean" { add_type_expr(mut p, .Bool) }
+            else if word == "string" { add_type_expr(mut p, .Str) }
+            else if word == "undefined" { add_type_expr(mut p, .Undefined) }
+            else if word == "bigint" { add_type_expr(mut p, .BigInt) }
+            else if word == "any" || word == "unknown" || word == "never" || word == "object" || word == "symbol" { add_type_expr(mut p, .Any) }
+            else if word == "Uint8Array" || word == "Int32Array" || word == "Uint32Array" || word == "Float32Array" || word == "Float64Array" || word == "Int8Array" || word == "Uint16Array" || word == "Int16Array" || word == "Uint8ClampedArray" {
+                add_type_expr(mut p, .Bytes(name))
+            } else {
+                let args: Vec<TypeId> = []
+                if at_open_angle(p) && !p.tok.nl {
+                    args = read_type_arg_list(mut p)?
+                }
+                if (word == "Array" || word == "ReadonlyArray") && args.len() == 1 {
+                    add_type_expr(mut p, .Array(args[0]))
+                } else {
+                    add_type_expr(mut p, .Named { name, args: move args })
+                }
+            }
+        }
+        _ => fail unexpected(p)
+    }
+    while p.tok.kind == .LBracket && !p.tok.nl {
+        advance(mut p)?
+        expect(mut p, .RBracket, "]")?
+        tid = add_type_expr(mut p, .Array(tid))
+    }
+    tid
+}
+
+/// Parses `<T1, T2, ...>` into a list of [[TypeId]]s.
+priv fn read_type_arg_list(mut p: Parser) -> Vec<TypeId> fails { SyntaxError } {
+    open_angle(mut p)?
+    let out: Vec<TypeId> = []
+    while p.tok.kind != .Eof && !(p.tok.kind is .Gt | .Ge | .Shr | .UShr | .ShrAssign | .UShrAssign) {
+        out.push(read_type_expr(mut p)?)
+        if !eat(mut p, .Comma)? { break }
+    }
+    close_angle(mut p)?
+    out
+}
+
+/// Parses `{ field: T; field2?: U }` into `.Record(...)`.
+priv fn read_record_type(mut p: Parser) -> TypeId fails { SyntaxError } {
+    expect(mut p, .LBrace, "{")?
+    let fields: Vec<TypeField> = []
+    while p.tok.kind != .RBrace {
+        if eat(mut p, .Semi)? { continue }
+        if at_text(p, "readonly") && !ends_name(peek_token(mut p)?) { advance(mut p)? }
+        if p.tok.kind != .Ident { fail unexpected(p) }
+        let name = p.tok.name
+        advance(mut p)?
+        let optional = eat(mut p, .Question)?
+        expect(mut p, .Colon, ":")?
+        let ty = read_type_expr(mut p)?
+        fields.push(TypeField { name, ty, optional })
+        if eat(mut p, .Comma)? || eat(mut p, .Semi)? || p.tok.kind == .RBrace { continue }
+        if !p.tok.nl { fail unexpected(p) }
+    }
+    advance(mut p)?
+    add_type_expr(mut p, .Record(move fields))
 }
 
 /// How a type reads: only as a type, as a parameter's name or pattern too, or only as that.
@@ -815,22 +965,39 @@ priv fn parse_type_statement(mut p: Parser, pos: u32) -> StmtId fails { SyntaxEr
     erased(mut p, pos)
 }
 
-/// Skips `type T<U> = V` from its first word.
+/// Skips `type T<U> = V` from its first word, recording the alias when `keep_types` is true.
 priv fn skip_alias(mut p: Parser) fails { SyntaxError } {
     advance(mut p)?
+    let name = p.tok.name
     skip_name(mut p)?
     if at_open_angle(p) { skip_type_params(mut p)? }
     expect(mut p, .Assign, "=")?
-    skip_type(mut p, false)?
+    if p.types.keep_types {
+        let tid = read_type_expr(mut p)?
+        p.types.info.aliases.insert(name.at, tid)
+    } else {
+        skip_type(mut p, false)?
+    }
     semicolon(mut p)?
 }
 
-/// Skips `interface I<T> extends A { }` from its first word.
+/// Skips `interface I<T> extends A { }` from its first word, recording fields when `keep_types` is true.
 priv fn skip_interface(mut p: Parser) fails { SyntaxError } {
     advance(mut p)?
+    let name = p.tok.name
     skip_name(mut p)?
-    if at_open_angle(p) { skip_type_params(mut p)? }
-    if eat(mut p, .Extends)? { skip_type_list(mut p)? }
+    let has_generics = at_open_angle(p)
+    if has_generics { skip_type_params(mut p)? }
+    let has_extends = eat(mut p, .Extends)?
+    if has_extends { skip_type_list(mut p)? }
+    if p.types.keep_types && !has_generics && !has_extends && p.tok.kind == .LBrace {
+        let here = mark_place(p)
+        if (try read_record_type(mut p)) is .Ok(tid) {
+            p.types.info.aliases.insert(name.at, tid)
+            return
+        }
+        go_back(mut p, here)
+    }
     if p.tok.kind != .LBrace || skip_members(mut p)? == .Param { fail unexpected(p) }
 }
 

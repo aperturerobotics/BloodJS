@@ -602,7 +602,7 @@ priv layer NoIntlTestHost: Host {
 }
 
 test "AotRuntime.new_no_intl runs core JS without Intl and WasmOptions.no_intl emits slim reactor" {
-    let src = "typeof Intl + ':' + [1, 2, 3].map(x => x * 2).join(',')"
+    let src = "typeof Intl + ':' + (123).toLocaleString() + ':' + 'a'.localeCompare('b') + ':' + [1, 2, 3].map(x => x * 2).join(',')"
     let module = compile_ts(src, MAX_NESTING.to_u64() * 8192, false) catch { e => {
         std.test.assert_eq("compile_ts failed: ${e.message}", true, false)
         return
@@ -611,7 +611,7 @@ test "AotRuntime.new_no_intl runs core JS without Intl and WasmOptions.no_intl e
     provide { NoIntlTestHost } {
         let rt = AotRuntime.new_no_intl(Limits {})
         match rt.run_packed(packed) {
-            .Returned(s) => std.test.assert_eq("core JS works without Intl", s, "\"undefined:2,4,6\"")
+            .Returned(s) => std.test.assert_eq("core JS and fallbacks work without Intl", s, "\"undefined:123:-1:2,4,6\"")
             _ => std.test.assert_eq("new_no_intl returned normally", true, false)
         }
     }

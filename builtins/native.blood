@@ -240,7 +240,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .BigIntAsIntN => big_int_as_int_n(mut vm, code, a)?
         .BigIntAsUintN => big_int_as_uint_n(mut vm, code, a)?
         .BigIntConstructor => big_int_constructor(mut vm, code, a)?
-        .BigIntToLocaleString => big_int_to_locale_string(mut vm, code, a)?
+        .BigIntToLocaleString => if Host.intl_enabled() { big_int_to_locale_string(mut vm, code, a)? } else { big_int_to_string(mut vm, code, a)? }
         .BigIntToString => big_int_to_string(mut vm, code, a)?
         .BigIntValueOf => big_int_value_of(mut vm, code, a)?
         .BooleanConstructor => boolean_constructor(mut vm, code, a)?
@@ -323,9 +323,9 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .DateToDateString => date_to_date_string(mut vm, code, a)?
         .DateToIsoString => date_to_iso_string(mut vm, code, a)?
         .DateToJson => date_to_json(mut vm, code, a)?
-        .DateToLocaleDateString => date_to_locale_date_string(mut vm, code, a)?
-        .DateToLocaleString => date_to_locale_string(mut vm, code, a)?
-        .DateToLocaleTimeString => date_to_locale_time_string(mut vm, code, a)?
+        .DateToLocaleDateString => if Host.intl_enabled() { date_to_locale_date_string(mut vm, code, a)? } else { date_to_date_string(mut vm, code, a)? }
+        .DateToLocaleString => if Host.intl_enabled() { date_to_locale_string(mut vm, code, a)? } else { date_to_string(mut vm, code, a)? }
+        .DateToLocaleTimeString => if Host.intl_enabled() { date_to_locale_time_string(mut vm, code, a)? } else { date_to_time_string(mut vm, code, a)? }
         .DateToPrimitive => date_to_primitive(mut vm, code, a)?
         .DateToString => date_to_string(mut vm, code, a)?
         .DateToTimeString => date_to_time_string(mut vm, code, a)?
@@ -452,7 +452,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .NumberIsSafeInteger => number_is_safe_integer(vm, code, a)
         .NumberToExponential => number_to_exponential(mut vm, code, a)?
         .NumberToFixed => number_to_fixed(mut vm, code, a)?
-        .NumberToLocaleString => number_to_locale_string(mut vm, code, a)?
+        .NumberToLocaleString => if Host.intl_enabled() { number_to_locale_string(mut vm, code, a)? } else { number_to_string(mut vm, code, a)? }
         .NumberToPrecision => number_to_precision(mut vm, code, a)?
         .NumberToString => number_to_string(mut vm, code, a)?
         .NumberValueOf => number_value_of(mut vm, code, a)?
@@ -651,7 +651,7 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .StringIsWellFormed => string_is_well_formed(mut vm, code, a)?
         .StringIterator => string_iterator(mut vm, code, a)?
         .StringLastIndexOf => string_last_index_of(mut vm, code, a)?
-        .StringLocaleCompare => string_locale_compare(mut vm, code, a)?
+        .StringLocaleCompare => if Host.intl_enabled() { string_locale_compare(mut vm, code, a)? } else { string_locale_compare_plain(mut vm, code, a)? }
         .StringMatch => string_match(mut vm, code, a)?
         .StringMatchAll => string_match_all(mut vm, code, a)?
         .StringNormalize => string_normalize(mut vm, code, a)?
@@ -930,8 +930,16 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
 }
 
 /// Whether `new` applies to `n`.
-/// Dispatches `Intl` built-in native functions; isolated so LLVM can dead-code-eliminate
-/// CLDR/timezone tables when `Host.intl_enabled()` is statically `false`.
+/// Plain code-unit `String.prototype.localeCompare` fallback when `Intl` is disabled.
+priv fn string_locale_compare_plain(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    let s = this_str(mut vm, code, a, "localeCompare")?
+    let m = arg_str(mut vm, code, a, 0)?
+    let st = flat_text(mut vm, s).to_utf8()
+    let mt = flat_text(mut vm, m).to_utf8()
+    if st < mt { .Num(-1.0) } else if st > mt { .Num(1.0) } else { .Num(0.0) }
+}
+
+/// Dispatches `Intl` built-in native functions; only reachable when `vm.intl_enabled` is true.
 priv fn call_intl_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs { Host } fails { Fault } {
     match n {
         .IntlExtraSupportedLocalesOf => intl_extra_supported_locales_of(mut vm, code, a)?

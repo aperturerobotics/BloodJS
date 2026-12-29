@@ -142,3 +142,42 @@ pub fn AotRuntime.run_packed(mut rt: AotRuntime, bytes: [u8]) -> Ending needs { 
         Fault.Throw(v) => threw(mut rt.vm, rt.code, caught(mut rt.vm, here, v))
     }
 }
+
+/// Allocates a JS `Uint8Array` populated with `data`, rooted on the VM root stack.
+pub fn AotRuntime.new_bytes(mut rt: AotRuntime, data: [u8]) -> Value {
+    let v = (try bytes_value(mut rt.vm, rt.code, data)).ok() ?? .Undefined
+    hold(mut rt.vm, v)
+    rt.collect_if_stress()
+    v
+}
+
+/// Extracts raw bytes from a JS `Uint8Array` (or any `TypedArray` view) without JSON encoding.
+pub fn AotRuntime.read_bytes(rt: AotRuntime, v: Value) -> Option<Vec<u8>> {
+    let .Object(o) = v else { return .None }
+    let row = rt.vm.heap.objs.index(o)
+    let .TypedArray(vi) = rt.vm.heap.objs.slots[row].value.kind else { return .None }
+    let view = rt.vm.heap.views.rows[vi]
+    let n = view_len(rt.vm.heap, view)
+    let buf_row = rt.vm.heap.buffers.rows[view.row]
+    let start = view.from
+    let end = start + n * elem_size(view.elem)
+    if end > buf_row.bytes.len() { return .None }
+    .Some(buf_row.bytes[start..end].to_vec())
+}
+
+/// Invokes a global JS function named `fn_name` with `args` inside the live precompiled VM.
+pub fn AotRuntime.call_global(mut rt: AotRuntime, fn_name: str, args: [Value]) -> Option<Value> needs { Host } {
+    let key = name(mut rt.vm.heap, fn_name)
+    let g = rt.vm.realm.global
+    let f = (try get(mut rt.vm, rt.code, .Object(g), g, key)).ok() ?? return .None
+    let mark = rt.root_mark()
+    hold(mut rt.vm, f)
+    for a in args { hold(mut rt.vm, a) }
+    let out = (try call(mut rt.vm, rt.code, f, .Undefined, args)).ok()
+    rt.root_release(mark)
+    if out is .Some(rv) {
+        hold(mut rt.vm, rv)
+        rt.collect_if_stress()
+    }
+    out
+}

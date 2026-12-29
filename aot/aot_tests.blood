@@ -164,3 +164,38 @@ function roundtrip(data: Uint8Array): Uint8Array {
     std.test.assert_eq("emits @ptr mut data: [u8], data_len: u32", code.contains("@ptr mut data: [u8], data_len: u32"), true)
     std.test.assert_eq("emits host_send u32 return", code.contains("fn host_send(@ptr mut data: [u8], data_len: u32) -> u32 = \"host_send\";"), true)
 }
+
+test "AotRuntime binary reactor exchanges raw Uint8Array payloads via call_global under Limits.stress" {
+    let src = r#"
+globalThis.handle = function(buf) {
+    const out = new Uint8Array(buf.length);
+    for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ 0x55;
+    return out;
+};
+"#
+    let module = compile(src, MAX_NESTING.to_u64() * 8192) catch { e => {
+        std.test.assert_eq("compile failed: ${e.message}", true, false)
+        return
+    } }
+    let packed = pack_module(module)
+    provide { Host.Null } {
+        let rt = AotRuntime.new(Limits { stress: true })
+        let init_res = rt.run_packed(packed)
+        std.test.assert_eq("init succeeded", init_res, .Returned("null"))
+        let mark = rt.root_mark()
+        let req = rt.new_bytes([0x10u8, 0x20u8, 0x30u8])
+        let .Some(resp) = rt.call_global("handle", [req]) else {
+            std.test.assert_eq("call_global returned value", true, false)
+            return
+        }
+        let .Some(bytes) = rt.read_bytes(resp) else {
+            std.test.assert_eq("read_bytes extracted Uint8Array", true, false)
+            return
+        }
+        std.test.assert_eq("response length", bytes.len(), 3)
+        std.test.assert_eq("byte 0 xored", bytes[0], 0x45u8)
+        std.test.assert_eq("byte 1 xored", bytes[1], 0x75u8)
+        std.test.assert_eq("byte 2 xored", bytes[2], 0x65u8)
+        rt.root_release(mark)
+    }
+}

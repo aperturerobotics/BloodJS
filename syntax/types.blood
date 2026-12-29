@@ -1110,10 +1110,44 @@ priv fn skip_ambient_variables(mut p: Parser) fails { SyntaxError } {
 priv fn skip_ambient_function(mut p: Parser) fails { SyntaxError } {
     advance(mut p)?
     let _ = eat(mut p, .Star)?
-    if p.tok.kind == .Ident { advance(mut p)? }
+    let name_opt: Option<NameId> = if p.tok.kind == .Ident {
+        let n = p.tok.name
+        advance(mut p)?
+        .Some(n)
+    } else {
+        .None
+    }
+    if p.types.keep_types && name_opt is .Some(fn_name) && !at_open_angle(p) && p.tok.kind == .LParen {
+        let here = mark_place(p)
+        if (try read_ambient_signature(mut p, fn_name)) is .Ok(_) {
+            if p.tok.kind == .LBrace { fail error_at(p.tok.start, "An implementation cannot be declared in ambient contexts") }
+            semicolon(mut p)?
+            return
+        }
+        go_back(mut p, here)
+    }
     skip_signature(mut p)?
     if p.tok.kind == .LBrace { fail error_at(p.tok.start, "An implementation cannot be declared in ambient contexts") }
     semicolon(mut p)?
+}
+
+/// Parses `(p1: T1, ...): R` for an ambient `declare function` and appends it to `p.types.info.ambient_funcs`.
+priv fn read_ambient_signature(mut p: Parser, fn_name: NameId) fails { SyntaxError } {
+    expect(mut p, .LParen, "(")?
+    let params: Vec<(NameId, TypeId)> = []
+    while p.tok.kind != .RParen {
+        if p.tok.kind != .Ident { fail unexpected(p) }
+        let pname = p.tok.name
+        advance(mut p)?
+        let _ = eat(mut p, .Question)?
+        expect(mut p, .Colon, ":")?
+        let pty = read_type_expr(mut p)?
+        params.push((pname, pty))
+        if !eat(mut p, .Comma)? { break }
+    }
+    expect(mut p, .RParen, ")")?
+    let ret = if eat(mut p, .Colon)? { read_type_expr(mut p)? } else { add_type_expr(mut p, .Void) }
+    p.types.info.ambient_funcs.push(AmbientFunc { name: fn_name, params: move params, ret })
 }
 
 priv fn skip_ambient_class(mut p: Parser) fails { SyntaxError } {

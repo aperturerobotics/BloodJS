@@ -40,6 +40,16 @@ pub enum TypeExpr {
     Union(Vec<TypeId>)
 }
 
+/// One ambient host function declaration (`declare function name(p: T): R;`) retained for AOT imports.
+pub struct AmbientFunc {
+    /// Function name.
+    pub name: NameId
+    /// Parameter names and types.
+    pub params: Vec<(NameId, TypeId)>
+    /// Return type.
+    pub ret: TypeId
+}
+
 /// TypeScript type annotations retained during opt-in typed parsing. Empty during normal execution.
 pub struct TypeInfo {
     pub types: Vec<TypeExpr>
@@ -53,6 +63,8 @@ pub struct TypeInfo {
     pub aliases: Map<u32, TypeId>
     /// Type arguments on a `new` expression (such as `new Map<number, number>()`), keyed by `ExprId.at`.
     pub call_type_args: Map<u32, Vec<TypeId>>
+    /// Ambient `declare function` host import signatures.
+    pub ambient_funcs: Vec<AmbientFunc>
 }
 
 /// Returns an empty [[TypeInfo]] with zero heap allocations for type tables.
@@ -64,6 +76,7 @@ pub fn empty_type_info() -> TypeInfo {
         field_types: Map.new()
         aliases: Map.new()
         call_type_args: Map.new()
+        ambient_funcs: []
     }
 }
 

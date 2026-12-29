@@ -46,6 +46,9 @@ pub fn emit_package_manifest(m: TirModule, opts: EmitOptions) -> str {
     for f in m.funcs {
         if f.export_name is .Some(en) { syms.push("\"$en\"") }
     }
+    for imp in m.imports {
+        syms.push("\"${imp.name}\"")
+    }
     let caps = if opts.emit_main { "[.Clock, .Stdio]" } else { "[]" }
     let entry_line = if opts.emit_main { "    entry: \"${opts.package_name}.main\"\n" } else { "" }
     let deps_line = if needs_dyn_runtime(m, opts) { "    deps: [Dep { name: \"js\" }]\n" } else { "" }
@@ -67,6 +70,21 @@ pub fn emit_blood(m: TirModule, opts: EmitOptions) -> str {
     emit_line(mut e, "")
 
     emit_helpers(mut e, opts.emit_main)
+
+    // Emit generic extern service for ambient `declare function` host imports.
+    if m.imports.len() > 0 {
+        emit_line(mut e, "priv shareable extern service HostImports {")
+        e.indent += 1
+        for imp in m.imports {
+            let pstrs: Vec<str> = []
+            for p in imp.params { pstrs.push("${p.name}: ${blood_type(e, m, p.ty)}") }
+            let ret = if imp.ret == T_VOID { "" } else { " -> ${blood_type(e, m, imp.ret)}" }
+            emit_line(mut e, "fn ${imp.name}(${join_strs(pstrs, ", ")})$ret = \"${imp.name}\";")
+        }
+        e.indent -= 1
+        emit_line(mut e, "}")
+        emit_line(mut e, "")
+    }
 
     for s in m.structs {
         emit_struct(mut e, m, s)
@@ -454,6 +472,12 @@ priv fn emit_expr(mut e: Emitter, m: TirModule, ex_id: TirExprId) -> str {
                 if i < f.params.len() && f.params[i].is_mut { parts.push("mut $a") } else { parts.push(a) }
             }
             "${f.blood_name}(${join_strs(parts, ", ")})"
+        }
+        .ImportCall { import_id, args } => {
+            let imp = m.imports[import_id]
+            let parts: Vec<str> = []
+            for a in args { parts.push(emit_expr(mut e, m, a)) }
+            "(provide { HostImports } { HostImports.${imp.name}(${join_strs(parts, ", ")}) })"
         }
         .MethodCall { obj, func_id, args } => {
             let f = m.funcs[func_id]

@@ -176,6 +176,8 @@ pub enum TirExprKind {
     Len(TirExprId)
     /// Function call.
     Call { func_id: u32, args: Vec<TirExprId> }
+    /// Ambient host import call (`declare function`).
+    ImportCall { import_id: u32, args: Vec<TirExprId> }
     /// Struct method call `obj.method(args)`.
     MethodCall { obj: TirExprId, func_id: u32, args: Vec<TirExprId> }
     /// `arr.push(val)`.
@@ -210,6 +212,16 @@ pub enum TirExprKind {
     DynUnsupported(str)
 }
 
+/// One ambient host function import (`declare function name(params): ret;`).
+pub struct TirImport {
+    /// Host symbol name.
+    pub name: str
+    /// Parameter names and types.
+    pub params: Vec<TirParam>
+    /// Return type.
+    pub ret: TirTypeId
+}
+
 /// Complete lowered TIR module ready for Blood code generation.
 pub struct TirModule {
     /// Interned type table. Indices 0..7 are fixed primitives.
@@ -218,6 +230,8 @@ pub struct TirModule {
     pub exprs: Vec<TirExpr>
     /// Concrete class and record structs.
     pub structs: Vec<TirStruct>
+    /// Ambient host function imports.
+    pub imports: Vec<TirImport>
     /// Compiled functions and methods.
     pub funcs: Vec<TirFunc>
     /// Top-level script statements.
@@ -243,6 +257,8 @@ priv struct TirLower {
     struct_by_name: Map<str, u32>
     /// Function index by JS/TS function name.
     func_by_name: Map<str, u32>
+    /// Ambient host import index by JS/TS function name.
+    import_by_name: Map<str, u32>
     /// Method index by `ClassName.methodName`.
     method_by_name: Map<str, u32>
     /// Current lexical scope variable types.
@@ -259,9 +275,10 @@ priv struct TirLower {
 priv fn new_tir_lower() -> TirLower {
     let types: Vec<TirType> = [.Dyn, .Void, .Bool, .I32, .F64, .Str, .Bytes]
     TirLower {
-        out: TirModule { types, exprs: [], structs: [], funcs: [], top_stmts: [], dyn_count: 0 }
+        out: TirModule { types, exprs: [], structs: [], imports: [], funcs: [], top_stmts: [], dyn_count: 0 }
         struct_by_name: Map.new()
         func_by_name: Map.new()
+        import_by_name: Map.new()
         method_by_name: Map.new()
         vars: Map.new()
         this_struct: .None
@@ -592,6 +609,20 @@ priv fn register_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
         if ex.what is .Local(nid) {
             exports.insert(ast.name(nid).to_owned(), ast.text(ex.name).to_utf8())
         }
+    }
+
+    // Register ambient `declare function` host imports.
+    for af in ast.type_info.ambient_funcs {
+        let name = ast.name(af.name).to_owned()
+        let params: Vec<TirParam> = []
+        for ap in af.params {
+            let pty = resolve_type(mut l, ast, ap.1)
+            params.push(TirParam { name: ast.name(ap.0).to_owned(), ty: pty, is_mut: false })
+        }
+        let ret = resolve_type(mut l, ast, af.ret)
+        let idx = l.out.imports.len().to_u32()
+        l.import_by_name.insert(name.clone(), idx)
+        l.out.imports.push(TirImport { name, params: move params, ret })
     }
 
     for stid in body {
@@ -1183,6 +1214,15 @@ priv fn lower_call(mut l: TirLower, ast: Ast, callee: ExprId, args: [ExprId]) ->
 
     if ast.exprs[callee.at] is .Ident(nid) {
         let fname = ast.name(nid).to_owned()
+        if l.import_by_name.get_view_str(fname) is .Some(iid_v) {
+            let iid = iid_v.to_owned()
+            let largs: Vec<TirExprId> = []
+            for i in 0..args.len() {
+                let exp: Option<TirTypeId> = if i < l.out.imports[iid].params.len() { .Some(l.out.imports[iid].params[i].ty) } else { .None }
+                largs.push(lower_expr(mut l, ast, args[i], exp))
+            }
+            return add_tir_expr(mut l, l.out.imports[iid].ret, .ImportCall { import_id: iid, args: move largs })
+        }
         if l.func_by_name.get_view_str(fname) is .Some(fid_v) {
             let fid = fid_v.to_owned()
             let largs: Vec<TirExprId> = []

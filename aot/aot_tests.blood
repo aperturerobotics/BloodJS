@@ -99,3 +99,25 @@ function typedAdd(a: number, b: number): number { return a + b; }
     std.test.assert_eq("emits AotRuntime root_mark", code.contains("__rt.root_mark()"), true)
     std.test.assert_eq("emits js.Value for dynEcho", code.contains("js.Value"), true)
 }
+
+test "generic WASM library exports and ambient host imports emit clean Blood FFI" {
+    let src = r#"
+declare function host_mul(a: number, b: number): number;
+export function compute(x: number, y: number): number {
+    return host_mul(x, y) + 1;
+}
+"#
+    let ast = parse_typed(src, MAX_NESTING, true) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    let tir = lower_tir(ast)
+    std.test.assert_eq("captured 1 host import", tir.imports.len(), 1)
+    std.test.assert_eq("zero dyn on generic library", tir.dyn_count, 0)
+    let opts = EmitOptions { package_name: "math_lib", script_export: .None, emit_main: false }
+    let manifest = emit_package_manifest(tir, opts)
+    let code = emit_blood(tir, opts)
+    std.test.assert_eq("manifest declares both symbols", manifest.contains("\"compute\"") && manifest.contains("\"host_mul\""), true)
+    std.test.assert_eq("emits extern service HostImports", code.contains("extern service HostImports"), true)
+    std.test.assert_eq("emits @export(\"compute\")", code.contains("@export(\"compute\")"), true)
+}

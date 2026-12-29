@@ -134,8 +134,23 @@ priv fn run_aot(source: str, out_dir: str, pkg_name: str, is_module: bool, wasm_
     for f in tir.funcs { if f.export_name is .Some(_) { has_exports = true } }
     let script_export: Option<str> = if has_exports && wasm_cdylib { .None } else { .Some("run") }
     let opts = js.EmitOptions { package_name: pkg_name.clone(), script_export, emit_main: !wasm_cdylib }
-    let manifest = js.emit_package_manifest(tir, opts)
-    let code = js.emit_blood(tir, opts)
+    let manifest = ""
+    let code = ""
+    let mode = "typed"
+    if tir.dyn_count > 0 {
+        mode = "hybrid"
+        let compiled = js.compile(source, js.MAX_NESTING.to_u64() * 8192) catch { e => {
+            let (line, col) = js.line_col(source, e.pos)
+            std.sys.Stdio.eprintln("$line:$col: ${e.message}")
+            return 1
+        } }
+        let packed = js.pack_module(compiled)
+        manifest = js.emit_hybrid_manifest(opts)
+        code = js.emit_hybrid_blood(packed, opts)
+    } else {
+        manifest = js.emit_package_manifest(tir, opts)
+        code = js.emit_blood(tir, opts)
+    }
     if (try std.sys.Fs.make_dir_all(out_dir)) is .Err(_) {}
     let mb: [u8] = manifest
     if !((try std.sys.Fs.write("$out_dir/package.blood", mb.to_vec())) is .Ok(_)) {
@@ -147,7 +162,7 @@ priv fn run_aot(source: str, out_dir: str, pkg_name: str, is_module: bool, wasm_
         std.sys.Stdio.eprintln("bloodjs: cannot write $out_dir/$pkg_name.blood")
         return 1
     }
-    std.sys.Stdio.eprintln("bloodjs aot: structs=${tir.structs.len()} imports=${tir.imports.len()} funcs=${tir.funcs.len()} dyn=${tir.dyn_count} -> $out_dir")
+    std.sys.Stdio.eprintln("bloodjs aot ($mode): structs=${tir.structs.len()} imports=${tir.imports.len()} funcs=${tir.funcs.len()} dyn=${tir.dyn_count} -> $out_dir")
     0
 }
 

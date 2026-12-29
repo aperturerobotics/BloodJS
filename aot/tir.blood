@@ -962,8 +962,8 @@ priv fn expr_pure_native(m: TirModule, eid: TirExprId, ok: [bool]) -> bool {
                 && expr_pure_native(m, cond, ok) && expr_pure_native(m, yes, ok) && expr_pure_native(m, no, ok)
         }
         .MathCall { name, args } => {
-            let ok1 = args.len() == 1 && (name == "sqrt" || name == "sin" || name == "cos" || name == "round" || name == "floor" || name == "ceil" || name == "abs")
-            let ok2 = args.len() == 2 && (name == "min" || name == "max")
+            let ok1 = args.len() == 1 && (name == "sqrt" || name == "sin" || name == "cos" || name == "tan" || name == "round" || name == "floor" || name == "ceil" || name == "abs" || name == "trunc" || name == "sign" || name == "log" || name == "exp")
+            let ok2 = args.len() == 2 && (name == "min" || name == "max" || name == "pow" || name == "atan2" || name == "imul" || name == "hypot")
             if !ok1 && !ok2 { return false }
             for a in args { if m.exprs[a.at].ty != T_F64 || !expr_pure_native(m, a, ok) { return false } }
             true

@@ -235,8 +235,9 @@ pub fn AotRuntime.call_value(mut rt: AotRuntime, f: Value, args: [Value]) -> Opt
 }
 
 /// Binds a unique non-capturing bytecode `Proto` named `fn_name` with `argc` parameters to hybrid AOT
-/// native slot `slot` (`ret_kind`: 0 = f64, 1 = bool, 2 = void, 3 = i32). Returns whether a unique match bound.
-pub fn AotRuntime.bind_aot(mut rt: AotRuntime, fn_name: str, slot: u32, argc: u32, ret_kind: u8) -> bool {
+/// native slot `slot` (`ret_kind`: 0 = f64, 1 = bool, 2 = void, 3 = i32; `call_kind`: 0 = scalar, 1 = bytes).
+pub fn AotRuntime.bind_aot_kind(mut rt: AotRuntime, fn_name: str, slot: u32, argc: u32, ret_kind: u8, call_kind: u8) -> bool {
+    if slot >= 65534u32 || argc > 4u32 { return false }
     let want = name(mut rt.vm.heap, fn_name)
     let matched: Option<u64> = .None
     let matches = 0u32
@@ -253,10 +254,16 @@ pub fn AotRuntime.bind_aot(mut rt: AotRuntime, fn_name: str, slot: u32, argc: u3
     let .Some(idx) = matched else { return false }
     if matches != 1u32 { return false }
     while rt.vm.aot_slots.len() < rt.code.protos.len() {
-        rt.vm.aot_slots.push(.None)
+        rt.vm.aot_slots.push(0u32)
     }
-    rt.vm.aot_slots[idx] = .Some(AotSlot { slot, argc, ret_kind })
+    let packed = (slot + 1u32) | ((argc & 0xFu32) << 16u32) | ((ret_kind.to_u32() & 0xFu32) << 20u32) | ((call_kind.to_u32() & 0xFu32) << 24u32)
+    rt.vm.aot_slots[idx] = packed
     true
+}
+
+/// Binds a unique non-capturing scalar bytecode `Proto` named `fn_name` to hybrid AOT slot `slot`.
+pub fn AotRuntime.bind_aot(mut rt: AotRuntime, fn_name: str, slot: u32, argc: u32, ret_kind: u8) -> bool {
+    rt.bind_aot_kind(fn_name, slot, argc, ret_kind, 0u8)
 }
 
 /// Invokes a global JS function named `fn_name` with `args` inside the live precompiled VM.

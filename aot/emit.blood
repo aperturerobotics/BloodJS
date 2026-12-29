@@ -668,16 +668,25 @@ priv fn emit_math(mut e: Emitter, m: TirModule, name: str, args: [TirExprId]) ->
         if name == "sqrt" { return "std.f64.sqrt($a)" }
         if name == "sin" { return "std.f64.sin($a)" }
         if name == "cos" { return "std.f64.cos($a)" }
+        if name == "tan" { return "std.f64.tan($a)" }
         if name == "round" { return "js_round($a)" }
         if name == "floor" { return "std.f64.floor($a)" }
         if name == "ceil" { return "std.f64.ceil($a)" }
         if name == "abs" { return "std.f64.abs($a)" }
+        if name == "trunc" { return "std.f64.trunc($a)" }
+        if name == "sign" { return "(if ($a) > 0.0 { 1.0 } else if ($a) < 0.0 { -1.0 } else { $a })" }
+        if name == "log" { return "std.f64.ln($a)" }
+        if name == "exp" { return "std.f64.exp($a)" }
     }
     if args.len() == 2 {
         let a = emit_expr(mut e, m, args[0])
         let b = emit_expr(mut e, m, args[1])
         if name == "min" { return "std.f64.min($a, $b)" }
         if name == "max" { return "std.f64.max($a, $b)" }
+        if name == "pow" { return "std.f64.pow($a, $b)" }
+        if name == "atan2" { return "std.f64.atan2($a, $b)" }
+        if name == "imul" { return "((js_to_i32($a) * js_to_i32($b)).to_f64())" }
+        if name == "hypot" { return "std.f64.sqrt(($a) * ($a) + ($b) * ($b))" }
     }
     "0.0"
 }

@@ -30,6 +30,9 @@ pub service Host default Host.Null {
     fn call_bytes(_name: str, mut _data: [u8]) -> u32 { 0 }
     /// Invokes a hybrid AOT-compiled native scalar function `slot` with up to 4 unboxed `f64` arguments.
     fn call_aot(_slot: u32, _argc: u32, _a0: f64, _a1: f64, _a2: f64, _a3: f64) -> f64 { 0.0 }
+    /// Invokes a hybrid AOT-compiled native function `slot` taking a zero-copy `Uint8Array` backing slice
+    /// as its first argument plus up to 2 unboxed `f64` trailing arguments.
+    fn call_aot_bytes(_slot: u32, mut _buf: [u8], _argc: u32, _a0: f64, _a1: f64) -> f64 { 0.0 }
     /// Starts a call of the function [[Session.define_async]] made as `name`. After `.Later` the program waits
     /// until [[Session.resume]] is given the reply to call `id`.
     fn start(_id: u64, name: str, _args: str) -> Reply { no_function(name) }
@@ -205,18 +208,11 @@ priv enum Job {
 }
 
 /// A JavaScript machine: one heap, one set of globals, and one program or the turns of one session.
-/// Metadata binding a bytecode `Proto` index to a hybrid AOT-compiled native Blood function slot.
-@derive(Copy)
-priv struct AotSlot {
-    slot: u32
-    argc: u32
-    /// 0 = f64, 1 = bool, 2 = void, 3 = i32.
-    ret_kind: u8
-}
-
+/// Compact 32-bit packed hybrid AOT binding entry (`0` = unbound):
+/// bits 0..15 = `slot + 1`, bits 16..19 = `argc`, bits 20..23 = `ret_kind`, bits 24..27 = `call_kind` (0=scalar, 1=bytes).
 pub struct Vm {
     priv heap: Heap
-    priv aot_slots: Vec<Option<AotSlot>>
+    priv aot_slots: Vec<u32>
     priv stack: Vec<Value>
     priv frames: Vec<Frame>
     priv tries: Vec<Handler>

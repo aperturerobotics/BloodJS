@@ -404,7 +404,12 @@ priv fn emit_expr(mut e: Emitter, m: TirModule, ex_id: TirExprId) -> str {
             match op {
                 .Neg => "(-($a))"
                 .Plus => "($a)"
-                .Not => "(!($a))"
+                .Not => {
+                    let aty = m.exprs[arg.at].ty
+                    if aty == T_F64 { "(($a) == 0.0 || ($a).is_nan())" }
+                    else if aty == T_I32 { "(($a) == 0i32)" }
+                    else { "(!($a))" }
+                }
                 .BitNot => "((~js_to_i32($a)).to_f64())"
                 _ => "($a)"
             }

@@ -1,0 +1,200 @@
+/// Unit tests for CLI filesystem/node_modules ESM resolution and timer event loop execution.
+namespace bloodjs
+
+/// write_fixture creates parent directories and writes `content` at `path` inside the active filesystem.
+priv fn write_fixture(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.write_text(path, content)?
+}
+
+test "resolve_specifier handles relative paths, extensions, ts aliases, and index files" {
+    provide { std.sys.MemFs } {
+        write_fixture("/app/src/main.ts", "import './util'")?
+        write_fixture("/app/src/util.ts", "export const u = 1")?
+        write_fixture("/app/src/sub/index.mts", "export const s = 2")?
+        write_fixture("/app/shared.js", "export const sh = 3")?
+
+        assert resolve_specifier("./util", "", "/app/src") == .Some("/app/src/util.ts")
+        assert resolve_specifier("./util.js", "", "/app/src") == .Some("/app/src/util.ts")
+        assert resolve_specifier("./sub", "/app/src/main.ts", "/app/src") == .Some("/app/src/sub/index.mts")
+        assert resolve_specifier("../shared", "/app/src/main.ts", "/app/src") == .Some("/app/shared.js")
+        assert resolve_specifier("node:url", "/app/src/main.ts", "/app/src") == .None
+        assert resolve_specifier("./missing", "/app/src/main.ts", "/app/src") == .None
+    }
+}
+
+test "resolve_specifier resolves node_modules exports, patterns, exclusions, arrays, imports, and main fallback" {
+    provide { std.sys.MemFs } {
+        write_fixture("/ws/proj/package.json", r##"{
+            "name": "app",
+            "imports": {
+                "#cfg": { "production": "./src/prod.js", "default": "./src/dev.ts" },
+                "#lib/*": "./src/lib/*.ts"
+            }
+        }"##)?
+        write_fixture("/ws/proj/src/dev.ts", "export const env = 'dev'")?
+        write_fixture("/ws/proj/src/lib/math.ts", "export const add = (a, b) => a + b")?
+
+        write_fixture("/ws/node_modules/eff/package.json", r#"{
+            "name": "eff",
+            "exports": {
+                ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+                "./types-only": { "types": "./dist/only.d.ts" },
+                "./fallback": ["./dist/missing.js", { "default": "./dist/fb.js" }],
+                "./*": "./dist/*.js",
+                "./internal/*": null
+            }
+        }"#)?
+        write_fixture("/ws/node_modules/eff/dist/index.js", "export const v = 1")?
+        write_fixture("/ws/node_modules/eff/dist/Schema.js", "export const s = 2")?
+        write_fixture("/ws/node_modules/eff/dist/fb.js", "export const fb = 3")?
+        write_fixture("/ws/node_modules/eff/dist/internal/secret.js", "export const sec = 4")?
+
+        write_fixture("/ws/node_modules/@acme/pkg/package.json", r#"{
+            "name": "@acme/pkg",
+            "module": "./esm/entry.mjs",
+            "main": "./cjs/entry.cjs"
+        }"#)?
+        write_fixture("/ws/node_modules/@acme/pkg/esm/entry.mjs", "export const ok = true")?
+
+        write_fixture("/ws/node_modules/legacy/package.json", r#"{ "name": "legacy", "main": "./lib" }"#)?
+        write_fixture("/ws/node_modules/legacy/lib/index.js", "export const l = 1")?
+
+        assert resolve_specifier("eff", "", "/ws/proj/src") == .Some("/ws/node_modules/eff/dist/index.js")
+        assert resolve_specifier("eff/Schema", "", "/ws/proj/src") == .Some("/ws/node_modules/eff/dist/Schema.js")
+        assert resolve_specifier("eff/fallback", "", "/ws/proj/src") == .Some("/ws/node_modules/eff/dist/fb.js")
+        assert resolve_specifier("eff/types-only", "", "/ws/proj/src") == .None
+        assert resolve_specifier("eff/internal/secret", "", "/ws/proj/src") == .None
+        assert resolve_specifier("@acme/pkg", "", "/ws/proj/src") == .Some("/ws/node_modules/@acme/pkg/esm/entry.mjs")
+        assert resolve_specifier("legacy", "", "/ws/proj/src") == .Some("/ws/node_modules/legacy/lib/index.js")
+        assert resolve_specifier("#cfg", "/ws/proj/src/dev.ts", "/ws/proj/src") == .Some("/ws/proj/src/dev.ts")
+        assert resolve_specifier("#lib/math", "/ws/proj/src/dev.ts", "/ws/proj/src") == .Some("/ws/proj/src/lib/math.ts")
+    }
+}
+
+test "HostCli session runs unbundled MemFs modules with setTimeout and clearTimeout" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        write_fixture("/proj/node_modules/demo/package.json", r#"{
+            "name": "demo",
+            "exports": { ".": "./dist/index.js" }
+        }"#)?
+        write_fixture("/proj/node_modules/demo/dist/index.js", r#"
+            export const delay = (ms, val, log) => new Promise(resolve => {
+                const cancelled = setTimeout(() => log.push("cancelled"), ms + 5000)
+                clearTimeout(cancelled)
+                setTimeout(() => { log.push("tick:" + val); resolve(val) }, ms)
+            })
+        "#)?
+        let script = r#"
+            import { delay } from "demo"
+            const log = []
+            const a = await delay(5, "ok", log)
+            const b = await delay(2, "next", log)
+            if (a !== "ok" || b !== "next" || log.join(",") !== "tick:ok,tick:next") {
+                throw new Error("unexpected: " + JSON.stringify({ a, b, log }))
+            }
+            null
+        "#
+        let status = run(script, "/proj", js.Limits { typescript: true })
+        assert status == 0
+    }
+}
+
+test "HostCli session drains background timers scheduled after top-level return" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        let script = r#"
+            let fired = 0
+            setTimeout(() => { fired += 1 }, 2)
+            setTimeout(() => {
+                if (fired !== 1) throw new Error("expected first timer before second")
+            }, 6)
+            null
+        "#
+        let status = run(script, "/", js.Limits {})
+        assert status == 0
+    }
+}
+
+test "resolve_specifier blocks package traversal escapes and stops at shadowed node_modules packages" {
+    provide { std.sys.MemFs } {
+        write_fixture("/ws/secret.js", "export const secret = true")?
+        write_fixture("/ws/escape.js", "export const escaped = true")?
+        write_fixture("/ws/proj/package.json", r##"{
+            "name": "app",
+            "imports": {
+                "#lib/*": "./src/lib/*.ts",
+                "#bad": "../escape.js"
+            }
+        }"##)?
+        write_fixture("/ws/proj/src/lib/ok.ts", "export const ok = 1")?
+
+        write_fixture("/ws/node_modules/eff/package.json", r#"{
+            "name": "eff",
+            "exports": {
+                ".": "./dist/index.js",
+                "./*": "./dist/*.js",
+                "./escape": "../escape.js",
+                "./nested-escape": "./dist/../../escape.js"
+            }
+        }"#)?
+        write_fixture("/ws/node_modules/eff/dist/index.js", "export const ok = 1")?
+
+        write_fixture("/ws/node_modules/legacy/package.json", r#"{ "name": "legacy", "main": "../escape.js" }"#)?
+        write_fixture("/ws/node_modules/legacy/index.js", "export const l = 1")?
+
+        // Parent `node_modules/pkg` exports `./only-parent`, while nested `node_modules/pkg` shadows it and omits `./only-parent`.
+        write_fixture("/ws/node_modules/pkg/package.json", r#"{
+            "name": "pkg",
+            "exports": {
+                ".": "./index.js",
+                "./only-parent": "./only-parent.js",
+                "./blocked": "./blocked.js"
+            }
+        }"#)?
+        write_fixture("/ws/node_modules/pkg/index.js", "export const v = 'parent'")?
+        write_fixture("/ws/node_modules/pkg/only-parent.js", "export const v = 'parent-sub'")?
+        write_fixture("/ws/node_modules/pkg/blocked.js", "export const v = 'parent-blocked'")?
+
+        write_fixture("/ws/proj/node_modules/pkg/package.json", r#"{
+            "name": "pkg",
+            "exports": {
+                ".": "./index.js",
+                "./blocked": null
+            }
+        }"#)?
+        write_fixture("/ws/proj/node_modules/pkg/index.js", "export const v = 'child'")?
+
+        // Traversal escapes must be refused.
+        assert resolve_specifier("eff/../../secret", "", "/ws/proj/src") == .None
+        assert resolve_specifier("eff/../../../secret", "", "/ws/proj/src") == .None
+        assert resolve_specifier("eff/escape", "", "/ws/proj/src") == .None
+        assert resolve_specifier("eff/nested-escape", "", "/ws/proj/src") == .None
+        assert resolve_specifier("#lib/../../../secret", "/ws/proj/src/lib/ok.ts", "/ws/proj/src") == .None
+        assert resolve_specifier("#bad", "/ws/proj/src/lib/ok.ts", "/ws/proj/src") == .None
+        assert resolve_specifier("legacy/../../secret", "", "/ws/proj/src") == .None
+        assert resolve_specifier("legacy", "", "/ws/proj/src") == .Some("/ws/node_modules/legacy/index.js")
+
+        // Shadowed package in child `node_modules` must not fall back to parent `node_modules`.
+        assert resolve_specifier("pkg", "", "/ws/proj/src") == .Some("/ws/proj/node_modules/pkg/index.js")
+        assert resolve_specifier("pkg/only-parent", "", "/ws/proj/src") == .None
+        assert resolve_specifier("pkg/blocked", "", "/ws/proj/src") == .None
+    }
+}
+
+test "timer_delay_ns and timeout_budget_ns clamp NaN, negative, and huge values safely" {
+    assert timer_delay_ns(std.f64.NAN) == 0
+    assert timer_delay_ns(-5.0) == 0
+    assert timer_delay_ns(0.0) == 0
+    assert timer_delay_ns(12.5) == 12_500_000
+    assert timer_delay_ns(1.0e99) == 2_147_483_647_000_000
+    assert timer_delay_ns(std.f64.INFINITY) == 2_147_483_647_000_000
+
+    assert timeout_budget_ns(std.f64.NAN) == 0
+    assert timeout_budget_ns(-1.0) == 0
+    assert timeout_budget_ns(0.0) == 0
+    assert timeout_budget_ns(250.0) == 250_000_000
+    assert timeout_budget_ns(1.0e30) == MAX_SLEEP_NS
+    assert timeout_budget_ns(std.f64.INFINITY) == MAX_SLEEP_NS
+}

@@ -2,41 +2,125 @@
 /// IsoJS's conformance cases record it.
 namespace bloodjs
 
-/// The host a program sees: its console on stdout, the wall clock and the system's random numbers.
+/// TimerCmd represents a timer registration or cancellation emitted by the isolate host layer.
+@derive(Copy)
+priv enum TimerCmd {
+    /// Set schedules timer `id` to fire at monotonic nanosecond deadline `due_ns`.
+    Set { id: u64, due_ns: u64 }
+    /// Clear cancels any pending timer with identifier `id`.
+    Clear { id: u64 }
+}
+
+/// HostStd is the host a conformance case sees: console on stdout, the wall clock, and system random bytes.
 priv layer HostStd: js.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    /// log writes a console line to stdout.
     fn log(line: str) { print(line) }
+    /// now_ms returns wall-clock milliseconds since the Unix epoch.
     fn now_ms() -> f64 { std.time.wall_ns().to_f64() / 1_000_000.0 }
+    /// random_bytes returns `n` cryptographically random bytes from the OS.
     fn random_bytes(n: u64) -> Option<Vec<u8>> {
         let bytes = std.sys.Random.bytes(n) ?? return .None
         .Some(bytes)
     }
+    /// random returns a uniform 53-bit float in `[0, 1)`.
     fn random() -> f64 {
         let bytes = std.sys.Random.bytes(7) ?? return 0.0
         let x: u64 = 0
         for b in bytes { x = x << 8 | b.to_u64() }
         (x >> 3).to_f64() / 9_007_199_254_740_992.0
     }
-
-    // The command defines no functions.
+    /// call returns `.Nothing` because the CLI defines no custom host functions.
     fn call(_name: str, _args: str) -> js.Reply { .Nothing }
 }
 
-/// Writes a line to stdout. A reader that has gone away is not the program's failure.
+/// HostCli is the host a normal CLI run sees: console, wall clock, random bytes, host timers, and disk ESM resolution.
+priv layer HostCli(entry_dir: str, timers: view std.sync.Channel<TimerCmd>): js.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    /// log writes a console line to stdout.
+    fn log(line: str) { print(line) }
+    /// now_ms returns wall-clock milliseconds since the Unix epoch.
+    fn now_ms() -> f64 { std.time.wall_ns().to_f64() / 1_000_000.0 }
+    /// random_bytes returns `n` cryptographically random bytes from the OS.
+    fn random_bytes(n: u64) -> Option<Vec<u8>> {
+        let bytes = std.sys.Random.bytes(n) ?? return .None
+        .Some(bytes)
+    }
+    /// random returns a uniform 53-bit float in `[0, 1)`.
+    fn random() -> f64 {
+        let bytes = std.sys.Random.bytes(7) ?? return 0.0
+        let x: u64 = 0
+        for b in bytes { x = x << 8 | b.to_u64() }
+        (x >> 3).to_f64() / 9_007_199_254_740_992.0
+    }
+    /// call returns `.Nothing` because the CLI defines no custom host functions.
+    fn call(_name: str, _args: str) -> js.Reply { .Nothing }
+    /// set_timer queues a monotonic deadline for timer `id`.
+    fn set_timer(id: u64, ms: f64) -> bool {
+        let due_ns = std.sys.Clock.now().saturating_add(timer_delay_ns(ms))
+        let _ = timers.try_send(.Set { id, due_ns })
+        true
+    }
+    /// clear_timer queues cancellation for pending timer `id`.
+    fn clear_timer(id: u64) { let _ = timers.try_send(.Clear { id }) }
+    /// resolve resolves `specifier` against `from` or `entry_dir` using filesystem and `node_modules` ESM rules.
+    fn resolve(specifier: str, from: str) -> Option<str> { resolve_specifier(specifier, from, entry_dir) }
+    /// load reads module source text from canonical filesystem path `name`.
+    fn load(name: str) -> Option<str> { (try std.sys.Fs.read_text(name)).ok() }
+}
+
+/// print writes a line to stdout, ignoring a closed reader.
 priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
 
-/// The native stack to ask for, which lets built-ins nest 3000 deep. Linux keeps 128 MiB of addresses
+/// STACK is the native stack size to ask for, letting built-ins nest 3000 deep. Linux keeps 128 MiB of addresses
 /// free below the main thread's stack, so a larger one could run into a mapping.
 priv const STACK: u64 = 125_829_120
 
-/// How many milliseconds a case may take when nothing else says.
+/// CASE_TIMEOUT is the default millisecond limit for a conformance case.
 priv const CASE_TIMEOUT: f64 = 20_000.0
 
+/// MAX_TIMER_MS caps JS `setTimeout` delays to the browser 32-bit signed millisecond ceiling.
+priv const MAX_TIMER_MS: f64 = 2_147_483_647.0
+
+/// MAX_SLEEP_NS is `i64::MAX`, preventing negative nanosecond wraps in `std.time.Duration`.
+priv const MAX_SLEEP_NS: u64 = 9_223_372_036_854_775_807
+
+/// MAX_TIMEOUT_MS caps CLI `--timeout` millisecond budgets so nanosecond conversion stays within `i64::MAX`.
+priv const MAX_TIMEOUT_MS: f64 = 9_223_372_036_854.0
+
+/// timer_delay_ns converts a JS timer delay in milliseconds into nanoseconds, guarding `NaN`, non-positive, and huge values.
+priv fn timer_delay_ns(ms: f64) -> u64 {
+    if !(ms > 0.0) { return 0 }
+    let clamped = std.f64.min(ms, MAX_TIMER_MS)
+    (clamped * 1_000_000.0).to_u64()
+}
+
+/// timeout_budget_ns converts a CLI millisecond timeout into a nanosecond budget capped to `i64::MAX`.
+priv fn timeout_budget_ns(ms: f64) -> u64 {
+    if !(ms > 0.0) { return 0 }
+    if ms >= MAX_TIMEOUT_MS { return MAX_SLEEP_NS }
+    (ms * 1_000_000.0).to_u64()
+}
+
+/// sleep_until waits until the monotonic clock reaches `target_ns`, clamping each sleep step to `i64::MAX`.
+priv fn sleep_until(target_ns: u64) needs { std.sys.Clock } {
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= target_ns { return }
+        let rem = std.num.min<u64>(target_ns - now, MAX_SLEEP_NS)
+        //bloodstyle:timer deadline
+        std.sys.Clock.sleep(std.time.Duration { ns: rem.to_i64() })
+    }
+}
+
+/// main parses CLI flags and dispatches to AOT codegen, conformance `--case` mode, or session execution.
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    // Initialize execution flags and limits.
     let is_case = false
     let inline: Option<str> = .None
     let file = ""
     let limits = js.Limits {}
     let typescript = false
+
+    // Initialize AOT codegen flags and detect the leading `aot` subcommand.
     let aot_out: Option<str> = .None
     let aot_pkg = "aot_mod"
     let aot_module = false
@@ -48,6 +132,8 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
         i = 1
         aot_out = .Some("out")
     }
+
+    // Parse command-line flags and positional file argument.
     while std.sys.Env.arg(i) is .Some(a) {
         if a == "--case" {
             is_case = true
@@ -114,7 +200,10 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
             i += 1
         }
     }
+
+    // Load source text and determine the base directory for module resolution.
     limits.typescript = typescript || inline is .None && js.is_typescript(file, false)
+    let entry_dir = (try std.sys.Fs.resolve(".")).ok() ?? "."
     let source = if inline is .Some(code) {
         code
     } else {
@@ -122,27 +211,34 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
             std.sys.Stdio.eprintln("usage: bloodjs [--case] [--steps N] [--memory N] [--timeout MS] [--typescript] (-e CODE | FILE)")
             return 2
         }
+        let abs_file = (try std.sys.Fs.resolve(file)).ok() ?? file.clone()
+        entry_dir = (try std.path.parent(abs_file)).ok() ?? entry_dir
         std.sys.Fs.read_text(file) ?? {
             std.sys.Stdio.eprintln("bloodjs: cannot read $file")
             return 2
         }
     }
+
+    // Raise native stack limit and dispatch to AOT, conformance, or CLI session execution.
     let stack = std.os.raise_stack_limit(STACK)
     if stack > 0 { limits.stack = std.num.min(stack, STACK) }
     if aot_out is .Some(dir) {
         let is_mod = aot_module || source.contains("export ") || source.contains("import ")
         return run_aot(source, dir, aot_pkg, is_mod, wasm_cdylib, aot_import_mod, aot_export_prefix)
     }
-    provide { HostStd } {
-        if is_case { run_case(source, limits) } else { run(source, limits) }
+    if is_case {
+        provide { HostStd } { run_case(source, move limits) }
+    } else {
+        run(source, entry_dir, move limits)
     }
 }
 
-/// Compiles `source` through BloodJS's Typed IR and writes a generic Blood package into `out_dir`.
+/// run_aot compiles `source` through BloodJS's Typed IR and writes a generic Blood package into `out_dir`.
 priv fn run_aot(
     source: str, out_dir: str, pkg_name: str, is_module: bool, wasm_cdylib: bool
     import_module: Option<str>, export_prefix: str
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    // Parse and lower `source` into Typed IR and build emission options.
     let ast = js.parse_typed(source, js.MAX_NESTING, is_module) catch { e => {
         let (line, col) = js.line_col(source, e.pos)
         std.sys.Stdio.eprintln("$line:$col: ${e.message}")
@@ -156,6 +252,8 @@ priv fn run_aot(
         package_name: pkg_name.clone(), script_export, emit_main: !wasm_cdylib
         import_module: import_module.clone(), export_prefix: export_prefix.clone()
     }
+
+    // Emit either hybrid bytecode+typed output or pure typed Blood output.
     let manifest = ""
     let code = ""
     let reactor_c: Option<str> = .None
@@ -177,6 +275,8 @@ priv fn run_aot(
         manifest = js.emit_package_manifest(tir, opts)
         code = js.emit_blood(tir, opts)
     }
+
+    // Write manifest, generated Blood source, and optional reactor C shim to `out_dir`.
     if (try std.sys.Fs.make_dir_all(out_dir)) is .Err(_) {}
     let mb: [u8] = manifest
     if !((try std.sys.Fs.write("$out_dir/package.blood", mb.to_vec())) is .Ok(_)) {
@@ -199,31 +299,118 @@ priv fn run_aot(
     0
 }
 
-priv fn run(source: str, move limits: js.Limits) -> u8 needs { js.Host, std.sys.Stdio } {
-    limits.function_constructors = true
-    match js.run_source(source, move limits) {
-        .Returned(json) => {
-            if json != "null" { print(json) }
-            0
-        }
-        .Threw { text, .. } => {
-            std.sys.Stdio.eprintln("Uncaught $text")
-            1
-        }
-        .Rejected { line, column, message } => {
-            std.sys.Stdio.eprintln("$line:$column: $message")
-            1
-        }
-        .Halted(k) => {
-            std.sys.Stdio.eprintln("stopped at a limit: $k")
-            1
-        }
-
-        // Only a session waits.
-        .Waiting => 1
+/// turn_limits constructs a per-turn `js.Limits` preserving configured caps and remaining wall-clock timeout.
+priv fn turn_limits(base: js.Limits, deadline_ns: Option<u64>) -> js.Limits needs { std.sys.Clock } {
+    let rem_ms: Option<f64> = if deadline_ns is .Some(dl) {
+        let now = std.sys.Clock.now()
+        let left = if dl > now { (dl - now).to_f64() / 1_000_000.0 } else { 0.0 }
+        .Some(left)
+    } else {
+        .None
+    }
+    js.Limits {
+        steps: base.steps, memory: base.memory, objects: base.objects, strings: base.strings
+        array: base.array, timeout: rem_ms, stack: base.stack, stress: base.stress
+        function_constructors: base.function_constructors, typescript: base.typescript
     }
 }
 
+/// drain_timer_cmds applies queued `setTimeout` and `clearTimeout` events from `timers` into `pending`.
+priv fn drain_timer_cmds(timers: std.sync.Channel<TimerCmd>, mut pending: Vec<(u64, u64)>) {
+    while timers.try_recv() is .Ok(cmd) {
+        match cmd {
+            .Set { id, due_ns } => pending.push((id, due_ns))
+            .Clear { id } => pending.retain { entry => entry.0 != id }
+        }
+    }
+}
+
+/// earliest_due returns the minimum monotonic deadline among non-empty `pending` timers.
+priv fn earliest_due(pending: Vec<(u64, u64)>) -> u64 {
+    let best = pending[0].1
+    for entry in pending {
+        if entry.1 < best { best = entry.1 }
+    }
+    best
+}
+
+/// take_ready_timers removes all timers due at or before `cutoff_ns` and returns replies ordered by `(due_ns, id)`.
+priv fn take_ready_timers(mut pending: Vec<(u64, u64)>, cutoff_ns: u64) -> Vec<(u64, js.Reply)> {
+    // Partition `pending` into due timers and still-future timers.
+    let due: Vec<(u64, u64)> = []
+    let keep: Vec<(u64, u64)> = []
+    for entry in pending {
+        if entry.1 <= cutoff_ns { due.push(entry) } else { keep.push(entry) }
+    }
+    pending = move keep
+
+    // Order due timers chronologically, breaking ties by registration id.
+    due.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        let by_time = a.1.cmp(b.1)
+        if by_time == .Equal { a.0.cmp(b.0) } else { by_time }
+    }
+    [(entry.0, .Nothing) for entry in due]
+}
+
+/// run executes `source` in a `js.Session` with disk ESM resolution and a host timer event loop until settled.
+priv fn run(source: str, entry_dir: str, move limits: js.Limits) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    // Configure session, optional overall deadline, and timer event channel.
+    limits.function_constructors = true
+    let deadline_ns: Option<u64> = if limits.timeout is .Some(ms) {
+        .Some(std.sys.Clock.now().saturating_add(timeout_budget_ns(ms)))
+    } else {
+        .None
+    }
+    let timers: std.sync.Channel<TimerCmd> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move timers)
+    let session = js.Session.new()
+    session.define_timers()
+
+    // Evaluate the entry source and drive pending timers until both the turn and timer queue settle.
+    let pending: Vec<(u64, u64)> = []
+    let result_json: Option<str> = .None
+    provide { HostCli(entry_dir, timers) } {
+        let ending = session.eval(source, turn_limits(limits, deadline_ns))
+        drain_timer_cmds(timers, mut pending)
+        while true {
+            match ending {
+                .Returned(json) => {
+                    if result_json is .None { result_json = .Some(json) }
+                    if pending.is_empty() { break }
+                }
+                .Waiting => {
+                    if pending.is_empty() { return 1 }
+                }
+                .Threw { text, .. } => {
+                    std.sys.Stdio.eprintln("Uncaught $text")
+                    return 1
+                }
+                .Rejected { line, column, message } => {
+                    std.sys.Stdio.eprintln("$line:$column: $message")
+                    return 1
+                }
+                .Halted(k) => {
+                    std.sys.Stdio.eprintln("stopped at a limit: $k")
+                    return 1
+                }
+            }
+            let next_due = earliest_due(pending)
+            if deadline_ns is .Some(dl) && next_due > dl {
+                sleep_until(dl)
+                std.sys.Stdio.eprintln("stopped at a limit: Timeout")
+                return 1
+            }
+            sleep_until(next_due)
+            let ready = take_ready_timers(mut pending, std.sys.Clock.now())
+            ending = session.resume(move ready, turn_limits(limits, deadline_ns))
+            drain_timer_cmds(timers, mut pending)
+        }
+        if result_json is .Some(json) && json != "null" { print(json) }
+        0
+    }
+}
+
+/// run_case executes a conformance case source and formats its ending in IsoJS's recording format.
 priv fn run_case(source: str, move limits: js.Limits) -> u8 needs { js.Host, std.sys.Stdio } {
     match js.run_source(source, case_limits(source, move limits)) {
         .Returned(json) => { if json != "null" { print("=> $json") } }
@@ -241,12 +428,13 @@ priv fn run_case(source: str, move limits: js.Limits) -> u8 needs { js.Host, std
     0
 }
 
-/// The limits on a case's leading `// limits: steps=N heap=N ...` line, over the command line's. A
-/// `// lang: typescript` line does what `--typescript` does. A case
-/// that neither gives a timeout stops after 20 seconds.
+/// case_limits parses leading `// limits:` and `// lang: typescript` headers over the command-line limits.
 priv fn case_limits(source: str, move limits: js.Limits) -> js.Limits {
+    // Apply the default conformance case timeout when none was passed on the command line.
     if limits.timeout is .None { limits.timeout = .Some(CASE_TIMEOUT) }
     let at: u64 = 0
+
+    // Scan leading comment lines for language and limit overrides.
     while at < source.len() {
         let end = source.find_from("\n", at) ?? source.len()
         let line_end = if end > at && source.byte(end - 1) == 13 { end - 1 } else { end }

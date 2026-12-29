@@ -1,0 +1,358 @@
+/// Filesystem and `node_modules` ESM specifier resolution for the `bloodjs` CLI.
+namespace bloodjs
+
+/// EXTENSIONS lists the module file extensions tried in priority order when a specifier omits one.
+priv const EXTENSIONS: [str; 7] = [".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"]
+
+/// TargetMatch records the outcome of matching one `exports` or `imports` target value.
+priv enum TargetMatch {
+    /// Found holds the resolved canonical module path.
+    Found(str)
+    /// Blocked marks an explicit `null` exclusion in `exports` or `imports`.
+    Blocked
+    /// Miss reports that no condition or fallback target matched.
+    Miss
+}
+
+/// resolve_specifier resolves `specifier` imported from `from` (or `entry_dir` for top-level code) to a canonical file path on disk.
+priv fn resolve_specifier(specifier: str, from: str, entry_dir: str) -> Option<str> needs { std.sys.Fs } {
+    // Reject empty specifiers and defer built-in runtime prefixes to the engine.
+    if specifier == "" || is_runtime_prefix(specifier) { return .None }
+    let base_dir = if from != "" { std.path.parent(from) ?? entry_dir.clone() } else { entry_dir.clone() }
+
+    // Resolve `file://` URLs directly as filesystem paths.
+    if specifier.starts_with("file://") {
+        let raw = file_url_path(specifier) ?? return .None
+        return resolve_file_or_dir(raw)
+    }
+
+    // Resolve relative and absolute path specifiers against the importing directory.
+    if is_path_specifier(specifier) {
+        let joined = if specifier.starts_with("/") { specifier.clone() } else { std.path.join(base_dir, specifier) }
+        return resolve_file_or_dir(joined)
+    }
+
+    // Resolve package-private `#...` imports via the nearest enclosing `package.json`.
+    if specifier.starts_with("#") {
+        return resolve_package_import(specifier, base_dir)
+    }
+
+    // Resolve bare package specifiers via self-reference and ancestor `node_modules` walks.
+    resolve_bare_specifier(specifier, base_dir)
+}
+
+/// is_runtime_prefix reports whether `specifier` names a built-in runtime namespace that should bypass disk lookup.
+priv fn is_runtime_prefix(specifier: str) -> bool {
+    specifier.starts_with("node:") || specifier.starts_with("bun:") || specifier == "bun" || specifier.starts_with("std:")
+}
+
+/// is_path_specifier reports whether `specifier` is a relative or absolute filesystem path.
+priv fn is_path_specifier(specifier: str) -> bool {
+    specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == ".." || specifier.starts_with("/")
+}
+
+/// file_url_path converts a `file://` URL into its decoded filesystem path.
+priv fn file_url_path(specifier: str) -> Option<str> {
+    let url = (try std.url.parse(specifier)).ok() ?? return .None
+    if url.scheme != "file" { return .None }
+    .Some(url.path.replace("%20", " "))
+}
+
+/// is_existing_file returns the canonical path of `path` when it resolves to a regular file.
+priv fn is_existing_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let canon = (try std.sys.Fs.resolve(path)).ok() ?? return .None
+    let st = (try std.sys.Fs.stat(canon)).ok() ?? return .None
+    if st.kind == .File { .Some(canon) } else { .None }
+}
+
+/// is_existing_dir reports whether `path` resolves to an existing directory.
+priv fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    let canon = (try std.sys.Fs.resolve(path)).ok() ?? return false
+    let st = (try std.sys.Fs.stat(canon)).ok() ?? return false
+    st.kind == .Dir
+}
+
+/// has_dotdot_segment reports whether `path` contains any `..` path component.
+priv fn has_dotdot_segment(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+/// is_within_dir reports whether canonical path `canon_path` equals or resides inside canonical directory `canon_root`.
+priv fn is_within_dir(canon_root: str, canon_path: str) -> bool {
+    if canon_root == "/" { return canon_path.starts_with("/") }
+    canon_path == canon_root || canon_path.starts_with("$canon_root/")
+}
+
+/// resolve_confined_in_pkg resolves `rel` inside `pkg_dir` and rejects any `..` segment or canonical escape outside `pkg_dir`.
+priv fn resolve_confined_in_pkg(pkg_dir: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if has_dotdot_segment(rel) { return .None }
+    let canon_pkg = (try std.sys.Fs.resolve(pkg_dir)).ok() ?? return .None
+    let found = resolve_file_or_dir(std.path.join(canon_pkg, rel)) ?? return .None
+    if is_within_dir(canon_pkg, found) { .Some(found) } else { .None }
+}
+
+/// resolve_ts_alias maps `.js`/`.mjs`/`.cjs` specifiers to sibling TypeScript sources when the JS file is absent.
+priv fn resolve_ts_alias(path: str) -> Option<str> needs { std.sys.Fs } {
+    // Map `.js` to `.ts` or `.tsx` for TypeScript NodeNext relative specifiers.
+    if path.ends_with(".js") {
+        let stem = path[..path.len() - 3]
+        if is_existing_file("$stem.ts") is .Some(found) { return .Some(found) }
+        if is_existing_file("$stem.tsx") is .Some(found) { return .Some(found) }
+    }
+
+    // Map `.mjs` and `.cjs` to `.mts` and `.cts` respectively.
+    if path.ends_with(".mjs") {
+        let stem = path[..path.len() - 4]
+        if is_existing_file("$stem.mts") is .Some(found) { return .Some(found) }
+    }
+    if path.ends_with(".cjs") {
+        let stem = path[..path.len() - 4]
+        if is_existing_file("$stem.cts") is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// resolve_file_or_dir resolves `path` as an exact file, TypeScript alias, extension match, or directory `index.*`.
+priv fn resolve_file_or_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    // Prefer an exact file match, then a TypeScript extension alias when `.js` is missing.
+    if is_existing_file(path) is .Some(found) { return .Some(found) }
+    if resolve_ts_alias(path) is .Some(found) { return .Some(found) }
+
+    // Try appending each supported TypeScript and JavaScript extension.
+    for ext in EXTENSIONS {
+        if is_existing_file("$path$ext") is .Some(found) { return .Some(found) }
+    }
+
+    // When `path` names a directory, probe its `index.*` entrypoints.
+    if is_existing_dir(path) {
+        for ext in EXTENSIONS {
+            let candidate = std.path.join(path, "index$ext")
+            if is_existing_file(candidate) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+/// read_package_json reads and parses `dir/package.json` when present and valid JSON.
+priv fn read_package_json(dir: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let manifest = std.path.join(dir, "package.json")
+    let text = (try std.sys.Fs.read_text(manifest)).ok() ?? return .None
+    (try std.json.decode<std.json.Value>(text)).ok()
+}
+
+/// find_enclosing_package walks upward from `start_dir` to the nearest directory containing `package.json`.
+priv fn find_enclosing_package(start_dir: str) -> Option<(str, std.json.Value)> needs { std.sys.Fs } {
+    let dir = (try std.sys.Fs.resolve(start_dir)).ok() ?? start_dir.clone()
+    while true {
+        if read_package_json(dir) is .Some(pkg) { return .Some((dir, pkg)) }
+        let parent = (try std.path.parent(dir)).ok() ?? break
+        if parent == dir { break }
+        dir = parent
+    }
+    .None
+}
+
+/// split_bare_specifier splits `specifier` into `(package_name, subpath)` where `subpath` starts with `.`.
+priv fn split_bare_specifier(specifier: str) -> Option<(str, str)> {
+    // Scoped packages require `@scope/name` before any optional subpath.
+    if specifier.starts_with("@") {
+        let slash1 = specifier.find("/") ?? return .None
+        let rest = specifier[slash1 + 1..]
+        if rest == "" { return .None }
+        if (try rest.find("/")).ok() is .Some(slash2) {
+            let cut = slash1 + 1 + slash2
+            return .Some((specifier[..cut].clone(), ".${specifier[cut..]}"))
+        }
+        return .Some((specifier.clone(), "."))
+    }
+
+    // Unscoped packages split at the first `/` if present.
+    if (try specifier.find("/")).ok() is .Some(slash) {
+        return .Some((specifier[..slash].clone(), ".${specifier[slash..]}"))
+    }
+    .Some((specifier.clone(), "."))
+}
+
+/// resolve_package_import resolves a `#...` specifier against the nearest enclosing `package.json` `imports` map.
+priv fn resolve_package_import(specifier: str, base_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let (pkg_dir, pkg) = find_enclosing_package(base_dir) ?? return .None
+    let imports_val = (try pkg.get("imports")).ok() ?? return .None
+    match resolve_subpath_map(pkg_dir, imports_val, specifier, true) {
+        .Found(path) => .Some(path)
+        .Blocked | .Miss => .None
+    }
+}
+
+/// resolve_bare_specifier resolves a package specifier via enclosing self-reference or ancestor `node_modules`.
+priv fn resolve_bare_specifier(specifier: str, base_dir: str) -> Option<str> needs { std.sys.Fs } {
+    // Split package name and subpath, rejecting any `..` segment, and check self-referencing first.
+    let (pkg_name, subpath) = split_bare_specifier(specifier) ?? return .None
+    if has_dotdot_segment(subpath) { return .None }
+    if find_enclosing_package(base_dir) is .Some((self_dir, self_pkg)) {
+        if (try self_pkg.get("name")).ok() is .Some(.Str { value }) && value == pkg_name {
+            if (try self_pkg.get("exports")).ok() is .Some(exports_val) {
+                return match resolve_exports(self_dir, exports_val, subpath) {
+                    .Found(found) => .Some(found)
+                    .Blocked | .Miss => .None
+                }
+            }
+        }
+    }
+
+    // Walk ancestor directories searching `node_modules/<pkg_name>`, stopping at the first existing package directory.
+    let dir = (try std.sys.Fs.resolve(base_dir)).ok() ?? base_dir.clone()
+    while true {
+        let pkg_dir = std.path.join(std.path.join(dir, "node_modules"), pkg_name)
+        if is_existing_dir(pkg_dir) {
+            let canon_pkg = (try std.sys.Fs.resolve(pkg_dir)).ok() ?? pkg_dir
+            return resolve_in_package(canon_pkg, subpath)
+        }
+        let parent = (try std.path.parent(dir)).ok() ?? break
+        if parent == dir { break }
+        dir = parent
+    }
+    .None
+}
+
+/// resolve_in_package resolves `subpath` inside an already located package directory `pkg_dir`.
+priv fn resolve_in_package(pkg_dir: str, subpath: str) -> Option<str> needs { std.sys.Fs } {
+    // Reject traversal segments before consulting package metadata or files.
+    if has_dotdot_segment(subpath) { return .None }
+
+    // Consult `package.json` `exports` strictly when defined, else fall back to `module`/`main`.
+    if read_package_json(pkg_dir) is .Some(pkg) {
+        if (try pkg.get("exports")).ok() is .Some(exports_val) {
+            return match resolve_exports(pkg_dir, exports_val, subpath) {
+                .Found(found) => .Some(found)
+                .Blocked | .Miss => .None
+            }
+        }
+        if subpath == "." {
+            if (try pkg.get("module")).ok() is .Some(.Str { value }) {
+                if resolve_confined_in_pkg(pkg_dir, value) is .Some(found) { return .Some(found) }
+            }
+            if (try pkg.get("main")).ok() is .Some(.Str { value }) {
+                if resolve_confined_in_pkg(pkg_dir, value) is .Some(found) { return .Some(found) }
+            }
+            return resolve_confined_in_pkg(pkg_dir, ".")
+        }
+    }
+
+    // Without `exports`, resolve the package root or relative subpath strictly within `pkg_dir`.
+    let rel = if subpath == "." { "." } else { subpath[2..].clone() }
+    resolve_confined_in_pkg(pkg_dir, rel)
+}
+
+/// is_subpath_exports reports whether an `exports` object maps subpath keys starting with `.` rather than conditions.
+priv fn is_subpath_exports(exports_val: std.json.Value) -> bool {
+    match exports_val {
+        .Object { keys, .. } => keys.len() > 0 && keys.get(0).starts_with(".")
+        _ => false
+    }
+}
+
+/// resolve_exports matches `subpath` against a `package.json` `exports` value.
+priv fn resolve_exports(pkg_dir: str, exports_val: std.json.Value, subpath: str) -> TargetMatch needs { std.sys.Fs } {
+    if is_subpath_exports(exports_val) {
+        return resolve_subpath_map(pkg_dir, exports_val, subpath, false)
+    }
+    if subpath != "." { return .Miss }
+    resolve_target(pkg_dir, exports_val, "", false, false)
+}
+
+/// resolve_subpath_map matches `key` against an `exports` or `imports` object using exact keys and Node pattern specificity.
+priv fn resolve_subpath_map(pkg_dir: str, map_val: std.json.Value, key: str, allow_bare: bool) -> TargetMatch needs { std.sys.Fs } {
+    // Reject traversal components and extract keys and values from the subpath map object.
+    if has_dotdot_segment(key) { return .Blocked }
+    let .Object { keys, values } = map_val else { return .Miss }
+    let count = std.num.min<u64>(keys.len(), values.len())
+
+    // Exact key matches take precedence over wildcard patterns.
+    for i in 0..count {
+        if keys.get(i) == key {
+            return resolve_target(pkg_dir, values.get(i), "", false, allow_bare)
+        }
+    }
+
+    // Choose the single most specific `*` pattern matching `key`.
+    let best_idx: Option<u64> = .None
+    let best_prefix: u64 = 0
+    let best_suffix: u64 = 0
+    let best_capture = ""
+    for i in 0..count {
+        let pat = keys.get(i)
+        let star = pat.find("*") ?? continue
+        let prefix = pat[..star]
+        let suffix = pat[star + 1..]
+        if (try suffix.find("*")).ok() is .Some(_) { continue }
+        if key.len() < prefix.len() + suffix.len() { continue }
+        if !key.starts_with(prefix) || !key.ends_with(suffix) { continue }
+        let better = match best_idx {
+            .None => true
+            .Some(_) => prefix.len() > best_prefix || (prefix.len() == best_prefix && suffix.len() > best_suffix)
+        }
+        if better {
+            best_idx = .Some(i)
+            best_prefix = prefix.len()
+            best_suffix = suffix.len()
+            best_capture = key[prefix.len()..key.len() - suffix.len()].clone()
+        }
+    }
+
+    // Evaluate the winning pattern's target, or miss when no pattern matched.
+    let .Some(idx) = best_idx else { return .Miss }
+    resolve_target(pkg_dir, values.get(idx), best_capture, true, allow_bare)
+}
+
+/// is_active_condition reports whether `cond` is an enabled conditional-export key for the BloodJS CLI.
+priv fn is_active_condition(cond: str) -> bool {
+    cond == "import" || cond == "module" || cond == "default" || cond == "node" || cond == "browser"
+}
+
+/// resolve_target resolves an `exports` or `imports` target string, array fallback, or conditional object.
+priv fn resolve_target(pkg_dir: str, target: std.json.Value, capture: str, has_star: bool, allow_bare: bool) -> TargetMatch needs { std.sys.Fs } {
+    if has_star && has_dotdot_segment(capture) { return .Blocked }
+    match target {
+        .Null => .Blocked
+        .Str { value } => {
+            if value.starts_with("./") {
+                let replaced = if has_star { value.replace("*", capture) } else { value.clone() }
+                if has_dotdot_segment(replaced) { return .Blocked }
+                if resolve_confined_in_pkg(pkg_dir, replaced) is .Some(found) { .Found(found) } else { .Miss }
+            } else if value.starts_with("../") || value.starts_with("/") {
+                .Blocked
+            } else if allow_bare {
+                let replaced = if has_star { value.replace("*", capture) } else { value.clone() }
+                if resolve_bare_specifier(replaced, pkg_dir) is .Some(found) { .Found(found) } else { .Miss }
+            } else {
+                .Miss
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                match resolve_target(pkg_dir, items.get(i), capture, has_star, allow_bare) {
+                    .Found(found) => return .Found(found)
+                    .Blocked => return .Blocked
+                    .Miss => {}
+                }
+            }
+            .Miss
+        }
+        .Object { keys, values } => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                if !is_active_condition(keys.get(i)) { continue }
+                match resolve_target(pkg_dir, values.get(i), capture, has_star, allow_bare) {
+                    .Found(found) => return .Found(found)
+                    .Blocked => return .Blocked
+                    .Miss => {}
+                }
+            }
+            .Miss
+        }
+        _ => .Miss
+    }
+}

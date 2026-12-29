@@ -1,11 +1,57 @@
 /// Compact binary serialization of a compiled BloodJS [[Module]] for ahead-of-time embedding.
-/// Allows hybrid AOT packages to execute dynamic JavaScript functions from precompiled bytecode
-/// without linking or running the parser or compiler at runtime.
+/// Strips source-only `lines` offsets, deduplicates callee diagnostic names, packs compact `Proto`
+/// headers, and omits sequential inline-cache indices (reassigned monotonically on unpack) so
+/// hybrid AOT WebAssembly modules stay small without linking the parser or compiler at runtime.
 namespace js
 
-/// Serializes a compiled [[Module]] into a byte vector using Blood's `bind.Pack`.
+/// PACK_MAGIC identifies the compact AOT packed bytecode format (`"BJS2"`).
+priv const PACK_MAGIC: u32 = 0x3253_4A42u32
+
+/// strip_op_ic zeroes an instruction's inline-cache index so packed bytecode avoids encoding
+/// monotonically increasing 16- to 24-bit IC numbers; [[assign_op_ic]] restores dense indices.
+priv fn strip_op_ic(op: Op) -> Op {
+    match op {
+        .GetGlobal { name, .. } => .GetGlobal { name, ic: 0u32 }
+        .GetSlotProp { slot, name, .. } => .GetSlotProp { slot, name, ic: 0u32 }
+        .GetSlotMethod { slot, name, .. } => .GetSlotMethod { slot, name, ic: 0u32 }
+        .DefField { name, .. } => .DefField { name, ic: 0u32 }
+        .GetProp { name, .. } => .GetProp { name, ic: 0u32 }
+        .GetMethod { name, .. } => .GetMethod { name, ic: 0u32 }
+        .SetProp { name, .. } => .SetProp { name, ic: 0u32 }
+        .PutProp { name, .. } => .PutProp { name, ic: 0u32 }
+        _ => op
+    }
+}
+
+/// assign_op_ic assigns the next dense inline-cache slot when `op` carries one.
+priv fn assign_op_ic(op: Op, mut next_ic: u32) -> Op {
+    match op {
+        .GetGlobal { name, .. } => { let ic = next_ic; next_ic += 1u32; .GetGlobal { name, ic } }
+        .GetSlotProp { slot, name, .. } => { let ic = next_ic; next_ic += 1u32; .GetSlotProp { slot, name, ic } }
+        .GetSlotMethod { slot, name, .. } => { let ic = next_ic; next_ic += 1u32; .GetSlotMethod { slot, name, ic } }
+        .DefField { name, .. } => { let ic = next_ic; next_ic += 1u32; .DefField { name, ic } }
+        .GetProp { name, .. } => { let ic = next_ic; next_ic += 1u32; .GetProp { name, ic } }
+        .GetMethod { name, .. } => { let ic = next_ic; next_ic += 1u32; .GetMethod { name, ic } }
+        .SetProp { name, .. } => { let ic = next_ic; next_ic += 1u32; .SetProp { name, ic } }
+        .PutProp { name, .. } => { let ic = next_ic; next_ic += 1u32; .PutProp { name, ic } }
+        _ => op
+    }
+}
+
+/// intern_callee_name returns the deduplicated index of `name` in `pool` / `index`.
+priv fn intern_callee_name(name: str, mut pool: Vec<str>, mut index: Map<str, u32>) -> u32 {
+    if (try index.get(name)).ok() is .Some(id) { return id }
+    let id = pool.len().to_u32()
+    pool.push(name.clone())
+    index.insert(name.clone(), id)
+    id
+}
+
+/// Serializes a compiled [[Module]] into a compact byte vector for ahead-of-time embedding.
 pub fn pack_module(m: Module) -> Vec<u8> {
+    // Write format magic and module link/export/cell metadata.
     let out: Vec<u8> = []
+    bind.Pack.pack(PACK_MAGIC, mut out.items)
     bind.Pack.pack(m.links, mut out.items)
     bind.Pack.pack(m.exports.len().to_u32(), mut out.items)
     for ex in m.exports {
@@ -15,7 +61,53 @@ pub fn pack_module(m: Module) -> Vec<u8> {
     bind.Pack.pack(m.foreign, mut out.items)
     bind.Pack.pack(m.stars, mut out.items)
     bind.Pack.pack(m.cells, mut out.items)
-    bind.Pack.pack(m.protos, mut out.items)
+
+    // Deduplicate callee diagnostic names across all prototypes before writing the proto table.
+    let callee_pool: Vec<str> = []
+    let callee_map: Map<str, u32> = Map.new()
+    let proto_callees: Vec<Vec<(u32, u32)>> = Vec.with_capacity(m.protos.len())
+    for p in m.protos {
+        let entries: Vec<(u32, u32)> = Vec.with_capacity(p.callees.len())
+        let prev_at = 0u32
+        for c in p.callees {
+            let delta = c.at - prev_at
+            prev_at = c.at
+            let nid = intern_callee_name(c.name, mut callee_pool, mut callee_map)
+            entries.push((delta, nid))
+        }
+        proto_callees.push(move entries)
+    }
+    bind.Pack.pack(callee_pool, mut out.items)
+
+    // Pack each prototype with a 1-byte header flag, IC-stripped ops, delta-encoded callees, and no lines.
+    bind.Pack.pack(m.protos.len().to_u32(), mut out.items)
+    for pi in 0..m.protos.len() {
+        let p = m.protos[pi]
+        let flags = (if p.is_async { 1u8 } else { 0u8 })
+            | (if p.is_generator { 2u8 } else { 0u8 })
+            | (if p.implicit { 4u8 } else { 0u8 })
+            | (if p.rest is .Some(_) { 8u8 } else { 0u8 })
+            | (if p.arguments is .Some(_) { 16u8 } else { 0u8 })
+        bind.Pack.pack(p.kind, mut out.items)
+        bind.Pack.pack(flags, mut out.items)
+        bind.Pack.pack(p.name, mut out.items)
+        bind.Pack.pack(p.params, mut out.items)
+        bind.Pack.pack(p.length, mut out.items)
+        bind.Pack.pack(p.slots, mut out.items)
+        if p.rest is .Some(rs) { bind.Pack.pack(rs, mut out.items) }
+        if p.arguments is .Some(ag) { bind.Pack.pack(ag, mut out.items) }
+        bind.Pack.pack(p.captures, mut out.items)
+        bind.Pack.pack(p.ops.len().to_u32(), mut out.items)
+        for op in p.ops { bind.Pack.pack(strip_op_ic(op), mut out.items) }
+        let ces = proto_callees[pi]
+        bind.Pack.pack(ces.len().to_u32(), mut out.items)
+        for (delta, nid) in ces {
+            bind.Pack.pack(delta, mut out.items)
+            bind.Pack.pack(nid, mut out.items)
+        }
+    }
+
+    // Pack interned identifier names, heap constants, template sites, and entry index.
     bind.Pack.pack(m.names, mut out.items)
     bind.Pack.pack(m.consts.len().to_u32(), mut out.items)
     for c in m.consts {
@@ -31,14 +123,16 @@ pub fn pack_module(m: Module) -> Vec<u8> {
         }
     }
     bind.Pack.pack(m.templates, mut out.items)
-    bind.Pack.pack(m.ics, mut out.items)
     bind.Pack.pack(m.entry, mut out.items)
     out
 }
 
 /// Deserializes a [[Module]] previously written by [[pack_module]].
 pub fn unpack_module(bytes: [u8]) -> Module fails { std.Malformed, bind.TooLarge } {
+    // Validate magic header and unpack module link/export/cell metadata.
     let r = bind.reader_with_limit(bytes, bytes.len())?
+    let magic: u32 = bind.Pack.unpack(bytes, mut r)?
+    if magic != PACK_MAGIC { fail std.Malformed { at: 0 } }
     let links: Vec<str> = bind.Pack.unpack(bytes, mut r)?
     let exp_n: u32 = bind.Pack.unpack(bytes, mut r)?
     let exports: Vec<Export> = Vec.with_capacity(exp_n.to_u64())
@@ -50,7 +144,49 @@ pub fn unpack_module(bytes: [u8]) -> Module fails { std.Malformed, bind.TooLarge
     let foreign: Vec<(u32, str)> = bind.Pack.unpack(bytes, mut r)?
     let stars: Vec<u32> = bind.Pack.unpack(bytes, mut r)?
     let cells: u32 = bind.Pack.unpack(bytes, mut r)?
-    let protos: Vec<Proto> = bind.Pack.unpack(bytes, mut r)?
+    let callee_pool: Vec<str> = bind.Pack.unpack(bytes, mut r)?
+
+    // Unpack prototypes and reassign dense inline-cache indices monotonically.
+    let proto_n: u32 = bind.Pack.unpack(bytes, mut r)?
+    let protos: Vec<Proto> = Vec.with_capacity(proto_n.to_u64())
+    let next_ic = 0u32
+    for _ in 0..proto_n {
+        let kind: FuncKind = bind.Pack.unpack(bytes, mut r)?
+        let flags: u8 = bind.Pack.unpack(bytes, mut r)?
+        let is_async = (flags & 1u8) != 0u8
+        let is_generator = (flags & 2u8) != 0u8
+        let implicit = (flags & 4u8) != 0u8
+        let name: u32 = bind.Pack.unpack(bytes, mut r)?
+        let params: u32 = bind.Pack.unpack(bytes, mut r)?
+        let length: u32 = bind.Pack.unpack(bytes, mut r)?
+        let slots: u32 = bind.Pack.unpack(bytes, mut r)?
+        let rest: Option<u32> = if (flags & 8u8) != 0u8 { .Some(bind.Pack.unpack(bytes, mut r)?) } else { .None }
+        let arguments: Option<u32> = if (flags & 16u8) != 0u8 { .Some(bind.Pack.unpack(bytes, mut r)?) } else { .None }
+        let captures: Vec<u32> = bind.Pack.unpack(bytes, mut r)?
+        let op_n: u32 = bind.Pack.unpack(bytes, mut r)?
+        let ops: Vec<Op> = Vec.with_capacity(op_n.to_u64())
+        for _ in 0..op_n {
+            let raw_op: Op = bind.Pack.unpack(bytes, mut r)?
+            ops.push(assign_op_ic(raw_op, mut next_ic))
+        }
+        let ce_n: u32 = bind.Pack.unpack(bytes, mut r)?
+        let callees: Vec<Callee> = Vec.with_capacity(ce_n.to_u64())
+        let at = 0u32
+        for _ in 0..ce_n {
+            let delta: u32 = bind.Pack.unpack(bytes, mut r)?
+            let nid: u32 = bind.Pack.unpack(bytes, mut r)?
+            at += delta
+            let cname = if nid.to_u64() < callee_pool.len() { callee_pool[nid].clone() } else { "" }
+            callees.push(Callee { at, name: move cname })
+        }
+        protos.push(Proto {
+            unit: 0u32, name, kind, is_async, is_generator, params, length, slots
+            ops: move ops, captures: move captures, rest, arguments
+            lines: [], callees: move callees, implicit, pos: 0u32, end: 0u32
+        })
+    }
+
+    // Unpack identifier names, heap constants, template sites, and entry index.
     let names: Vec<str> = bind.Pack.unpack(bytes, mut r)?
     let const_n: u32 = bind.Pack.unpack(bytes, mut r)?
     let consts: Vec<Const> = Vec.with_capacity(const_n.to_u64())
@@ -66,7 +202,6 @@ pub fn unpack_module(bytes: [u8]) -> Module fails { std.Malformed, bind.TooLarge
         }
     }
     let templates: Vec<TemplateSite> = bind.Pack.unpack(bytes, mut r)?
-    let ics: u32 = bind.Pack.unpack(bytes, mut r)?
     let entry: u32 = bind.Pack.unpack(bytes, mut r)?
-    Module { links, exports, foreign, stars, cells, protos, names, consts, templates, ics, entry }
+    Module { links, exports, foreign, stars, cells, protos, names, consts, templates, ics: next_ic, entry }
 }

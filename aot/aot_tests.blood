@@ -796,3 +796,39 @@ export function event(size: number): Uint8Array {
     let has_simd = for b in out.bytes { if b == 0xFDu8 { break true } } else { false }
     std.test.assert_eq("emitted deterministic SIMD128 f64x2 ops", has_simd, true)
 }
+
+test "pack_module BJS2 compacts lines, deduplicates callees, and reassigns dense ICs" {
+    let src = r#"
+function mk(a, b) {
+    return { x: a.x + b.x, y: a.y + b.y };
+}
+function run() {
+    let acc = { x: 0, y: 0 };
+    for (let i = 0; i < 10; i++) {
+        acc = mk(acc, { x: i, y: i * 2 });
+    }
+    return acc.x * 1000 + acc.y;
+}
+run();
+"#
+    let module = compile_ts(src, MAX_NESTING.to_u64() * 8192, false) catch { e => {
+        std.test.assert_eq("compile_ts failed: ${e.message}", true, false)
+        return
+    } }
+    let packed = pack_module(module)
+    std.test.assert_eq("BJS2 packed non-empty", packed.len() > 0, true)
+    let unpacked_opt: Option<Module> = try unpack_module(packed)
+    let .Some(unpacked) = unpacked_opt else {
+        std.test.assert_eq("unpack_module failed", true, false)
+        return
+    }
+    // Verify stripped lines and dense IC reassignment preserve exact VM execution.
+    for p in unpacked.protos {
+        std.test.assert_eq("lines stripped in AOT pack", p.lines.len(), 0)
+    }
+    provide { Host.Null } {
+        let rt = AotRuntime.new(Limits { stress: true })
+        let res = rt.run_packed(packed)
+        std.test.assert_eq("unpacked BJS2 executes identically", res, .Returned("45090"))
+    }
+}

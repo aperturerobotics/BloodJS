@@ -28,6 +28,8 @@ priv struct AotCliArgs {
     priv pkg_name: Option<str> = .None
     /// is_module forces ES module parsing via `--module`.
     priv is_module: bool = false
+    /// bundle_ts resolves relative TS/JS imports while preserving TypeScript types (`--bundle`).
+    priv bundle_ts: bool = false
     /// emit_main controls whether Stage 1 emits `pub fn main()`.
     priv emit_main: bool = true
     /// script_export is an optional `--script-export` symbol override.
@@ -79,6 +81,7 @@ priv fn parse_aot_flag(mut parsed: AotCliArgs, args: [str], i: u64) -> Result<u6
     let a = args[i]
     if a == "--wasm-cdylib" { parsed.wasm_cdylib = true; return .Ok(1) }
     if a == "--module" { parsed.is_module = true; return .Ok(1) }
+    if a == "--bundle" { parsed.bundle_ts = true; return .Ok(1) }
     if a == "--no-main" { parsed.emit_main = false; return .Ok(1) }
     if a == "--debug" { parsed.build_cfg.release = false; return .Ok(1) }
     if a == "--release" { parsed.build_cfg.release = true; return .Ok(1) }
@@ -177,13 +180,29 @@ priv fn print_aot_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  bloodjs aot FILE [-o DIR|OUT.wasm] [--package PKG] [--wasm-cdylib] [--import-module MOD] [--export-prefix PFX]")
 }
 
+/// read_aot_source reads `args.input`, resolving relative TS/JS imports with preserved types when
+/// `--bundle` is set or the entry contains relative `./`/`../` imports.
+priv fn read_aot_source(args: AotCliArgs) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = std.sys.Fs.read_text(args.input) ?? {
+        std.sys.Stdio.eprintln("bloodjs: cannot read ${args.input}")
+        return .None
+    }
+    let wants_bundle = args.bundle_ts || raw.contains("from './") || raw.contains("from \"./")
+        || raw.contains("from '../") || raw.contains("from \"../")
+    if !wants_bundle { return .Some(raw) }
+    match js.bundle_ts_modules(args.input, |p| (try std.sys.Fs.read_text(p)).ok()) {
+        .Ok(bundled) => .Some(bundled)
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bloodjs: $msg")
+            .None
+        }
+    }
+}
+
 /// run_aot_blood runs Stage 1 only (JS/TS -> pure Blood package).
 priv fn run_aot_blood(args: AotCliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     // Read input source and construct Stage 1 emission options.
-    let source = std.sys.Fs.read_text(args.input) ?? {
-        std.sys.Stdio.eprintln("bloodjs: cannot read ${args.input}")
-        return 2
-    }
+    let .Some(source) = read_aot_source(args) else { return 2 }
     let is_mod = args.is_module || source.contains("export ") || source.contains("import ")
     let pkg_name = args.pkg_name ?? "aot_mod"
     let out_dir = args.out_path ?? "out"
@@ -208,10 +227,7 @@ priv fn run_aot_blood(args: AotCliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio 
 /// run_aot_legacy preserves `bloodjs aot <file> -o <dir> [--wasm-cdylib ...]`.
 priv fn run_aot_legacy(args: AotCliArgs, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     // Read input source and detect ES module syntax.
-    let source = std.sys.Fs.read_text(args.input) ?? {
-        std.sys.Stdio.eprintln("bloodjs: cannot read ${args.input}")
-        return 2
-    }
+    let .Some(source) = read_aot_source(args) else { return 2 }
     let is_mod = args.is_module || source.contains("export ") || source.contains("import ")
     let pkg_name = args.pkg_name ?? "aot_mod"
 

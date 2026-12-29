@@ -82,7 +82,26 @@ priv fn try_aot_call(mut vm: Vm, entry: u32, argc: u64) -> bool needs { Host } {
     let call_kind = ((entry >> 24u32) & 0xFu32).to_u8()
     let base = vm.stack.len() - argc
     let res = 0.0
-    if call_kind == 1u8 {
+    if call_kind == 2u8 {
+        if slot.to_u64() >= vm.aot_struct_specs.len() { return false }
+        let spec = vm.aot_struct_specs[slot]
+        if argc != spec.params.len() { return false }
+        let flat: Vec<f64> = []
+        for pi in 0..spec.params.len() {
+            let v = vm.stack[base + pi]
+            if spec.params[pi].keys.len() == 0 {
+                let .Num(n) = v else { return false }
+                flat.push(n)
+            } else {
+                let .Object(o) = v else { return false }
+                for k in spec.params[pi].keys {
+                    let .Some(.Num(n)) = find_data(vm, o, k) else { return false }
+                    flat.push(n)
+                }
+            }
+        }
+        res = Host.call_aot_f64s(spec.slot, flat)
+    } else if call_kind == 1u8 {
         if argc == 0u64 || argc > 3u64 { return false }
         let .Object(o) = vm.stack[base] else { return false }
         let row = vm.heap.objs.index(o)

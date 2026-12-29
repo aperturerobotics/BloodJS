@@ -275,6 +275,21 @@ pub fn AotRuntime.bind_aot(mut rt: AotRuntime, fn_name: str, slot: u32, argc: u3
     rt.bind_aot_kind(fn_name, slot, argc, ret_kind, 0u8)
 }
 
+/// Binds a unique non-capturing bytecode `Proto` named `fn_name` taking typed value-struct and/or scalar
+/// parameters to `Host.call_aot_f64s(slot, flat_f64s)`. Each element of `param_fields` is empty for a
+/// scalar `f64` parameter or lists the JS object's numeric property names in struct field order.
+pub fn AotRuntime.bind_aot_struct(mut rt: AotRuntime, fn_name: str, slot: u32, ret_kind: u8, param_fields: [Vec<str>]) -> bool {
+    let spec_idx = rt.vm.aot_struct_specs.len().to_u32()
+    let params: Vec<AotStructParam> = []
+    for fields in param_fields {
+        let keys: Vec<Key> = []
+        for fname in fields { keys.push(name(mut rt.vm.heap, fname)) }
+        params.push(AotStructParam { keys: move keys })
+    }
+    rt.vm.aot_struct_specs.push(AotStructSpec { slot, params: move params })
+    rt.bind_aot_kind(fn_name, spec_idx, param_fields.len().to_u32(), ret_kind, 2u8)
+}
+
 /// Invokes a global JS function named `fn_name` with `args` inside the live precompiled VM.
 /// Caller should bracket calls with `root_mark`/`root_release` to release the returned value's root.
 pub fn AotRuntime.call_global(mut rt: AotRuntime, fn_name: str, args: [Value]) -> Option<Value> needs { Host } {

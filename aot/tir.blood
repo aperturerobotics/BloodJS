@@ -942,21 +942,33 @@ priv fn expr_uses_bytes_param(ast: Ast, eid: ExprId, pname: str) -> bool {
     }
 }
 
-/// Returns indices of functions in `m.funcs` that are pure-scalar (`f64`/`i32`/`bool`) or zero-copy
-/// `Uint8Array`-first (`(Uint8Array, f64?, f64?) -> f64|i32|bool`), have zero dynamic fallbacks, and
-/// call only other eligible native functions.
+/// Returns whether `ty` is an all-`f64` `@derive(Copy)` value struct (e.g. `Vec3 { x, y, z }`).
+pub fn is_f64_copy_struct(m: TirModule, ty: TirTypeId) -> bool {
+    let .Struct(sid) = m.types[ty.at] else { return false }
+    let s = m.structs[sid]
+    if !s.is_copy || s.fields.len() == 0 { return false }
+    for f in s.fields { if f.ty != T_F64 { return false } }
+    true
+}
+
+/// Returns indices of functions in `m.funcs` that are pure-scalar (`f64`/`i32`/`bool`), zero-copy
+/// `Uint8Array`-first (`(Uint8Array, f64?, f64?) -> f64|i32|bool`), or typed all-`f64` `Copy` struct
+/// functions (`(Vec3, Vec3) -> f64`), have zero dynamic fallbacks, and call only eligible native functions.
 pub fn hybrid_native_funcs(m: TirModule) -> Vec<u32> {
     let ok: Vec<bool> = []
     for f in m.funcs {
         let is_bytes0 = f.params.len() > 0 && f.params.len() <= 3 && f.params[0].ty == T_BYTES
+        let has_struct = false
+        for p in f.params { if is_f64_copy_struct(m, p.ty) { has_struct = true } }
         let good = f.dyn_count == 0u32 && !f.has_complex_params && f.owner_struct is .None && f.export_name is .None
-            && f.params.len() <= 4 && f.body.len() > 0
+            && f.params.len() <= 4 && f.body.len() > 0 && !(is_bytes0 && has_struct)
             && (f.ret == T_F64 || f.ret == T_I32 || f.ret == T_BOOL)
             && (f.body[f.body.len() - 1] is .Return(.Some(_)))
         if good {
             for pi in 0..f.params.len() {
                 let p = f.params[pi]
                 if pi == 0 && is_bytes0 { continue }
+                if is_f64_copy_struct(m, p.ty) && !p.is_mut { continue }
                 if p.is_mut || !(p.ty == T_F64 || p.ty == T_I32) { good = false }
             }
         }
@@ -983,7 +995,7 @@ priv fn stmts_pure_native(m: TirModule, stmts: [TirStmt], ok: [bool], ret_ty: Ti
     for st in stmts {
         let good = match st {
             .Empty | .Break | .Continue => true
-            .Let { ty, init, .. } => (ty == T_F64 || ty == T_I32 || ty == T_BOOL) && expr_pure_native(m, init, ok)
+            .Let { ty, init, .. } => (ty == T_F64 || ty == T_I32 || ty == T_BOOL || is_f64_copy_struct(m, ty)) && expr_pure_native(m, init, ok)
             .Expr(e) => expr_pure_native(m, e, ok)
             .Return(opt) => if opt is .Some(e) { m.exprs[e.at].ty == ret_ty && expr_pure_native(m, e, ok) } else { false }
             .Block(list) | .Multi(list) => stmts_pure_native(m, list, ok, ret_ty)
@@ -1004,9 +1016,15 @@ priv fn stmts_pure_native(m: TirModule, stmts: [TirStmt], ok: [bool], ret_ty: Ti
 
 priv fn expr_pure_native(m: TirModule, eid: TirExprId, ok: [bool]) -> bool {
     let e = m.exprs[eid.at]
-    if !(e.ty == T_F64 || e.ty == T_I32 || e.ty == T_BOOL) { return false }
+    if !(e.ty == T_F64 || e.ty == T_I32 || e.ty == T_BOOL || is_f64_copy_struct(m, e.ty)) { return false }
     match e.kind {
         .Num(_) | .Int(_) | .Bool(_) | .Var(_) => true
+        .FieldGet { obj, .. } => is_f64_copy_struct(m, m.exprs[obj.at].ty) && expr_pure_native(m, obj, ok)
+        .NewStruct { fields, .. } => {
+            if !is_f64_copy_struct(m, e.ty) { return false }
+            for fi in fields { if !expr_pure_native(m, fi.value, ok) { return false } }
+            true
+        }
         .Unary { op, arg } => (op is .Neg | .Plus | .Not | .BitNot) && expr_pure_native(m, arg, ok)
         .Update { arg, .. } => (m.exprs[arg.at].kind is .Var(_)) && expr_pure_native(m, arg, ok)
         .Binary { op, left, right } => {

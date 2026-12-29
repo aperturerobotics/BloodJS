@@ -1,0 +1,184 @@
+/// TypeScript-preserving multi-file ES module bundler for ahead-of-time compilation.
+/// Resolves local relative `import`/`export ... from` graphs in topological order while keeping
+/// all TypeScript `interface`, `type`, `class`, parameter, return, and field annotations intact.
+namespace js
+
+/// One resolved source file in a multi-file TypeScript/JavaScript bundle.
+pub struct BundleFile {
+    /// Canonical relative or absolute path of the file.
+    pub path: str
+    /// Source text of the file.
+    pub source: str
+}
+
+/// Bundles `entry_path` and its local relative imports (supplied via `load(path) -> Option<str>`)
+/// into a single TypeScript source string with all type annotations preserved.
+pub fn bundle_ts_modules(entry_path: str, load: |str| -> Option<str>) -> Result<str, str> {
+    let visited: Map<str, bool> = Map.new()
+    let order: Vec<BundleFile> = []
+    bundle_visit(entry_path, load, mut visited, mut order)?
+    let out: Vec<str> = []
+    for i in 0..order.len() {
+        let is_entry = i + 1 == order.len()
+        let cleaned = strip_module_edges(order[i].source, is_entry)
+        out.push("// --- ${order[i].path} ---")
+        out.push(cleaned)
+    }
+    .Ok(join_bundle_lines(out))
+}
+
+/// Recursively visits `path` and its relative imports, appending files in post-order (leaves first).
+priv fn bundle_visit(path: str, load: |str| -> Option<str>, mut visited: Map<str, bool>, mut order: Vec<BundleFile>) -> Result<(), str> {
+    if visited.get_view_str(path) is .Some(_) { return .Ok(()) }
+    let .Some(src) = load(path) else { return .Err("bundle: cannot load module '$path'") }
+    visited.insert(path.clone(), true)
+    let dir = path_dir(path)
+    let specs = extract_relative_specifiers(src)
+    for sp in specs {
+        let target = resolve_relative_ts(dir, sp, load)
+            ?? return .Err("bundle: cannot resolve '$sp' from '$path'")
+        bundle_visit(target, load, mut visited, mut order)?
+    }
+    order.push(BundleFile { path: path.clone(), source: move src })
+    .Ok(())
+}
+
+/// Resolves relative specifier `spec` from `dir`, mapping `.js`/`.mjs` to `.ts`/`.tsx` when present.
+priv fn resolve_relative_ts(dir: str, spec: str, load: |str| -> Option<str>) -> Option<str> {
+    let base = normalize_path(if dir.len() == 0 { spec.clone() } else { "$dir/$spec" })
+    let candidates: Vec<str> = []
+    if base.ends_with(".js") {
+        let stem = base[0..base.len() - 3]
+        candidates.push("$stem.ts")
+        candidates.push("$stem.tsx")
+        candidates.push(base.clone())
+    } else if base.ends_with(".mjs") {
+        let stem = base[0..base.len() - 4]
+        candidates.push("$stem.mts")
+        candidates.push(base.clone())
+    } else if base.ends_with(".ts") || base.ends_with(".tsx") || base.ends_with(".mts") {
+        candidates.push(base.clone())
+    } else {
+        candidates.push("$base.ts")
+        candidates.push("$base.tsx")
+        candidates.push("$base.js")
+        candidates.push("$base/index.ts")
+        candidates.push("$base/index.js")
+    }
+    for c in candidates {
+        if load(c) is .Some(_) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Extracts relative module specifiers (`./...` or `../...`) from `import` / `export ... from` lines.
+priv fn extract_relative_specifiers(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in src.split("\n") {
+        let line = raw.trim()
+        let is_imp = line.starts_with("import ") || line.starts_with("import{")
+            || (line.starts_with("export ") && line.contains(" from "))
+        if !is_imp { continue }
+        if extract_quoted_from(line) is .Some(spec) {
+            if spec.starts_with("./") || spec.starts_with("../") {
+                out.push(spec)
+            }
+        }
+    }
+    out
+}
+
+/// Extracts the string literal following `from` (or bare `import '...'`) on one line.
+priv fn extract_quoted_from(line: str) -> Option<str> {
+    let b: [u8] = line
+    let n = b.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let q = b[i]
+        if q == '\'' || q == '"' {
+            let end = i
+            while i > 0 {
+                i -= 1
+                if b[i] == q {
+                    return .Some(line[i + 1..end].clone())
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Strips relative `import` lines and internal `export` prefixes while preserving all TypeScript types
+/// and entry-module `export function` WASM exports.
+priv fn strip_module_edges(src: str, is_entry: bool) -> str {
+    let out: Vec<str> = []
+    for raw in src.split("\n") {
+        let line = raw.trim()
+        if (line.starts_with("import ") || line.starts_with("import{")) && extract_quoted_from(line) is .Some(sp) {
+            if sp.starts_with("./") || sp.starts_with("../") { continue }
+        }
+        if line.starts_with("export ") && line.contains(" from ") && extract_quoted_from(line) is .Some(sp) {
+            if sp.starts_with("./") || sp.starts_with("../") { continue }
+        }
+        if !is_entry && line.starts_with("export ") {
+            let rest = line[7..line.len()]
+            if rest.starts_with("default ") {
+                out.push(rest[8..rest.len()].clone())
+            } else if rest.starts_with("{") {
+                continue
+            } else {
+                out.push(rest.clone())
+            }
+        } else {
+            out.push(raw.clone())
+        }
+    }
+    join_bundle_lines(out)
+}
+
+/// Returns the parent directory of `path` (or `""` if bare filename).
+priv fn path_dir(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' { return path[0..i].clone() }
+    }
+    ""
+}
+
+/// Normalizes `.` and `..` segments in a slash-separated path.
+priv fn normalize_path(path: str) -> str {
+    let abs = path.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                let _ = parts.try_pop()
+            } else if !abs {
+                parts.push("..")
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    let joined = ""
+    for i in 0..parts.len() {
+        if i > 0 { joined = "$joined/" }
+        joined = "$joined${parts[i]}"
+    }
+    if abs { "/$joined" } else { joined }
+}
+
+/// Joins `lines` with `\n`.
+priv fn join_bundle_lines(lines: [str]) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out = "$out\n" }
+        out = "$out${lines[i]}"
+    }
+    out
+}

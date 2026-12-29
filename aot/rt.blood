@@ -191,23 +191,37 @@ pub fn AotRuntime.new_bytes(mut rt: AotRuntime, data: [u8]) -> Value {
 
 /// Extracts raw bytes from a JS `Uint8Array` (or any `TypedArray` view) without JSON encoding.
 pub fn AotRuntime.read_bytes(rt: AotRuntime, v: Value) -> Option<Vec<u8>> {
-    let .Object(o) = v else { return .None }
+    let out: Vec<u8> = []
+    if rt.read_bytes_into(v, mut out) { .Some(out) } else { .None }
+}
+
+/// Copies raw bytes from a JS `Uint8Array` (or any `TypedArray` view) into `out`, reusing its capacity.
+pub fn AotRuntime.read_bytes_into(rt: AotRuntime, v: Value, mut out: Vec<u8>) -> bool {
+    out.clear()
+    let .Object(o) = v else { return false }
     let row = rt.vm.heap.objs.index(o)
-    let .TypedArray(vi) = rt.vm.heap.objs.slots[row].value.kind else { return .None }
+    let .TypedArray(vi) = rt.vm.heap.objs.slots[row].value.kind else { return false }
     let view = rt.vm.heap.views.rows[vi]
     let n = view_len(rt.vm.heap, view)
     let buf_row = rt.vm.heap.buffers.rows[view.row]
     let start = view.from
     let end = start + n * elem_size(view.elem)
-    if end > buf_row.bytes.len() { return .None }
-    .Some(buf_row.bytes[start..end].to_vec())
+    if end > buf_row.bytes.len() { return false }
+    for b in buf_row.bytes[start..end] { out.push(b) }
+    true
 }
 
-/// Invokes a global JS function named `fn_name` with `args` inside the live precompiled VM.
-pub fn AotRuntime.call_global(mut rt: AotRuntime, fn_name: str, args: [Value]) -> Option<Value> needs { Host } {
+/// Looks up a global JS property `fn_name` once (e.g. during reactor initialization) and roots it.
+pub fn AotRuntime.lookup_global(mut rt: AotRuntime, fn_name: str) -> Value needs { Host } {
     let key = name(mut rt.vm.heap, fn_name)
     let g = rt.vm.realm.global
-    let f = (try get(mut rt.vm, rt.code, .Object(g), g, key)).ok() ?? return .None
+    let f = (try get(mut rt.vm, rt.code, .Object(g), g, key)).ok() ?? .Undefined
+    hold(mut rt.vm, f)
+    f
+}
+
+/// Invokes a pre-resolved JS callable `f` with `args`. Caller owns GC rooting via `root_mark`/`root_release`.
+pub fn AotRuntime.call_value(mut rt: AotRuntime, f: Value, args: [Value]) -> Option<Value> needs { Host } {
     let mark = rt.root_mark()
     hold(mut rt.vm, f)
     for a in args { hold(mut rt.vm, a) }
@@ -218,4 +232,13 @@ pub fn AotRuntime.call_global(mut rt: AotRuntime, fn_name: str, args: [Value]) -
         rt.collect_if_stress()
     }
     out
+}
+
+/// Invokes a global JS function named `fn_name` with `args` inside the live precompiled VM.
+/// Caller should bracket calls with `root_mark`/`root_release` to release the returned value's root.
+pub fn AotRuntime.call_global(mut rt: AotRuntime, fn_name: str, args: [Value]) -> Option<Value> needs { Host } {
+    let key = name(mut rt.vm.heap, fn_name)
+    let g = rt.vm.realm.global
+    let f = (try get(mut rt.vm, rt.code, .Object(g), g, key)).ok() ?? return .None
+    rt.call_value(f, args)
 }

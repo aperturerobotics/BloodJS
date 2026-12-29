@@ -868,6 +868,11 @@ pub fn emit_hybrid_blood(m: TirModule, packed: [u8], opts: EmitOptions) -> str {
         lines.push("priv struct ReactorState {")
         lines.push("    rt: js.AotRuntime")
         lines.push("    reply: Vec<u8>")
+        for f in m.funcs {
+            if f.export_name is .Some(en) {
+                lines.push("    fn_$en: js.Value")
+            }
+        }
         lines.push("}")
         lines.push("")
         lines.push("priv shareable extern service ReactorBridge {")
@@ -931,7 +936,14 @@ pub fn emit_hybrid_blood(m: TirModule, packed: [u8], opts: EmitOptions) -> str {
         lines.push("    provide { ReactorHost } {")
         lines.push("        let _ = rt.run_packed(bytecode())")
         lines.push("    }")
-        lines.push("    let nh = std.hot.box_new<ReactorState>(ReactorState { rt: move rt, reply: [] })")
+        let init_fields: Vec<str> = ["rt: move rt", "reply: []"]
+        for f in m.funcs {
+            if f.export_name is .Some(en) {
+                lines.push("    let fn_$en = provide { ReactorHost } { rt.lookup_global(\"$en\") }")
+                init_fields.push("fn_$en")
+            }
+        }
+        lines.push("    let nh = std.hot.box_new<ReactorState>(ReactorState { ${join_strs(init_fields, ", ")} })")
         lines.push("    ReactorBridge.reactor_set(nh)")
         lines.push("    nh")
         lines.push("}")
@@ -950,10 +962,16 @@ pub fn emit_hybrid_blood(m: TirModule, packed: [u8], opts: EmitOptions) -> str {
                 lines.push("        let h = ensure_reactor()")
                 lines.push("        let .Some(s) = std.hot.try_box_take<ReactorState>(h) else { return 0u64 }")
                 lines.push("        defer { std.hot.box_put<ReactorState>(h, move s) }")
+                lines.push("        let mark = s.rt.root_mark()")
                 lines.push("        provide { ReactorHost } {")
-                lines.push("            let res = s.rt.call_global(\"$en\", [.Num(size.to_f64())])")
-                lines.push("            s.reply = if res is .Some(rv) { s.rt.read_bytes(rv) ?? [] } else { [] }")
+                lines.push("            let res = s.rt.call_value(s.fn_$en, [.Num(size.to_f64())])")
+                lines.push("            if res is .Some(rv) {")
+                lines.push("                if !s.rt.read_bytes_into(rv, mut s.reply) { s.reply.clear() }")
+                lines.push("            } else {")
+                lines.push("                s.reply.clear()")
+                lines.push("            }")
                 lines.push("        }")
+                lines.push("        s.rt.root_release(mark)")
                 lines.push("        let n = s.reply.len().to_u32()")
                 lines.push("        if n == 0u32 { return 0u64 }")
                 lines.push("        let addr = ReactorBridge.bytes_addr(s.reply)")

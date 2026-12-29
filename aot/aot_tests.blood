@@ -267,3 +267,38 @@ export function on_msg(size: number): Uint8Array {
         std.test.assert_eq("byte 3", bytes[3], 14u8)
     }
 }
+
+test "AotRuntime repeated reactor calls leak zero GC roots under Limits.stress" {
+    let src = r#"
+export function tick(n: number): Uint8Array {
+    const out = new Uint8Array(8);
+    out[0] = n & 255;
+    return out;
+}
+"#
+    let module = compile_ts(src, MAX_NESTING.to_u64() * 8192, true) catch { e => {
+        std.test.assert_eq("compile_ts failed: ${e.message}", true, false)
+        return
+    } }
+    let packed = pack_module(module)
+    provide { Host.Null } {
+        let rt = AotRuntime.new(Limits { stress: true })
+        let _ = rt.run_packed(packed)
+        let f = rt.lookup_global("tick")
+        let base_roots = rt.root_mark()
+        let buf: Vec<u8> = []
+        for i in 0..200 {
+            let mark = rt.root_mark()
+            let res = rt.call_value(f, [.Num(i.to_f64())])
+            if res is .Some(rv) {
+                let ok = rt.read_bytes_into(rv, mut buf)
+                std.test.assert_eq("read_bytes_into ok", ok, true)
+                std.test.assert_eq("buf[0] matches i", buf[0], (i & 255).to_u8())
+            } else {
+                std.test.assert_eq("call_value returned value", true, false)
+            }
+            rt.root_release(mark)
+        }
+        std.test.assert_eq("zero leaked GC roots after 200 calls", rt.root_mark(), base_roots)
+    }
+}

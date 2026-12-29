@@ -214,6 +214,7 @@ priv fn run_job(mut vm: Vm, code: Code, j: Job) needs { Host } fails { Fault } {
             }
         }
         .Run(f) => { let _ = call(mut vm, code, f, .Undefined, [])? }
+        .Interval { id, callback, delay_ms } => run_interval_job(mut vm, code, id, callback, delay_ms)?
         .Adopt { to, from, then } => {
             let _ = hold_obj(mut vm, to)
             let _ = hold_obj(mut vm, from)

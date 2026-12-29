@@ -55,10 +55,13 @@ pub fn Session.define(mut s: Session, name: str, length: u8) { define_global(mut
 /// As [[Session.define]], for a function that gives a promise. Its calls go to [[Host.start]].
 pub fn Session.define_async(mut s: Session, name: str, length: u8) { define_global(mut s.vm, name, length, .HostStart) }
 
-/// Gives the session `setTimeout` and `clearTimeout`, which go to [[Host.set_timer]] and [[Host.clear_timer]].
+/// Gives the session `setTimeout`, `clearTimeout`, `setInterval`, and `clearInterval`, backed by
+/// [[Host.set_timer]] and [[Host.clear_timer]].
 pub fn Session.define_timers(mut s: Session) {
     define_global(mut s.vm, "setTimeout", 1, .SetTimeout)
     define_global(mut s.vm, "clearTimeout", 1, .ClearTimeout)
+    define_global(mut s.vm, "setInterval", 1, .SetInterval)
+    define_global(mut s.vm, "clearInterval", 1, .ClearInterval)
 }
 
 /// Gives the session `fetch`, which goes to [[Host.fetch]].
@@ -146,6 +149,7 @@ priv fn rest(mut vm: Vm, waits: bool) {
     vm.roots.clear()
     vm.visiting.clear()
     vm.jobs.clear()
+    drop_unarmed_intervals(mut vm)
     vm.imports.clear()
     if !waits {
         vm.staged.clear()

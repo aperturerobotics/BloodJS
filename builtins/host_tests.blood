@@ -199,12 +199,113 @@ test "fetch asks the host" {
     ])
 }
 
+test "intervals recur, self-clear, cross-clear, clamp delays, and survive snapshots" {
+    // Recurring ticks with bound arguments and self-clearing on the third tick.
+    let tick_src = """
+        const log = [];
+        const id = setInterval((tag, n) => {
+            log.push([tag, n, log.length]);
+            if (log.length === 3) clearInterval(id);
+        }, 25, 'k', 7);
+        typeof id
+    """
+    steps([
+        (.Run(tick_src), r#""number""#)
+        (.Give([(1, .Nothing)]), "null"), (.Run("log"), r#"[["k",7,0]]"#)
+        (.Give([(1, .Nothing)]), "null"), (.Run("log"), r#"[["k",7,0],["k",7,1]]"#)
+        (.Give([(1, .Nothing)]), "null"), (.Run("log"), r#"[["k",7,0],["k",7,1],["k",7,2]]"#)
+        (.Give([(1, .Nothing)]), "null"), (.Run("log.length"), "3")
+    ], ["1 timer 25.0", "1 timer 25.0", "1 timer 25.0"])
+
+    // Delay clamping for NaN, negative, omitted, and huge delays plus safe no-op clearInterval calls.
+    let clamp = """
+        const a = setInterval(() => {}, NaN);
+        const b = setInterval(() => {}, -10);
+        const c = setInterval(() => {});
+        const d = setInterval(() => {}, 1e99);
+        clearInterval(a); clearInterval(a); clearInterval(b); clearInterval(c); clearInterval(d);
+        clearInterval('?'); clearInterval(999); clearInterval(1.5); clearInterval(undefined);
+        0
+    """
+    steps([
+        (.Run(clamp), "0")
+        (.Run("setInterval(123)"), "threw TypeError: setInterval expects a function callback.")
+    ], [
+        "1 timer 0.0", "2 timer 0.0", "3 timer 0.0", "4 timer 2147483647.0"
+        "1 clear", "2 clear", "3 clear", "4 clear"
+    ])
+
+    // Cross-clearing between clearTimeout/setInterval and clearInterval/setTimeout, leaving Promise IDs untouched.
+    let cross = """
+        const out = [];
+        const p = read('keep');
+        const t = setTimeout(() => out.push('t'), 10);
+        const iv = setInterval(() => out.push('iv'), 20);
+        clearInterval(t); clearTimeout(iv); clearInterval(1); clearTimeout(1);
+        0
+    """
+    steps([
+        (.Run(cross), "0")
+        (.Give([(2, .Nothing), (3, .Nothing)]), "null")
+        (.Run("out"), "[]")
+        (.Give([(1, .Json("\"ok\""))]), "null")
+        (.Run("await p"), r#""ok""#)
+    ], [r#"1 read["keep"]"#, "2 timer 10.0", "3 timer 20.0", "2 clear", "3 clear"])
+
+    // An earlier callback clearing a later interval in the same resume batch prevents it from firing or re-arming.
+    let batch = """
+        const out = [];
+        let iv;
+        setTimeout(() => { out.push('t'); clearInterval(iv) }, 5);
+        iv = setInterval(() => out.push('iv'), 5);
+        0
+    """
+    steps([
+        (.Run(batch), "0")
+        (.Give([(1, .Nothing), (2, .Nothing)]), "null")
+        (.Run("out"), r#"["t"]"#)
+    ], ["1 timer 5.0", "2 timer 5.0"])
+}
+
+test "interval callback errors and halts leave no zombie waiters" {
+    let asked: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let s = io_session()
+    provide { LaterHost(asked) } {
+        // Throwing inside an interval callback removes its waiter without rescheduling and keeps other timers working.
+        let throw_src = "var ran = 0; setInterval(() => { throw new Error('boom') }, 10); setTimeout(() => { ran++ }, 10); 0"
+        assert s.eval(throw_src, Limits {}) == .Returned("0")
+        assert s.pending() == [1, 2]
+        assert ending_text(s.resume([(1, .Nothing)], Limits {})) == "threw Error: boom"
+        assert s.pending() == [2]
+        assert s.resume([(2, .Nothing)], Limits {}) == .Returned("null")
+        assert s.pending() == []
+        assert ending_text(s.eval("ran", Limits {})) == "1"
+
+        // Halting mid-batch cleans up both the halted interval and any unarmed sibling interval whose job was dropped.
+        assert s.eval("setInterval(() => { while (true) {} }, 10); setInterval(() => {}, 10); 0", Limits {}) == .Returned("0")
+        assert s.pending() == [3, 4]
+        assert s.resume([(3, .Nothing), (4, .Nothing)], Limits { steps: .Some(5000) }) == .Halted(.Steps)
+        assert s.pending() == []
+
+        // Waiter table remains healthy after throw and halt cleanup.
+        assert s.eval("var ok = 0; const id = setInterval(() => { ok++; clearInterval(id) }, 15); 0", Limits {}) == .Returned("0")
+        assert s.pending() == [5]
+        assert s.resume([(5, .Nothing)], Limits {}) == .Returned("null")
+        assert s.pending() == []
+        assert ending_text(s.eval("ok", Limits {})) == "1"
+    }
+    let calls = std.sync.Channel.into_vec(move asked)
+    assert calls == ["1 timer 10.0", "2 timer 10.0", "3 timer 10.0", "4 timer 10.0", "5 timer 15.0"]
+}
+
 test "a host that offers nothing refuses" {
     let s = Session.new()
-    assert turn(mut s, "[typeof setTimeout, typeof clearTimeout, typeof fetch]", Limits {}) == r#"["undefined","undefined","undefined"]"#
+    let absent = "[typeof setTimeout, typeof clearTimeout, typeof setInterval, typeof clearInterval, typeof fetch]"
+    assert turn(mut s, absent, Limits {}) == r#"["undefined","undefined","undefined","undefined","undefined"]"#
     let t = io_session()
     assert turn(mut t, "await read()", Limits {}) == "threw Error: This host has no function 'read'."
     assert turn(mut t, "setTimeout(() => {}, 1)", Limits {}) == "threw Error: This host has no timers."
+    assert turn(mut t, "setInterval(() => {}, 1)", Limits {}) == "threw Error: This host has no timers."
     assert turn(mut t, "await fetch('https://a.example')", Limits {}) == "threw TypeError: This host has no network."
     assert t.pending() == []
 }

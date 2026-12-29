@@ -42,7 +42,7 @@ pub enum Native {
     EncodeUriComponent, ErrorCaptureStackTrace, ErrorConstructor, ErrorIsError, ErrorToString, Eval
     FinallyDone, FromAsyncStep, FunctionApply, FunctionBind, FunctionCall, FunctionConstructor, AsyncFunctionConstructor, GeneratorFunctionConstructor, AsyncGeneratorFunctionConstructor, FunctionHasInstance
     FunctionToString, GeneratorNext, GeneratorReturn, GeneratorThrow, GlobalIsFinite, GlobalIsNaN
-    HelperReturn, HostBytesCall, HostCall, HostStart, SetTimeout, ClearTimeout, Fetch, ModuleValue, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
+    HelperReturn, HostBytesCall, HostCall, HostStart, SetTimeout, ClearTimeout, SetInterval, ClearInterval, Fetch, ModuleValue, IteratorConstructor, IteratorDispose, IteratorDrop, IteratorEvery, IteratorFilter, IteratorFind
     IteratorConcat, IteratorFlatMap, IteratorForEach, IteratorFrom, IteratorMap, IteratorNext, IteratorReduce
     IteratorSome, IteratorTake, IteratorToArray, JsonIsRawJson, JsonParse, JsonRawJson, JsonStringify, MapClearAll
     MapConstructor, MapDelete, MapEntries, MapForEach, MapGet, MapGetOrInsert, MapGetOrInsertComputed, MapGroupBy, MapHas, MapKeys, MapSet
@@ -369,6 +369,8 @@ priv fn call_native(mut vm: Vm, code: Code, n: Native, a: Args) -> Value needs {
         .HostStart => host_start(mut vm, code, a)?
         .SetTimeout => set_timeout(mut vm, code, a)?
         .ClearTimeout => clear_timeout(mut vm, a)
+        .SetInterval => set_interval(mut vm, code, a)?
+        .ClearInterval => clear_interval(mut vm, a)
         .Fetch => fetch(mut vm, code, a)?
         .ModuleValue => module_value(mut vm, code, a)?
         .IteratorConstructor => iterator_constructor(mut vm, code, a)?

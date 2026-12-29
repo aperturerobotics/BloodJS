@@ -198,6 +198,8 @@ priv enum Job {
     Adopt { to: ObjId, from: ObjId, then: Value }
     /// Calls a `queueMicrotask` callback.
     Run(Value)
+    /// Fires recurring interval `id` and reschedules it if still active after its callback returns.
+    Interval { id: u64, callback: ObjId, delay_ms: f64 }
 }
 
 /// A JavaScript machine: one heap, one set of globals, and one program or the turns of one session.
@@ -286,8 +288,10 @@ priv enum Turn {
 @derive(Copy, bind.Pack)
 priv enum Waiter {
     Promise(ObjId)
-    /// The function a timer calls.
+    /// The function a one-shot timer calls.
     Timer(ObjId)
+    /// Interval holds a recurring callback, its clamped millisecond delay, and whether the host holds a live timer.
+    Interval { callback: ObjId, delay_ms: f64, armed: bool }
 }
 
 /// About how many bytes a pending call takes.
@@ -983,7 +987,10 @@ priv fn collect(mut vm: Vm, code: Code) {
     for x in vm.modules { mark_module(mut vm.heap, mut m, x) }
     for x in vm.imports { mark_obj(mut vm.heap, mut m, x.promise) }
     vm.pending.for_each { (_id: u64, w: Waiter) -> () =>
-        match w { .Promise(o) | .Timer(o) => mark_obj(mut vm.heap, mut m, o) }
+        match w {
+            .Promise(o) | .Timer(o) => mark_obj(mut vm.heap, mut m, o)
+            .Interval { callback, .. } => mark_obj(mut vm.heap, mut m, callback)
+        }
     }
     for i in vm.heap.pending_finalizer_head..vm.heap.pending_finalizers.len() {
         if !vm.heap.pending_finalizers[i].live { continue }
@@ -1051,5 +1058,6 @@ priv fn mark_job(mut h: Heap, mut m: Marker, j: Job) {
             mark(mut h, mut m, then)
         }
         .Run(f) => mark(mut h, mut m, f)
+        .Interval { callback, .. } => mark_obj(mut h, mut m, callback)
     }
 }

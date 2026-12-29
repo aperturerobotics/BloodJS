@@ -141,6 +141,9 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
         } else if a == "--typescript" {
             typescript = true
             i += 1
+        } else if a == "--allow-eval" {
+            limits.allow_eval = true
+            i += 1
         } else if a == "--wasm-cdylib" {
             wasm_cdylib = true
             i += 1
@@ -208,7 +211,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
         code
     } else {
         if file == "" {
-            std.sys.Stdio.eprintln("usage: bloodjs [--case] [--steps N] [--memory N] [--timeout MS] [--typescript] (-e CODE | FILE)")
+            std.sys.Stdio.eprintln("usage: bloodjs [--case] [--allow-eval] [--steps N] [--memory N] [--timeout MS] [--typescript] (-e CODE | FILE)")
             return 2
         }
         let abs_file = (try std.sys.Fs.resolve(file)).ok() ?? file.clone()
@@ -312,6 +315,7 @@ priv fn turn_limits(base: js.Limits, deadline_ns: Option<u64>) -> js.Limits need
         steps: base.steps, memory: base.memory, objects: base.objects, strings: base.strings
         array: base.array, timeout: rem_ms, stack: base.stack, stress: base.stress
         function_constructors: base.function_constructors, typescript: base.typescript
+        allow_eval: base.allow_eval
     }
 }
 

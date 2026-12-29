@@ -99,10 +99,61 @@ priv fn sorted_ids(pending: Map<u64, Waiter>) -> Vec<u64> {
 /// Gives what waits for call `id` the host's reply.
 priv fn take_reply(mut vm: Vm, code: Code, id: u64, move reply: Reply) needs { Host } fails { Fault } {
     if reply is .Later { return }
-    let .Some(w) = vm.pending.remove(id) else { return }
+    let .Some(w) = vm.pending.get_cloned(id) else { return }
     match w {
-        .Timer(f) => add_job(mut vm, .Run(.Object(f)))
-        .Promise(p) => settle_reply(mut vm, code, p, move reply)?
+        .Timer(f) => {
+            let _ = vm.pending.remove(id)
+            add_job(mut vm, .Run(.Object(f)))
+        }
+        .Interval { callback, delay_ms, armed } => {
+            if !armed { return }
+            vm.pending.insert(id, .Interval { callback, delay_ms, armed: false })
+            add_job(mut vm, .Interval { id, callback, delay_ms })
+        }
+        .Promise(p) => {
+            let _ = vm.pending.remove(id)
+            settle_reply(mut vm, code, p, move reply)?
+        }
+    }
+}
+
+/// drop_unarmed_intervals removes any interval waiter whose job was discarded (such as after a halt)
+/// so no unarmed entry remains in `vm.pending` at rest.
+priv fn drop_unarmed_intervals(mut vm: Vm) {
+    let stale: Vec<u64> = []
+    vm.pending.for_each { (id: u64, w: Waiter) -> () =>
+        if w is .Interval { armed: false, .. } { stale.push(id) }
+    }
+    for id in stale { let _ = vm.pending.remove(id) }
+}
+
+/// run_interval_job runs one tick of recurring interval `id` and re-arms the host timer if it was not cleared.
+priv fn run_interval_job(mut vm: Vm, code: Code, id: u64, callback: ObjId, delay_ms: f64) needs { Host } fails { Fault } {
+    // Skip execution if an earlier callback in the same batch already cleared this interval.
+    if !(vm.pending.get_cloned(id) is .Some(.Interval { armed: false, .. })) { return }
+    let _ = hold_obj(mut vm, callback)
+
+    // Invoke callback and remove the interval on uncaught throw or halt so no zombie waiter stays behind.
+    try {
+        let _ = call(mut vm, code, .Object(callback), .Undefined, [])?
+    } catch {
+        Fault.Throw(e) => {
+            let _ = vm.pending.remove(id)
+            fail .Throw(e)
+        }
+        Fault.Halt(k) => {
+            let _ = vm.pending.remove(id)
+            fail .Halt(k)
+        }
+    }
+
+    // Re-arm the host timer only if the callback did not clear the interval while running.
+    if vm.pending.get_cloned(id) is .Some(.Interval { .. }) {
+        if !Host.set_timer(id, delay_ms) {
+            let _ = vm.pending.remove(id)
+            fail throw_error(mut vm, code, .Error, "This host has no timers.")
+        }
+        vm.pending.insert(id, .Interval { callback, delay_ms, armed: true })
     }
 }
 
@@ -153,10 +204,13 @@ priv fn host_start(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
 /// The longest a timer can take, as in browsers.
 priv const MAX_TIMER: f64 = 2_147_483_647.0
 
-priv fn set_timeout(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
-    let f = arg_fn(mut vm, code, a, 0, "setTimeout")?
+/// schedule_timer registers a one-shot (`recurring == false`) or recurring (`recurring == true`) timer.
+priv fn schedule_timer(mut vm: Vm, code: Code, a: Args, fn_name: str, recurring: bool) -> Value needs { Host } fails { Fault } {
+    // Validate callback and clamp delay to `[0, MAX_TIMER]`, guarding NaN, negative, and huge values.
+    let f = arg_fn(mut vm, code, a, 0, fn_name)?
     let ms = to_int(mut vm, code, arg(vm, a, 1))?
     if !(ms >= 0.0) { ms = 0.0 }
+    let delay = std.f64.min(ms, MAX_TIMER)
     let .Object(run) = f else { return .Undefined }
     if a.count > 2 {
         run = hold_obj(mut vm, add_obj(mut vm.heap, .Some(vm.realm.function), .Bound))
@@ -164,22 +218,50 @@ priv fn set_timeout(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
         items.append_copy(args_from(vm, a, 2))
         set_items(mut vm.heap, run, move items)
     }
+
+    // Register the timer with the host and record its waiter entry.
     let id = next_call(mut vm)
-    if !Host.set_timer(id, std.f64.min(ms, MAX_TIMER)) { fail throw_error(mut vm, code, .Error, "This host has no timers.") }
-    add_pending(mut vm, id, .Timer(run))
+    if !Host.set_timer(id, delay) { fail throw_error(mut vm, code, .Error, "This host has no timers.") }
+    let waiter: Waiter = if recurring { .Interval { callback: run, delay_ms: delay, armed: true } } else { .Timer(run) }
+    add_pending(mut vm, id, waiter)
     .Num(id.to_f64())
 }
 
-priv fn clear_timeout(mut vm: Vm, a: Args) -> Value needs { Host } {
+/// set_timeout implements `setTimeout(fn, delay, ...args)`.
+priv fn set_timeout(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    schedule_timer(mut vm, code, a, "setTimeout", false)?
+}
+
+/// set_interval implements `setInterval(fn, delay, ...args)`.
+priv fn set_interval(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    schedule_timer(mut vm, code, a, "setInterval", true)?
+}
+
+/// clear_timer_id cancels either a one-shot timeout or a recurring interval sharing the timer ID pool.
+priv fn clear_timer_id(mut vm: Vm, a: Args) -> Value needs { Host } {
     let .Num(n) = arg(vm, a, 0) else { return .Undefined }
     if !(n >= 1.0 && n <= vm.last_call.to_f64()) { return .Undefined }
     let id = n.to_u64()
-    if id.to_f64() == n && vm.pending.get_cloned(id) is .Some(.Timer(_)) {
-        let _ = vm.pending.remove(id)
-        Host.clear_timer(id)
+    if id.to_f64() != n { return .Undefined }
+    match vm.pending.get_cloned(id) {
+        .Some(.Timer(_)) => {
+            let _ = vm.pending.remove(id)
+            Host.clear_timer(id)
+        }
+        .Some(.Interval { armed, .. }) => {
+            let _ = vm.pending.remove(id)
+            if armed { Host.clear_timer(id) }
+        }
+        _ => {}
     }
     .Undefined
 }
+
+/// clear_timeout implements `clearTimeout(id)`.
+priv fn clear_timeout(mut vm: Vm, a: Args) -> Value needs { Host } { clear_timer_id(mut vm, a) }
+
+/// clear_interval implements `clearInterval(id)`.
+priv fn clear_interval(mut vm: Vm, a: Args) -> Value needs { Host } { clear_timer_id(mut vm, a) }
 
 // Requests.
 

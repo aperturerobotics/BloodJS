@@ -427,7 +427,7 @@ priv fn register_type_names(mut l: TirLower, ast: Ast, body: [StmtId]) {
                 if l.struct_by_name.get_view_str(name) is .None {
                     let sid = l.out.structs.len().to_u32()
                     l.struct_by_name.insert(name.clone(), sid)
-                    l.out.structs.push(TirStruct { name: name.clone(), blood_name: "S_$name", fields: [], is_copy: true, is_class: false })
+                    l.out.structs.push(TirStruct { name: name.clone(), blood_name: "S_${blood_ident(name)}", fields: [], is_copy: true, is_class: false })
                 }
             }
         }
@@ -440,7 +440,7 @@ priv fn register_type_names(mut l: TirLower, ast: Ast, body: [StmtId]) {
                 if l.struct_by_name.get_view_str(name) is .None {
                     let sid = l.out.structs.len().to_u32()
                     l.struct_by_name.insert(name.clone(), sid)
-                    l.out.structs.push(TirStruct { name: name.clone(), blood_name: "S_$name", fields: [], is_copy: true, is_class: true })
+                    l.out.structs.push(TirStruct { name: name.clone(), blood_name: "S_${blood_ident(name)}", fields: [], is_copy: true, is_class: true })
                 }
             }
         }
@@ -655,7 +655,7 @@ priv fn register_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
                 }
                 let exp = exports.get_cloned(name)
                 l.func_by_name.insert(name.clone(), idx)
-                l.out.funcs.push(TirFunc { name: name.clone(), blood_name: "js_$name", export_name: exp, owner_struct: .None, params: move params, ret, has_complex_params: has_complex, body: [] })
+                l.out.funcs.push(TirFunc { name: name.clone(), blood_name: "js_${blood_ident(name)}", export_name: exp, owner_struct: .None, params: move params, ret, has_complex_params: has_complex, body: [] })
             }
             .Class(cid) => {
                 let .Some(cnid) = ast.classes[cid.at].name else { continue }
@@ -676,7 +676,7 @@ priv fn register_funcs(mut l: TirLower, ast: Ast, body: [StmtId]) {
                     let idx = l.out.funcs.len().to_u32()
                     let key = "$cname.$mname"
                     l.method_by_name.insert(key, idx)
-                    l.out.funcs.push(TirFunc { name: mname.clone(), blood_name: "m_${cname}_$mname", export_name: .None, owner_struct: .Some(sid), params: move params, ret, body: [] })
+                    l.out.funcs.push(TirFunc { name: mname.clone(), blood_name: "m_${blood_ident(cname)}_${blood_ident(mname)}", export_name: .None, owner_struct: .Some(sid), params: move params, ret, body: [] })
                 }
             }
             _ => {}

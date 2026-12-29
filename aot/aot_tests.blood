@@ -623,4 +623,15 @@ test "AotRuntime.new_no_intl runs core JS without Intl and WasmOptions.no_intl e
     } }
     std.test.assert_eq("emits intl_enabled false", pkg.source.contains("fn intl_enabled() -> bool { false }"), true)
     std.test.assert_eq("emits AotRuntime.new_no_intl", pkg.source.contains("js.AotRuntime.new_no_intl(js.Limits {})"), true)
+
+    let dollar_src = r#"function $h($x: number): number { const $y = $x + 1; return $y; }
+declare function host_send(data: Uint8Array): number;
+export function on_msg(size: number): Uint8Array { return new Uint8Array(size); }
+"#
+    let dpkg = compile_to_wasm_package(dollar_src, true, WasmOptions { package_name: "dollar_rx" }) catch { e => {
+        std.test.assert_eq("compile dollar_src failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("sanitizes $ in Blood fn name", dpkg.source.contains("priv fn js__d_h(_p__d_x: f64) -> f64"), true)
+    std.test.assert_eq("escapes $ in bind_aot_kind string literal", dpkg.source.contains(r#"bind_aot_kind("$$h""#), true)
 }

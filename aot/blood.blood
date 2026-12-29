@@ -308,7 +308,7 @@ priv fn emit_native_dispatch_entry(m: TirModule, func_idx: u32, slot: u32) -> (u
                 let inits: Vec<str> = []
                 let fnames: Vec<str> = []
                 for sf in s.fields {
-                    inits.push("${sf.name}: args[$flat_i]")
+                    inits.push("${blood_ident(sf.name)}: args[$flat_i]")
                     fnames.push("\"${sf.name}\"")
                     flat_i += 1
                 }
@@ -324,7 +324,7 @@ priv fn emit_native_dispatch_entry(m: TirModule, func_idx: u32, slot: u32) -> (u
         let call = "${f.blood_name}(${join_strs(args, ", ")})"
         let ret_expr = if f.ret == T_BOOL { "if $call { 1.0 } else { 0.0 }" } else if f.ret == T_I32 { "($call).to_f64()" } else { call }
         let disp = "        if slot == ${slot}u32 { return $ret_expr }"
-        let bind = "    let _ = rt.bind_aot_struct(\"${f.name}\", ${slot}u32, ${rk}u8, [${join_strs(field_specs, ", ")}])"
+        let bind = "    let _ = rt.bind_aot_struct(${quote_str(f.name)}, ${slot}u32, ${rk}u8, [${join_strs(field_specs, ", ")}])"
         return (2u8, disp, bind)
     }
 
@@ -355,7 +355,7 @@ priv fn emit_native_dispatch_entry(m: TirModule, func_idx: u32, slot: u32) -> (u
     }
     let disp = "        if slot == ${slot}u32 { return $ret_expr }"
     let ck = if is_bytes0 { 1u8 } else { 0u8 }
-    let bind = "    let _ = rt.bind_aot_kind(\"${f.name}\", ${slot}u32, ${f.params.len()}u32, ${rk}u8, ${ck}u8)"
+    let bind = "    let _ = rt.bind_aot_kind(${quote_str(f.name)}, ${slot}u32, ${f.params.len()}u32, ${rk}u8, ${ck}u8)"
     (ck, disp, bind)
 }
 
@@ -445,9 +445,10 @@ priv fn emit_func(mut e: Emitter, m: TirModule, idx: u32) {
     if f.owner_struct is .Some(sid) { pstrs.push("this_v: ${m.structs[sid].blood_name}") }
     for pi in 0..f.params.len() {
         let p = f.params[pi]
+        let pn = blood_ident(p.name)
         let is_zero_copy_bytes = !e.uses_dyn && f.export_name is .None && pi == 0 && p.ty == T_BYTES
         let bty = if is_zero_copy_bytes { "[u8]" } else { blood_type(e, m, p.ty) }
-        if p.is_mut || is_zero_copy_bytes { pstrs.push("mut ${p.name}: $bty") } else { pstrs.push("_p_${p.name}: $bty") }
+        if p.is_mut || is_zero_copy_bytes { pstrs.push("mut $pn: $bty") } else { pstrs.push("_p_$pn: $bty") }
     }
 
     // Emit function attributes and signature header.
@@ -464,8 +465,9 @@ priv fn emit_func(mut e: Emitter, m: TirModule, idx: u32) {
     if e.uses_dyn && f.export_name is .None { emit_line(mut e, "let __rm = __rt.root_mark()") }
     for pi in 0..f.params.len() {
         let p = f.params[pi]
+        let pn = blood_ident(p.name)
         let is_zero_copy_bytes = !e.uses_dyn && f.export_name is .None && pi == 0 && p.ty == T_BYTES
-        if !p.is_mut && !is_zero_copy_bytes { emit_line(mut e, "let ${p.name} = _p_${p.name}") }
+        if !p.is_mut && !is_zero_copy_bytes { emit_line(mut e, "let $pn = _p_$pn") }
     }
     for st in f.body { emit_stmt(mut e, m, st) }
     if e.uses_dyn && f.export_name is .None && f.ret == T_VOID { emit_line(mut e, "__rt.root_release(__rm)") }
@@ -554,7 +556,7 @@ priv fn emit_stmt(mut e: Emitter, m: TirModule, st: TirStmt) {
         .Let { name, ty, init } => {
             let bty = blood_type(e, m, ty)
             let rhs = emit_expr(mut e, m, init)
-            emit_line(mut e, "let $name: $bty = $rhs")
+            emit_line(mut e, "let ${blood_ident(name)}: $bty = $rhs")
         }
         .Expr(ex_id) => {
             let s = emit_expr(mut e, m, ex_id)
@@ -636,11 +638,12 @@ priv fn emit_stmt(mut e: Emitter, m: TirModule, st: TirStmt) {
         .ForOfArray { item, arr, mutates_item, body, .. } => {
             let idx_name = next_tmp(mut e, "fi")
             let arr_s = emit_expr(mut e, m, arr)
+            let iname = blood_ident(item)
             emit_line(mut e, "for $idx_name in 0..($arr_s).len() {")
             e.indent += 1
-            emit_line(mut e, "let $item = ($arr_s)[$idx_name]")
+            emit_line(mut e, "let $iname = ($arr_s)[$idx_name]")
             for s in body { emit_stmt(mut e, m, s) }
-            if mutates_item { emit_line(mut e, "($arr_s)[$idx_name] = $item") }
+            if mutates_item { emit_line(mut e, "($arr_s)[$idx_name] = $iname") }
             e.indent -= 1
             emit_line(mut e, "}")
         }
@@ -671,7 +674,7 @@ priv fn emit_expr(mut e: Emitter, m: TirModule, ex_id: TirExprId) -> str {
         .Int(i) => "$i"
         .Bool(b) => if b { "true" } else { "false" }
         .Str(s) => quote_str(s)
-        .Var(v) => v.clone()
+        .Var(v) => blood_ident(v)
         .This => "this_v"
         .Unary { op, arg } => {
             let a = emit_expr(mut e, m, arg)
@@ -724,7 +727,7 @@ priv fn emit_expr(mut e: Emitter, m: TirModule, ex_id: TirExprId) -> str {
             let parts: Vec<str> = []
             for fi in fields {
                 let vs = emit_expr(mut e, m, fi.value)
-                parts.push("${fi.name}: $vs")
+                parts.push("${blood_ident(fi.name)}: $vs")
             }
             let body = join_strs(parts, ", ")
             "$sname { $body }"
@@ -739,7 +742,7 @@ priv fn emit_expr(mut e: Emitter, m: TirModule, ex_id: TirExprId) -> str {
             "Vec.filled(($ls).to_u64(), 0u8)"
         }
         .NewMap { .. } => "Map.new()"
-        .FieldGet { obj, field, .. } => "(${emit_expr(mut e, m, obj)}).$field"
+        .FieldGet { obj, field, .. } => "(${emit_expr(mut e, m, obj)}).${blood_ident(field)}"
         .IndexGet { obj, idx } => {
             let os = emit_expr(mut e, m, obj)
             let is = emit_expr(mut e, m, idx)
@@ -1003,7 +1006,7 @@ priv fn quote_str(s: str) -> str {
         let c = b[i]
         if c == '"' { out = "${out}\\\"" }
         else if c == '\\' { out = "${out}\\\\" }
-        else if c == '$' { out = "${out}$$" }
+        else if c == '$' { out = "${out}$$$$" }
         else if c == '\n' { out = "${out}\\n" }
         else if c == '\r' { out = "${out}\\r" }
         else if c == '\t' { out = "${out}\\t" }
@@ -1027,6 +1030,11 @@ priv fn emit_line(mut e: Emitter, line: str) {
     }
     let pad = "    ".repeat(e.indent.to_u64())
     e.buf.push("$pad$line")
+}
+
+/// blood_ident sanitizes a JS identifier into a valid Blood identifier (replacing `$`).
+priv fn blood_ident(name: str) -> str {
+    name.replace("$", "_d_")
 }
 
 /// join_strs joins `parts` with `sep`.

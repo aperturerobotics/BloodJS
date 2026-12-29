@@ -258,7 +258,8 @@ priv fn prune_ics(h: Heap, mut ics: Vec<Ic>) {
         let s2_alive = c.shape2 != 0 && h.shapes[c.shape2].live && h.shapes[c.shape2].marked
         if !p_alive {
             if s2_alive {
-                c = Ic { shape: c.shape2, to: 0, slot: c.slot2, epoch: 0, holder: .None, shape2: 0, slot2: 0 }
+                let ep = if c.slot2 == IC_MISSING { c.epoch } else { 0 }
+                c = Ic { shape: c.shape2, to: 0, slot: c.slot2, epoch: ep, holder: .None, shape2: 0, slot2: 0 }
             } else {
                 c = NO_IC
             }
@@ -410,7 +411,7 @@ priv fn sweep_objs_fused(mut h: Heap) -> u64 {
                 } else {
                     h.objs.slots[i].value.slots = []
                 }
-                if h.objs.slots[i].value.items.cap() <= 8 {
+                if h.objs.slots[i].value.items.cap() <= 16 {
                     h.objs.slots[i].value.items.clear()
                 } else {
                     h.objs.slots[i].value.items = []
@@ -648,143 +649,222 @@ priv fn sweep_registry(mut h: Heap, reg: ObjId, row: u32) {
 
 // Generational minor collection: mark and sweep only young-generation slots.
 
-/// mark_young marks any young heap reference stored in `v` for a minor collection.
+/// has_young_val reports whether `v` references a non-tenured heap slot.
 @inline(always)
-priv fn mark_young(mut h: Heap, mut m: Marker, v: Value) {
+priv fn has_young_val(h: Heap, v: Value) -> bool {
+    match v {
+        .Object(o) => h.objs.slots[o.slot].gc & GC_OLD == 0
+        .Str(s) => h.strs.slots[s.slot].gc & GC_OLD == 0
+        .Cell(c) => h.cells.slots[c.slot].gc & GC_OLD == 0
+        .BigInt(b) => h.bigs.slots[b.slot].gc & GC_OLD == 0
+        _ => false
+    }
+}
+
+/// mark_young marks any young heap reference stored in `v` and reports whether `v` points to a non-tenured slot.
+@inline(always)
+priv fn mark_young(mut h: Heap, mut m: Marker, v: Value) -> bool {
     match v {
         .Str(s) => mark_young_str(mut h, mut m, s)
         .Object(o) => mark_young_obj(mut h, mut m, o)
         .Cell(c) => mark_young_cell(mut h, mut m, c)
-        .BigInt(b) => { let _ = arena_mark_young(mut h.bigs, b) }
-        .Undefined | .Null | .Bool(_) | .Num(_) | .Symbol(_) | .Hole => {}
+        .BigInt(b) => mark_young_big(mut h, b)
+        .Undefined | .Null | .Bool(_) | .Num(_) | .Symbol(_) | .Hole => false
     }
 }
 
-/// mark_young_obj marks young object `o` and pushes it onto the minor gray worklist.
+/// mark_young_big marks young BigInt `b` and reports whether it is non-tenured.
 @inline(always)
-priv fn mark_young_obj(mut h: Heap, mut m: Marker, o: ObjId) {
-    if arena_mark_young(mut h.objs, o) {
+priv fn mark_young_big(mut h: Heap, b: BigId) -> bool {
+    // Check generational flag and mark young BigInt slots in place.
+    let at = h.bigs.index(b)
+    let gc = h.bigs.slots[at].gc
+    if gc & GC_OLD != 0 { return false }
+    if gc & GC_MARKED == 0 { h.bigs.slots[at].gc = gc | GC_MARKED }
+    true
+}
+
+/// mark_young_obj marks young object `o`, pushes it onto the minor gray worklist, and reports whether it is non-tenured.
+@inline(always)
+priv fn mark_young_obj(mut h: Heap, mut m: Marker, o: ObjId) -> bool {
+    // Mark non-tenured object `o` and enqueue it once on the minor gray worklist.
+    let at = h.objs.index(o)
+    let gc = h.objs.slots[at].gc
+    if gc & GC_OLD != 0 { return false }
+    if gc & GC_MARKED == 0 {
+        h.objs.slots[at].gc = gc | GC_MARKED
         m.gray.push(o)
         if m.tracking { m.marked_objs.push(o.slot) }
     }
+    true
 }
 
-/// mark_young_maybe marks optional young object `o` when present.
+/// mark_young_maybe marks optional young object `o` when present and reports whether it is non-tenured.
 @inline(always)
-priv fn mark_young_maybe(mut h: Heap, mut m: Marker, o: Option<ObjId>) {
-    if o is .Some(x) { mark_young_obj(mut h, mut m, x) }
+priv fn mark_young_maybe(mut h: Heap, mut m: Marker, o: Option<ObjId>) -> bool {
+    if o is .Some(x) { mark_young_obj(mut h, mut m, x) } else { false }
 }
 
-/// mark_young_cell marks young cell `c` and traces its stored value.
+/// mark_young_cell marks young cell `c`, traces its stored value, and reports whether it is non-tenured.
 @inline
-priv fn mark_young_cell(mut h: Heap, mut m: Marker, c: CellId) {
-    if arena_mark_young(mut h.cells, c) {
-        let v: Value = h.cells.slots[c.slot].value
-        mark_young(mut h, mut m, v)
+priv fn mark_young_cell(mut h: Heap, mut m: Marker, c: CellId) -> bool {
+    // Mark non-tenured cell `c` and trace its contained value.
+    let at = h.cells.index(c)
+    let gc = h.cells.slots[at].gc
+    if gc & GC_OLD != 0 { return false }
+    if gc & GC_MARKED == 0 {
+        h.cells.slots[at].gc = gc | GC_MARKED
+        let v: Value = h.cells.slots[at].value
+        let _ = mark_young(mut h, mut m, v)
     }
+    true
 }
 
-/// mark_young_str marks young string `s` and queues rope nodes for iterative traversal.
+/// mark_young_str marks young string `s`, queues rope nodes for iterative traversal, and reports whether it is non-tenured.
 @inline(always)
-priv fn mark_young_str(mut h: Heap, mut m: Marker, s: StrId) {
-    if !arena_mark_young(mut h.strs, s) { return }
-    if h.strs.slots[s.slot].value.body is .Rope { .. } { m.ropes.push(s) }
+priv fn mark_young_str(mut h: Heap, mut m: Marker, s: StrId) -> bool {
+    // Mark non-tenured string `s` and push rope nodes onto the rope worklist.
+    let at = h.strs.index(s)
+    let gc = h.strs.slots[at].gc
+    if gc & GC_OLD != 0 { return false }
+    if gc & GC_MARKED == 0 {
+        h.strs.slots[at].gc = gc | GC_MARKED
+        if h.strs.slots[at].value.body is .Rope { .. } { m.ropes.push(s) }
+    }
+    true
 }
 
 /// mark_young_all marks every young heap reference in `list`.
 priv fn mark_young_all(mut h: Heap, mut m: Marker, list: [Value]) {
-    for v in list { mark_young(mut h, mut m, v) }
+    for v in list { let _ = mark_young(mut h, mut m, v) }
 }
 
-/// scan_young_slot scans object slot `at` for young references; `is_rem` skips map/set entries covered by `rem_maps`.
-priv fn scan_young_slot(mut h: Heap, mut m: Marker, at: u32, is_rem: bool) {
-    for i in 0..h.objs.slots[at].value.slots.len() { mark_young(mut h, mut m, h.objs.slots[at].value.slots[i]) }
-    for i in 0..h.objs.slots[at].value.items.len() { mark_young(mut h, mut m, h.objs.slots[at].value.items[i]) }
+/// scan_young_slot scans object slot `at` for young references and reports whether any non-tenured slot was observed.
+priv fn scan_young_slot(mut h: Heap, mut m: Marker, at: u32, is_rem: bool) -> bool {
+    // Scan own property slots and dense items, tracking whether any non-tenured reference exists.
+    let saw_young = false
+    for i in 0..h.objs.slots[at].value.slots.len() {
+        if mark_young(mut h, mut m, h.objs.slots[at].value.slots[i]) { saw_young = true }
+    }
+    for i in 0..h.objs.slots[at].value.items.len() {
+        if mark_young(mut h, mut m, h.objs.slots[at].value.items[i]) { saw_young = true }
+    }
+
+    // Scan kind-specific payloads; skip map/set entries when `is_rem` because `rem_maps` covers them.
     match h.objs.slots[at].value.kind {
         .Function(row) | .AotFunction { row, .. } => {
-            mark_young_maybe(mut h, mut m, h.closures.rows[row].home)
-            for i in 0..h.closures.rows[row].cells.len() { mark_young_cell(mut h, mut m, h.closures.rows[row].cells[i]) }
+            if mark_young_maybe(mut h, mut m, h.closures.rows[row].home) { saw_young = true }
+            for i in 0..h.closures.rows[row].cells.len() {
+                if mark_young_cell(mut h, mut m, h.closures.rows[row].cells[i]) { saw_young = true }
+            }
         }
-        .String(s) | .RawJson(s) => mark_young_str(mut h, mut m, s)
-        .BigInt(b) => { let _ = arena_mark_young(mut h.bigs, b) }
+        .String(s) | .RawJson(s) => { if mark_young_str(mut h, mut m, s) { saw_young = true } }
+        .BigInt(b) => { if mark_young_big(mut h, b) { saw_young = true } }
         .Map(row) | .Set(row) if !is_rem => {
             for i in 0..h.maps.rows[row].entries.len() {
                 if !h.maps.rows[row].entries[i].live { continue }
                 let e = h.maps.rows[row].entries[i]
-                mark_young(mut h, mut m, e.key)
-                mark_young(mut h, mut m, e.value)
+                if mark_young(mut h, mut m, e.key) { saw_young = true }
+                if mark_young(mut h, mut m, e.value) { saw_young = true }
             }
         }
         .WeakMap(row) | .WeakSet(row) if !is_rem => m.weak_tables.push(row)
         .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => {
-            mark_young_maybe(mut h, mut m, h.coroutines.rows[row].promise)
-            for i in 0..h.coroutines.rows[row].stack.len() { mark_young(mut h, mut m, h.coroutines.rows[row].stack[i]) }
-            if h.coroutines.rows[row].frame is .Some(f) { mark_young(mut h, mut m, f.new_target) }
+            if mark_young_maybe(mut h, mut m, h.coroutines.rows[row].promise) { saw_young = true }
+            for i in 0..h.coroutines.rows[row].stack.len() {
+                if mark_young(mut h, mut m, h.coroutines.rows[row].stack[i]) { saw_young = true }
+            }
+            if h.coroutines.rows[row].frame is .Some(f) {
+                if mark_young(mut h, mut m, f.new_target) { saw_young = true }
+            }
             for i in 0..h.coroutines.rows[row].queue.len() {
                 if request_at(h, row, i) is .Some(r) {
-                    mark_young(mut h, mut m, r.value)
-                    mark_young_obj(mut h, mut m, r.to)
+                    if mark_young(mut h, mut m, r.value) { saw_young = true }
+                    if mark_young_obj(mut h, mut m, r.to) { saw_young = true }
                 }
             }
         }
         .Promise(row) => {
-            mark_young(mut h, mut m, h.promises.rows[row].value)
+            if mark_young(mut h, mut m, h.promises.rows[row].value) { saw_young = true }
             for i in 0..h.promises.rows[row].reactions.len() {
                 match h.promises.rows[row].reactions[i] {
                     .Then { ok, err, to } => {
-                        mark_young(mut h, mut m, ok)
-                        mark_young(mut h, mut m, err)
-                        mark_young_obj(mut h, mut m, to)
+                        if mark_young(mut h, mut m, ok) { saw_young = true }
+                        if mark_young(mut h, mut m, err) { saw_young = true }
+                        if mark_young_obj(mut h, mut m, to) { saw_young = true }
                     }
-                    .Await(c) => mark_young_obj(mut h, mut m, c)
+                    .Await(c) => { if mark_young_obj(mut h, mut m, c) { saw_young = true } }
                 }
             }
         }
         _ => {}
     }
+    saw_young
 }
 
-/// scan_remembered scans remembered old-generation containers (`rem_objs`, `rem_cells`, `rem_maps`) for young references.
+/// scan_remembered scans remembered old-generation containers (`rem_objs`, `rem_cells`, `rem_maps`), retaining entries that still hold non-tenured references.
 priv fn scan_remembered(mut h: Heap, mut m: Marker) {
-    // Scan remembered old objects and clear their `GC_REM` flag.
+    // Scan remembered old objects and retain any that still reference non-tenured slots.
     let ro = std.mem.take(mut h.rem_objs)
+    let keep_ro: Vec<u32> = []
     for at in ro {
         h.objs.slots[at].gc &= ~GC_REM
-        if h.objs.slots[at].gen & 1 == 1 { scan_young_slot(mut h, mut m, at, true) }
+        if h.objs.slots[at].gen & 1 == 1 && scan_young_slot(mut h, mut m, at, true) {
+            h.objs.slots[at].gc |= GC_REM
+            keep_ro.push(at)
+        }
     }
-    ro.clear()
-    h.rem_objs = move ro
+    h.rem_objs = move keep_ro
 
-    // Scan remembered old captured cells and clear their `GC_REM` flag.
+    // Scan remembered old captured cells and retain any still pointing at a non-tenured slot.
     let rc = std.mem.take(mut h.rem_cells)
+    let keep_rc: Vec<u32> = []
     for at in rc {
         h.cells.slots[at].gc &= ~GC_REM
         if h.cells.slots[at].gen & 1 == 1 {
             let v: Value = h.cells.slots[at].value
-            mark_young(mut h, mut m, v)
+            if mark_young(mut h, mut m, v) {
+                h.cells.slots[at].gc |= GC_REM
+                keep_rc.push(at)
+            }
         }
     }
-    rc.clear()
-    h.rem_cells = move rc
+    h.rem_cells = move keep_rc
 
-    // Scan remembered old map/set rows; defer weak tables to the minor ephemeron loop.
+    // Scan remembered old map/set rows; retain rows with young entries and defer weak tables to the minor ephemeron loop.
     let rm = std.mem.take(mut h.rem_maps)
+    let keep_rm: Vec<u32> = []
     for row in rm {
         let mgc = h.maps.rows[row].gc
         h.maps.rows[row].gc = mgc & ~MAP_REM
         if mgc & MAP_WEAK != 0 {
             m.weak_tables.push(row)
+            let saw = for i in 0..h.maps.rows[row].entries.len() {
+                if !h.maps.rows[row].entries[i].live { continue }
+                let e = h.maps.rows[row].entries[i]
+                if has_young_val(h, e.key) || has_young_val(h, e.value) { break true }
+            } else {
+                false
+            }
+            if saw {
+                h.maps.rows[row].gc |= MAP_REM
+                keep_rm.push(row)
+            }
         } else {
+            let saw = false
             for i in 0..h.maps.rows[row].entries.len() {
                 if !h.maps.rows[row].entries[i].live { continue }
                 let e = h.maps.rows[row].entries[i]
-                mark_young(mut h, mut m, e.key)
-                mark_young(mut h, mut m, e.value)
+                if mark_young(mut h, mut m, e.key) { saw = true }
+                if mark_young(mut h, mut m, e.value) { saw = true }
+            }
+            if saw {
+                h.maps.rows[row].gc |= MAP_REM
+                keep_rm.push(row)
             }
         }
     }
-    rm.clear()
-    h.rem_maps = move rm
+    h.rem_maps = move keep_rm
 }
 
 /// drain_worklist_young drains the minor rope and gray object worklists.
@@ -793,13 +873,13 @@ priv fn drain_worklist_young(mut h: Heap, mut m: Marker) {
         if m.ropes.try_pop() is .Some(s) {
             if h.strs.slots[h.strs.index(s)].value.body is .Rope { left, right, .. } {
                 let (l, r) = (left, right)
-                mark_young_str(mut h, mut m, l)
-                mark_young_str(mut h, mut m, r)
+                let _ = mark_young_str(mut h, mut m, l)
+                let _ = mark_young_str(mut h, mut m, r)
             }
             continue
         }
         let .Some(o) = m.gray.try_pop() else { return }
-        scan_young_slot(mut h, mut m, o.slot, false)
+        let _ = scan_young_slot(mut h, mut m, o.slot, false)
     }
 }
 
@@ -818,7 +898,7 @@ priv fn mark_drain_young(mut h: Heap, mut m: Marker) {
                 if !h.maps.rows[row].entries[i].live { continue }
                 let e = h.maps.rows[row].entries[i]
                 if weak_key_marked_minor(h, e.key) {
-                    mark_young(mut h, mut m, e.value)
+                    let _ = mark_young(mut h, mut m, e.value)
                 } else if e.key is .Object(o) {
                     if wait_obj.contains(o.slot) {
                         let list = wait_obj.remove(o.slot) ?? []
@@ -837,7 +917,7 @@ priv fn mark_drain_young(mut h: Heap, mut m: Marker) {
             if wait_obj.remove(slot) is .Some(entries) {
                 for pair in entries {
                     let e = h.maps.rows[pair.0].entries[pair.1]
-                    if e.live { mark_young(mut h, mut m, e.value) }
+                    if e.live { let _ = mark_young(mut h, mut m, e.value) }
                 }
                 woke = true
             }
@@ -870,19 +950,37 @@ priv fn sweep_weak_table_minor(mut h: Heap, row: u32) {
     }
 }
 
-/// sweep_minor sweeps young-generation slots, promotes survivors to old generation, and returns `(promoted_bytes, freed_bytes)`.
-priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64) {
+/// obj_has_young reports whether promoted object `at` may reference any non-tenured heap slot.
+priv fn obj_has_young(h: Heap, at: u32) -> bool {
+    // Check own property slots, dense items, and kind-specific payloads for young references.
+    let slots: [Value] = h.objs.slots[at].value.slots
+    for v in slots { if has_young_val(h, v) { return true } }
+    let items: [Value] = h.objs.slots[at].value.items
+    for v in items { if has_young_val(h, v) { return true } }
+    match h.objs.slots[at].value.kind {
+        .Plain | .Array | .Sparse { .. } | .Arguments | .Boolean(_) | .Number(_) | .Symbol(_) | .Date(_)
+        | .Error | .DomException | .Event | .EventTarget | .AbortSignal | .AbortController
+        | .Performance | .PerfEntry | .ArrayBuffer(_) | .TypedArray(_) | .DataView(_)
+        | .TextEncoder | .TextDecoder { .. } | .Map(_) | .Set(_) | .WeakMap(_) | .WeakSet(_) => false
+        .String(s) | .RawJson(s) => h.strs.slots[s.slot].gc & GC_OLD == 0
+        .BigInt(b) => h.bigs.slots[b.slot].gc & GC_OLD == 0
+        _ => true
+    }
+}
+
+/// sweep_minor sweeps young-generation slots in place with 2-cycle nursery aging and returns `(promoted_bytes, survived_bytes, freed_bytes)`.
+priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64, u64) {
     // Prune dead young keys from any young or remembered weak tables first.
     for row in weak_tables { sweep_weak_table_minor(mut h, row) }
 
-    // Sweep young object slots in reverse so freed slots are reused immediately in cache-warm order.
+    // Sweep young object slots in place: free unmarked slots, keep age-0 survivors, and tenure age-1 survivors.
     let closed_iters: Vec<ObjId> = []
     let promoted: u64 = 0
+    let survived: u64 = 0
     let freed: u64 = 0
     let yo = std.mem.take(mut h.young_objs)
-    let i = yo.len()
-    while i > 0 {
-        i -= 1
+    let kept: u64 = 0
+    for i in 0..yo.len() {
         let at = yo[i]
         let gen = h.objs.slots[at].gen
         if gen & 1 == 0 { continue }
@@ -907,33 +1005,47 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64) {
             } else {
                 h.objs.slots[at].value.slots = []
             }
-            if h.objs.slots[at].value.items.cap() <= 8 {
+            if h.objs.slots[at].value.items.cap() <= 16 {
                 h.objs.slots[at].value.items.clear()
             } else {
                 h.objs.slots[at].value.items = []
             }
             h.objs.free.push(at)
+        } else if gc & GC_SURVIVED == 0 {
+            h.objs.slots[at].gc = GC_SURVIVED
+            yo[kept] = at
+            kept += 1
+            survived += size
         } else {
-            h.objs.slots[at].gc = GC_OLD
+            if obj_has_young(h, at) {
+                h.objs.slots[at].gc = GC_OLD | GC_REM
+                h.rem_objs.push(at)
+            } else {
+                h.objs.slots[at].gc = GC_OLD
+            }
             if kind is .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) {
-                h.maps.rows[row].gc = (h.maps.rows[row].gc & MAP_WEAK) | MAP_OLD
+                if !h.maps.rows[row].entries.is_empty() {
+                    h.maps.rows[row].gc = (h.maps.rows[row].gc & MAP_WEAK) | MAP_OLD | MAP_REM
+                    h.rem_maps.push(row)
+                } else {
+                    h.maps.rows[row].gc = (h.maps.rows[row].gc & MAP_WEAK) | MAP_OLD
+                }
             }
             promoted += size
         }
     }
 
-    // Recycle the young object list buffer and decrement open-iterator counts for freed iterators.
-    yo.clear()
+    // Truncate young_objs to age-1 survivors and decrement open-iterator counts for freed iterators.
+    yo.truncate(kept)
     h.young_objs = move yo
     for o in closed_iters {
         if h.objs.slots[o.slot].gen == o.gen { iter_closed(mut h, o) }
     }
 
-    // Sweep young string slots, skipping any already promoted to old generation via atom interning.
+    // Sweep young string slots in place; defer tenuring ropes whose children are still non-tenured.
     let ys = std.mem.take(mut h.young_strs)
-    i = ys.len()
-    while i > 0 {
-        i -= 1
+    kept = 0
+    for i in 0..ys.len() {
         let at = ys[i]
         let gen = h.strs.slots[at].gen
         if gen & 1 == 0 { continue }
@@ -946,19 +1058,35 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64) {
             h.strs.slots[at].gc = 0
             h.strs.slots[at].value = std.Default.default()
             h.strs.free.push(at)
+        } else if gc & GC_SURVIVED == 0 {
+            h.strs.slots[at].gc = GC_SURVIVED
+            ys[kept] = at
+            kept += 1
+            survived += size
         } else {
-            h.strs.slots[at].gc = GC_OLD
-            promoted += size
+            let rope_young = if h.strs.slots[at].value.body is .Rope { left, right, .. } {
+                h.strs.slots[left.slot].gc & GC_OLD == 0 || h.strs.slots[right.slot].gc & GC_OLD == 0
+            } else {
+                false
+            }
+            if rope_young {
+                h.strs.slots[at].gc = GC_SURVIVED
+                ys[kept] = at
+                kept += 1
+                survived += size
+            } else {
+                h.strs.slots[at].gc = GC_OLD
+                promoted += size
+            }
         }
     }
-    ys.clear()
+    ys.truncate(kept)
     h.young_strs = move ys
 
-    // Sweep young captured cells.
+    // Sweep young captured cells in place, remembering tenured cells that still hold young heap references.
     let yc = std.mem.take(mut h.young_cells)
-    i = yc.len()
-    while i > 0 {
-        i -= 1
+    kept = 0
+    for i in 0..yc.len() {
         let at = yc[i]
         let gen = h.cells.slots[at].gen
         if gen & 1 == 0 { continue }
@@ -970,19 +1098,28 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64) {
             h.cells.slots[at].gc = 0
             h.cells.slots[at].value = .Undefined
             h.cells.free.push(at)
+        } else if gc & GC_SURVIVED == 0 {
+            h.cells.slots[at].gc = GC_SURVIVED
+            yc[kept] = at
+            kept += 1
+            survived += 32
         } else {
-            h.cells.slots[at].gc = GC_OLD
+            if has_young_val(h, h.cells.slots[at].value) {
+                h.cells.slots[at].gc = GC_OLD | GC_REM
+                h.rem_cells.push(at)
+            } else {
+                h.cells.slots[at].gc = GC_OLD
+            }
             promoted += 32
         }
     }
-    yc.clear()
+    yc.truncate(kept)
     h.young_cells = move yc
 
-    // Sweep young BigInt slots.
+    // Sweep young BigInt slots in place.
     let yb = std.mem.take(mut h.young_bigs)
-    i = yb.len()
-    while i > 0 {
-        i -= 1
+    kept = 0
+    for i in 0..yb.len() {
         let at = yb[i]
         let gen = h.bigs.slots[at].gen
         if gen & 1 == 0 { continue }
@@ -995,13 +1132,18 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64) {
             h.bigs.slots[at].gc = 0
             h.bigs.slots[at].value = std.Default.default()
             h.bigs.free.push(at)
+        } else if gc & GC_SURVIVED == 0 {
+            h.bigs.slots[at].gc = GC_SURVIVED
+            yb[kept] = at
+            kept += 1
+            survived += size
         } else {
             h.bigs.slots[at].gc = GC_OLD
             promoted += size
         }
     }
-    yb.clear()
+    yb.truncate(kept)
     h.young_bigs = move yb
     h.debt = 0
-    (promoted, freed)
+    (promoted, survived, freed)
 }

@@ -220,6 +220,34 @@ priv struct Ic {
 
 priv const NO_IC: Ic = Ic { shape: 0, to: 0, slot: 0, epoch: 0, holder: .None, shape2: 0, slot2: 0 }
 
+/// PROP_CACHE_SIZE is the power-of-two capacity of the VM-wide direct-mapped property lookup cache.
+priv const PROP_CACHE_SIZE: u64 = 1024
+/// PROP_CACHE_MASK masks a `(shape, key)` hash into `Vm.prop_cache`.
+priv const PROP_CACHE_MASK: u64 = 1023
+
+/// PropCacheEntry caches a verified shared-shape own data slot or prototype-absent `IC_MISSING` lookup.
+@derive(Copy)
+priv struct PropCacheEntry {
+    /// shape is the shared shape id this entry matches, or zero when empty.
+    shape: u32
+    /// slot is the own data property slot index, or `IC_MISSING` when absent across the prototype chain.
+    slot: u32
+    /// key is the packed `Key.bits` identifier.
+    key: u64
+    /// epoch is the heap epoch for `IC_MISSING` entries, or zero for own data slots.
+    epoch: u32
+}
+
+/// NO_PROP_CACHE is an empty [[PropCacheEntry]].
+priv const NO_PROP_CACHE: PropCacheEntry = PropCacheEntry { shape: 0, slot: 0, key: 0, epoch: 0 }
+
+/// prop_cache_index hashes `(shape, key)` into `Vm.prop_cache`.
+@inline(always)
+@overflow(wrap)
+priv fn prop_cache_index(shape: u32, key: Key) -> u64 {
+    ((shape.to_u64() * 0x9e37_79b1) ^ key.bits) & PROP_CACHE_MASK
+}
+
 /// SpeciesGuard caches the slot indices of `Array.prototype.constructor` and `Array[Symbol.species]` for one heap epoch.
 @derive(Copy)
 priv struct SpeciesGuard {
@@ -272,6 +300,8 @@ pub struct Vm {
     /// The running frame's next instruction.
     priv pc: u32
     priv ics: Vec<Ic>
+    /// prop_cache is a direct-mapped VM-wide `(shape, key)` cache for polymorphic reads and dynamic string element lookups.
+    priv prop_cache: Vec<PropCacheEntry>
     /// Values built-ins and instructions hold across calls back into the program. A built-in's go when
     /// it returns, and an instruction's by the time the loop next enters a frame or jumps back.
     priv roots: Vec<Value>
@@ -406,7 +436,7 @@ pub fn Vm.new_no_intl(move limits: Limits) -> Vm {
 priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
     Vm {
         max_depth: levels_in(limits.stack)
-        heap: move heap, aot_slots: [], aot_struct_specs: [], aot_struct_scratch: [], stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
+        heap: move heap, aot_slots: [], aot_struct_specs: [], aot_struct_scratch: [], stack: [], frames: [], tries: [], pc: 0, ics: [], prop_cache: Vec.filled(PROP_CACHE_SIZE, NO_PROP_CACHE), roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
         threshold: 1 << 18, major_threshold: 1 << 18, minor_ready: false, visiting: [], iter_guard: NO_GUARD, species_guard: NO_SPECIES_GUARD, live: 0, far: no_far()
         append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false
@@ -1109,10 +1139,10 @@ priv fn collect_minor(mut vm: Vm, code: Code) {
     mark_young_all(mut vm.heap, mut m, vm.stack)
     mark_young_all(mut vm.heap, mut m, vm.roots)
     for f in vm.frames {
-        mark_young(mut vm.heap, mut m, f.new_target)
-        mark_young_maybe(mut vm.heap, mut m, f.co)
+        let _ = mark_young(mut vm.heap, mut m, f.new_target)
+        let _ = mark_young_maybe(mut vm.heap, mut m, f.co)
     }
-    for o in vm.visiting { mark_young_obj(mut vm.heap, mut m, o) }
+    for o in vm.visiting { let _ = mark_young_obj(mut vm.heap, mut m, o) }
     for i in 0..vm.jobs.len() {
         if vm.jobs.get(i) is .Some(j) { mark_job_young(mut vm.heap, mut m, j) }
     }
@@ -1120,25 +1150,25 @@ priv fn collect_minor(mut vm: Vm, code: Code) {
     // Mark session scope bindings, modules, imports, timers, and extra young root bridges.
     mark_young_all(mut vm.heap, mut m, vm.kept_objects)
     if vm.scope.len() > 0 {
-        vm.scope.for_each { (_k: u64, b: Binding) -> () => mark_young_cell(mut vm.heap, mut m, b.cell) }
+        vm.scope.for_each { (_k: u64, b: Binding) -> () => let _ = mark_young_cell(mut vm.heap, mut m, b.cell) }
     }
-    for b in vm.staged { mark_young_cell(mut vm.heap, mut m, b.cell) }
+    for b in vm.staged { let _ = mark_young_cell(mut vm.heap, mut m, b.cell) }
     match vm.turn {
-        .Body(p) => mark_young_obj(mut vm.heap, mut m, p)
-        .Result(v) => mark_young(mut vm.heap, mut m, v)
+        .Body(p) => { let _ = mark_young_obj(mut vm.heap, mut m, p) }
+        .Result(v) => { let _ = mark_young(mut vm.heap, mut m, v) }
         .Over | .Start => {}
     }
     for x in vm.modules {
-        for c in x.cells { mark_young_cell(mut vm.heap, mut m, c) }
-        mark_young_maybe(mut vm.heap, mut m, x.scope)
-        mark_young_maybe(mut vm.heap, mut m, x.done)
+        for c in x.cells { let _ = mark_young_cell(mut vm.heap, mut m, c) }
+        let _ = mark_young_maybe(mut vm.heap, mut m, x.scope)
+        let _ = mark_young_maybe(mut vm.heap, mut m, x.done)
     }
-    for x in vm.imports { mark_young_obj(mut vm.heap, mut m, x.promise) }
+    for x in vm.imports { let _ = mark_young_obj(mut vm.heap, mut m, x.promise) }
     if vm.pending.len() > 0 {
         vm.pending.for_each { (_id: u64, w: Waiter) -> () =>
             match w {
-                .Promise(o) | .Timer(o) => mark_young_obj(mut vm.heap, mut m, o)
-                .Interval { callback, .. } => mark_young_obj(mut vm.heap, mut m, callback)
+                .Promise(o) | .Timer(o) => { let _ = mark_young_obj(mut vm.heap, mut m, o) }
+                .Interval { callback, .. } => { let _ = mark_young_obj(mut vm.heap, mut m, callback) }
             }
         }
     }
@@ -1146,47 +1176,57 @@ priv fn collect_minor(mut vm: Vm, code: Code) {
     // Mark pending finalizers, realm import.meta, and deferred extra_roots.
     for i in vm.heap.pending_finalizer_head..vm.heap.pending_finalizers.len() {
         if !vm.heap.pending_finalizers[i].live { continue }
-        mark_young_obj(mut vm.heap, mut m, vm.heap.pending_finalizers[i].registry)
-        mark_young(mut vm.heap, mut m, vm.heap.pending_finalizers[i].held)
+        let _ = mark_young_obj(mut vm.heap, mut m, vm.heap.pending_finalizers[i].registry)
+        let _ = mark_young(mut vm.heap, mut m, vm.heap.pending_finalizers[i].held)
     }
-    mark_young(mut vm.heap, mut m, vm.realm.import_meta)
+    let _ = mark_young(mut vm.heap, mut m, vm.realm.import_meta)
     let er = std.mem.take(mut vm.heap.extra_roots)
-    for o in er { mark_young_obj(mut vm.heap, mut m, o) }
-    er.clear()
-    vm.heap.extra_roots = move er
+    for o in er { let _ = mark_young_obj(mut vm.heap, mut m, o) }
 
     // Scan remembered old-generation containers, drain young worklist/ephemerons, and sweep young slots.
     let debt_bytes = vm.heap.debt * 16
     scan_remembered(mut vm.heap, mut m)
     mark_drain_young(mut vm.heap, mut m)
-    let (promoted, freed) = sweep_minor(mut vm.heap, m.weak_tables)
-    let net_growth = if debt_bytes > freed { debt_bytes - freed } else { 0 }
+    let (promoted, survived, freed) = sweep_minor(mut vm.heap, m.weak_tables)
+
+    // Retain any extra_roots that stayed young (age 1) until they tenure on the next minor cycle.
+    let keep_er: Vec<ObjId> = []
+    for o in er {
+        let at = o.slot
+        if vm.heap.objs.slots[at].gen == o.gen && vm.heap.objs.slots[at].gc & GC_OLD == 0 { keep_er.push(o) }
+    }
+    vm.heap.extra_roots = move keep_er
+
+    // Account old-gen growth from promoted slots and any unfreed non-nursery allocations.
+    let accounted = freed + survived
+    let net_growth = if debt_bytes > accounted { debt_bytes - accounted } else { 0 }
     let growth = std.num.max(promoted, net_growth)
     vm.heap.old_debt += growth / 16
     vm.live += growth
+    if vm.live + survived > vm.base + vm.limits.memory { vm.live += survived }
 }
 
 /// mark_job_young marks young heap references held by queued job `j`.
 priv fn mark_job_young(mut h: Heap, mut m: Marker, j: Job) {
     match j {
         .React { with, value, .. } => {
-            mark_young(mut h, mut m, value)
+            let _ = mark_young(mut h, mut m, value)
             match with {
                 .Then { ok, err, to } => {
-                    mark_young(mut h, mut m, ok)
-                    mark_young(mut h, mut m, err)
-                    mark_young_obj(mut h, mut m, to)
+                    let _ = mark_young(mut h, mut m, ok)
+                    let _ = mark_young(mut h, mut m, err)
+                    let _ = mark_young_obj(mut h, mut m, to)
                 }
-                .Await(c) => mark_young_obj(mut h, mut m, c)
+                .Await(c) => { let _ = mark_young_obj(mut h, mut m, c) }
             }
         }
         .Adopt { to, from, then } => {
-            mark_young_obj(mut h, mut m, to)
-            mark_young_obj(mut h, mut m, from)
-            mark_young(mut h, mut m, then)
+            let _ = mark_young_obj(mut h, mut m, to)
+            let _ = mark_young_obj(mut h, mut m, from)
+            let _ = mark_young(mut h, mut m, then)
         }
-        .Run(f) => mark_young(mut h, mut m, f)
-        .Interval { callback, .. } => mark_young_obj(mut h, mut m, callback)
+        .Run(f) => { let _ = mark_young(mut h, mut m, f) }
+        .Interval { callback, .. } => { let _ = mark_young_obj(mut h, mut m, callback) }
     }
 }
 
@@ -1270,7 +1310,8 @@ priv fn collect(mut vm: Vm, code: Code) {
     prune_ics(vm.heap, mut vm.ics)
     let hbytes = sweep(mut vm.heap, has_weak)
 
-    // Reset transient epoch caches and update memory accounting and next collection threshold.
+    // Reset transient epoch and property caches, and update memory accounting and next collection threshold.
+    for i in 0..vm.prop_cache.len() { vm.prop_cache[i] = NO_PROP_CACHE }
     vm.iter_guard = NO_GUARD
     vm.species_guard = NO_SPECIES_GUARD
     vm.far = no_far()

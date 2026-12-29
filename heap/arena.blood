@@ -49,6 +49,8 @@ priv const GC_MARKED: u8 = 1
 priv const GC_OLD: u8 = 2
 /// GC_REM marks an old container slot already recorded in a generational remembered set.
 priv const GC_REM: u8 = 4
+/// GC_SURVIVED marks a young slot that survived one minor collection and tenures on the next.
+priv const GC_SURVIVED: u8 = 8
 
 @derive(Copy, bind.Pack)
 priv struct Slot<T> {

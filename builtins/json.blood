@@ -394,6 +394,19 @@ priv struct Writer {
 }
 
 priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Fast entry when called as `JSON.stringify(obj)` with no replacer or indentation on a plain object/array without `toJSON`.
+    let v = arg(vm, a, 0)
+    if a.count <= 1 && v is .Object(_) && lacks_to_json(mut vm, code, v) {
+        let w = Writer { out: TextBuilder.new(), gap: Text.empty(), indent: 0, replacer: .Undefined, allow: .None }
+        let floor = vm.visiting.len()
+        let done = try write_json(mut vm, code, mut w, v)
+        vm.visiting.truncate(floor)
+        if done is .Err(_) { spend(mut vm.heap, w.out.len() / 16) }
+        done?
+        return made_text(mut vm, code, w.out.finish())?
+    }
+
+    // Parse optional replacer (function or allowlist) and space indentation.
     let w = Writer { out: TextBuilder.new(), gap: Text.empty(), indent: 0, replacer: .Undefined, allow: .None }
     let r = arg(vm, a, 1)
     if is_callable(vm, r) { w.replacer = r } else if is_array(vm, r) && r is .Object(list) {
@@ -421,7 +434,8 @@ priv fn json_stringify(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
         let t = flat_text(mut vm, s)
         w.gap = t.slice(0, std.num.min(t.len(), 10))
     }
-    let v = arg(vm, a, 0)
+
+    // Wrap the root value in a holder object so replacer and `toJSON` observe the ECMAScript root key `""`.
     let holder = hold_obj(mut vm, new_object(mut vm))
     add_prop(mut vm.heap, holder, K_EMPTY, v, F_ALL)
     let floor = vm.visiting.len()
@@ -553,29 +567,7 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
         if n > 0 { new_line(mut w) }
         w.out.push_unit(']')
     } else if w.allow is .None && w.replacer is .Undefined && plain_shape_direct(mut vm, code, o) {
-        let row = vm.heap.objs.index(o)
-        let shape = vm.heap.objs.slots[row].value.shape
-        let count = vm.heap.shapes[shape].props.len()
-        let any = false
-        w.out.push_unit('{')
-        for i in 0..count {
-            tick(mut vm, code)?
-            let prop = vm.heap.shapes[shape].props[i]
-            if !has(prop.flags, ENUMERABLE) { continue }
-            let cur_row = vm.heap.objs.index(o)
-            let v = vm.heap.objs.slots[cur_row].value.slots[i]
-            if v is .Undefined | .Symbol(_) | .Hole { continue }
-            if any { w.out.push_unit(',') }
-            new_line(mut w)
-            push_quoted(mut w.out, text_of(vm.heap, key_str(prop.key)))
-            w.out.push_unit(':')
-            if !w.gap.is_empty() { w.out.push_unit(' ') }
-            any = true
-            write_json(mut vm, code, mut w, v)?
-        }
-        w.indent -= 1
-        if any { new_line(mut w) }
-        w.out.push_unit('}')
+        write_plain_verified(mut vm, code, mut w, o)?
     } else {
         let keys = match w.allow { .Some(list) => list.clone(), .None => enumerable_keys(mut vm, code, o)? }
         let any = false
@@ -604,18 +596,91 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
     let _ = vm.visiting.try_pop()
 }
 
+/// write_plain_verified serializes an object already proven by `plain_shape_direct` to be a bounded cycle-free plain tree without re-checking children.
+priv fn write_plain_verified(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Host } fails { Fault } {
+    // Walk enumerable shape slots directly; no JS can run while writing this verified plain tree.
+    let row = vm.heap.objs.index(o)
+    let shape = vm.heap.objs.slots[row].value.shape
+    let count = vm.heap.shapes[shape].props.len()
+    let any = false
+    let has_gap = !w.gap.is_empty()
+    w.out.push_unit('{')
+
+    // Emit each present property value inline, recursing directly into verified nested plain objects and primitive arrays.
+    for i in 0..count {
+        tick(mut vm, code)?
+        let prop = vm.heap.shapes[shape].props[i]
+        if !has(prop.flags, ENUMERABLE) { continue }
+        let v = vm.heap.objs.slots[row].value.slots[i]
+        if v is .Undefined | .Symbol(_) | .Hole { continue }
+        if any { w.out.push_unit(',') }
+        if has_gap { new_line(mut w) }
+        push_quoted(mut w.out, text_of(vm.heap, key_str(prop.key)))
+        w.out.push_unit(':')
+        if has_gap { w.out.push_unit(' ') }
+        any = true
+        match v {
+            .Null => w.out.push_str("null")
+            .Bool(b) => w.out.push_str(if b { "true" } else { "false" })
+            .Num(n) => if n.is_finite() { w.out.push_number(n) } else { w.out.push_str("null") }
+            .Str(s) => push_quoted(mut w.out, flat_text(mut vm, s))
+            .Object(child) => {
+                let crow = vm.heap.objs.index(child)
+                if vm.heap.objs.slots[crow].value.kind is .Array {
+                    w.indent += 1
+                    w.out.push_unit('[')
+                    let alen = vm.heap.objs.slots[crow].value.items.len()
+                    for ai in 0..alen {
+                        if ai > 0 { w.out.push_unit(',') }
+                        if has_gap { new_line(mut w) }
+                        match vm.heap.objs.slots[crow].value.items[ai] {
+                            .Undefined | .Null | .Hole => w.out.push_str("null")
+                            .Bool(b) => w.out.push_str(if b { "true" } else { "false" })
+                            .Num(n) => if n.is_finite() { w.out.push_number(n) } else { w.out.push_str("null") }
+                            .Str(s) => push_quoted(mut w.out, flat_text(mut vm, s))
+                            _ => w.out.push_str("null")
+                        }
+                    }
+                    w.indent -= 1
+                    if alen > 0 && has_gap { new_line(mut w) }
+                    w.out.push_unit(']')
+                } else {
+                    w.indent += 1
+                    write_plain_verified(mut vm, code, mut w, child)?
+                }
+            }
+            _ => w.out.push_str("null")
+        }
+        if w.out.len() > MAX_STRING { fail too_long(mut vm, code) }
+    }
+
+    // Close the object with matching indentation.
+    w.indent -= 1
+    if any && has_gap { new_line(mut w) }
+    w.out.push_unit('}')
+}
+
 /// Appends `t` as a JSON string.
 priv fn push_quoted(mut out: TextBuilder, t: Text) {
-    out.push_unit('"')
+    // Fast path for unescaped ASCII strings, which cover almost all JSON object keys and tokens.
     let n = t.len()
+    let first = plain_end(t, 0)
+    if first >= n {
+        out.push_unit('"')
+        out.push_text(t)
+        out.push_unit('"')
+        return
+    }
+
+    // Escape special characters and lone surrogates while copying plain runs in bulk.
+    out.push_unit('"')
     let from: u64 = 0
-    let i: u64 = 0
+    let i = first
     while true {
-        i = plain_end(t, i)
         if i >= n { break }
         let u = t.unit(i)
         if t.scalar(i) >= 0x10000 {
-            i += 2
+            i = plain_end(t, i + 2)
             continue
         }
         out.push_range(t, from, i)
@@ -634,6 +699,7 @@ priv fn push_quoted(mut out: TextBuilder, t: Text) {
         }
         i += 1
         from = i
+        i = plain_end(t, i)
     }
     out.push_range(t, from, n)
     out.push_unit('"')
@@ -644,26 +710,48 @@ priv const HEX: [u8; 16] = b"0123456789abcdef"
 /// Whether `o` is a plain object whose properties can be walked directly from its shape
 /// because no getter, symbol key or nested `toJSON` can run while writing it.
 pub fn plain_shape_direct(mut vm: Vm, code: Code, o: ObjId) -> bool {
+    plain_shape_direct_depth(mut vm, code, o, 0)
+}
+
+/// plain_shape_direct_depth checks that `o` and its nested plain objects/arrays up to depth 4 cannot run JS while serializing.
+priv fn plain_shape_direct_depth(mut vm: Vm, code: Code, o: ObjId, depth: u32) -> bool {
+    // Reject deep nesting (which may be cyclic) and non-plain, lazy, unshared, or indexed objects.
+    if depth >= 4 { return false }
     let row = vm.heap.objs.index(o)
     if !(vm.heap.objs.slots[row].value.kind is .Plain) || vm.heap.objs.slots[row].value.flags & O_LAZY != 0 { return false }
     let shape = vm.heap.objs.slots[row].value.shape
     if !vm.heap.shapes[shape].shared || vm.heap.shapes[shape].indexed { return false }
+
+    // Verify every enumerable property is a primitive, small primitive array, or recursively plain object without `toJSON`.
     let n = vm.heap.shapes[shape].props.len()
+    spend(mut vm.heap, 1 + n)
+    if vm.heap.fuel <= 0 { return false }
     for i in 0..n {
         let p = vm.heap.shapes[shape].props[i]
         if has(p.flags, ACCESSOR) || is_symbol(p.key) { return false }
         if !has(p.flags, ENUMERABLE) { continue }
         let v = vm.heap.objs.slots[row].value.slots[i]
         if v is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined | .Symbol(_) | .Hole { continue }
-        if v is .Object(child) && kind_of(vm.heap, child) is .Array && lacks_to_json(mut vm, code, v) {
+        if v is .Object(child) {
             let crow = vm.heap.objs.index(child)
-            let len = vm.heap.objs.slots[crow].value.items.len()
-            if len > 32 { return false }
-            spend(mut vm.heap, len)
-            let ok = for item in vm.heap.objs.slots[crow].value.items {
-                if !(item is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined) { break false }
-            } else { true }
-            if ok { continue }
+            match vm.heap.objs.slots[crow].value.kind {
+                .Plain => {
+                    if lacks_to_json(mut vm, code, v) && plain_shape_direct_depth(mut vm, code, child, depth + 1) { continue }
+                }
+                .Array => {
+                    if lacks_to_json(mut vm, code, v) {
+                        let len = vm.heap.objs.slots[crow].value.items.len()
+                        if len <= 32 {
+                            spend(mut vm.heap, len)
+                            let ok = for item in vm.heap.objs.slots[crow].value.items {
+                                if !(item is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined) { break false }
+                            } else { true }
+                            if ok { continue }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         return false
     }

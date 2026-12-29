@@ -155,3 +155,107 @@ test "what the web built-ins read outlives the code reading runs" {
 test "methods that change an array hold what its accessors give them" {
     check(r#"const churn = () => { let s = ''; for (let i = 0; i < 3; i++) s += 'x' + i; return s }; const out = []; for (const far of [0, 2000000]) for (const f of [a => a.shift(), a => a.pop(), a => a.push({ k: 'n' + 1 }), a => a.unshift({ k: 'n' + 1 }, { k: 'n' + 2 }), a => a.reverse(), a => a.sort(), a => a.sort((x, y) => (churn(), x.k < y.k ? -1 : 1)), a => a.splice(1, 2, { k: 'n' + 1 }), a => a.splice(0, 1), a => a.splice(2, 0, { k: 'n' + 1 }), a => a.copyWithin(1, 0, 3)]) { const make = k => ({ k, toString() { churn(); return 'k' + this.k } }); const a = [make('d' + 1), , make('c' + 1), make('b' + 1)]; let kept; Object.defineProperty(a, 2, { get() { churn(); return make('g' + 1) }, set(v) { kept = v; for (const i of [0, 3]) if (i in a) a[i] = make('s' + i); churn() }, configurable: true, enumerable: true }); if (far) a[far] = make('a' + 1); const r = f(a); churn(); const show = x => Array.isArray(x) ? x.length + ':' + Object.keys(x).map(i => i + x[i].k).join() : x?.k ?? x; out.push(show(r) + ' ' + show(a) + ' ' + show(kept)) } return out"#, r#"["d1 3:1g1,2g1 b1","b1 3:0d1,2g1 undefined","5 5:0d1,2g1,3b1,4n1 undefined","6 6:0n1,1n2,2g1,4g1,5b1 d1","4:0b1,1g1,3d1 4:0b1,1g1,3d1 undefined","4:0s0,1d1,2g1 4:0s0,1d1,2g1 g1","4:0s0,1d1,2g1 4:0s0,1d1,2g1 g1","2:1g1 3:0s0,1n1,2g1 b1","1:0d1 3:1g1,2g1 b1","0: 5:0s0,2g1,3s3,4b1 n1","4:0d1,1d1,3g1 4:0d1,1d1,3g1 undefined","d1 2000000:1g1,2g1,1999999a1 b1","a1 2000000:0d1,2g1,3b1 undefined","2000002 2000002:0d1,2g1,3b1,2000000a1,2000001n1 undefined","2000003 2000003:0n1,1n2,2g1,4g1,5b1,2000002a1 d1","2000001:0a1,1999997b1,1999998g1,2000000d1 2000001:0a1,1999997b1,1999998g1,2000000d1 undefined","2000001:0s0,1b1,2g1,3g1 2000001:0s0,1b1,2g1,3g1 d1","2000001:0s0,1b1,2g1,3g1 2000001:0s0,1b1,2g1,3g1 d1","2:1g1 2000000:0s0,1n1,2g1,1999999a1 b1","1:0d1 2000000:1g1,2g1,1999999a1 b1","0: 2000002:0s0,2g1,3s3,4b1,2000001a1 n1","2000001:0d1,1d1,3g1,2000000a1 2000001:0d1,1d1,3g1,2000000a1 undefined"]"#)
 }
+
+test "two-cycle nursery aging preserves old-to-survived-to-young chains, ropes, maps, and cells" {
+    let prog = """
+        const oldHolder = { child: null, map: new Map(), weak: new WeakMap(), rope: '' };
+        let cellVal = null;
+        const readCell = () => cellVal;
+        const churn = (n) => {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const tmp = { a: i, b: 's' + i, c: [i, i + 1] };
+                acc += tmp.a;
+            }
+            return acc;
+        };
+        // Trigger initial major GC so oldHolder and readCell are tenured, then link age-0 -> age-1 -> age-0 chains.
+        churn(8000);
+        const wk = { tag: 'wk1' };
+        let prev = { step: 0, text: 'head_' + '012345678901234567890123456789' };
+        oldHolder.child = prev;
+        oldHolder.map.set('k', prev);
+        oldHolder.weak.set(wk, { val: 'alive_weak', ref: prev });
+        oldHolder.rope = prev.text + '_tail_012345678901234567890123456789';
+        cellVal = { nested: prev, big: 123456789012345678901n };
+        for (let round = 1; round <= 10; round++) {
+            churn(4500);
+            const fresh = { step: round, prev, text: 'r' + round + '_012345678901234567890123456789' };
+            oldHolder.child.next = fresh;
+            oldHolder.map.set('r' + round, fresh);
+            oldHolder.rope = fresh.text + '_end_012345678901234567890123456789';
+            cellVal = { nested: fresh, big: BigInt(round) * 1000000000000000000n };
+            prev = fresh;
+        }
+        churn(6000);
+        return [
+            oldHolder.child.step,
+            oldHolder.child.next.step,
+            oldHolder.map.get('r10').step,
+            oldHolder.weak.get(wk).val,
+            oldHolder.rope.startsWith('r10_'),
+            readCell().nested.step,
+            String(readCell().big)
+        ];
+    """
+    assert eval(prog, Limits {}) == "[0,10,10,\"alive_weak\",true,10,\"10000000000000000000\"]"
+}
+
+test "PropCache and fast-path natives preserve polymorphic reads, dynamic keys, species, and subclasses" {
+    let prog = """
+        const shapes = [
+            { a: 1, b: 2 },
+            { b: 20, a: 10, c: 30 },
+            { x: 1, y: 2, a: 100 },
+            { z: 9 },
+            { 0: 'zero', a: 5 }
+        ];
+        let sum = 0;
+        for (let r = 0; r < 5; r++) {
+            for (const o of shapes) {
+                sum += (o.a ?? 0) + (o.missing ?? 0);
+                for (const k of Object.keys(o)) {
+                    const v = o[k];
+                    if (typeof v === 'number') sum += v;
+                }
+            }
+        }
+        // Prototype mutation must invalidate cached IC_MISSING entries.
+        const p = {};
+        const child = Object.create(p);
+        const before = child.lateProp;
+        const dynKey = 'lateProp';
+        const beforeDyn = child[dynKey];
+        p.lateProp = 77;
+        const after = child.lateProp;
+        const afterDyn = child[dynKey];
+
+        // Object.getPrototypeOf, Object.keys, Array.slice, species, TypedArray.copyWithin, TextEncoder, String, Number, Map.
+        const te = new TextEncoder();
+        const encEmpty = te.encode();
+        const encAscii = te.encode('abc');
+        const encUtf8 = te.encode('π');
+        const u8 = new Uint8Array([1, 2, 3, 4, 5]);
+        u8.copyWithin(1, 0, 3);
+        class SubArr extends Array {}
+        class CustomSpecies extends Array { static get [Symbol.species]() { return SubArr; } }
+        const sliced = new CustomSpecies(10, 20, 30).slice(1);
+        class SubMap extends Map {}
+        const sm = new SubMap();
+        const m = new Map();
+        m.set('k', 42);
+        return [
+            sum,
+            before === undefined && beforeDyn === undefined && after === 77 && afterDyn === 77,
+            Object.getPrototypeOf(child) === p && Object.getPrototypeOf(Object.create(null)) === null,
+            encEmpty.length,
+            [...encAscii].join(','),
+            [...encUtf8].join(','),
+            [...u8].join(','),
+            sliced instanceof SubArr && sliced.join(',') === '20,30',
+            sm instanceof SubMap && m.get('k') === 42,
+            [String(), String(-0), String(true), String(null), String(undefined), Number(), Number(true), Number(false), Number(null)].join('|')
+        ];
+    """
+    assert eval(prog, Limits {}) == "[1480,true,true,0,\"97,98,99\",\"207,128\",\"1,1,2,3,5\",true,true,\"|0|true|null|undefined|0|1|0|0\"]"
+}

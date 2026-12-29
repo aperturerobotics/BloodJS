@@ -45,3 +45,32 @@ test "JSON.rawJSON and JSON.isRawJSON conform to ES2025" {
     """
     assert eval(errs, Limits { stress: true }) == "[\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"TypeError\"]"
 }
+
+test "JSON.stringify nested plain fast path handles cycles, toJSON, getters, undefined, and indentation" {
+    let prog = """
+        const node = {
+            id: 'g42',
+            kind: 1,
+            skip: undefined,
+            style: { x: { value: 12, unit: 'px' }, margin: [1, 2, undefined, 4], color: '#ffefd7', ok: true, empty: null },
+            children: ['a', 'b']
+        };
+        const flat = JSON.stringify(node);
+        const pretty = JSON.stringify({ a: { b: [1, 2] } }, null, 2);
+        const withToJson = JSON.stringify({ nested: { toJSON() { return 'custom'; } } });
+        const withGetter = JSON.stringify({ nested: { get v() { return 99; } } });
+        const cyc = { a: { b: null } };
+        cyc.a.b = cyc;
+        let cycErr = '';
+        try { JSON.stringify(cyc); } catch (e) { cycErr = e.name; }
+        let bigErr = '';
+        try { JSON.stringify({ a: { b: 1n } }); } catch (e) { bigErr = e.name; }
+        return [flat, pretty, withToJson, withGetter, cycErr, bigErr];
+    """
+    let wf1 = "{\\\"id\\\":\\\"g42\\\",\\\"kind\\\":1,\\\"style\\\":{\\\"x\\\":{\\\"value\\\":12,\\\"unit\\\":\\\"px\\\"}"
+    let wf2 = ",\\\"margin\\\":[1,2,null,4],\\\"color\\\":\\\"#ffefd7\\\",\\\"ok\\\":true,\\\"empty\\\":null},\\\"children\\\":[\\\"a\\\",\\\"b\\\"]}"
+    let want_flat = "$wf1$wf2"
+    let want_pretty = "{\\n  \\\"a\\\": {\\n    \\\"b\\\": [\\n      1,\\n      2\\n    ]\\n  }\\n}"
+    let want = "[\"$want_flat\",\"$want_pretty\",\"{\\\"nested\\\":\\\"custom\\\"}\",\"{\\\"nested\\\":{\\\"v\\\":99}}\",\"TypeError\",\"TypeError\"]"
+    assert eval(prog, Limits {}) == want
+}

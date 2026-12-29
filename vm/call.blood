@@ -452,14 +452,37 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
             }
         }
         .NumberConstructor => {
-            if argc >= 1 {
-                match vm.stack[base] {
-                    .Num(x) => return .Some(.Num(x))
-                    .BigInt(b) => return .Some(.Num(big_of(vm.heap, b).to_f64()))
-                    _ => {}
-                }
+            if argc == 0 { return .Some(.Num(0.0)) }
+            match vm.stack[base] {
+                .Num(x) => return .Some(.Num(x))
+                .Bool(b) => return .Some(.Num(if b { 1.0 } else { 0.0 }))
+                .Null => return .Some(.Num(0.0))
+                .Undefined => return .Some(.Num(std.f64.NAN))
+                .BigInt(b) => return .Some(.Num(big_of(vm.heap, b).to_f64()))
+                _ => {}
             }
         }
+        .StringConstructor => {
+            if argc == 0 { return .Some(.Str(key_str(K_EMPTY))) }
+            match vm.stack[base] {
+                .Str(s) => return .Some(.Str(s))
+                .Bool(b) => return .Some(word(if b { K_TRUE } else { K_FALSE }))
+                .Undefined => return .Some(word(K_UNDEFINED))
+                .Null => return .Some(word(K_NULL))
+                .Num(x) => {
+                    if x == 0.0 { return .Some(.Str(vm.heap.units[48])) }
+                    return .Some(.Str(add_str(mut vm.heap, .Ascii(num_to_str(x)))))
+                }
+                _ => {}
+            }
+        }
+        .ObjectGetPrototypeOf => {
+            if argc >= 1 && vm.stack[base] is .Object(o) && !(kind_of(vm.heap, o) is .Proxy { .. }) {
+                return .Some(match proto_of(vm.heap, o) { .Some(p) => .Object(p), .None => .Null })
+            }
+        }
+        .ObjectKeys => return try_fast_object_keys(mut vm, base, argc)
+        .ArraySlice => return try_fast_array_slice(mut vm, base, argc)
         .ArrayIsArray => {
             if argc >= 1 {
                 match vm.stack[base] {
@@ -503,7 +526,7 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
                 return .Some(.Object(it))
             }
         }
-        .TypedSubarray | .TypedSet | .TypedSlice | .DataViewGet | .DataViewSet => {
+        .TypedSubarray | .TypedSet | .TypedSlice | .TypedCopyWithin | .DataViewGet | .DataViewSet | .TextEncoderEncode => {
             return try_fast_typed_native(mut vm, n, base, argc)
         }
         .PerfNow => {
@@ -697,9 +720,155 @@ priv fn try_fast_typed_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Op
                 }
             }
         }
+        .TypedCopyWithin => {
+            if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .TypedArray(vi) {
+                let w = vm.heap.views.rows[vi]
+                if !view_oob(vm.heap, w)
+                    && (argc == 0 || vm.stack[base] is .Num(_) | .Undefined)
+                    && (argc <= 1 || vm.stack[base + 1] is .Num(_) | .Undefined)
+                    && (argc <= 2 || vm.stack[base + 2] is .Num(_) | .Undefined)
+                {
+                    let len = view_len(vm.heap, w)
+                    let nf = len.to_f64()
+                    let to_f = if argc >= 1 && vm.stack[base] is .Num(x) {
+                        let ix = to_integer(x)
+                        if ix < 0.0 { std.f64.max(nf + ix, 0.0) } else { std.f64.min(ix, nf) }
+                    } else { 0.0 }
+                    let from_f = if argc >= 2 && vm.stack[base + 1] is .Num(x) {
+                        let ix = to_integer(x)
+                        if ix < 0.0 { std.f64.max(nf + ix, 0.0) } else { std.f64.min(ix, nf) }
+                    } else { 0.0 }
+                    let end_f = if argc >= 3 && vm.stack[base + 2] is .Num(x) {
+                        let ix = to_integer(x)
+                        if ix < 0.0 { std.f64.max(nf + ix, 0.0) } else { std.f64.min(ix, nf) }
+                    } else { nf }
+                    let count = std.f64.min(end_f - from_f, nf - to_f)
+                    if count > 0.0 {
+                        let es = elem_size(w.elem)
+                        let bytes = count.to_u64() * es
+                        if vm.heap.fuel > (bytes / 64).to_i64() {
+                            spend(mut vm.heap, bytes / 64)
+                            copy_bytes_raw(mut vm.heap, w.row, w.from + from_f.to_u64() * es, w.row, w.from + to_f.to_u64() * es, bytes)
+                            return .Some(.Object(o))
+                        }
+                    } else {
+                        return .Some(.Object(o))
+                    }
+                }
+            }
+        }
+        .TextEncoderEncode => {
+            if !vm.limits.stress && vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .TextEncoder {
+                if argc == 0 || vm.stack[base] is .Undefined {
+                    let row = vm.heap.buffers.add(ByteData { bytes: [], max_len: .None, detached: false })
+                    let ab = add_shaped(mut vm.heap, vm.realm.array_buffer_shape, .ArrayBuffer(row))
+                    let at = vm.heap.views.add(View { elem: .Uint8, row, from: 0, len: 0 })
+                    let out = add_shaped(mut vm.heap, vm.realm.typed_shapes[elem_index(.Uint8)], .TypedArray(at))
+                    push_item(mut vm.heap, out, .Object(ab))
+                    return .Some(.Object(out))
+                }
+                if vm.stack[base] is .Str(sid) {
+                    flatten(mut vm.heap, sid)
+                    if text_of(vm.heap, sid) is .Ascii(raw) {
+                        let rb: [u8] = raw
+                        let byte_len = rb.len()
+                        if byte_len.to_f64() <= MAX_BUFFER && vm.heap.buffer_bytes + byte_len <= vm.limits.memory {
+                            let bytes = rb.to_vec()
+                            charge(mut vm.heap, byte_len / 16)
+                            vm.heap.buffer_bytes += byte_len
+                            let row = vm.heap.buffers.add(ByteData { bytes: move bytes, max_len: .None, detached: false })
+                            let ab = add_shaped(mut vm.heap, vm.realm.array_buffer_shape, .ArrayBuffer(row))
+                            let at = vm.heap.views.add(View { elem: .Uint8, row, from: 0, len: byte_len })
+                            let out = add_shaped(mut vm.heap, vm.realm.typed_shapes[elem_index(.Uint8)], .TypedArray(at))
+                            push_item(mut vm.heap, out, .Object(ab))
+                            return .Some(.Object(out))
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
     .None
+}
+
+/// try_fast_object_keys builds an own-enumerable key array directly from a plain object's shape.
+@inline(never)
+priv fn try_fast_object_keys(mut vm: Vm, base: u64, argc: u64) -> Option<Value> {
+    // Reject non-objects, lazy/exotic/indexed objects, stress mode, or tight fuel/memory headroom.
+    if vm.limits.stress || argc == 0 { return .None }
+    let .Object(o) = vm.stack[base] else { return .None }
+    let row = vm.heap.objs.index(o)
+    if !(vm.heap.objs.slots[row].value.kind is .Plain) || vm.heap.objs.slots[row].value.flags & O_LAZY != 0 { return .None }
+    let shape = vm.heap.objs.slots[row].value.shape
+    if vm.heap.shapes[shape].indexed { return .None }
+    let count = vm.heap.shapes[shape].props.len()
+    if vm.heap.fuel <= count.to_i64() || !has_room(vm, count) { return .None }
+
+    // Allocate the young output array first so recycled small `items` buffers avoid malloc/free churn.
+    let out = add_shaped(mut vm.heap, vm.realm.array_shape, .Array)
+    let dst = vm.heap.objs.index(out)
+    if vm.heap.objs.slots[dst].value.items.cap() < count {
+        vm.heap.objs.slots[dst].value.items.reserve(count)
+    }
+    let n: u64 = 0
+    for i in 0..count {
+        let prop = vm.heap.shapes[shape].props[i]
+        if is_name(prop.key) && has(prop.flags, ENUMERABLE) {
+            vm.heap.objs.slots[dst].value.items.push(.Str(key_str(prop.key)))
+            n += 1
+        }
+    }
+    charge(mut vm.heap, n)
+    spend(mut vm.heap, count)
+    .Some(.Object(out))
+}
+
+/// try_fast_array_slice copies a dense slice of a plain array when intrinsic `Array[Symbol.species]` is untouched.
+@inline(never)
+priv fn try_fast_array_slice(mut vm: Vm, base: u64, argc: u64) -> Option<Value> {
+    // Verify receiver is a plain Array with untouched species and simple numeric/undefined slice bounds.
+    if vm.limits.stress || argc > 2 { return .None }
+    let .Object(o) = vm.stack[base - 1] else { return .None }
+    let src = vm.heap.objs.index(o)
+    if !(vm.heap.objs.slots[src].value.kind is .Array) || vm.heap.objs.slots[src].value.shape != vm.realm.array_shape { return .None }
+    if !array_species_plain(mut vm) { return .None }
+    if (argc >= 1 && !(vm.stack[base] is .Num(_) | .Undefined)) || (argc == 2 && !(vm.stack[base + 1] is .Num(_) | .Undefined)) { return .None }
+
+    // Compute clamped slice bounds and check memory headroom.
+    let len = vm.heap.objs.slots[src].value.items.len()
+    let nf = len.to_f64()
+    let from_f = if argc >= 1 && vm.stack[base] is .Num(x) {
+        let ix = to_integer(x)
+        if ix < 0.0 { std.f64.max(nf + ix, 0.0) } else { std.f64.min(ix, nf) }
+    } else { 0.0 }
+    let to_f = if argc == 2 && vm.stack[base + 1] is .Num(y) {
+        let iy = to_integer(y)
+        if iy < 0.0 { std.f64.max(nf + iy, 0.0) } else { std.f64.min(iy, nf) }
+    } else { nf }
+    let from = from_f.to_u64()
+    let end = to_f.to_u64()
+
+    // Handle empty slices and verify memory headroom, fuel, and dense elements before copying.
+    if from >= end { return .Some(.Object(add_shaped(mut vm.heap, vm.realm.array_shape, .Array))) }
+    let cnt = end - from
+    if !has_room(vm, cnt) || vm.heap.fuel <= (cnt / 2).to_i64() { return .None }
+    for i in from..end {
+        if vm.heap.objs.slots[src].value.items[i] is .Hole { return .None }
+    }
+    spend(mut vm.heap, cnt / 2)
+    grow(mut vm.heap, cnt * 16)
+
+    // Copy the dense element range into a fresh young Array.
+    let out = add_shaped(mut vm.heap, vm.realm.array_shape, .Array)
+    let dst = vm.heap.objs.index(out)
+    let src2 = vm.heap.objs.index(o)
+    vm.heap.objs.slots[dst].value.items.reserve(cnt)
+    for i in from..end {
+        let x = vm.heap.objs.slots[src2].value.items[i]
+        vm.heap.objs.slots[dst].value.items.push(x)
+    }
+    .Some(.Object(out))
 }
 
 /// try_fast_new handles intrinsic non-subclassed `new DataView(...)` and `new TypedArray(...)` without `call_native` or `target_proto`.
@@ -781,6 +950,12 @@ priv fn try_fast_new(mut vm: Vm, n: Native, base: u64, argc: u64, target: Value)
                         }
                     }
                 }
+            }
+        }
+        .MapConstructor => {
+            if argc == 0 || vm.stack[base] is .Undefined | .Null {
+                let row = vm.heap.maps.add(std.Default.default())
+                return .Some(.Object(add_obj(mut vm.heap, .Some(vm.realm.map), .Map(row))))
             }
         }
         _ => {}

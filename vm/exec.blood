@@ -1232,9 +1232,10 @@ priv fn ic_get(vm: Vm, o: ObjId, ic: u32) -> Option<Value> {
         return .None
     }
 
-    // Check secondary own-data shape for 2-entry polymorphic read sites.
+    // Check secondary shape for 2-entry polymorphic own-data and missing reads.
     if shape == c.shape2 && c.shape2 != 0 {
-        return .Some(vm.heap.objs.slots[row].value.slots[c.slot2])
+        if c.slot2 < IC_SENTINEL { return .Some(vm.heap.objs.slots[row].value.slots[c.slot2]) }
+        if c.slot2 == IC_MISSING && c.epoch == vm.heap.epoch { return .Some(.Undefined) }
     }
     .None
 }
@@ -1283,41 +1284,71 @@ priv enum HolderResult {
     Uncacheable
 }
 
-/// Finds data property `key` from `o`, remembering where in cache `ic`.
+/// ic_secondary selects a valid secondary `(shape2, slot2)` pair when writing a primary IC entry at `epoch`.
+@inline(always)
+priv fn ic_secondary(prev: Ic, shape: u32, epoch: u32) -> (u32, u32) {
+    if prev.shape != 0 && prev.shape != shape && prev.to == 0 && prev.holder is .None {
+        if prev.slot < IC_SENTINEL || (prev.slot == IC_MISSING && prev.epoch == epoch) {
+            return (prev.shape, prev.slot)
+        }
+    }
+    if prev.shape2 != 0 && prev.shape2 != shape {
+        if prev.slot2 < IC_SENTINEL || (prev.slot2 == IC_MISSING && prev.epoch == epoch) {
+            return (prev.shape2, prev.slot2)
+        }
+    }
+    (0, 0)
+}
+
+/// Finds data property `key` from `o`, remembering where in cache `ic` and the VM-wide `prop_cache`.
 priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: u32) -> Value needs { Host } fails { Fault } {
     // Check own data slot, prototype holder, or cacheable missing property when `o` stores `key` in slots.
     let row = vm.heap.objs.index(o)
     if in_slots(vm, o, key) {
         let shape = vm.heap.objs.slots[row].value.shape
+        let pslot = prop_cache_index(shape, key)
+        let pe = vm.prop_cache[pslot]
+        if pe.shape == shape && pe.key == key.bits {
+            if pe.slot < IC_SENTINEL {
+                let prev = vm.ics[ic]
+                if prev.shape != 0 && prev.shape != shape && prev.to == 0 {
+                    vm.ics[ic] = Ic { shape: prev.shape, to: 0, slot: prev.slot, epoch: prev.epoch, holder: prev.holder, shape2: shape, slot2: pe.slot }
+                } else {
+                    let (s2, sl2): (u32, u32) = if prev.shape2 != 0 && prev.shape2 != shape && prev.slot2 < IC_SENTINEL { (prev.shape2, prev.slot2) } else { (0, 0) }
+                    vm.ics[ic] = Ic { shape, to: 0, slot: pe.slot, epoch: 0, holder: .None, shape2: s2, slot2: sl2 }
+                }
+                return vm.heap.objs.slots[row].value.slots[pe.slot]
+            }
+            if pe.slot == IC_MISSING && pe.epoch == vm.heap.epoch {
+                let (s2, sl2) = ic_secondary(vm.ics[ic], shape, vm.heap.epoch)
+                vm.ics[ic] = Ic { shape, to: 0, slot: IC_MISSING, epoch: vm.heap.epoch, holder: .None, shape2: s2, slot2: sl2 }
+                return .Undefined
+            }
+        }
         if shape_find(vm.heap.shapes[shape], key) is .Some(i) {
             if !has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) {
+                if vm.heap.shapes[shape].shared {
+                    vm.prop_cache[pslot] = PropCacheEntry { shape, slot: i, key: key.bits, epoch: 0 }
+                }
                 let prev = vm.ics[ic]
                 if prev.shape != 0 && prev.shape != shape && prev.to == 0 {
                     vm.ics[ic] = Ic { shape: prev.shape, to: 0, slot: prev.slot, epoch: prev.epoch, holder: prev.holder, shape2: shape, slot2: i }
                 } else {
-                    vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: 0, holder: .None, shape2: prev.shape2, slot2: prev.slot2 }
+                    let (s2, sl2): (u32, u32) = if prev.shape2 != 0 && prev.shape2 != shape && prev.slot2 < IC_SENTINEL { (prev.shape2, prev.slot2) } else { (0, 0) }
+                    vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: 0, holder: .None, shape2: s2, slot2: sl2 }
                 }
                 return vm.heap.objs.slots[row].value.slots[i]
             }
         } else if vm.heap.shapes[shape].shared {
             match find_holder(mut vm, code, o, key) {
                 .Found { holder: h, slot: i } => {
-                    let prev = vm.ics[ic]
-                    let (s2, sl2) = if prev.shape != 0 && prev.shape != shape && prev.to == 0 && prev.holder is .None && prev.slot < IC_SENTINEL {
-                        (prev.shape, prev.slot)
-                    } else {
-                        (prev.shape2, prev.slot2)
-                    }
+                    let (s2, sl2) = ic_secondary(vm.ics[ic], shape, vm.heap.epoch)
                     vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: vm.heap.epoch, holder: .Some(h), shape2: s2, slot2: sl2 }
                     return slot_value(vm, h, i)
                 }
                 .Absent => {
-                    let prev = vm.ics[ic]
-                    let (s2, sl2) = if prev.shape != 0 && prev.shape != shape && prev.to == 0 && prev.holder is .None && prev.slot < IC_SENTINEL {
-                        (prev.shape, prev.slot)
-                    } else {
-                        (prev.shape2, prev.slot2)
-                    }
+                    vm.prop_cache[pslot] = PropCacheEntry { shape, slot: IC_MISSING, key: key.bits, epoch: vm.heap.epoch }
+                    let (s2, sl2) = ic_secondary(vm.ics[ic], shape, vm.heap.epoch)
                     vm.ics[ic] = Ic { shape, to: 0, slot: IC_MISSING, epoch: vm.heap.epoch, holder: .None, shape2: s2, slot2: sl2 }
                     return .Undefined
                 }
@@ -1520,7 +1551,7 @@ priv fn def_field_slow(mut vm: Vm, code: Code, o: ObjId, name: u32, ic: u32, v: 
     if key_index(key) is .None { remember_write(mut vm, code, o, from, key, ic) }
 }
 
-/// An element read that needs no conversion.
+/// An element read that needs no conversion: dense array numeric index or cached plain-object atom string property.
 @inline(always)
 priv fn elem_fast(vm: Vm, v: Value, k: Value) -> Option<Value> {
     if v is .Object(o) {
@@ -1533,6 +1564,19 @@ priv fn elem_fast(vm: Vm, v: Value, k: Value) -> Option<Value> {
                     if !(x is .Hole) { return .Some(x) }
                 }
             }
+        } else if k is .Str(s) {
+            let row = vm.heap.objs.index(o)
+            if vm.heap.objs.slots[row].value.kind is .Plain && vm.heap.objs.slots[row].value.flags & O_LAZY == 0 {
+                if vm.heap.strs.slots[vm.heap.strs.index(s)].value.atom is .Some(a) {
+                    let key = name_key(a)
+                    let shape = vm.heap.objs.slots[row].value.shape
+                    let pe = vm.prop_cache[prop_cache_index(shape, key)]
+                    if pe.shape == shape && pe.key == key.bits {
+                        if pe.slot < IC_SENTINEL { return .Some(vm.heap.objs.slots[row].value.slots[pe.slot]) }
+                        if pe.slot == IC_MISSING && pe.epoch == vm.heap.epoch { return .Some(.Undefined) }
+                    }
+                }
+            }
         }
     }
     .None
@@ -1541,15 +1585,54 @@ priv fn elem_fast(vm: Vm, v: Value, k: Value) -> Option<Value> {
 /// The element the top of the stack names on the value under it, leaving both.
 @inline(never)
 priv fn elem_slow(mut vm: Vm, code: Code) -> Value needs { Host } fails { Fault } {
+    // Handle typed array numeric reads and uncached plain-object string property reads.
     let v = peek(vm, 1)
     let k = peek(vm, 0)
-    if elem_fast(vm, v, k) is .Some(x) { return x }
-    if v is .Object(o) && k is .Num(n) {
-        if typed_view(vm.heap, o) is .Some(w) {
-            let i = n.to_u64()
-            if i.to_f64() == n && i < view_len(vm.heap, w) { return read_elem(mut vm, w, i) }
+    if v is .Object(o) {
+        if k is .Num(n) {
+            let row = vm.heap.objs.index(o)
+            if vm.heap.objs.slots[row].value.kind is .Array {
+                let i = n.to_u64()
+                if i.to_f64() == n && i < vm.heap.objs.slots[row].value.items.len() {
+                    let x = vm.heap.objs.slots[row].value.items[i]
+                    if !(x is .Hole) { return x }
+                }
+            } else if typed_view(vm.heap, o) is .Some(w) {
+                let i = n.to_u64()
+                if i.to_f64() == n && i < view_len(vm.heap, w) { return read_elem(mut vm, w, i) }
+            }
+        } else if k is .Str(s) {
+            let row = vm.heap.objs.index(o)
+            if vm.heap.objs.slots[row].value.kind is .Plain && vm.heap.objs.slots[row].value.flags & O_LAZY == 0 {
+                if vm.heap.strs.slots[vm.heap.strs.index(s)].value.atom is .Some(a) {
+                    if text_of(vm.heap, a) is .Ascii(raw) && (raw.len() == 0 || raw.byte(0) < '0' || raw.byte(0) > '9') {
+                        let key = name_key(a)
+                        let shape = vm.heap.objs.slots[row].value.shape
+                        let pslot = prop_cache_index(shape, key)
+                        if shape_find(vm.heap.shapes[shape], key) is .Some(i) {
+                            if !has(vm.heap.shapes[shape].props[i].flags, ACCESSOR) {
+                                if vm.heap.shapes[shape].shared {
+                                    vm.prop_cache[pslot] = PropCacheEntry { shape, slot: i, key: key.bits, epoch: 0 }
+                                }
+                                return vm.heap.objs.slots[row].value.slots[i]
+                            }
+                        } else if vm.heap.shapes[shape].shared {
+                            match find_holder(mut vm, code, o, key) {
+                                .Found { holder: h, slot: i } => return slot_value(vm, h, i)
+                                .Absent => {
+                                    vm.prop_cache[pslot] = PropCacheEntry { shape, slot: IC_MISSING, key: key.bits, epoch: vm.heap.epoch }
+                                    return .Undefined
+                                }
+                                .Uncacheable => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+
+    // Fall back to general ECMAScript property lookup.
     if is_nullish(v) {
         let what = key_text(mut vm, k)
         fail type_error(mut vm, code, "Cannot read properties of ${describe(vm, v)} (reading '$what').")

@@ -203,3 +203,36 @@ test "Array.prototype.flatMap preserves prototype elements on holey returned arr
         }
     "#, r#"[["inherited"],["inherited",2]]"#)
 }
+
+test "Array.prototype.slice consults prototype elements and getters on holes" {
+    check(r#"
+        const plain = [10, , 30].slice(0, 3)
+        const plainHole = !(1 in plain) && plain.length === 3 && plain[0] === 10 && plain[2] === 30
+
+        Array.prototype[1] = 42
+        let withData
+        let withDataCall
+        try {
+            withData = [10, , 30].slice(0, 3)
+            withDataCall = Array.prototype.slice.call([10, , 30], 0, 3)
+        } finally {
+            delete Array.prototype[1]
+        }
+
+        let getterHits = 0
+        Object.defineProperty(Array.prototype, 1, {
+            configurable: true,
+            get() { getterHits++; return 99 }
+        })
+        let withGetter
+        let withGetterCall
+        try {
+            withGetter = [10, , 30].slice(0, 3)
+            withGetterCall = Array.prototype.slice.call([10, , 30], 0, 3)
+        } finally {
+            delete Array.prototype[1]
+        }
+
+        return [plainHole, withData, 1 in withData, withDataCall, withGetter, withGetterCall, getterHits]
+    "#, r#"[true,[10,42,30],true,[10,42,30],[10,99,30],[10,99,30],2]"#)
+}

@@ -41,3 +41,53 @@ test "a stack trace names the line of each frame" {
     const s = outer();
     return [s.includes('inner (<program>:2:'), s.includes('outer (<program>:5:')]"#, r#"[true,true]"#)
 }
+
+test "inline cache invalidates stale IC_MISSING entries across prototype mutation" {
+    check(r#"
+        // Path 1: primary IC_MISSING on shapeA must not be promoted into slot2 after epoch bump.
+        const read1 = (o) => o.late1
+        const pA1 = {}
+        const a1 = Object.create(pA1); a1.tagA = 1
+        const b1 = Object.create({}); b1.tagB = 2
+        const pre1 = read1(a1)
+        pA1.late1 = 11
+        const missB1 = read1(b1)
+        const post1 = read1(a1)
+
+        // Path 2a: existing slot2 IC_MISSING on shapeA must not be re-stamped via .Absent after epoch bump.
+        const read2 = (o) => o.late2
+        const pA2 = {}
+        const a2 = Object.create(pA2); a2.tagA = 1
+        const b2 = Object.create({}); b2.tagB = 2
+        read2(a2)
+        read2(b2)
+        pA2.late2 = 22
+        const missB2 = read2(b2)
+        const post2 = read2(a2)
+
+        // Path 2b: existing slot2 IC_MISSING on shapeA must not be re-stamped via .Found after epoch bump.
+        const read3 = (o) => o.late3
+        const pA3 = {}
+        const a3 = Object.create(pA3); a3.tagA = 1
+        const b3 = Object.create({ late3: 30 }); b3.tagB = 2
+        read3(a3)
+        const hitB3 = read3(b3)
+        pA3.late3 = 33
+        const hitB3After = read3(b3)
+        const post3 = read3(a3)
+
+        // Path 2c: PropCache IC_MISSING hit on shapeB must not re-stamp stale primary or slot2 IC_MISSING on shapeA.
+        const read4 = (o) => o.late4
+        const prime4 = (o) => o.late4
+        const pA4 = {}
+        const a4 = Object.create(pA4); a4.tagA = 1
+        const b4 = Object.create({}); b4.tagB = 2
+        read4(a4)
+        pA4.late4 = 44
+        prime4(b4)
+        const missB4 = read4(b4)
+        const post4 = read4(a4)
+
+        return [pre1 === undefined, missB1 === undefined, post1, missB2 === undefined, post2, hitB3, hitB3After, post3, missB4 === undefined, post4]
+    "#, r#"[true,true,11,true,22,30,30,33,true,44]"#)
+}

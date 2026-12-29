@@ -643,23 +643,29 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
         return .Object(out)
     }
 
-    // Copy dense or sparse plain arrays directly into a new ordinary array.
+    // Copy dense plain arrays directly when the slice range contains no holes or own indexed accessors.
     if kind_of(vm.heap, o) is .Array {
-        let end = std.num.min(to, vm.heap.objs.get(o).items.len())
-        if from < end {
-            let cnt = end - from
-            take_room(mut vm, cnt)?
-            let out = add_shaped(mut vm.heap, vm.realm.array_shape, .Array)
-            let dst = vm.heap.objs.index(out)
-            let src = vm.heap.objs.index(o)
-            vm.heap.objs.slots[dst].value.items.reserve(cnt)
-            for i in from..end {
-                let x = vm.heap.objs.slots[src].value.items[i]
-                vm.heap.objs.slots[dst].value.items.push(x)
+        if from >= to { return .Object(add_shaped(mut vm.heap, vm.realm.array_shape, .Array)) }
+        let src = vm.heap.objs.index(o)
+        let items_len = vm.heap.objs.slots[src].value.items.len()
+        if to <= items_len && !vm.heap.shapes[vm.heap.objs.slots[src].value.shape].indexed {
+            let dense = for i in from..to {
+                if vm.heap.objs.slots[src].value.items[i] is .Hole { break false }
+            } else { true }
+            if dense {
+                let cnt = to - from
+                take_room(mut vm, cnt)?
+                let out = add_shaped(mut vm.heap, vm.realm.array_shape, .Array)
+                let dst = vm.heap.objs.index(out)
+                let src2 = vm.heap.objs.index(o)
+                vm.heap.objs.slots[dst].value.items.reserve(cnt)
+                for i in from..to {
+                    let x = vm.heap.objs.slots[src2].value.items[i]
+                    vm.heap.objs.slots[dst].value.items.push(x)
+                }
+                return .Object(out)
             }
-            return .Object(out)
         }
-        return .Object(add_shaped(mut vm.heap, vm.realm.array_shape, .Array))
     }
     if kind_of(vm.heap, o) is .Sparse { .. } {
         let out = blank_list(mut vm, count)?

@@ -298,7 +298,7 @@ priv fn run_aot(
             return 1
         }
     }
-    std.sys.Stdio.eprintln("bloodjs aot ($mode): structs=${tir.structs.len()} imports=${tir.imports.len()} funcs=${tir.funcs.len()} dyn=${tir.dyn_count} -> $out_dir")
+    std.sys.Stdio.eprintln("bloodjs aot ($mode): structs=${tir.structs.len()} imports=${tir.imports.len()} funcs=${tir.funcs.len()} native=${js.hybrid_native_funcs(tir).len()} dyn=${tir.dyn_count} -> $out_dir")
     0
 }
 

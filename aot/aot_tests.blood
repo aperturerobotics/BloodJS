@@ -302,3 +302,60 @@ export function tick(n: number): Uint8Array {
         std.test.assert_eq("zero leaked GC roots after 200 calls", rt.root_mark(), base_roots)
     }
 }
+
+priv layer HybridAotTestHost: Host {
+    fn log(_line: str) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn random() -> f64 { 0.5 }
+    fn random_bytes(_n: u64) -> Option<Vec<u8>> { .None }
+    fn call(_name: str, _args: str) -> Reply { .Nothing }
+    fn call_aot(slot: u32, _argc: u32, a0: f64, a1: f64, _a2: f64, _a3: f64) -> f64 {
+        // Deliberately return a0 + a1 + 1000.0 so the test proves the native AOT path ran
+        // for numeric arguments while non-numeric arguments fall back to bytecode!
+        if slot == 0u32 { return a0 + a1 + 1000.0 }
+        0.0
+    }
+}
+
+test "hybrid per-function native AOT dispatch runs for numbers and falls back to bytecode for non-numbers" {
+    let src = r#"
+var __bundle = (() => {
+    function add2(a, b) {
+        return a + b;
+    }
+    return { add2 };
+})();
+globalThis.runNum = () => __bundle.add2(10, 32);
+globalThis.runStr = () => __bundle.add2("hi ", "there");
+"#
+    let ast = parse_typed(src, MAX_NESTING, false) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    let tir = lower_tir(ast)
+    let native_ids = hybrid_native_funcs(tir)
+    std.test.assert_eq("discovered 1 native-eligible function inside IIFE", native_ids.len(), 1)
+    std.test.assert_eq("discovered add2", tir.funcs[native_ids[0]].name, "add2")
+
+    let module = compile_ts(src, MAX_NESTING.to_u64() * 8192, false) catch { e => {
+        std.test.assert_eq("compile_ts failed: ${e.message}", true, false)
+        return
+    } }
+    let packed = pack_module(module)
+    provide { HybridAotTestHost } {
+        let rt = AotRuntime.new(Limits {})
+        let _ = rt.run_packed(packed)
+        let bound = rt.bind_aot("add2", 0u32, 2u32, 0u8)
+        std.test.assert_eq("bound add2 to slot 0", bound, true)
+        let .Some(num_res) = rt.call_global("runNum", []) else {
+            std.test.assert_eq("numeric call returned value", true, false)
+            return
+        }
+        std.test.assert_eq("numeric call took native AOT fast path", rt.unbox_f64(num_res), 1042.0)
+        let .Some(str_res) = rt.call_global("runStr", []) else {
+            std.test.assert_eq("string call fell back cleanly", true, false)
+            return
+        }
+        std.test.assert_eq("string call fell back to bytecode", rt.unbox_str(str_res), "hi there")
+    }
+}

@@ -70,12 +70,56 @@ priv enum Entered {
     Value
 }
 
+/// Fast-path dispatch for a `Proto` bound to a hybrid AOT-compiled native Blood function.
+/// Returns `false` if argument count or runtime types do not match, falling back cleanly to bytecode.
+@inline
+priv fn try_aot_call(mut vm: Vm, slot: AotSlot, argc: u64) -> bool needs { Host } {
+    if argc != slot.argc.to_u64() || argc > 4u64 { return false }
+    let base = vm.stack.len() - argc
+    let a0 = 0.0
+    let a1 = 0.0
+    let a2 = 0.0
+    let a3 = 0.0
+    if argc > 0u64 {
+        let .Num(v) = vm.stack[base] else { return false }
+        a0 = v
+    }
+    if argc > 1u64 {
+        let .Num(v) = vm.stack[base + 1u64] else { return false }
+        a1 = v
+    }
+    if argc > 2u64 {
+        let .Num(v) = vm.stack[base + 2u64] else { return false }
+        a2 = v
+    }
+    if argc > 3u64 {
+        let .Num(v) = vm.stack[base + 3u64] else { return false }
+        a3 = v
+    }
+    let res = Host.call_aot(slot.slot, slot.argc, a0, a1, a2, a3)
+    let dst = base - 2u64
+    vm.stack[dst] = if slot.ret_kind == 1u8 {
+        .Bool(res != 0.0)
+    } else if slot.ret_kind == 2u8 {
+        .Undefined
+    } else {
+        .Num(res)
+    }
+    cut_stack(mut vm, dst + 1u64)
+    true
+}
+
 /// Starts the call of the callee under `argc` arguments.
 @inline(always)
 priv fn enter_call(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host } fails { Fault } {
     if vm.stack[vm.stack.len() - argc - 2] is .Object(f) {
         if vm.heap.objs.get(f).kind is .Function(row) {
             let p = vm.heap.closures.rows[row].proto
+            if p.to_u64() < vm.aot_slots.len() {
+                if vm.aot_slots[p] is .Some(slot) {
+                    if try_aot_call(mut vm, slot, argc) { return .Value }
+                }
+            }
             if proto_kind(vm, code, p) is .Constructor | .DerivedConstructor { fail class_call(mut vm, code, proto_name(vm, code, p)) }
             push_frame(mut vm, code, p, row, argc, .Undefined)?
             return .Frame

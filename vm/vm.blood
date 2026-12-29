@@ -28,6 +28,8 @@ pub service Host default Host.Null {
     /// Answers a binary host call registered via [[AotRuntime.define_bytes_fn]] with a mutable byte slice
     /// pointing directly at the `Uint8Array`'s backing buffer.
     fn call_bytes(_name: str, mut _data: [u8]) -> u32 { 0 }
+    /// Invokes a hybrid AOT-compiled native scalar function `slot` with up to 4 unboxed `f64` arguments.
+    fn call_aot(_slot: u32, _argc: u32, _a0: f64, _a1: f64, _a2: f64, _a3: f64) -> f64 { 0.0 }
     /// Starts a call of the function [[Session.define_async]] made as `name`. After `.Later` the program waits
     /// until [[Session.resume]] is given the reply to call `id`.
     fn start(_id: u64, name: str, _args: str) -> Reply { no_function(name) }
@@ -203,8 +205,18 @@ priv enum Job {
 }
 
 /// A JavaScript machine: one heap, one set of globals, and one program or the turns of one session.
+/// Metadata binding a bytecode `Proto` index to a hybrid AOT-compiled native Blood function slot.
+@derive(Copy)
+priv struct AotSlot {
+    slot: u32
+    argc: u32
+    /// 0 = f64, 1 = bool, 2 = void, 3 = i32.
+    ret_kind: u8
+}
+
 pub struct Vm {
     priv heap: Heap
+    priv aot_slots: Vec<Option<AotSlot>>
     priv stack: Vec<Value>
     priv frames: Vec<Frame>
     priv tries: Vec<Handler>
@@ -329,7 +341,7 @@ pub fn Vm.new(move limits: Limits) -> Vm {
 priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
     Vm {
         max_depth: levels_in(limits.stack)
-        heap: move heap, stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
+        heap: move heap, aot_slots: [], stack: [], frames: [], tries: [], pc: 0, ics: [], roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
         threshold: 1 << 18, visiting: [], iter_guard: NO_GUARD, live: 0, far: no_far(), append_epoch: 0, json_epoch: 0, matcher: blank_matcher(), base: 0, over: false, tables: TextTables { case: .None, normal: .None, domain: .None, pictographic: [], own: [], own_of: .None, work: 0 }
         console: ConsoleState { groups: 0, counts: [], timers: [] }

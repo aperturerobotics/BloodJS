@@ -484,13 +484,17 @@ priv fn populate_structs(mut l: TirLower, ast: Ast, body: [StmtId]) {
         for m in ast.classes[cid.at].members {
             if !m.is_static && m.kind == .Init {
                 if m.key is .Some(.Name(fnid)) {
+                    let fname = ast.name(fnid).to_owned()
+                    let dup = false
+                    for ef in fields { if ef.name == fname { dup = true } }
+                    if dup { continue }
                     let key = cid.at.to_u64() << 32 | fnid.at.to_u64()
                     let ft = if ast.type_info.field_types.get_cloned(key) is .Some(ftid) {
                         resolve_type(mut l, ast, ftid)
                     } else {
                         T_DYN
                     }
-                    fields.push(TirField { name: ast.name(fnid).to_owned(), ty: ft })
+                    fields.push(TirField { name: fname, ty: ft })
                 }
             }
         }
@@ -1097,9 +1101,14 @@ priv fn lower_new(mut l: TirLower, ast: Ast, eid: ExprId, callee: ExprId, args: 
 
 /// Lowers `obj.prop` member access.
 priv fn lower_member(mut l: TirLower, ast: Ast, object: ExprId, name: NameId) -> TirExprId {
+    let prop = ast.name(name).to_owned()
+    if ast.expr(object) is .Ident(on) && ast.name(on) == "Math" {
+        if prop == "PI" { return add_tir_expr(mut l, T_F64, .Num(3.141592653589793)) }
+        if prop == "E" { return add_tir_expr(mut l, T_F64, .Num(2.718281828459045)) }
+        if prop == "SQRT2" { return add_tir_expr(mut l, T_F64, .Num(1.4142135623730951)) }
+    }
     let obj = lower_expr(mut l, ast, object, .None)
     let obj_ty = l.out.exprs[obj.at].ty
-    let prop = ast.name(name).to_owned()
     if prop == "length" && (l.out.types[obj_ty.at] is .Array(_) | .Bytes | .Str) {
         return add_tir_expr(mut l, T_F64, .Len(obj))
     }

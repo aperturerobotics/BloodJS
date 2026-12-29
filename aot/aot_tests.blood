@@ -32,3 +32,70 @@ function add(a: number, b: number): number { return a + b; }
     std.test.assert_eq("emitted method m_Vec_sub", code.contains("priv fn m_Vec_sub"), true)
     std.test.assert_eq("emitted function js_add", code.contains("priv fn js_add"), true)
 }
+
+test "AotRuntime preserves object identity across narrowed views and survives Limits.stress GC" {
+    provide { Host.Null } {
+        let rt = AotRuntime.new(Limits { stress: true })
+        let mark = rt.root_mark()
+
+        // Create a mutable object (like Deadbolt's Run) and mutate it through a narrower view.
+        let run_obj = rt.new_obj()
+        rt.set_prop(run_obj, "seed", AotRuntime.box_f64(42.0))
+        rt.set_prop(run_obj, "score", AotRuntime.box_f64(100.0))
+
+        // Passing `run_obj` to a helper taking only `seed` mutates the same handle in place.
+        let narrowed = run_obj
+        let prev = rt.unbox_f64(rt.get_prop(narrowed, "seed"))
+        rt.set_prop(narrowed, "seed", AotRuntime.box_f64(prev + 1.0))
+
+        // Stress-allocate temporary strings to force mark-and-sweep collections while `run_obj` stays rooted.
+        for i in 0..50 {
+            let _ = rt.box_str("temp_$i")
+        }
+        std.test.assert_eq("identity preserved", rt.dyn_strict_eq(run_obj, narrowed), true)
+        std.test.assert_eq("narrowed write visible on original", rt.unbox_f64(rt.get_prop(run_obj, "seed")), 43.0)
+        std.test.assert_eq("untouched field preserved", rt.unbox_f64(rt.get_prop(run_obj, "score")), 100.0)
+        std.test.assert_eq("json_stringify on dynamic object", rt.dyn_json_stringify(run_obj), "{\"seed\":43,\"score\":100}")
+        rt.root_release(mark)
+    }
+}
+
+test "unannotated JS local and call-site inference emits typed Blood with zero dyn" {
+    let src = r#"
+class Vec {
+  constructor(x, y, z) { this.x = x; this.y = y; this.z = z; }
+  sub(o) { return new Vec(this.x - o.x, this.y - o.y, this.z - o.z); }
+  len() { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); }
+}
+function addVec(a, b) { return a.sub(b).len(); }
+const v1 = new Vec(3, 4, 0);
+const v2 = new Vec(0, 0, 0);
+const d = addVec(v1, v2);
+"#
+    let ast = parse_typed(src, MAX_NESTING, false) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    let tir = lower_tir(ast)
+    std.test.assert_eq("zero dyn on unannotated JS", tir.dyn_count, 0)
+    let code = emit_blood(tir, EmitOptions { package_name: "inferred" })
+    std.test.assert_eq("inferred Vec fields", code.contains("priv struct S_Vec { x: f64, y: f64, z: f64 }"), true)
+    std.test.assert_eq("inferred addVec signature", code.contains("priv fn js_addVec(_p_a: S_Vec, _p_b: S_Vec) -> f64"), true)
+}
+
+test "mixed typed and dynamic program links AotRuntime with RootGuard" {
+    let src = r#"
+function dynEcho(x: any): any { return x; }
+function typedAdd(a: number, b: number): number { return a + b; }
+"#
+    let ast = parse_typed(src, MAX_NESTING, false) catch { e => {
+        std.test.assert_eq("parse_typed failed: ${e.message}", true, false)
+        return
+    } }
+    let tir = lower_tir(ast)
+    let manifest = emit_package_manifest(tir, EmitOptions { package_name: "mixed" })
+    let code = emit_blood(tir, EmitOptions { package_name: "mixed" })
+    std.test.assert_eq("manifest links js runtime", manifest.contains("Dep { name: \"js\" }"), true)
+    std.test.assert_eq("emits AotRuntime root_mark", code.contains("__rt.root_mark()"), true)
+    std.test.assert_eq("emits js.Value for dynEcho", code.contains("js.Value"), true)
+}

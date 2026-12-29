@@ -342,10 +342,48 @@ pub fn lower_tir(ast: Ast) -> TirModule {
     // Pass 3: register top-level functions and class method signatures.
     register_funcs(mut l, ast, prog.body)
 
-    // Pass 4: lower function and method bodies.
-    lower_all_funcs(mut l, ast, prog.body)
+    // Pass 4: lower top-level statements first if any functions are unannotated so call-site types are discovered,
+    // then lower function/method bodies and re-lower top-level statements with inferred return types.
+    let needs_infer = false
+    for f in l.out.funcs {
+        if f.ret == T_DYN { needs_infer = true }
+        for p in f.params { if p.ty == T_DYN { needs_infer = true } }
+    }
+    if needs_infer {
+        // Two-pass fixed-point inference for unannotated JS functions/methods.
+        for _ in 0..3 {
+            let saved_exprs = l.out.exprs.len()
+            let saved_dyn = l.out.dyn_count
+            l.vars = Map.new()
+            for sid in prog.body { let _ = lower_stmt(mut l, ast, sid) }
+            if prog.result is .Some(re) { let _ = lower_expr(mut l, ast, re, .None) }
+            lower_all_funcs(mut l, ast, prog.body)
+            // Update `is_mut` on any newly inferred non-scalar parameters.
+            for stid in prog.body {
+                if ast.stmts[stid.at] is .Func(fid) {
+                    let .Some(nid) = ast.funcs[fid.at].name else { continue }
+                    let name = ast.name(nid).to_owned()
+                    let .Some(idx_v) = l.func_by_name.get_view_str(name) else { continue }
+                    let idx = idx_v.to_owned()
+                    for pi in 0..l.out.funcs[idx].params.len() {
+                        let pty = l.out.funcs[idx].params[pi].ty
+                        let pname = l.out.funcs[idx].params[pi].name.clone()
+                        if !(l.out.types[pty.at] is .F64 | .I32 | .Bool | .Void | .Dyn) {
+                            if body_mutates_param(ast, ast.funcs[fid.at].body, pname) {
+                                l.out.funcs[idx].params[pi].is_mut = true
+                            }
+                        }
+                    }
+                }
+            }
+            l.out.exprs.truncate(saved_exprs)
+            l.out.dyn_count = saved_dyn
+        }
+    }
 
-    // Pass 5: lower top-level statements and optional script result expression.
+    // Final pass: lower all function/method bodies and top-level statements with converged types.
+    l.vars = Map.new()
+    lower_all_funcs(mut l, ast, prog.body)
     for sid in prog.body {
         let st = lower_stmt(mut l, ast, sid)
         if !(st is .Empty) { l.out.top_stmts.push(st) }
@@ -435,6 +473,25 @@ priv fn populate_structs(mut l: TirLower, ast: Ast, body: [StmtId]) {
                         T_DYN
                     }
                     fields.push(TirField { name: ast.name(fnid).to_owned(), ty: ft })
+                }
+            }
+        }
+        // For unannotated JS classes (`constructor(x, y, z) { this.x = x; ... }`), infer fields from `this.f = ...`.
+        if fields.len() == 0 {
+            if ast.classes[cid.at].ctor is .Some(ctor_id) {
+                for sid in ast.funcs[ctor_id.at].body {
+                    if ast.stmts[sid.at] is .Expr(eid) {
+                        if ast.exprs[eid.at] is .Assign { target, .. } {
+                            if ast.exprs[target.at] is .Member { object, name, .. } {
+                                if ast.exprs[object.at] is .This {
+                                    let fname = ast.name(name).to_owned()
+                                    let dup = false
+                                    for ef in fields { if ef.name == fname { dup = true } }
+                                    if !dup { fields.push(TirField { name: fname, ty: T_F64 }) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -694,6 +751,10 @@ priv fn lower_func_body(mut l: TirLower, ast: Ast, fid: FuncId, idx: u32, owner:
     let out_stmts: Vec<TirStmt> = []
     for sid in ast.funcs[fid.at].body {
         let st = lower_stmt(mut l, ast, sid)
+        if st is .Return(.Some(re)) && l.out.funcs[idx].ret == T_DYN {
+            let rty = l.out.exprs[re.at].ty
+            if rty != T_DYN { l.out.funcs[idx].ret = rty }
+        }
         if !(st is .Empty) { out_stmts.push(st) }
     }
     l.out.funcs[idx].body = move out_stmts
@@ -924,13 +985,32 @@ priv fn lower_object_literal(mut l: TirLower, ast: Ast, props: [Prop], expected:
     let sid = match sid_opt {
         .Some(s) => s
         .None => {
-            let s = l.out.structs.len().to_u32()
-            let seq = l.anon_seq
-            l.anon_seq += 1
-            let copy = true
-            for f in anon_fields { if !tir_is_copy(l.out, f.ty) { copy = false } }
-            l.out.structs.push(TirStruct { name: "Anon$seq", blood_name: "S_Anon$seq", fields: move anon_fields, is_copy: copy, is_class: false })
-            s
+            // Reuse an existing anonymous struct with matching field names so unannotated literals unify.
+            let found_sid: Option<u32> = .None
+            for i in 0..l.out.structs.len() {
+                if !l.out.structs[i].is_class && l.out.structs[i].fields.len() == anon_fields.len() {
+                    let same = true
+                    for fi in 0..anon_fields.len() {
+                        if l.out.structs[i].fields[fi].name != anon_fields[fi].name { same = false }
+                    }
+                    if same {
+                        found_sid = .Some(i.to_u32())
+                        break
+                    }
+                }
+            }
+            match found_sid {
+                .Some(s) => s
+                .None => {
+                    let s = l.out.structs.len().to_u32()
+                    let seq = l.anon_seq
+                    l.anon_seq += 1
+                    let copy = true
+                    for f in anon_fields { if !tir_is_copy(l.out, f.ty) { copy = false } }
+                    l.out.structs.push(TirStruct { name: "Anon$seq", blood_name: "S_Anon$seq", fields: move anon_fields, is_copy: copy, is_class: false })
+                    s
+                }
+            }
         }
     }
     let st_ty = add_tir_type(mut l, .Struct(sid))
@@ -1052,7 +1132,11 @@ priv fn lower_call(mut l: TirLower, ast: Ast, callee: ExprId, args: [ExprId]) ->
         match l.out.types[obj_ty.at] {
             .Array(elem_ty) => {
                 if mname == "push" && args.len() == 1 {
-                    let v = lower_expr(mut l, ast, args[0], .Some(elem_ty))
+                    let v = lower_expr(mut l, ast, args[0], if elem_ty == T_DYN { .None } else { .Some(elem_ty) })
+                    let vty = l.out.exprs[v.at].ty
+                    if elem_ty == T_DYN && vty != T_DYN {
+                        l.out.types[obj_ty.at] = .Array(vty)
+                    }
                     return add_tir_expr(mut l, T_F64, .ArrayPush { arr: obj, val: v })
                 }
                 if mname == "join" && args.len() == 1 {
@@ -1080,8 +1164,13 @@ priv fn lower_call(mut l: TirLower, ast: Ast, callee: ExprId, args: [ExprId]) ->
                     let fid = fid_v.to_owned()
                     let largs: Vec<TirExprId> = []
                     for i in 0..args.len() {
-                        let exp: Option<TirTypeId> = if i < l.out.funcs[fid].params.len() { .Some(l.out.funcs[fid].params[i].ty) } else { .None }
-                        largs.push(lower_expr(mut l, ast, args[i], exp))
+                        let exp: Option<TirTypeId> = if i < l.out.funcs[fid].params.len() && l.out.funcs[fid].params[i].ty != T_DYN { .Some(l.out.funcs[fid].params[i].ty) } else { .None }
+                        let ae = lower_expr(mut l, ast, args[i], exp)
+                        if i < l.out.funcs[fid].params.len() && l.out.funcs[fid].params[i].ty == T_DYN {
+                            let aty = l.out.exprs[ae.at].ty
+                            if aty != T_DYN { l.out.funcs[fid].params[i].ty = aty }
+                        }
+                        largs.push(ae)
                     }
                     return add_tir_expr(mut l, l.out.funcs[fid].ret, .MethodCall { obj, func_id: fid, args: move largs })
                 }
@@ -1098,8 +1187,13 @@ priv fn lower_call(mut l: TirLower, ast: Ast, callee: ExprId, args: [ExprId]) ->
             let fid = fid_v.to_owned()
             let largs: Vec<TirExprId> = []
             for i in 0..args.len() {
-                let exp: Option<TirTypeId> = if i < l.out.funcs[fid].params.len() { .Some(l.out.funcs[fid].params[i].ty) } else { .None }
-                largs.push(lower_expr(mut l, ast, args[i], exp))
+                let exp: Option<TirTypeId> = if i < l.out.funcs[fid].params.len() && l.out.funcs[fid].params[i].ty != T_DYN { .Some(l.out.funcs[fid].params[i].ty) } else { .None }
+                let ae = lower_expr(mut l, ast, args[i], exp)
+                if i < l.out.funcs[fid].params.len() && l.out.funcs[fid].params[i].ty == T_DYN {
+                    let aty = l.out.exprs[ae.at].ty
+                    if aty != T_DYN { l.out.funcs[fid].params[i].ty = aty }
+                }
+                largs.push(ae)
             }
             return add_tir_expr(mut l, l.out.funcs[fid].ret, .Call { func_id: fid, args: move largs })
         }

@@ -1,0 +1,128 @@
+/// AOT runtime bridge (`AotRuntime`) exposing BloodJS's sound `Value`/`Heap`/`Vm` runtime to
+/// AOT-compiled Blood modules without pulling in `syntax/` or `compile/`. Provides explicit
+/// `RootGuard` stack rooting for `Dyn` values held across allocations/calls and reference-preserving
+/// object handles (`ObjId`) so narrowed-interface writes never copy mutable objects.
+namespace js
+
+/// Runtime handle passed into AOT-compiled functions that touch dynamic (`Dyn`) JavaScript values.
+pub struct AotRuntime {
+    /// Underlying BloodJS virtual machine owning the generational heap and mark-and-sweep collector.
+    pub vm: Vm
+    /// Empty linked code table required by BloodJS VM helpers and GC tracing.
+    priv code: Code
+}
+
+/// Creates a fresh [[AotRuntime]] with `limits` (set `limits.stress = true` to stress-test GC rooting).
+pub fn AotRuntime.new(move limits: Limits) -> AotRuntime {
+    let vm = Vm.new(move limits)
+    let code = Code { units: [], protos: [], names: [], consts: [], templates: [], entry: 0 }
+    AotRuntime { vm: move vm, code: move code }
+}
+
+/// Captures the current GC root-stack watermark; pair with [[AotRuntime.root_release]] on function exit.
+@inline
+pub fn AotRuntime.root_mark(rt: AotRuntime) -> u64 {
+    rt.vm.roots.len()
+}
+
+/// Roots a dynamic [[Value]] on the VM root stack so it survives mark-and-sweep collection.
+@inline
+pub fn AotRuntime.root_hold(mut rt: AotRuntime, v: Value) -> Value {
+    hold(mut rt.vm, v)
+    v
+}
+
+/// Releases all GC roots pushed since `mark`.
+@inline
+pub fn AotRuntime.root_release(mut rt: AotRuntime, mark: u64) {
+    release(mut rt.vm, mark)
+}
+
+/// Triggers a mark-and-sweep collection when `Limits.stress` is enabled, proving every live `Dyn` value is rooted.
+pub fn AotRuntime.collect_if_stress(mut rt: AotRuntime) {
+    if rt.vm.limits.stress {
+        collect(mut rt.vm, rt.code)
+    }
+}
+
+/// Boxes an `f64` into a [[Value]].
+@inline pub fn AotRuntime.box_f64(n: f64) -> Value { .Num(n) }
+
+/// Boxes a `bool` into a [[Value]].
+@inline pub fn AotRuntime.box_bool(b: bool) -> Value { .Bool(b) }
+
+/// Boxes a UTF-8 `str` into a heap-allocated [[Value]] and roots it.
+pub fn AotRuntime.box_str(mut rt: AotRuntime, s: str) -> Value {
+    let v = str_value(mut rt.vm.heap, s)
+    hold(mut rt.vm, v)
+    rt.collect_if_stress()
+    v
+}
+
+/// Unboxes a [[Value]] to `f64` (fast-path for `.Num`, ECMAScript `ToNumber` fallback otherwise).
+pub fn AotRuntime.unbox_f64(mut rt: AotRuntime, v: Value) -> f64 needs { Host } {
+    if v is .Num(n) { return n }
+    (try to_number(mut rt.vm, rt.code, v)).ok() ?? std.f64.NAN
+}
+
+/// Unboxes a [[Value]] to `bool` using ECMAScript truthiness.
+@inline
+pub fn AotRuntime.unbox_bool(rt: AotRuntime, v: Value) -> bool {
+    truthy(rt.vm, v)
+}
+
+/// Unboxes a [[Value]] to a UTF-8 `str`.
+pub fn AotRuntime.unbox_str(mut rt: AotRuntime, v: Value) -> str needs { Host } {
+    if v is .Str(s) {
+        flatten(mut rt.vm.heap, s)
+        return text_of(rt.vm.heap, s).to_utf8()
+    }
+    show(mut rt.vm, rt.code, v)
+}
+
+/// Allocates a new plain JS object on the BloodJS heap, returning its rooted, reference-preserving [[Value]].
+pub fn AotRuntime.new_obj(mut rt: AotRuntime) -> Value {
+    let o = new_object(mut rt.vm)
+    let v: Value = .Object(o)
+    hold(mut rt.vm, v)
+    rt.collect_if_stress()
+    v
+}
+
+/// Reads property `prop` from dynamic object `obj`, returning `.Undefined` if absent.
+pub fn AotRuntime.get_prop(mut rt: AotRuntime, obj: Value, prop: str) -> Value needs { Host } {
+    let .Object(o) = obj else { return .Undefined }
+    let key = name(mut rt.vm.heap, prop)
+    let v = (try get(mut rt.vm, rt.code, obj, o, key)).ok() ?? .Undefined
+    hold(mut rt.vm, v)
+    rt.collect_if_stress()
+    v
+}
+
+/// Writes property `prop = val` on dynamic object `obj` in place (preserving object identity).
+pub fn AotRuntime.set_prop(mut rt: AotRuntime, obj: Value, prop: str, val: Value) needs { Host } {
+    let .Object(o) = obj else { return }
+    let key = name(mut rt.vm.heap, prop)
+    let _ = try set(mut rt.vm, rt.code, o, key, val)
+    rt.collect_if_stress()
+}
+
+/// Dynamic JavaScript addition (`a + b`) with numeric fast-path and string concatenation fallback.
+pub fn AotRuntime.dyn_add(mut rt: AotRuntime, a: Value, b: Value) -> Value needs { Host } {
+    if a is .Num(x) {
+        if b is .Num(y) { return .Num(x + y) }
+    }
+    let sa = rt.unbox_str(a)
+    let sb = rt.unbox_str(b)
+    rt.box_str("${sa}${sb}")
+}
+
+/// Dynamic JavaScript strict equality (`a === b`), comparing object handles by reference identity.
+pub fn AotRuntime.dyn_strict_eq(mut rt: AotRuntime, a: Value, b: Value) -> bool {
+    same_fast(mut rt.vm, a, b)
+}
+
+/// Dynamic `JSON.stringify(v)` using BloodJS's spec-compliant serializer.
+pub fn AotRuntime.dyn_json_stringify(mut rt: AotRuntime, v: Value) -> str needs { Host } {
+    (try result_json(mut rt.vm, rt.code, v)).ok() ?? "null"
+}

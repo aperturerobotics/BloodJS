@@ -60,3 +60,135 @@ test "Array.prototype.fill and copyWithin invoke inherited setters on destinatio
         return [fillHits, fillOwn, cwHits, cwOwn].join(",");
     """, Limits {}) == "\"7,false,9,false\""
 }
+
+test "Array[Symbol.species] descriptor and subclass preservation across ArraySpeciesCreate methods" {
+    let script = r#"
+        const desc = Object.getOwnPropertyDescriptor(Array, Symbol.species)
+        const descOk = typeof desc.get === "function" && desc.set === undefined && desc.configurable === true && desc.enumerable === false && desc.get.name === "get [Symbol.species]" && Array[Symbol.species] === Array
+
+        class Sub extends Array {}
+        const s = new Sub(1, 2, 3)
+        const mapped = s.map(x => x * 2)
+        const filtered = s.filter(x => x > 1)
+        const sliced = s.slice(1)
+        const concatenated = s.concat([4, 5])
+        const nested = new Sub([1, [2]], [3])
+        const flattened = nested.flat(2)
+        const flatMapped = s.flatMap(x => [x, x + 10])
+        const copy = new Sub(10, 20, 30, 40)
+        const spliced = copy.splice(1, 2, 99)
+
+        return [
+            descOk,
+            Sub[Symbol.species] === Sub,
+            mapped instanceof Sub, mapped,
+            filtered instanceof Sub, filtered,
+            sliced instanceof Sub, sliced,
+            concatenated instanceof Sub, concatenated,
+            flattened instanceof Sub, flattened,
+            flatMapped instanceof Sub, flatMapped,
+            spliced instanceof Sub, spliced, copy,
+        ]
+    "#
+    assert eval(script, Limits { stress: true }) == r#"[true,true,true,[2,4,6],true,[2,3],true,[2,3],true,[1,2,3,4,5],true,[1,2,3],true,[1,11,2,12,3,13],true,[20,30],[10,99,40]]"#
+}
+
+test "ArraySpeciesCreate handles custom species, null/undefined fallback, non-constructor TypeError, and holes" {
+    let script = r#"
+        class Custom {
+            constructor(len) { this.createdLen = len; this.length = len }
+        }
+        class ToArray extends Array {
+            static get [Symbol.species]() { return Array }
+        }
+        class ToNull extends Array {
+            static get [Symbol.species]() { return null }
+        }
+        class ToUndef extends Array {
+            static get [Symbol.species]() { return undefined }
+        }
+        class ToCustom extends Array {
+            static get [Symbol.species]() { return Custom }
+        }
+        class BadSpecies extends Array {
+            static get [Symbol.species]() { return 42 }
+        }
+        class ArrowSpecies extends Array {
+            static get [Symbol.species]() { return () => {} }
+        }
+
+        const errName = f => { try { f(); return "ok" } catch (e) { return e.name } }
+
+        const a1 = new ToArray(1, 2).map(x => x + 1)
+        const a2 = new ToNull(1, 2).filter(x => x > 1)
+        const a3 = new ToUndef(1, 2).slice(0, 1)
+        const cMap = new ToCustom(5, 6).map(x => x * 2)
+        const cSlice = new ToCustom(5, 6, 7).slice(1, 3)
+        const cOne = new ToCustom(); cOne.push(5)
+        const cConcat = cOne.concat([6])
+        const cSplice = new ToCustom(5, 6, 7).splice(1, 1)
+
+        const nullCtor = [1, 2]; nullCtor.constructor = null
+        const undefCtor = [1, 2]; undefCtor.constructor = undefined
+        const objCtor = [1, 2]; objCtor.constructor = { [Symbol.species]: Custom }
+
+        class Sub extends Array {}
+        const holey = new Sub(3); holey[1] = 7
+        const holeyMap = holey.map(x => x + 1)
+
+        return [
+            a1 instanceof ToArray, Array.isArray(a1), a1,
+            a2 instanceof ToNull, Array.isArray(a2), a2,
+            a3 instanceof ToUndef, Array.isArray(a3), a3,
+            cMap instanceof Custom, cMap.createdLen, cMap[0], cMap[1], cMap.length,
+            cSlice instanceof Custom, cSlice.createdLen, cSlice[0], cSlice[1], cSlice.length,
+            cConcat instanceof Custom, cConcat.createdLen, cConcat[0], cConcat[1], cConcat.length,
+            cSplice instanceof Custom, cSplice.createdLen, cSplice[0], cSplice.length,
+            errName(() => new BadSpecies(1).map(x => x)),
+            errName(() => new ArrowSpecies(1).filter(() => true)),
+            errName(() => new BadSpecies(1).slice()),
+            errName(() => new BadSpecies(1).concat([2])),
+            errName(() => new BadSpecies(1).flat()),
+            errName(() => new BadSpecies(1).flatMap(x => [x])),
+            errName(() => new BadSpecies(1).splice(0, 1)),
+            errName(() => nullCtor.map(x => x)),
+            Array.isArray(undefCtor.map(x => x)),
+            objCtor.map(x => x * 3) instanceof Custom,
+            holeyMap instanceof Sub, holeyMap.length, 0 in holeyMap, holeyMap[1], 2 in holeyMap,
+        ]
+    "#
+    assert eval(script, Limits { stress: true }) == r#"[false,true,[2,3],false,true,[2],false,true,[1],true,2,10,12,2,true,2,6,7,2,true,0,5,6,2,true,1,6,1,"TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError",true,true,true,3,false,8,false]"#
+}
+
+test "ArraySpeciesCreate flat and flatMap keep fresh proxy arrays rooted across length valueOf GC" {
+    let script = r#"
+        class Sub extends Array {}
+        const makeProxy = (a, b) => new Proxy([a, b], {
+            get(target, key, recv) {
+                if (key === "length") {
+                    return {
+                        valueOf() {
+                            const junk = []
+                            for (let i = 0; i < 64; i++) junk.push({ i, s: "alloc-" + i })
+                            return 2
+                        }
+                    }
+                }
+                return Reflect.get(target, key, recv)
+            }
+        })
+
+        const fm = new Sub(1, 2).flatMap(x => makeProxy(x * 10, x * 10 + 1))
+
+        const nested = new Sub(1)
+        Object.defineProperty(nested, 0, {
+            enumerable: true,
+            configurable: true,
+            get() { return makeProxy(30, 31) }
+        })
+        const fl = nested.flat(1)
+
+        return [fm instanceof Sub, fm, fl instanceof Sub, fl]
+    "#
+    assert eval(script, Limits { stress: true }) == r#"[true,[10,11,20,21],true,[30,31]]"#
+}

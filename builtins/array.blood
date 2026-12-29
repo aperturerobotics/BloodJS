@@ -21,7 +21,49 @@ priv fn install_array(mut vm: Vm) {
     vm.realm.array_to_string = find_data(vm, p, K_TO_STRING) ?? .Undefined
     add_prop(mut vm.heap, p, S_ITERATOR, vm.realm.array_values, F_HIDDEN)
     let f = constructor(mut vm, "Array", 1, .ArrayConstructor, p)
+    vm.realm.array_ctor = .Object(f)
+    getter(mut vm, f, S_SPECIES, "[Symbol.species]", .ReturnThis)
     methods(mut vm, f, [("isArray", 1, .ArrayIsArray), ("of", 0, .ArrayOf), ("from", 1, .ArrayFrom), ("fromAsync", 1, .ArrayFromAsync)])
+}
+
+/// array_species returns the custom species constructor for `o` per ECMAScript `ArraySpeciesCreate`, or `.None` when the output should be a plain `Array`.
+priv fn array_species(mut vm: Vm, code: Code, o: ObjId) -> Option<Value> needs { Host } fails { Fault } {
+    // Non-arrays always use the intrinsic `Array` constructor without consulting `.constructor`.
+    if !is_array(vm, .Object(o)) { return .None }
+    let c = get(mut vm, code, .Object(o), o, K_CONSTRUCTOR)?
+
+    // Follow `C[Symbol.species]` when `C` is an object, treating `null` species as `undefined`.
+    if c is .Object(co) {
+        let floor = vm.roots.len()
+        let _ = hold_obj(mut vm, co)
+        let s = get(mut vm, code, c, co, S_SPECIES)?
+        vm.roots.truncate(floor)
+        c = if s is .Null { .Undefined } else { s }
+    }
+
+    // Fall back to plain `Array` for `undefined` or intrinsic `%Array%`; reject non-constructors.
+    if c is .Undefined { return .None }
+    if !is_constructor(vm, code, c) {
+        fail type_error(mut vm, code, "Array species ${describe(vm, c)} is not a constructor.")
+    }
+    if is_same_obj(c, vm.realm.array_ctor) { return .None }
+    .Some(hold(mut vm, c))
+}
+
+/// array_species_construct invokes species constructor `ctor` with `length` and holds the resulting object on the VM root stack.
+priv fn array_species_construct(mut vm: Vm, code: Code, ctor: Value, length: u64) -> ObjId needs { Host } fails { Fault } {
+    let res = construct(mut vm, code, ctor, [.Num(length.to_f64())], ctor)?
+    let .Object(out) = res else { fail type_error(mut vm, code, "Array species constructor must return an object.") }
+    hold_obj(mut vm, out)
+}
+
+/// put_species_elem defines element `index` of species output `out` to `v` via `CreateDataPropertyOrThrow`.
+priv fn put_species_elem(mut vm: Vm, code: Code, out: ObjId, index: u64, v: Value) needs { Host } fails { Fault } {
+    let floor = vm.roots.len()
+    let _ = hold(mut vm, v)
+    let key = hold_key(mut vm, pos_key(mut vm, index))
+    define_field(mut vm, code, out, key, v)?
+    vm.roots.truncate(floor)
 }
 
 // Reading array-likes.
@@ -418,13 +460,32 @@ priv fn spliced(items: [Value], from: u64, count: u64, with: [Value]) -> Vec<Val
     out
 }
 
+/// array_splice removes and inserts elements in place, returning the removed elements in an `ArraySpeciesCreate` instance.
 priv fn array_splice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Resolve receiver, length, splice bounds, and replacement items.
     let o = this_array(mut vm, code, a, "splice")?
     let n = length_of(mut vm, code, o)?
     let (from, count) = splice_range(mut vm, code, a, n)?
     let with = args_from(vm, a, 2)
     let end = n.to_u64() - count
     let total = end + with.len()
+
+    // Construct a custom species output when `ArraySpeciesCreate` selects one.
+    if total > MAX_LENGTH { fail range_error(mut vm, code, "Invalid array length") }
+    if array_species(mut vm, code, o)? is .Some(ctor) {
+        let out = array_species_construct(mut vm, code, ctor, count)?
+        let k = from
+        while visit(mut vm, o, mut k, from + count, false) is .Some(i) {
+            tick(mut vm, code)?
+            if has_index(mut vm, code, o, i)? {
+                let v = get_index(mut vm, code, o, i)?
+                put_species_elem(mut vm, code, out, i - from, v)?
+            }
+        }
+        set(mut vm, code, out, K_LENGTH, .Num(count.to_f64()))?
+        splice_mutate(mut vm, code, o, n.to_u64(), from, count, with, end, total)?
+        return .Object(out)
+    }
 
     // Converting the arguments may have changed the array in any way.
     if moves_plainly(mut vm, code, o)? && n.to_u64() == vm.heap.objs.get(o).items.len() {
@@ -436,18 +497,36 @@ priv fn array_splice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
         put_items(mut vm, o, move next)
         return .Object(new_array(mut vm, move removed))
     }
-    if total > MAX_LENGTH { fail range_error(mut vm, code, "Invalid array length") }
+
+    // Copy removed elements into a plain array and mutate the receiver in place.
     let out = blank_list(mut vm, count)?
     copy_span(mut vm, code, out, o, from, from + count)?
+    splice_mutate(mut vm, code, o, n.to_u64(), from, count, with, end, total)?
+    .Object(out)
+}
+
+/// splice_mutate shifts tail elements, writes replacement items, and updates `length` on `o`.
+priv fn splice_mutate(mut vm: Vm, code: Code, o: ObjId, n: u64, from: u64, count: u64, with: [Value], end: u64, total: u64) needs { Host } fails { Fault } {
+    // Use the dense fast path when the receiver stayed plain and within the dense array limit.
+    if moves_plainly(mut vm, code, o)? && n == vm.heap.objs.get(o).items.len() && total <= vm.limits.array {
+        charge(mut vm.heap, with.len() + total / 64)
+        let items = take_items(mut vm, o)
+        let next = spliced(items, from, count, with)
+        put_items(mut vm, o, move next)
+        return
+    }
+
+    // Shift tail elements in the non-overlapping direction and trim excess trailing indices.
     if with.len() < count {
         move_elems(mut vm, code, o, from + count, from + with.len(), end - from, false)?
-        delete_elems(mut vm, code, o, total, n.to_u64(), true)?
+        delete_elems(mut vm, code, o, total, n, true)?
     } else if with.len() > count {
         move_elems(mut vm, code, o, from + count, from + with.len(), end - from, true)?
     }
+
+    // Write inserted items and publish the updated length.
     for i in 0..with.len() { write_elem(mut vm, code, o, from + i, with[i])? }
     write_length(mut vm, code, o, total)?
-    .Object(out)
 }
 
 // Copies.
@@ -497,11 +576,31 @@ priv fn array_with(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     .Object(c)
 }
 
+/// array_slice copies a range of elements into a new `ArraySpeciesCreate` instance.
 priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Resolve receiver, bounds, and slice count.
     let o = this_object(mut vm, code, a, "slice")?
     let n = length_of(mut vm, code, o)?
     let from = relative(mut vm, code, a, 0, n, 0.0)?.to_u64()
     let to = relative(mut vm, code, a, 1, n, n)?.to_u64()
+    let count = std.num.max(from, to) - from
+
+    // Populate a custom species output when `ArraySpeciesCreate` selects one.
+    if array_species(mut vm, code, o)? is .Some(ctor) {
+        let out = array_species_construct(mut vm, code, ctor, count)?
+        let k = from
+        while visit(mut vm, o, mut k, from + count, false) is .Some(i) {
+            tick(mut vm, code)?
+            if has_index(mut vm, code, o, i)? {
+                let v = get_index(mut vm, code, o, i)?
+                put_species_elem(mut vm, code, out, i - from, v)?
+            }
+        }
+        set(mut vm, code, out, K_LENGTH, .Num(count.to_f64()))?
+        return .Object(out)
+    }
+
+    // Copy dense or sparse plain arrays directly into a new ordinary array.
     if kind_of(vm.heap, o) is .Array {
         let end = std.num.min(to, vm.heap.objs.get(o).items.len())
         if from < end { take_room(mut vm, end - from)? }
@@ -509,12 +608,14 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
         return .Object(new_array(mut vm, move part))
     }
     if kind_of(vm.heap, o) is .Sparse { .. } {
-        let out = blank_list(mut vm, std.num.max(from, to) - from)?
+        let out = blank_list(mut vm, count)?
         copy_span(mut vm, code, out, o, from, to)?
         return .Object(out)
     }
+
+    // Fall back to element-by-element reads for generic array-likes.
     let out = hold_obj(mut vm, new_array(mut vm, []))
-    for i in from..std.num.max(from, to) {
+    for i in from..from + count {
         let v: Value = if has_index(mut vm, code, o, i)? { get_index(mut vm, code, o, i)? } else { .Hole }
         append_item(mut vm, code, out, v)?
     }
@@ -547,8 +648,15 @@ priv fn copy_elem(mut vm: Vm, code: Code, out: ObjId, to: u64, o: ObjId, i: u64)
     }
 }
 
+/// array_concat joins `this` and argument values into a new `ArraySpeciesCreate` instance.
 priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Dispatch to custom species construction when `ArraySpeciesCreate` selects one.
     let this = this_object(mut vm, code, a, "concat")?
+    if array_species(mut vm, code, this)? is .Some(ctor) {
+        return .Object(concat_species(mut vm, code, this, a, ctor)?)
+    }
+
+    // Build a plain array when the species is the intrinsic `Array`.
     let out = hold_obj(mut vm, new_array(mut vm, []))
     for i in 0..=a.count {
         let v: Value = if i == 0 { .Object(this) } else { arg(vm, a, i - 1) }
@@ -588,6 +696,70 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
     .Object(out)
 }
 
+/// concat_species constructs a species output with `ctor` and appends `this` and `a` via `CreateDataPropertyOrThrow`.
+priv fn concat_species(mut vm: Vm, code: Code, this: ObjId, a: Args, ctor: Value) -> ObjId needs { Host } fails { Fault } {
+    // Construct the species output with initial length 0.
+    let out = array_species_construct(mut vm, code, ctor, 0)?
+    let pos: u64 = 0
+
+    // Append each input, spreading concat-spreadable objects and preserving holes.
+    for i in 0..=a.count {
+        let v: Value = if i == 0 { .Object(this) } else { arg(vm, a, i - 1) }
+        let spread = is_array(vm, v)
+        if v is .Object(o) {
+            let s = get(mut vm, code, v, o, S_IS_CONCAT_SPREADABLE)?
+            if !(s is .Undefined) { spread = truthy(vm, s) }
+            if spread {
+                let n = length_of(mut vm, code, o)?.to_u64()
+                if pos.to_f64() + n.to_f64() > MAX_SAFE_INTEGER { fail type_error(mut vm, code, "Invalid array length") }
+                let k: u64 = 0
+                while visit(mut vm, o, mut k, n, false) is .Some(j) {
+                    tick(mut vm, code)?
+                    if has_index(mut vm, code, o, j)? {
+                        let x = get_index(mut vm, code, o, j)?
+                        put_species_elem(mut vm, code, out, pos + j, x)?
+                    }
+                }
+                pos += n
+                continue
+            }
+        }
+        if pos.to_f64() >= MAX_SAFE_INTEGER { fail type_error(mut vm, code, "Invalid array length") }
+        put_species_elem(mut vm, code, out, pos, v)?
+        pos += 1
+    }
+
+    // Publish the final concatenated length onto the species object.
+    set(mut vm, code, out, K_LENGTH, .Num(pos.to_f64()))?
+    out
+}
+
+/// flatten_into_species flattens `o` into species output `out` starting at index `at`.
+priv fn flatten_into_species(mut vm: Vm, code: Code, out: ObjId, o: ObjId, known_len: Option<u64>, depth: f64, mut at: u64) needs { Host } fails { Fault } {
+    // Hold `o` before reading `length` or walking elements so GC cannot collect fresh proxies.
+    let floor = vm.roots.len()
+    let _ = hold_obj(mut vm, o)
+    let n = known_len ?? length_of(mut vm, code, o)?.to_u64()
+    let k: u64 = 0
+
+    // Walk present elements of `o`, recursing into nested arrays up to `depth`.
+    while visit(mut vm, o, mut k, n, false) is .Some(i) {
+        tick(mut vm, code)?
+        if !has_index(mut vm, code, o, i)? { continue }
+        let v = get_index(mut vm, code, o, i)?
+        if depth >= 1.0 && is_array(vm, v) && v is .Object(x) {
+            descend(mut vm, code)?
+            flatten_into_species(mut vm, code, out, x, .None, depth - 1.0, mut at)?
+            vm.depth -= 1
+        } else {
+            if at.to_f64() >= MAX_SAFE_INTEGER { fail type_error(mut vm, code, "Invalid array length") }
+            put_species_elem(mut vm, code, out, at, v)?
+            at += 1
+        }
+    }
+    vm.roots.truncate(floor)
+}
+
 priv fn flatten_into(mut vm: Vm, code: Code, out: ObjId, o: ObjId, depth: f64) needs { Host } fails { Fault } {
     let floor = vm.roots.len()
     let _ = hold_obj(mut vm, o)
@@ -608,18 +780,56 @@ priv fn flatten_into(mut vm: Vm, code: Code, out: ObjId, o: ObjId, depth: f64) n
     vm.roots.truncate(floor)
 }
 
+/// array_flat recursively flattens nested arrays up to `depth` into a new `ArraySpeciesCreate` instance.
 priv fn array_flat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Resolve receiver, source length, and flatten depth.
     let o = this_object(mut vm, code, a, "flat")?
+    let n = length_of(mut vm, code, o)?.to_u64()
     let depth: f64 = if arg(vm, a, 0) is .Undefined { 1.0 } else { arg_int(mut vm, code, a, 0)? }
+
+    // Dispatch to custom species output when `ArraySpeciesCreate` selects one.
+    if array_species(mut vm, code, o)? is .Some(ctor) {
+        let out = array_species_construct(mut vm, code, ctor, 0)?
+        let at: u64 = 0
+        flatten_into_species(mut vm, code, out, o, .Some(n), depth, mut at)?
+        return .Object(out)
+    }
+
+    // Build a plain array when the species is the intrinsic `Array`.
     let out = hold_obj(mut vm, new_array(mut vm, []))
     flatten_into(mut vm, code, out, o, depth)?
     .Object(out)
 }
 
+/// array_flat_map maps each element and flattens one level into a new `ArraySpeciesCreate` instance.
 priv fn array_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Resolve receiver, callback, and source length.
     let o = this_object(mut vm, code, a, "flatMap")?
     let f = arg_fn(mut vm, code, a, 0, "Array.flatMap")?
     let n = length_of(mut vm, code, o)?.to_u64()
+
+    // Dispatch to custom species output when `ArraySpeciesCreate` selects one.
+    if array_species(mut vm, code, o)? is .Some(ctor) {
+        let out = array_species_construct(mut vm, code, ctor, 0)?
+        let at: u64 = 0
+        let k: u64 = 0
+        while visit(mut vm, o, mut k, n, false) is .Some(i) {
+            tick(mut vm, code)?
+            if !has_index(mut vm, code, o, i)? { continue }
+            let v = get_index(mut vm, code, o, i)?
+            let r = call(mut vm, code, f, arg(vm, a, 1), [v, .Num(i.to_f64()), .Object(o)])?
+            if is_array(vm, r) && r is .Object(x) {
+                flatten_into_species(mut vm, code, out, x, .None, 0.0, mut at)?
+            } else {
+                if at.to_f64() >= MAX_SAFE_INTEGER { fail type_error(mut vm, code, "Invalid array length") }
+                put_species_elem(mut vm, code, out, at, r)?
+                at += 1
+            }
+        }
+        return .Object(out)
+    }
+
+    // Build a plain array when the species is the intrinsic `Array`.
     let out = hold_obj(mut vm, new_array(mut vm, []))
     let k: u64 = 0
     while visit(mut vm, o, mut k, n, false) is .Some(i) {
@@ -697,11 +907,30 @@ priv fn array_for_each(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
     .Undefined
 }
 
+/// array_map transforms each present element into a new `ArraySpeciesCreate` instance.
 priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Resolve receiver, callback, `thisArg`, and source length.
     let o = this_object(mut vm, code, a, "map")?
     let f = arg_fn(mut vm, code, a, 0, "Array.map")?
     let this = arg(vm, a, 1)
     let n = length_of(mut vm, code, o)?.to_u64()
+
+    // Dispatch to custom species construction when `ArraySpeciesCreate` selects one.
+    if array_species(mut vm, code, o)? is .Some(ctor) {
+        let out = array_species_construct(mut vm, code, ctor, n)?
+        let k: u64 = 0
+        while visit(mut vm, o, mut k, n, false) is .Some(i) {
+            tick(mut vm, code)?
+            if has_index(mut vm, code, o, i)? {
+                let v = get_index(mut vm, code, o, i)?
+                let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+                put_species_elem(mut vm, code, out, i, r)?
+            }
+        }
+        return .Object(out)
+    }
+
+    // Reserve capacity on a plain output array for dense receivers.
     check_length(mut vm, code, n)?
     let out = hold_obj(mut vm, new_array(mut vm, []))
     if n > 0 && kind_of(vm.heap, o) is .Array {
@@ -712,6 +941,8 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
             grow(mut vm.heap, cap * 16)
         }
     }
+
+    // Map each element in order, preserving holes.
     for i in 0..n {
         if kind_of(vm.heap, o) is .Array {
             let row = vm.heap.objs.index(o)
@@ -738,11 +969,36 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
     .Object(out)
 }
 
+/// array_filter selects elements matching a predicate into a new `ArraySpeciesCreate` instance.
 priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
+    // Resolve receiver, predicate, `thisArg`, and source length.
     let o = this_object(mut vm, code, a, "filter")?
     let f = arg_fn(mut vm, code, a, 0, "Array.filter")?
     let this = arg(vm, a, 1)
     let n = length_of(mut vm, code, o)?.to_u64()
+
+    // Dispatch to custom species construction when `ArraySpeciesCreate` selects one.
+    if array_species(mut vm, code, o)? is .Some(ctor) {
+        let out = array_species_construct(mut vm, code, ctor, 0)?
+        let to: u64 = 0
+        let k: u64 = 0
+        while visit(mut vm, o, mut k, n, false) is .Some(i) {
+            tick(mut vm, code)?
+            if !has_index(mut vm, code, o, i)? { continue }
+            let v = get_index(mut vm, code, o, i)?
+            let floor = vm.roots.len()
+            let _ = hold(mut vm, v)
+            let r = call(mut vm, code, f, this, [v, .Num(i.to_f64()), .Object(o)])?
+            if truthy(vm, r) {
+                put_species_elem(mut vm, code, out, to, v)?
+                to += 1
+            }
+            release(mut vm, floor)
+        }
+        return .Object(out)
+    }
+
+    // Filter elements into a plain output array.
     let out = hold_obj(mut vm, new_array(mut vm, []))
     let k: u64 = 0
     while k < n {

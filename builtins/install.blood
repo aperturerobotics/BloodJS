@@ -59,6 +59,8 @@ priv struct Realm {
     text_decoder: ObjId
     has_instance: ObjId
     promise_ctor: Value
+    /// array_ctor holds the intrinsic `Array` constructor for `ArraySpeciesCreate`.
+    array_ctor: Value
     array_values: Value
     array_to_string: Value
     regexp_exec: Value
@@ -80,7 +82,7 @@ priv fn blank_realm(o: ObjId) -> Realm {
         string_iter: o, regexp_iter: o, helper: o, wrapper: o, async_from_sync: o, modules: o, import_meta: .Undefined, generator: o, async_generator: o
         generator_function: o, async_generator_function: o, async_function: o, promise: o, map: o, set: o
         weak_map: o, weak_set: o, weak_ref: o, finalization_registry: o, regexp: o, date: o, array_buffer: o, data_view: o, typed: o
-        typed_protos: [o, o, o, o, o, o, o, o, o, o, o, o], buffer: o, request: o, response: o, url: o, params: o, params_iter: o, headers: o, headers_iter: o, text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined
+        typed_protos: [o, o, o, o, o, o, o, o, o, o, o, o], buffer: o, request: o, response: o, url: o, params: o, params_iter: o, headers: o, headers_iter: o, text_encoder: o, text_decoder: o, has_instance: o, promise_ctor: .Undefined, array_ctor: .Undefined
         array_values: .Undefined, array_to_string: .Undefined, regexp_exec: .Undefined, set_has: .Undefined, set_values: .Undefined, iter_next: .Undefined, generator_next: .Undefined
         object_shape: 0, array_shape: 0, iter_result_shape: 0, promise_shape: 0
     }
@@ -96,7 +98,7 @@ priv fn mark_realm(mut h: Heap, mut m: Marker, r: Realm) {
     ] { mark_obj(mut h, mut m, o) }
     for o in r.errors { mark_obj(mut h, mut m, o) }
     for o in r.typed_protos { mark_obj(mut h, mut m, o) }
-    for v in [r.import_meta, r.promise_ctor, r.array_values, r.array_to_string, r.regexp_exec, r.set_has, r.set_values, r.iter_next, r.generator_next] { mark(mut h, mut m, v) }
+    for v in [r.import_meta, r.promise_ctor, r.array_ctor, r.array_values, r.array_to_string, r.regexp_exec, r.set_has, r.set_values, r.iter_next, r.generator_next] { mark(mut h, mut m, v) }
     mark_shape(mut h, mut m, r.iter_result_shape)
 }
 

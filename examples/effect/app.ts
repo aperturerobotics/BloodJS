@@ -22,6 +22,6 @@ Effect.runPromise(Effect.gen(function* () {
   const retried = Effect.retry(load, Schedule.recurs(5))
   const fiber = yield* Effect.forkChild(retried)
   const user = yield* Fiber.join(fiber)
-  yield* Console.log(`${user.name} loaded after ${user.calls} calls`)
+  yield* Console.log(`${user.name} after ${user.calls} tries`)
 }))
 // card:end

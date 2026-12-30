@@ -478,6 +478,6 @@ BloodJS is a Blood rewrite of [Psychoscript] by Anomaly (MIT License) and [IsoJS
 originate from those projects.
 
 [Blood]: https://github.com/anomalyco/blood
-[IsoJS]: https://github.com/aperturerobotics/IsoJS
+[IsoJS]: https://github.com/s4wave/IsoJS
 [Psychoscript]: https://github.com/anomalyco/psychoscript
 [Aperture Robotics]: https://aperture.us

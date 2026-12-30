@@ -160,7 +160,7 @@ priv fn try_aot_call(mut vm: Vm, entry: u32, argc: u64) -> bool needs { Host } {
 }
 
 /// Starts the call of the callee under `argc` arguments.
-@inline(always)
+@inline(never)
 priv fn enter_call(mut vm: Vm, code: Code, argc: u64) -> Entered needs { Host } fails { Fault } {
     if vm.stack[vm.stack.len() - argc - 2] is .Object(f) {
         let kind = vm.heap.objs.get(f).kind
@@ -295,7 +295,7 @@ priv fn callee_name(vm: Vm, code: Code) -> str {
 priv fn too_deep(mut vm: Vm, code: Code) -> Fault { range_error(mut vm, code, "Maximum call stack size exceeded") }
 
 /// push_frame lays out the frame of a program function over its arguments.
-@inline(always)
+@inline(never)
 @overflow(wrap)
 priv fn push_frame(mut vm: Vm, code: Code, proto: u32, row: u32, argc: u64, new_target: Value) needs { Host } fails { Fault } {
     // Charge one step and delegate dynamic `eval`/`Function` prototypes out of line.
@@ -404,7 +404,7 @@ priv fn make_arguments(mut vm: Vm, move args: Vec<Value>) -> ObjId {
 }
 
 /// try_fast_native handles the highest-frequency pure built-ins without entering the 807-arm `call_native` switch.
-@inline(always)
+@inline
 priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<Value> needs { Host } {
     match n {
         .MapGet => {
@@ -1021,6 +1021,7 @@ priv fn try_fast_new(mut vm: Vm, n: Native, base: u64, argc: u64, target: Value)
 }
 
 /// Runs a built-in on the arguments on the stack and leaves its result in their place.
+@inline(never)
 priv fn enter_native(mut vm: Vm, code: Code, n: Native, argc: u64, target: Value) needs { Host } fails { Fault } {
     // Calls in a row, without a loop, stop here for the limits and the collector. On the way out would count
     // a result the program is about to drop.
@@ -1145,6 +1146,15 @@ priv fn try_exec_leaf(mut vm: Vm, code: Code, f: Value, argc: u32, a0: Value, a1
             .GetSlotProp { slot, ic, .. } => {
                 if sp >= 2 || slot >= nparams { return .None }
                 let v = if slot == 0 { p0 } else if slot == 1 { p1 } else { p2 }
+                let .Object(o) = v else { return .None }
+                let .Some(x) = ic_get(vm, o, ic) else { return .None }
+                if sp == 0 { s0 = x } else { s1 = x }
+                sp += 1
+            }
+            .GetCellProp { slot, ic, .. } => {
+                if sp >= 2 || slot < nparams || slot - nparams >= ncaps { return .None }
+                let c = vm.heap.closures.rows[row].cells[slot - nparams]
+                let v: Value = vm.heap.cells.slots[vm.heap.cells.index(c)].value
                 let .Object(o) = v else { return .None }
                 let .Some(x) = ic_get(vm, o, ic) else { return .None }
                 if sp == 0 { s0 = x } else { s1 = x }

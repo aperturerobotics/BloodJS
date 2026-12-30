@@ -265,11 +265,19 @@ priv fn fuse(mut g: Gen, op: Op) -> Op {
         .JumpIfTrue(_) => fuse_test(mut g, op, true)
         .JumpIfFalse(_) => fuse_test(mut g, op, false)
         .GetProp { name, ic } => {
+            if latest(g, 1) is .Some(.GetCell(slot)) {
+                take_back(mut g, 1)
+                return .GetCellProp { slot, name, ic }
+            }
             let .Slot(slot) = last else { return op }
             take_back(mut g, 1)
             .GetSlotProp { slot, name, ic }
         }
         .GetMethod { name, ic } => {
+            if latest(g, 1) is .Some(.GetCell(slot)) {
+                take_back(mut g, 1)
+                return .GetCellMethod { slot, name, ic }
+            }
             let .Slot(slot) = last else { return op }
             take_back(mut g, 1)
             .GetSlotMethod { slot, name, ic }

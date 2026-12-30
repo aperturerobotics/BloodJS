@@ -14,6 +14,8 @@ priv fn strip_op_ic(op: Op) -> Op {
         .GetGlobal { name, .. } => .GetGlobal { name, ic: 0u32 }
         .GetSlotProp { slot, name, .. } => .GetSlotProp { slot, name, ic: 0u32 }
         .GetSlotMethod { slot, name, .. } => .GetSlotMethod { slot, name, ic: 0u32 }
+        .GetCellProp { slot, name, .. } => .GetCellProp { slot, name, ic: 0u32 }
+        .GetCellMethod { slot, name, .. } => .GetCellMethod { slot, name, ic: 0u32 }
         .DefField { name, .. } => .DefField { name, ic: 0u32 }
         .GetProp { name, .. } => .GetProp { name, ic: 0u32 }
         .GetMethod { name, .. } => .GetMethod { name, ic: 0u32 }
@@ -29,6 +31,8 @@ priv fn assign_op_ic(op: Op, mut next_ic: u32) -> Op {
         .GetGlobal { name, .. } => { let ic = next_ic; next_ic += 1u32; .GetGlobal { name, ic } }
         .GetSlotProp { slot, name, .. } => { let ic = next_ic; next_ic += 1u32; .GetSlotProp { slot, name, ic } }
         .GetSlotMethod { slot, name, .. } => { let ic = next_ic; next_ic += 1u32; .GetSlotMethod { slot, name, ic } }
+        .GetCellProp { slot, name, .. } => { let ic = next_ic; next_ic += 1u32; .GetCellProp { slot, name, ic } }
+        .GetCellMethod { slot, name, .. } => { let ic = next_ic; next_ic += 1u32; .GetCellMethod { slot, name, ic } }
         .DefField { name, .. } => { let ic = next_ic; next_ic += 1u32; .DefField { name, ic } }
         .GetProp { name, .. } => { let ic = next_ic; next_ic += 1u32; .GetProp { name, ic } }
         .GetMethod { name, .. } => { let ic = next_ic; next_ic += 1u32; .GetMethod { name, ic } }

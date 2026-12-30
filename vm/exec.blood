@@ -115,9 +115,9 @@ priv fn catch_throw(mut vm: Vm, code: Code, floor: u64, v: Value) -> Caught {
 
 /// Takes a jump back, so a loop spends a step and lets go of what its instructions held since
 /// `vm.roots` had `roots` values.
-@inline(always)
+@inline(never)
 priv fn go_round(mut vm: Vm, code: Code, roots: u64) needs { Host } fails { Fault } {
-    release(mut vm, roots)
+    if vm.roots.len() > roots { release(mut vm, roots) }
     tick(mut vm, code)?
 }
 
@@ -619,6 +619,14 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .DefField { name, ic } => {
                     let v = pop(mut vm)
                     if peek(vm, 0) is .Object(o) {
+                        let row = vm.heap.objs.index(o)
+                        let c = vm.ics[ic]
+                        if vm.heap.objs.slots[row].value.shape == c.shape && c.to != 0 && vm.heap.objs.slots[row].value.flags & O_PROTO == 0 && vm.heap.objs.slots[row].gc & GC_OLD == 0 {
+                            vm.heap.objs.slots[row].value.shape = c.to
+                            charge(mut vm.heap, 1)
+                            vm.heap.objs.slots[row].value.slots.push(in_parts(v))
+                            continue
+                        }
                         if !ic_set(mut vm, o, ic, v) { def_field_slow(mut vm, code, o, name, ic, v)? }
                     }
                 }
@@ -688,6 +696,28 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 .GetSlotMethod { slot, name, ic } => {
                     let v = in_parts(vm.stack[base + slot])
                     push_method(mut vm, code, v, name, ic)?
+                }
+                .GetCellProp { slot, name, ic } => {
+                    if vm.stack[base + slot] is .Cell(c) {
+                        let sv: Value = in_parts(vm.heap.cells.get(c))
+                        if sv is .Object(o) {
+                            if ic_get(vm, o, ic) is .Some(x) {
+                                push(mut vm, x)
+                                continue
+                            }
+                        } else if sv is .Str(s) && code_name(vm, code, name) == K_LENGTH {
+                            push(mut vm, .Num(str_len(vm.heap, s).to_f64()))
+                            continue
+                        }
+                        push(mut vm, sv)
+                        get_prop_slow(mut vm, code, name, ic)?
+                    }
+                }
+                .GetCellMethod { slot, name, ic } => {
+                    if vm.stack[base + slot] is .Cell(c) {
+                        let v: Value = in_parts(vm.heap.cells.get(c))
+                        push_method(mut vm, code, v, name, ic)?
+                    }
                 }
                 .GetMethod { name, ic } => {
                     let v = pop(mut vm)
@@ -814,7 +844,53 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     push(mut vm, .Object(o))
                 }
                 .Call(n) => {
-                    if enter_call(mut vm, code, n.to_u64())? == .Frame { break }
+                    let argc = n.to_u64()
+                    let slen = vm.stack.len()
+                    if vm.stack[slen - argc - 2] is .Object(f) {
+                        let frow = vm.heap.objs.index(f)
+                        match vm.heap.objs.slots[frow].value.kind {
+                            .Function(row) => {
+                                let p = vm.heap.closures.rows[row].proto
+                                if !is_dyn(p) && !(code.protos[p].kind is .Constructor | .DerivedConstructor) && code.protos[p].arguments is .None && code.protos[p].rest is .None {
+                                    let slots = code.protos[p].slots.to_u64()
+                                    if vm.heap.fuel > 1 && !vm.limits.stress && vm.deadline is .None && vm.frames.len() < MAX_FRAMES && slen + slots <= MAX_STACK {
+                                        vm.heap.fuel -= 1
+                                        let new_base = slen - argc
+                                        let params = code.protos[p].params.to_u64()
+                                        if argc != params {
+                                            if argc > params { cut_stack(mut vm, new_base + params) } else { for _ in argc..params { vm.stack.push(.Undefined) } }
+                                        }
+                                        let caps = code.protos[p].captures.len()
+                                        if caps > 0 {
+                                            for i in 0..caps { vm.stack.push(.Cell(vm.heap.closures.rows[row].cells[i])) }
+                                        }
+                                        if params + caps < slots {
+                                            for _ in params + caps..slots { vm.stack.push(.Undefined) }
+                                        }
+                                        vm.frames[top].pc = pc
+                                        vm.frames.push(Frame { proto: p, pc: 0, base: new_base.to_u32(), tries: vm.tries.len().to_u32(), new_target: .Undefined, co: .None, entry: false })
+                                        top = vm.frames.len() - 1
+                                        proto = p
+                                        base = new_base.to_u32()
+                                        is_d = false
+                                        static_ops = code.protos[p].ops
+                                        pc = 0
+                                        vm.pc = 0
+                                        if vm.roots.len() > roots { release(mut vm, roots) }
+                                        continue
+                                    }
+                                }
+                                if enter_call(mut vm, code, argc)? == .Frame { break }
+                                continue
+                            }
+                            .Native(nat) => {
+                                enter_native(mut vm, code, nat, argc, .Undefined)?
+                                continue
+                            }
+                            _ => {}
+                        }
+                    }
+                    if enter_other(mut vm, code, argc)? == .Frame { break }
                 }
                 .CallSpread => {
                     let n = spread_args(mut vm, code)?
@@ -851,6 +927,22 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                     drop_values(mut vm, 2)
                 }
                 .Return => {
+                    if !is_d && !code.protos[proto].is_async && !code.protos[proto].is_generator && vm.frames[top].new_target is .Undefined && !vm.frames[top].entry {
+                        let to = base.to_u64() - 2
+                        move_value(mut vm, vm.stack.len() - 1, to)
+                        cut_stack(mut vm, to + 1)
+                        vm.frames.items.truncate(top)
+                        top -= 1
+                        proto = vm.frames[top].proto
+                        base = vm.frames[top].base
+                        pc = vm.frames[top].pc
+                        vm.pc = pc
+                        is_d = is_dyn(proto)
+                        dyn_at = proto & DYN_MASK
+                        static_ops = if is_d { [] } else { code.protos[proto].ops }
+                        if vm.roots.len() > roots { release(mut vm, roots) }
+                        continue
+                    }
                     if leave_frame(mut vm, code)? { return .Return }
                     break
                 }
@@ -1021,8 +1113,8 @@ priv fn move_value(mut vm: Vm, from: u64, to: u64) {
     }
 }
 
-/// num_result computes `x op y` inline for numeric arithmetic, bitwise, shift, and comparison operators.
-@inline(always)
+/// num_result computes `x op y` for numeric arithmetic, bitwise, shift, and comparison operators.
+@inline(never)
 priv fn num_result(op: BinaryOp, x: f64, y: f64) -> Value {
     match op {
         .Add => .Num(x + y)
@@ -1089,7 +1181,7 @@ priv fn holds(mut vm: Vm, code: Code, op: BinaryOp, a: Value, b: Value) -> bool 
 }
 
 /// Pushes method `name` of `v`, then `v`.
-@inline(always)
+@inline(never)
 priv fn push_method(mut vm: Vm, code: Code, v: Value, name: u32, ic: u32) needs { Host } fails { Fault } {
     let o = if v is .Object(x) { x } else if v is .Str(_) { vm.realm.string } else { vm.realm.global }
     if v is .Object(_) | .Str(_) {
@@ -1237,10 +1329,18 @@ priv fn join_parts(mut vm: Vm, code: Code, n: u64) needs { Host } fails { Fault 
 
 @inline(always)
 priv fn ic_get(vm: Vm, o: ObjId, ic: u32) -> Option<Value> {
-    // Check primary cached shape first, handling own slots, prototype holders, missing props, and array/typed-array length.
+    // Fast-path monomorphic own-data slot hits inline; delegate prototype/missing/typed/poly checks out of line.
     let row = vm.heap.objs.index(o)
     let shape = vm.heap.objs.slots[row].value.shape
     let c = vm.ics[ic]
+    if shape == c.shape && c.slot < IC_SENTINEL && c.holder is .None {
+        return .Some(vm.heap.objs.slots[row].value.slots[c.slot])
+    }
+    ic_get_extra(vm, row, shape, c)
+}
+
+@inline(never)
+priv fn ic_get_extra(vm: Vm, row: u32, shape: u32, c: Ic) -> Option<Value> {
     if shape == c.shape {
         if c.slot < IC_SENTINEL {
             if c.holder is .Some(h) {
@@ -1291,25 +1391,30 @@ priv fn ic_get(vm: Vm, o: ObjId, ic: u32) -> Option<Value> {
 
 @inline(always)
 priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
-    // Check primary shape for overwrite or single-step property addition.
+    // Fast-path monomorphic own-data overwrites inline; delegate additions and polymorphic writes out of line.
     let row = vm.heap.objs.index(o)
     let shape = vm.heap.objs.slots[row].value.shape
     let c = vm.ics[ic]
-    if shape == c.shape {
-        if c.to != 0 {
-            if c.epoch != vm.heap.epoch { return false }
-            vm.heap.objs.slots[row].value.shape = c.to
-            touch_proto(mut vm.heap, row)
-            charge(mut vm.heap, 1)
-            let pv = in_parts(v)
-            wb_obj_val(mut vm.heap, row, pv)
-            charge_old_obj(mut vm.heap, row, 1)
-            vm.heap.objs.slots[row].value.slots.push(pv)
-            return true
-        }
+    if shape == c.shape && c.to == 0 {
         let pv = in_parts(v)
         wb_obj_val(mut vm.heap, row, pv)
         vm.heap.objs.slots[row].value.slots[c.slot] = pv
+        return true
+    }
+    ic_set_extra(mut vm, row, shape, c, v)
+}
+
+@inline(never)
+priv fn ic_set_extra(mut vm: Vm, row: u32, shape: u32, c: Ic, v: Value) -> bool {
+    if shape == c.shape && c.to != 0 {
+        if c.epoch != vm.heap.epoch { return false }
+        vm.heap.objs.slots[row].value.shape = c.to
+        touch_proto(mut vm.heap, row)
+        charge(mut vm.heap, 1)
+        let pv = in_parts(v)
+        wb_obj_val(mut vm.heap, row, pv)
+        charge_old_obj(mut vm.heap, row, 1)
+        vm.heap.objs.slots[row].value.slots.push(pv)
         return true
     }
 
@@ -1619,18 +1724,38 @@ priv fn def_field_slow(mut vm: Vm, code: Code, o: ObjId, name: u32, ic: u32, v: 
     if key_index(key) is .None { remember_write(mut vm, code, o, from, key, ic) }
 }
 
-/// An element read that needs no conversion: dense array numeric index or cached plain-object atom string property.
-@inline(always)
+/// An element read that needs no conversion: dense array/Uint8Array numeric index or cached plain-object atom string property.
+@inline(never)
 priv fn elem_fast(vm: Vm, v: Value, k: Value) -> Option<Value> {
     if v is .Object(o) {
         if k is .Num(n) {
             let row = vm.heap.objs.index(o)
-            if vm.heap.objs.slots[row].value.kind is .Array {
-                let i = n.to_u64()
-                if i.to_f64() == n && i < vm.heap.objs.slots[row].value.items.len() {
-                    let x = vm.heap.objs.slots[row].value.items[i]
-                    if !(x is .Hole) { return .Some(x) }
+            match vm.heap.objs.slots[row].value.kind {
+                .Array => {
+                    let i = n.to_u64()
+                    if i.to_f64() == n && i < vm.heap.objs.slots[row].value.items.len() {
+                        let x = vm.heap.objs.slots[row].value.items[i]
+                        if !(x is .Hole) { return .Some(x) }
+                    }
                 }
+                .TypedArray(vi) => {
+                    let w = vm.heap.views.rows[vi]
+                    if w.elem == .Uint8 && !vm.heap.buffers.rows[w.row].detached {
+                        let i = n.to_u64()
+                        if i.to_f64() == n {
+                            let blen = vm.heap.buffers.rows[w.row].bytes.len()
+                            let avail: u64 = if view_is_auto(w) {
+                                if w.from <= blen { blen - w.from } else { 0 }
+                            } else if w.from + w.len <= blen {
+                                w.len
+                            } else {
+                                0
+                            }
+                            if i < avail { return .Some(.Num(vm.heap.buffers.rows[w.row].bytes[w.from + i].to_f64())) }
+                        }
+                    }
+                }
+                _ => {}
             }
         } else if k is .Str(s) {
             let row = vm.heap.objs.index(o)
@@ -1724,20 +1849,45 @@ priv fn key_text(mut vm: Vm, k: Value) -> str {
 }
 
 /// `object[key] = v` for the top three values, leaving them.
-/// Writes an existing non-hole dense array slot directly in the hot loop.
-@inline(always)
+/// Writes an existing non-hole dense array slot or Uint8Array byte directly without entering `set_elem`.
+@inline(never)
 priv fn set_elem_fast(mut vm: Vm, target: Value, k: Value, v: Value) -> bool {
     if target is .Object(o) && k is .Num(n) {
         let row = vm.heap.objs.index(o)
-        if vm.heap.objs.slots[row].value.kind is .Array {
-            let i = n.to_u64()
-            if i.to_f64() == n && vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) == 0 && vm.heap.objs.slots[row].value.flags & O_EXTENSIBLE != 0 {
-                if i < vm.heap.objs.slots[row].value.items.len() && !(vm.heap.objs.slots[row].value.items[i] is .Hole) {
-                    wb_obj_val(mut vm.heap, row, v)
-                    vm.heap.objs.slots[row].value.items[i] = v
-                    return true
+        match vm.heap.objs.slots[row].value.kind {
+            .Array => {
+                let i = n.to_u64()
+                if i.to_f64() == n && vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) == 0 && vm.heap.objs.slots[row].value.flags & O_EXTENSIBLE != 0 {
+                    if i < vm.heap.objs.slots[row].value.items.len() && !(vm.heap.objs.slots[row].value.items[i] is .Hole) {
+                        wb_obj_val(mut vm.heap, row, v)
+                        vm.heap.objs.slots[row].value.items[i] = v
+                        return true
+                    }
                 }
             }
+            .TypedArray(vi) => {
+                if v is .Num(x) {
+                    let w = vm.heap.views.rows[vi]
+                    if w.elem == .Uint8 && !vm.heap.buffers.rows[w.row].detached {
+                        let i = n.to_u64()
+                        if i.to_f64() == n {
+                            let blen = vm.heap.buffers.rows[w.row].bytes.len()
+                            let avail: u64 = if view_is_auto(w) {
+                                if w.from <= blen { blen - w.from } else { 0 }
+                            } else if w.from + w.len <= blen {
+                                w.len
+                            } else {
+                                0
+                            }
+                            if i < avail {
+                                vm.heap.buffers.rows[w.row].bytes[w.from + i] = to_uint32(x).to_u8()
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     false
@@ -1944,7 +2094,7 @@ priv fn template_object(mut vm: Vm, code: Code, at: u32) -> ObjId {
 // Leaving frames.
 
 /// leave_frame returns the top of the stack from the running frame and reports whether it was an entry frame.
-@inline(always)
+@inline(never)
 priv fn leave_frame(mut vm: Vm, code: Code) -> bool needs { Host } fails { Fault } {
     let n = vm.frames.len() - 1
     let at = vm.frames[n].proto

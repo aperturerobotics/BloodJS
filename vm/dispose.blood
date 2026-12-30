@@ -23,9 +23,9 @@ priv fn use_step(mut vm: Vm, code: Code, op: UseOp) needs { Host } fails { Fault
             tick(mut vm, code)?
             let .Object(list) = peek(vm, 0) else { return }
             let row = vm.heap.objs.index(list)
-            let waits = vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
-            let f = vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
-            let v = vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
+            let waits = wval_to_value(vm.heap.objs.slots[row].value.items.try_pop() ?? WVAL_UNDEFINED)
+            let f = wval_to_value(vm.heap.objs.slots[row].value.items.try_pop() ?? WVAL_UNDEFINED)
+            let v = wval_to_value(vm.heap.objs.slots[row].value.items.try_pop() ?? WVAL_UNDEFINED)
             if f is .Undefined {
                 set_top(mut vm, .Undefined)
                 return
@@ -228,7 +228,7 @@ priv fn disposable_stack_move(mut vm: Vm, code: Code, a: Args) -> Value fails { 
     let moved = std.mem.take(mut vm.heap.objs.slots[row].value.items)
     set_kind(mut vm.heap, o, .DisposableStack { disposed: true })
     let next = add_obj(mut vm.heap, .Some(proto), .DisposableStack { disposed: false })
-    set_items(mut vm.heap, next, moved)
+    set_items_raw(mut vm.heap, next, move moved)
     .Object(next)
 }
 
@@ -239,15 +239,16 @@ priv fn disposable_stack_dispose(mut vm: Vm, code: Code, a: Args) -> Value needs
     let taken = std.mem.take(mut vm.heap.objs.slots[row].value.items)
     set_kind(mut vm.heap, o, .DisposableStack { disposed: true })
     let floor = vm.roots.len()
-    let entries = hold_obj(mut vm, new_array(mut vm, taken))
+    let entries = hold_obj(mut vm, new_array(mut vm, []))
+    set_items_raw(mut vm.heap, entries, move taken)
     let err_box = hold_obj(mut vm, new_array(mut vm, [.Hole]))
     while vm.heap.objs.get(entries).items.len() >= 3 {
         tick(mut vm, code)?
         let step_floor = vm.roots.len()
         let erow = vm.heap.objs.index(entries)
-        let is_adopt = vm.heap.objs.slots[erow].value.items.try_pop() ?? .Bool(false)
-        let f = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
-        let v = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
+        let is_adopt = wval_to_value(vm.heap.objs.slots[erow].value.items.try_pop() ?? WVAL_FALSE)
+        let f = hold(mut vm, wval_to_value(vm.heap.objs.slots[erow].value.items.try_pop() ?? WVAL_UNDEFINED))
+        let v = hold(mut vm, wval_to_value(vm.heap.objs.slots[erow].value.items.try_pop() ?? WVAL_UNDEFINED))
         let here = savepoint(vm)
         try {
             if is_adopt is .Bool(true) {
@@ -343,7 +344,7 @@ priv fn async_disposable_stack_move(mut vm: Vm, code: Code, a: Args) -> Value fa
     let moved = std.mem.take(mut vm.heap.objs.slots[row].value.items)
     set_kind(mut vm.heap, o, .AsyncDisposableStack { disposed: true })
     let next = add_obj(mut vm.heap, .Some(proto), .AsyncDisposableStack { disposed: false })
-    set_items(mut vm.heap, next, moved)
+    set_items_raw(mut vm.heap, next, move moved)
     .Object(next)
 }
 
@@ -367,7 +368,8 @@ priv fn async_disposable_stack_dispose_async(mut vm: Vm, code: Code, a: Args) ->
     let row = vm.heap.objs.index(o)
     let taken = std.mem.take(mut vm.heap.objs.slots[row].value.items)
     set_kind(mut vm.heap, o, .AsyncDisposableStack { disposed: true })
-    let entries = hold_obj(mut vm, new_array(mut vm, taken))
+    let entries = hold_obj(mut vm, new_array(mut vm, []))
+    set_items_raw(mut vm.heap, entries, move taken)
     let err_box = hold_obj(mut vm, new_array(mut vm, [.Hole]))
     async_dispose_drive(mut vm, code, result, entries, err_box)?
     vm.roots.truncate(floor)
@@ -379,10 +381,10 @@ priv fn async_dispose_drive(mut vm: Vm, code: Code, result: ObjId, entries: ObjI
         tick(mut vm, code)?
         let step_floor = vm.roots.len()
         let erow = vm.heap.objs.index(entries)
-        let mode_val = vm.heap.objs.slots[erow].value.items.try_pop() ?? .Num(1.0)
+        let mode_val = wval_to_value(vm.heap.objs.slots[erow].value.items.try_pop() ?? value_to_wval(.Num(1.0)))
         let mode: u32 = if mode_val is .Num(n) { n.to_u32() } else { 1 }
-        let f = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
-        let v = hold(mut vm, vm.heap.objs.slots[erow].value.items.try_pop() ?? .Undefined)
+        let f = hold(mut vm, wval_to_value(vm.heap.objs.slots[erow].value.items.try_pop() ?? WVAL_UNDEFINED))
+        let v = hold(mut vm, wval_to_value(vm.heap.objs.slots[erow].value.items.try_pop() ?? WVAL_UNDEFINED))
         let here = savepoint(vm)
         let r: Value = .Undefined
         let failed = false

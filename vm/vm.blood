@@ -294,6 +294,64 @@ pub struct Vm {
     priv aot_slots: Vec<u32>
     priv aot_struct_specs: Vec<AotStructSpec>
     priv aot_struct_scratch: Vec<f64>
+    /// aot_roots is the fixed-capacity linear-memory shadow stack of NaN-boxed `WVal`s traced by GC.
+    priv aot_roots: Vec<u64>
+    /// aot_roots_sp is the active watermark in `aot_roots` (`0..aot_roots_sp` are live GC roots).
+    priv aot_roots_sp: u32
+    /// aot_fault stores the exact `Fault` when an AOT runtime helper returns `WVAL_FAULT`.
+    priv aot_fault: Option<Fault>
+    /// aot_proto_slots maps static `proto_id` to `wasm_slot + 1` (or `0` when interpreted in bytecode).
+    priv aot_proto_slots: Vec<u32>
+    /// aot_pending_call holds the suspended bytecode->AOT call descriptor when `exec` yields `.EnterAot`.
+    priv aot_pending_call: Option<AotProtoCall>
+    /// aot_trampoline_ok is true when `exec` was entered through the reactor trampoline and may yield `.EnterAot`.
+    priv aot_trampoline_ok: bool
+    /// aot_consts holds pre-boxed `WVal` copies of `Code.consts` for 1-load Wasm constant reads.
+    priv aot_consts: Vec<u64>
+    /// aot_ic_get_shapes mirrors monomorphic IC shapes (`0` when uncached/polymorphic).
+    priv aot_ic_get_shapes: Vec<u32>
+    /// aot_ic_get_slots mirrors IC slot codes (`< 0xFFFF_FFFC` own slot, else ARR_LEN/U8_LEN/MISSING/PROTO).
+    priv aot_ic_get_slots: Vec<u32>
+    /// aot_ic_get_pk packs `(slot << 32) | shape` for own-data and proto GetProp ICs (`0` otherwise).
+    priv aot_ic_get_pk: Vec<u64>
+    /// aot_ic_get_vals mirrors cached prototype `WVal` values for `AOT_IC_SLOT_PROTO`.
+    priv aot_ic_get_vals: Vec<u64>
+    /// aot_ic_get_epochs mirrors `Heap.epoch` for prototype/missing/typed-length IC entries.
+    priv aot_ic_get_epochs: Vec<u32>
+    /// aot_ic_get_shapes2 mirrors bimorphic secondary own-data IC shapes (`0` when unset).
+    priv aot_ic_get_shapes2: Vec<u32>
+    /// aot_ic_get_slots2 mirrors bimorphic secondary own-data IC slot indices.
+    priv aot_ic_get_slots2: Vec<u32>
+    /// aot_ic_get_shapes3 mirrors 3-way polymorphic own-data IC shapes (`0` when unset).
+    priv aot_ic_get_shapes3: Vec<u32>
+    /// aot_ic_get_slots3 mirrors 3-way polymorphic own-data IC slot indices.
+    priv aot_ic_get_slots3: Vec<u32>
+    /// aot_ic_set_shapes mirrors monomorphic writable own-data SetProp IC shapes (`0` when unset).
+    priv aot_ic_set_shapes: Vec<u32>
+    /// aot_ic_set_slots mirrors monomorphic writable own-data SetProp IC slot indices.
+    priv aot_ic_set_slots: Vec<u32>
+    /// aot_ic_set_pk packs `(slot << 32) | shape` for writable own-data SetProp ICs (`0` otherwise).
+    priv aot_ic_set_pk: Vec<u64>
+    /// aot_ic_set_shapes2 mirrors bimorphic writable own-data SetProp IC shapes (`0` when unset).
+    priv aot_ic_set_shapes2: Vec<u32>
+    /// aot_ic_set_slots2 mirrors bimorphic writable own-data SetProp IC slot indices.
+    priv aot_ic_set_slots2: Vec<u32>
+    /// aot_ic_trans holds 2 `u64`s per IC for pure-Wasm shape-transition SetProp (`(to<<32)|from`, `(epoch<<32)|slot`).
+    priv aot_ic_trans: Vec<u64>
+    /// aot_call_cache holds 16-byte `(callee_w, (crow << 32) | slot)` monomorphic JS-only Wasm `call_indirect` caches.
+    priv aot_call_cache: Vec<u64>
+    /// aot_call_intr holds 16-byte `(callee_w, tag)` monomorphic pure-Wasm native intrinsic caches.
+    priv aot_call_intr: Vec<u64>
+    /// aot_lit_shapes caches final object-literal shapes per `DefField` IC index for fused `rt_new_obj_lit`.
+    priv aot_lit_shapes: Vec<u32>
+    /// aot_ctor_shapes caches post-field-init shapes per static constructor `proto_id` (`0` = uncached).
+    priv aot_ctor_shapes: Vec<u32>
+    /// aot_ctor_offs stores starting offsets into `aot_ctor_vals` per static constructor `proto_id`.
+    priv aot_ctor_offs: Vec<u32>
+    /// aot_ctor_lens stores constant field counts per static constructor `proto_id`.
+    priv aot_ctor_lens: Vec<u32>
+    /// aot_ctor_vals stores packed constant initial field `WVal`s for cached class constructors.
+    priv aot_ctor_vals: Vec<u64>
     priv stack: Vec<Value>
     priv frames: Vec<Frame>
     priv tries: Vec<Handler>
@@ -440,7 +498,7 @@ pub fn Vm.new_no_intl(move limits: Limits) -> Vm {
 priv fn bare_vm(move heap: Heap, move realm: Realm, move limits: Limits) -> Vm {
     Vm {
         max_depth: levels_in(limits.stack)
-        heap: move heap, aot_slots: [], aot_struct_specs: [], aot_struct_scratch: [], stack: [], frames: [], tries: [], pc: 0, ics: [], prop_cache: Vec.filled(PROP_CACHE_SIZE, NO_PROP_CACHE), roots: [], jobs: std.VecDeque.new(), kept_objects: []
+        heap: move heap, aot_slots: [], aot_struct_specs: [], aot_struct_scratch: [], aot_roots: [], aot_roots_sp: 0, aot_fault: .None, aot_proto_slots: [], aot_pending_call: .None, aot_trampoline_ok: false, aot_consts: [], aot_ic_get_shapes: [], aot_ic_get_slots: [], aot_ic_get_pk: [], aot_ic_get_vals: [], aot_ic_get_epochs: [], aot_ic_get_shapes2: [], aot_ic_get_slots2: [], aot_ic_get_shapes3: [], aot_ic_get_slots3: [], aot_ic_set_shapes: [], aot_ic_set_slots: [], aot_ic_set_pk: [], aot_ic_set_shapes2: [], aot_ic_set_slots2: [], aot_ic_trans: [], aot_call_cache: [], aot_call_intr: [], aot_lit_shapes: [], aot_ctor_shapes: [], aot_ctor_offs: [], aot_ctor_lens: [], aot_ctor_vals: [], stack: [], frames: [], tries: [], pc: 0, ics: [], prop_cache: Vec.filled(PROP_CACHE_SIZE, NO_PROP_CACHE), roots: [], jobs: std.VecDeque.new(), kept_objects: []
         realm: move realm, templates: [], depth: 0, limits, steps: 0, ration: 0, deadline: .None
         threshold: 1 << 18, major_threshold: 1 << 18, last_old_debt: 0, minor_ready: false, visiting: []
         iter_guard: NO_GUARD, species_guard: NO_SPECIES_GUARD, promise_ctor_guard: NO_PROMISE_CTOR_GUARD, live: 0, far: no_far()
@@ -745,7 +803,9 @@ priv fn new_array_from_stack(mut vm: Vm, at: u64) -> ObjId {
     charge(mut vm.heap, n / 4)
     let row = vm.heap.objs.index(a)
     vm.heap.objs.slots[row].value.items.reserve(n)
-    for i in at..vm.stack.len() { vm.heap.objs.slots[row].value.items.push(vm.stack[i]) }
+    for i in at..vm.stack.len() { vm.heap.objs.slots[row].value.items.push(value_to_wval(vm.stack[i])) }
+    aot_invalidate_arr_ptr(mut vm.heap, row)
+    aot_sync_arr_len(mut vm.heap, row)
     a
 }
 
@@ -783,8 +843,10 @@ priv fn clipped(mut vm: Vm, move t: Text) -> Value { text_value(mut vm, if t.len
 priv fn iter_result(mut vm: Vm, v: Value, done: bool) -> Value {
     let o = add_shaped(mut vm.heap, vm.realm.iter_result_shape, .Plain)
     let at = vm.heap.objs.index(o)
-    vm.heap.objs.slots[at].value.slots.push(v)
-    vm.heap.objs.slots[at].value.slots.push(.Bool(done))
+    let old_cap = vm.heap.objs.slots[at].value.slots.cap()
+    vm.heap.objs.slots[at].value.slots.push(value_to_wval(v))
+    vm.heap.objs.slots[at].value.slots.push(value_to_wval(.Bool(done)))
+    if vm.heap.objs.slots[at].value.slots.cap() != old_cap { aot_invalidate_obj_slots(mut vm.heap, at) }
     .Object(o)
 }
 
@@ -851,7 +913,7 @@ priv fn find_data(vm: Vm, o: ObjId, key: Key) -> Option<Value> {
         let s = vm.heap.objs.slots[row].value.shape
         if shape_find(vm.heap.shapes[s], key) is .Some(i) {
             if has(vm.heap.shapes[s].props[i].flags, ACCESSOR) { return .None }
-            return .Some(vm.heap.objs.slots[row].value.slots[i])
+            return .Some(obj_slot(vm.heap, row, i.to_u64()))
         }
         at = vm.heap.shapes[s].proto ?? return .None
     }
@@ -1138,11 +1200,17 @@ priv fn collect_auto(mut vm: Vm, code: Code) {
 /// collect_minor frees unreachable young-generation slots without scanning tenured memory.
 @inline(never)
 priv fn collect_minor(mut vm: Vm, code: Code) {
+    sync_aot_nursery(mut vm.heap)
+    drain_aot_rem_cells(mut vm.heap)
     // Seed the young worklist from stack, roots, frames, and active jobs.
     let gray_cap = std.num.min(vm.heap.young_objs.len() / 8 + 64, 2048)
     let m = Marker { gray: Vec.with_capacity(gray_cap), ropes: [], weak_tables: [], marked_objs: [], marked_syms: [], tracking: false }
     mark_young_all(mut vm.heap, mut m, vm.stack)
     mark_young_all(mut vm.heap, mut m, vm.roots)
+    if vm.aot_roots_sp > 0u32 {
+        for i in 0..vm.aot_roots_sp.to_u64() { let _ = mark_young(mut vm.heap, mut m, wval_to_value(vm.aot_roots[i])) }
+    }
+    if vm.aot_fault is .Some(.Throw(fv)) { let _ = mark_young(mut vm.heap, mut m, fv) }
     for f in vm.frames {
         let _ = mark_young(mut vm.heap, mut m, f.new_target)
         let _ = mark_young_maybe(mut vm.heap, mut m, f.co)
@@ -1273,11 +1341,26 @@ priv fn check_heap(mut vm: Vm, code: Code) fails { Fault } {
 /// Frees everything out of reach.
 @inline(never)
 priv fn collect(mut vm: Vm, code: Code) {
+    sync_aot_nursery(mut vm.heap)
+    drain_aot_rem_cells(mut vm.heap)
+    if vm.heap.aot_fast && vm.heap.aot_nursery_meta.len() >= 26 {
+        vm.heap.aot_nursery_meta[0] = 0u32
+        vm.heap.aot_nursery_meta[1] = 0u32
+        vm.heap.aot_nursery_meta[2] = 0u32
+        vm.heap.aot_nursery_meta[3] = 0u32
+        vm.heap.aot_nursery_meta[4] = 0u32
+        vm.heap.aot_nursery_meta[5] = 0u32
+        for ni in 8..26 { vm.heap.aot_nursery_meta[ni] = 0u32 }
+    }
     // Seed the marker worklist from the stack, roots, and static/dynamic code tables.
     let gray_cap = std.num.min(vm.heap.objs.live() / 4, 8192)
     let m = Marker { gray: Vec.with_capacity(gray_cap), ropes: [], weak_tables: [], marked_objs: [], marked_syms: [], tracking: false }
     mark_all(mut vm.heap, mut m, vm.stack)
     mark_all(mut vm.heap, mut m, vm.roots)
+    if vm.aot_roots_sp > 0u32 {
+        for i in 0..vm.aot_roots_sp.to_u64() { mark(mut vm.heap, mut m, wval_to_value(vm.aot_roots[i])) }
+    }
+    if vm.aot_fault is .Some(.Throw(fv)) { mark(mut vm.heap, mut m, fv) }
     mark_all(mut vm.heap, mut m, code.consts)
     for k in code.names { mark_key(mut vm.heap, mut m, k) }
     for u in code.units { for x in u.foreign { mark_key(mut vm.heap, mut m, x.key) } }
@@ -1326,8 +1409,18 @@ priv fn collect(mut vm: Vm, code: Code) {
     prune_ics(vm.heap, mut vm.ics)
     let hbytes = sweep(mut vm.heap, has_weak)
 
-    // Clear transient lookup caches invalidated by major collection.
+    // Clear transient lookup caches invalidated by major collection and re-sync live AOT ICs/closures.
     for i in 0..vm.prop_cache.len() { vm.prop_cache[i] = NO_PROP_CACHE }
+    resync_all_aot_ics(mut vm)
+    compact_aot_closures(mut vm.heap)
+    for i in 0..vm.aot_call_cache.len() { vm.aot_call_cache[i] = 0u64 }
+    for i in 0..vm.aot_call_intr.len() { vm.aot_call_intr[i] = 0u64 }
+    for i in 0..vm.aot_lit_shapes.len() { vm.aot_lit_shapes[i] = 0u32 }
+    for i in 0..vm.aot_ctor_shapes.len() { vm.aot_ctor_shapes[i] = 0u32 }
+    for i in 0..vm.heap.aot_ctor_meta.len() { vm.heap.aot_ctor_meta[i] = 0u64 }
+    if vm.heap.aot_td_cache.len() >= 4 { vm.heap.aot_td_cache[0] = 0u64 }
+    vm.aot_ctor_vals.clear()
+    vm.aot_ctor_vals.push(WVAL_UNDEFINED)
     vm.iter_guard = NO_GUARD
     vm.species_guard = NO_SPECIES_GUARD
     vm.promise_ctor_guard = NO_PROMISE_CTOR_GUARD

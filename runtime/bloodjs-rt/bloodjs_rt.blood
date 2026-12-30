@@ -12,84 +12,92 @@ priv struct ReactorState {
     priv exports: Vec<js.Value>
 }
 
+/// ReactorBox wraps `ReactorState` in a 1-element `Vec` (24 bytes on Wasm32) so re-entrant
+/// `try_box_lease`/`box_restore` across `aot <-> rt` helper calls copies only a 24-byte header.
+priv struct ReactorBox {
+    priv rts: Vec<ReactorState>
+}
+
 /// RtBridge declares the C/Wasm import bridge implemented by `rt_bridge.c`.
 priv shareable extern service RtBridge {
-    /// reactor_get returns the boxed `ReactorState` handle or `0` before initialization.
     fn reactor_get() -> u64 = "bloodjs_reactor_get";
-    /// reactor_set stores the boxed `ReactorState` handle.
     fn reactor_set(h: u64) = "bloodjs_reactor_set";
-    /// bytes_addr returns the linear-memory byte address of `data`.
     fn bytes_addr(@ptr data: [u8]) -> u32 = "bloodjs_bytes_addr";
-    /// now_ms returns WASI wall-clock milliseconds.
+    fn u32s_addr(@ptr data: [u32]) -> u32 = "bloodjs_u32s_addr";
+    fn u64s_addr(@ptr data: [u64]) -> u32 = "bloodjs_u64s_addr";
+    fn aot_ptrs_addr() -> u32 = "bloodjs_aot_ptrs_addr";
+    fn set_aot_ptr(idx: u32, val: u32) = "bloodjs_set_aot_ptr";
+    fn box_key_addr() -> u64 = "bloodjs_box_key_addr";
     fn now_ms() -> f64 = "bloodjs_now_ms";
-    /// random_bytes fills `buf` via WASI `random_get`, returning `1` on success.
     fn random_bytes(@ptr mut buf: [u8], len: u32) -> u32 = "bloodjs_random_bytes";
-    /// bytecode_len returns the packed module bytecode byte length from `user_tir.wasm`.
     fn bytecode_len() -> u32 = "bloodjs_bytecode_len";
-    /// bytecode_copy copies packed module bytecode from `user_tir.wasm` into `dst`.
     fn bytecode_copy(@ptr mut dst: [u8], len: u32) = "bloodjs_bytecode_copy";
-    /// meta_len returns the compact reactor metadata byte length from `user_tir.wasm`.
     fn meta_len() -> u32 = "bloodjs_meta_len";
-    /// meta_copy copies compact reactor metadata from `user_tir.wasm` into `dst`.
     fn meta_copy(@ptr mut dst: [u8], len: u32) = "bloodjs_meta_copy";
-    /// register_import records ambient import name `name` at dispatch index `idx`.
     fn register_import(idx: u32, @ptr name: [u8], len: u32) = "bloodjs_register_import";
-    /// host_call_named routes a named host bytes call to `aot.host_call`.
     fn host_call_named(@ptr name: [u8], name_len: u32, @ptr mut data: [u8], data_len: u32) -> u32 = "bloodjs_host_call_named";
-    /// call_aot invokes a native scalar TIR Wasm function in `user_tir.wasm`.
     fn call_aot(slot: u32, argc: u32, a0: f64, a1: f64, a2: f64, a3: f64) -> f64 = "bloodjs_call_aot";
-    /// call_aot_bytes invokes a native zero-copy `Uint8Array` TIR Wasm function in `user_tir.wasm`.
     fn call_aot_bytes(slot: u32, @ptr mut buf: [u8], len: u32, argc: u32, a0: f64, a1: f64) -> f64 = "bloodjs_call_aot_bytes";
-    /// call_aot_f64s invokes a native flattened-struct TIR Wasm function in `user_tir.wasm`.
     fn call_aot_f64s(slot: u32, @ptr args: [f64], count: u32) -> f64 = "bloodjs_call_aot_f64s";
+    fn set_aot_roots_base(roots_addr: u32, ptrs_addr: u32, stress: u32) = "bloodjs_set_aot_roots_base";
+    fn call_aot_proto(slot: u32, this_w: u64, crow: u32, args_slot: u32, argc: u32) -> u64 = "bloodjs_call_aot_proto";
 }
 
 /// ReactorHost implements `js.Host` on top of `RtBridge` for full-Intl hybrid Wasm reactors.
 priv layer ReactorHost: js.Host needs { RtBridge } {
-    /// log discards console output in reactor mode.
     fn log(_line: str) {}
-    /// now_ms delegates to WASI `clock_time_get`.
     fn now_ms() -> f64 { RtBridge.now_ms() }
-    /// random produces a uniform 53-bit IEEE-754 float from WASI `random_get`.
     fn random() -> f64 {
-        // Sample 7 random bytes from WASI and construct a 53-bit mantissa in `[0, 1)`.
         let buf: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
         if RtBridge.random_bytes(mut buf, 7u32) == 0u32 { return 0.5 }
         let x: u64 = 0u64
         for b in buf { x = (x << 8u64) | b.to_u64() }
         (x >> 3u64).to_f64() / 9_007_199_254_740_992.0
     }
-    /// random_bytes fills `n` cryptographic bytes from WASI `random_get`.
     fn random_bytes(n: u64) -> Option<Vec<u8>> {
         let out: Vec<u8> = Vec.with_capacity(n)
         for _ in 0..n { out.push(0u8) }
         if RtBridge.random_bytes(mut out, n.to_u32()) == 0u32 { return .None }
         .Some(out)
     }
-    /// call returns `.Nothing` because binary reactors communicate via `call_bytes`.
     fn call(_name: str, _args: str) -> js.Reply { .Nothing }
-    /// call_bytes forwards zero-copy binary host calls to `user_tir.wasm`'s native Wasm imports.
     fn call_bytes(name: str, mut data: [u8]) -> u32 {
         let nb: [u8] = name
         RtBridge.host_call_named(nb, nb.len().to_u32(), mut data, data.len().to_u32())
     }
-    /// call_aot dispatches native scalar TIR functions to `user_tir.wasm`.
     fn call_aot(slot: u32, argc: u32, a0: f64, a1: f64, a2: f64, a3: f64) -> f64 {
         RtBridge.call_aot(slot, argc, a0, a1, a2, a3)
     }
-    /// call_aot_bytes dispatches native zero-copy `Uint8Array` TIR functions to `user_tir.wasm`.
     fn call_aot_bytes(slot: u32, mut buf: [u8], argc: u32, a0: f64, a1: f64) -> f64 {
         RtBridge.call_aot_bytes(slot, mut buf, buf.len().to_u32(), argc, a0, a1)
     }
-    /// call_aot_f64s dispatches native flattened-struct TIR functions to `user_tir.wasm`.
     fn call_aot_f64s(slot: u32, args: [f64]) -> f64 {
         RtBridge.call_aot_f64s(slot, args, args.len().to_u32())
     }
 }
 
-/// read_u16_le reads an unsigned 16-bit little-endian integer from `buf` at `pos` and advances `pos`.
+@inline
+priv fn save_box_key() needs { RtBridge, std.Unsafe } {
+    let key = std.hot.box_key<ReactorBox>()
+    let p = std.ffi.MutPtr.from_raw<std.hot.BoxKey<ReactorBox>>(RtBridge.box_key_addr() + 8u64)
+    p.write(key)
+}
+
+@inline(always)
+priv fn load_box_key() -> std.hot.BoxKey<ReactorBox> needs { RtBridge, std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<std.hot.BoxKey<ReactorBox>>(RtBridge.box_key_addr() + 8u64)
+    p.read()
+}
+
+@inline(always)
+priv fn load_reactor_and_key() -> (u64, std.hot.BoxKey<ReactorBox>) needs { RtBridge, std.Unsafe } {
+    let base = RtBridge.box_key_addr()
+    let h = std.ffi.MutPtr.from_raw<u64>(base).read()
+    let key = std.ffi.MutPtr.from_raw<std.hot.BoxKey<ReactorBox>>(base + 8u64).read()
+    (h, key)
+}
+
 priv fn read_u16_le(buf: [u8], mut pos: u64) -> u32 {
-    // Decode two little-endian bytes when within bounds.
     if pos + 2 > buf.len() { return 0u32 }
     let lo = buf[pos].to_u32()
     let hi = buf[pos + 1].to_u32()
@@ -97,7 +105,6 @@ priv fn read_u16_le(buf: [u8], mut pos: u64) -> u32 {
     lo | (hi << 8u32)
 }
 
-/// read_u8_at reads one unsigned byte from `buf` at `pos` and advances `pos`.
 priv fn read_u8_at(buf: [u8], mut pos: u64) -> u8 {
     if pos >= buf.len() { return 0u8 }
     let v = buf[pos]
@@ -105,9 +112,7 @@ priv fn read_u8_at(buf: [u8], mut pos: u64) -> u8 {
     v
 }
 
-/// read_str_le reads a `u16`-length-prefixed UTF-8 string from `buf` at `pos` and advances `pos`.
 priv fn read_str_le(buf: [u8], mut pos: u64) -> str {
-    // Read `u16` byte length and decode the following UTF-8 slice.
     let n = read_u16_le(buf, mut pos).to_u64()
     if pos + n > buf.len() { return "" }
     let slice = buf[pos..pos + n]
@@ -115,9 +120,7 @@ priv fn read_str_le(buf: [u8], mut pos: u64) -> str {
     (try str.from_utf8(slice.to_vec())).ok() ?? ""
 }
 
-/// load_bytecode copies the packed bytecode payload out of `user_tir.wasm`.
 priv fn load_bytecode() -> Vec<u8> needs { RtBridge } {
-    // Allocate a zeroed buffer of exact bytecode length and copy via `aot.bytecode_copy`.
     let n = RtBridge.bytecode_len().to_u64()
     let out: Vec<u8> = Vec.with_capacity(n)
     for _ in 0..n { out.push(0u8) }
@@ -125,9 +128,7 @@ priv fn load_bytecode() -> Vec<u8> needs { RtBridge } {
     out
 }
 
-/// load_meta copies the compact metadata payload out of `user_tir.wasm`.
 priv fn load_meta() -> Vec<u8> needs { RtBridge } {
-    // Allocate a zeroed buffer of exact metadata length and copy via `aot.meta_copy`.
     let n = RtBridge.meta_len().to_u64()
     let out: Vec<u8> = Vec.with_capacity(n)
     for _ in 0..n { out.push(0u8) }
@@ -135,9 +136,7 @@ priv fn load_meta() -> Vec<u8> needs { RtBridge } {
     out
 }
 
-/// bind_native_entries parses native-function descriptors from `meta[pos..]` and binds them on `rt`.
 priv fn bind_native_entries(mut rt: js.AotRuntime, meta: [u8], mut pos: u64) {
-    // Read native count and register each scalar, bytes, or struct native slot.
     let n_natives = read_u16_le(meta, mut pos).to_u64()
     for _ in 0..n_natives {
         let fname = read_str_le(meta, mut pos)
@@ -161,13 +160,221 @@ priv fn bind_native_entries(mut rt: js.AotRuntime, meta: [u8], mut pos: u64) {
     }
 }
 
-/// ensure_reactor lazily initializes `AotRuntime`, runs packed bytecode, binds natives, and caches exports.
-priv fn ensure_reactor() -> u64 needs { RtBridge } {
-    // Return cached handle if already initialized.
+@inline(never)
+priv fn sync_all_aot_ptrs(rt: js.AotRuntime, reload_wasm: bool) needs { RtBridge } {
+    RtBridge.set_aot_ptr(0u32, RtBridge.u64s_addr(rt.aot_consts_slice().view_of()))
+    RtBridge.set_aot_ptr(1u32, rt.aot_consts_slice().view_of().len().to_u32())
+    RtBridge.set_aot_ptr(2u32, RtBridge.u64s_addr(rt.aot_cells_slice().view_of()))
+    RtBridge.set_aot_ptr(3u32, rt.aot_cells_len())
+    RtBridge.set_aot_ptr(4u32, RtBridge.u32s_addr(rt.aot_obj_shapes_slice().view_of()))
+    RtBridge.set_aot_ptr(5u32, rt.aot_obj_shapes_len())
+    RtBridge.set_aot_ptr(6u32, RtBridge.u32s_addr(rt.aot_obj_slots_ptrs_slice().view_of()))
+    RtBridge.set_aot_ptr(7u32, RtBridge.u32s_addr(rt.aot_ic_get_shapes_slice().view_of()))
+    RtBridge.set_aot_ptr(8u32, RtBridge.u32s_addr(rt.aot_ic_get_slots_slice().view_of()))
+    RtBridge.set_aot_ptr(9u32, rt.aot_ic_get_shapes_slice().view_of().len().to_u32())
+    RtBridge.set_aot_ptr(10u32, RtBridge.u32s_addr(rt.aot_u8_ptrs_slice().view_of()))
+    RtBridge.set_aot_ptr(11u32, RtBridge.u32s_addr(rt.aot_u8_lens_slice().view_of()))
+    RtBridge.set_aot_ptr(12u32, RtBridge.u64s_addr(rt.aot_call_cache_slice().view_of()))
+    RtBridge.set_aot_ptr(13u32, (rt.aot_call_cache_slice().view_of().len() / 2).to_u32())
+    RtBridge.set_aot_ptr(14u32, RtBridge.u64s_addr(rt.aot_closure_cells_slice().view_of()))
+    RtBridge.set_aot_ptr(15u32, rt.aot_closure_cells_rows())
+    RtBridge.set_aot_ptr(16u32, RtBridge.u64s_addr(rt.aot_ic_get_vals_slice().view_of()))
+    RtBridge.set_aot_ptr(17u32, RtBridge.u32s_addr(rt.aot_ic_get_epochs_slice().view_of()))
+    RtBridge.set_aot_ptr(18u32, RtBridge.u32s_addr(rt.aot_epoch_slice().view_of()))
+    RtBridge.set_aot_ptr(19u32, rt.aot_global_row())
+    RtBridge.set_aot_ptr(20u32, RtBridge.bytes_addr(rt.aot_cell_young_slice().view_of()))
+    RtBridge.set_aot_ptr(21u32, RtBridge.bytes_addr(rt.aot_obj_wr_slice().view_of()))
+    RtBridge.set_aot_ptr(22u32, RtBridge.u32s_addr(rt.aot_ic_get_shapes2_slice().view_of()))
+    RtBridge.set_aot_ptr(23u32, RtBridge.u32s_addr(rt.aot_ic_get_slots2_slice().view_of()))
+    RtBridge.set_aot_ptr(24u32, RtBridge.u32s_addr(rt.aot_closure_offs_slice().view_of()))
+    RtBridge.set_aot_ptr(25u32, RtBridge.u32s_addr(rt.aot_closure_lens_slice().view_of()))
+    RtBridge.set_aot_ptr(26u32, RtBridge.u32s_addr(rt.aot_ic_get_shapes3_slice().view_of()))
+    RtBridge.set_aot_ptr(27u32, RtBridge.u32s_addr(rt.aot_ic_get_slots3_slice().view_of()))
+    RtBridge.set_aot_ptr(28u32, RtBridge.u32s_addr(rt.aot_ic_set_shapes_slice().view_of()))
+    RtBridge.set_aot_ptr(29u32, RtBridge.u32s_addr(rt.aot_ic_set_slots_slice().view_of()))
+    RtBridge.set_aot_ptr(30u32, RtBridge.u32s_addr(rt.aot_ic_set_shapes2_slice().view_of()))
+    RtBridge.set_aot_ptr(31u32, RtBridge.u32s_addr(rt.aot_ic_set_slots2_slice().view_of()))
+    RtBridge.set_aot_ptr(32u32, RtBridge.u32s_addr(rt.aot_arr_lens_slice().view_of()))
+    RtBridge.set_aot_ptr(33u32, RtBridge.u32s_addr(rt.aot_str_lens_slice().view_of()))
+    RtBridge.set_aot_ptr(34u32, rt.aot_str_lens_len())
+    RtBridge.set_aot_ptr(35u32, RtBridge.u64s_addr(rt.aot_str_atoms_slice().view_of()))
+    RtBridge.set_aot_ptr(36u32, RtBridge.u64s_addr(rt.aot_big_u64s_slice().view_of()))
+    RtBridge.set_aot_ptr(37u32, RtBridge.bytes_addr(rt.aot_big_is_u64_slice().view_of()))
+    RtBridge.set_aot_ptr(38u32, rt.aot_bigs_len())
+    RtBridge.set_aot_ptr(39u32, RtBridge.u32s_addr(rt.aot_obj_mrow_slice().view_of()))
+    RtBridge.set_aot_ptr(40u32, RtBridge.u32s_addr(rt.aot_map_info_slice().view_of()))
+    RtBridge.set_aot_ptr(41u32, rt.aot_map_info_rows())
+    RtBridge.set_aot_ptr(42u32, rt.aot_string_proto_row())
+    RtBridge.set_aot_ptr(43u32, RtBridge.u32s_addr(rt.aot_arr_ptrs_slice().view_of()))
+    RtBridge.set_aot_ptr(44u32, RtBridge.u32s_addr(rt.aot_arr_iter_epoch_slice().view_of()))
+    RtBridge.set_aot_ptr(45u32, rt.aot_array_shape())
+    RtBridge.set_aot_ptr(46u32, RtBridge.u64s_addr(rt.aot_obj_call_slice().view_of()))
+    RtBridge.set_aot_ptr(47u32, RtBridge.u32s_addr(rt.aot_dv_ptrs_slice().view_of()))
+    RtBridge.set_aot_ptr(48u32, RtBridge.u32s_addr(rt.aot_dv_lens_slice().view_of()))
+    RtBridge.set_aot_ptr(49u32, RtBridge.u64s_addr(rt.aot_perf_info_slice().view_of()))
+    RtBridge.set_aot_ptr(50u32, RtBridge.u64s_addr(rt.aot_small_bigs_slice().view_of()))
+    RtBridge.set_aot_ptr(51u32, RtBridge.u64s_addr(rt.aot_obj_meta_slice().view_of()))
+    RtBridge.set_aot_ptr(52u32, RtBridge.u64s_addr(rt.aot_ic_get_pk_slice().view_of()))
+    RtBridge.set_aot_ptr(53u32, RtBridge.u64s_addr(rt.aot_ic_set_pk_slice().view_of()))
+    RtBridge.set_aot_ptr(54u32, RtBridge.u64s_addr(rt.aot_typed_bufs_slice().view_of()))
+    RtBridge.set_aot_ptr(55u32, RtBridge.u32s_addr(rt.aot_typed_boffs_slice().view_of()))
+    RtBridge.set_aot_ptr(56u32, RtBridge.u32s_addr(rt.aot_typed_blens_slice().view_of()))
+    RtBridge.set_aot_ptr(57u32, RtBridge.u32s_addr(rt.aot_ic_proto_shapes_slice().view_of()))
+    RtBridge.set_aot_ptr(58u32, RtBridge.u64s_addr(rt.aot_call_intr_slice().view_of()))
+    RtBridge.set_aot_ptr(59u32, RtBridge.u64s_addr(rt.aot_td_cache_slice().view_of()))
+    RtBridge.set_aot_ptr(60u32, rt.aot_small_bigs_len())
+    RtBridge.set_aot_ptr(61u32, RtBridge.u32s_addr(rt.aot_rem_cells_slice().view_of()))
+    RtBridge.set_aot_ptr(62u32, RtBridge.u32s_addr(rt.aot_nursery_meta_slice().view_of()))
+    RtBridge.set_aot_ptr(63u32, RtBridge.u64s_addr(rt.aot_nobj_wvals_slice().view_of()))
+    RtBridge.set_aot_ptr(64u32, RtBridge.u32s_addr(rt.aot_nobj_sptr_slice().view_of()))
+    RtBridge.set_aot_ptr(65u32, RtBridge.u64s_addr(rt.aot_narr_wvals_slice().view_of()))
+    RtBridge.set_aot_ptr(66u32, RtBridge.u32s_addr(rt.aot_shape_dirty_slice().view_of()))
+    RtBridge.set_aot_ptr(67u32, RtBridge.u64s_addr(rt.aot_ic_trans_slice().view_of()))
+    RtBridge.set_aot_ptr(68u32, RtBridge.u32s_addr(rt.aot_lit_shapes_slice().view_of()))
+    RtBridge.set_aot_ptr(69u32, RtBridge.u64s_addr(rt.aot_ctor_meta_slice().view_of()))
+    RtBridge.set_aot_ptr(70u32, RtBridge.u64s_addr(rt.aot_ctor_vals_slice().view_of()))
+    RtBridge.set_aot_ptr(71u32, RtBridge.u32s_addr(rt.aot_buf_ptrs_slice().view_of()))
+    RtBridge.set_aot_ptr(72u32, RtBridge.u32s_addr(rt.aot_buf_lens_slice().view_of()))
+    RtBridge.set_aot_ptr(73u32, RtBridge.u64s_addr(rt.aot_ctor_globals_slice().view_of()))
+    RtBridge.set_aot_ptr(74u32, RtBridge.u64s_addr(rt.aot_ndv_wvals_slice().view_of()))
+    RtBridge.set_aot_ptr(75u32, RtBridge.u64s_addr(rt.aot_ndv_log_slice().view_of()))
+    RtBridge.set_aot_ptr(76u32, RtBridge.u64s_addr(rt.aot_nu8_wvals_slice().view_of()))
+    RtBridge.set_aot_ptr(77u32, RtBridge.u64s_addr(rt.aot_nu8_log_slice().view_of()))
+    RtBridge.set_aot_ptr(78u32, RtBridge.u64s_addr(rt.aot_nsu8_wvals_slice().view_of()))
+    RtBridge.set_aot_ptr(79u32, RtBridge.u64s_addr(rt.aot_nsu8_meta_slice().view_of()))
+    RtBridge.set_aot_ptr(80u32, RtBridge.u64s_addr(rt.aot_nsarr_wvals_slice().view_of()))
+    RtBridge.set_aot_ptr(81u32, RtBridge.u32s_addr(rt.aot_nsarr_ptrs_slice().view_of()))
+    RtBridge.set_aot_ptr(82u32, RtBridge.u64s_addr(rt.aot_nclos_wvals_slice().view_of()))
+    RtBridge.set_aot_ptr(83u32, RtBridge.u32s_addr(rt.aot_nclos_meta_slice().view_of()))
+    RtBridge.set_aot_ptr(84u32, RtBridge.u32s_addr(rt.aot_nclos_log_slice().view_of()))
+    RtBridge.set_aot_ptr(85u32, RtBridge.u64s_addr(rt.aot_nbig_wvals_slice().view_of()))
+    if reload_wasm { RtBridge.set_aot_roots_base(0u32, 0u32, 0xFFFF_FFFFu32) }
+}
+
+@inline(never)
+priv fn refill_coalesced_nurseries(mut rt: js.AotRuntime, sp: u32, keep: u64) needs { RtBridge } {
+    if !rt.aot_any_nursery_empty() { return }
+    rt.aot_gc_minor_before_refill(sp, keep)
+    let (f0, t0) = rt.aot_nobj_refill_begin(true)
+    for i in f0..t0 {
+        let row = rt.aot_nobj_row_at(i)
+        let ptr = RtBridge.u64s_addr(rt.aot_obj_slots_slice(row).view_of())
+        rt.aot_nobj_set_sptr(i, row, ptr)
+    }
+    rt.aot_refill_narr_nursery(true)
+    rt.aot_refill_ndv_nursery(true)
+    rt.aot_refill_nu8_nursery(true)
+    let (f1, t1) = rt.aot_nsu8_refill_begin(true)
+    for i in f1..t1 {
+        let brow = rt.aot_nsu8_buf_row_at(i)
+        let bptr = RtBridge.bytes_addr(rt.aot_buf_bytes(brow).view_of())
+        rt.aot_nsu8_set_bptr(i, bptr)
+    }
+    let (f2, t2) = rt.aot_nsarr_refill_begin(true)
+    for i in f2..t2 {
+        let row = rt.aot_nsarr_row_at(i)
+        let ptr = RtBridge.u64s_addr(rt.aot_arr_items_slice(row).view_of())
+        rt.aot_nsarr_set_ptr(i, row, ptr)
+    }
+    rt.aot_refill_nclos_nursery(true)
+    rt.aot_refill_nbig_nursery(true)
+}
+
+@inline(always)
+priv fn sync_u8_ptr(mut rt: js.AotRuntime, obj_w: u64) needs { RtBridge } {
+    if rt.aot_u8_view_meta(obj_w) is .Some((obj_row, buf_row, from, len)) {
+        let baddr = RtBridge.bytes_addr(rt.aot_buf_bytes(buf_row).view_of())
+        rt.aot_set_u8_cache(obj_row, baddr, from, len)
+    }
+}
+
+@inline(always)
+priv fn sync_dv_ptr(mut rt: js.AotRuntime, obj_w: u64) needs { RtBridge } {
+    if rt.aot_dv_view_meta(obj_w) is .Some((obj_row, buf_row, from, len)) {
+        let baddr = RtBridge.bytes_addr(rt.aot_buf_bytes(buf_row).view_of())
+        rt.aot_set_dv_cache(obj_row, baddr, from, len)
+    }
+}
+
+@inline(always)
+priv fn sync_map_info(mut rt: js.AotRuntime, this_w: u64) needs { RtBridge } {
+    if rt.aot_map_needs_sync(this_w) is .Some((mrow, empty)) {
+        if empty {
+            rt.aot_set_map_info(mrow, 0u32, 0xFFFF_FFFFu32, 0u32, 1u32)
+        } else {
+            let tptr = RtBridge.u32s_addr(rt.aot_map_table_slice(mrow).view_of())
+            let mask = (rt.aot_map_table_slice(mrow).view_of().len() - 1).to_u32()
+            let eptr = RtBridge.u64s_addr(rt.aot_map_entries_slice(mrow).view_of())
+            rt.aot_set_map_info(mrow, tptr, mask, eptr, 0u32)
+        }
+    }
+}
+
+@inline(always)
+priv fn sync_obj_slots_ptr(mut rt: js.AotRuntime, obj_w: u64) needs { RtBridge } {
+    if obj_w >> 48 == 0xFFFAu64 {
+        let row = (obj_w & 0x00FF_FFFFu64).to_u32()
+        if rt.aot_obj_slots_needs_ptr(row) {
+            let ptr = RtBridge.u64s_addr(rt.aot_obj_slots_slice(row).view_of())
+            rt.aot_set_obj_slots_ptr(row, ptr)
+        }
+    }
+}
+
+@inline(always)
+priv fn sync_arr_items_ptr(mut rt: js.AotRuntime, obj_w: u64) needs { RtBridge } {
+    if obj_w >> 48 == 0xFFFAu64 {
+        let row = (obj_w & 0x00FF_FFFFu64).to_u32()
+        if rt.aot_arr_items_needs_ptr(row) {
+            let ptr = RtBridge.u64s_addr(rt.aot_arr_items_slice(row).view_of())
+            rt.aot_set_arr_items_ptr(row, ptr)
+        }
+    }
+}
+
+@inline(always)
+priv fn sync_aot_ptrs_if_dirty(mut rt: js.AotRuntime) needs { RtBridge } {
+    if rt.aot_take_ptrs_dirty() { sync_all_aot_ptrs(rt, true) }
+}
+
+priv fn bind_proto_entries(mut rt: js.AotRuntime, meta: [u8], mut pos: u64) needs { RtBridge } {
+    if pos + 2 > meta.len() { return }
+    let n_protos = read_u16_le(meta, mut pos).to_u64()
+    let cs_lo = if pos + 4 <= meta.len() { read_u16_le(meta, mut pos) } else { 0u32 }
+    let cs_hi = if pos + 2 <= meta.len() { read_u16_le(meta, mut pos) } else { 0u32 }
+    let call_sites = (cs_lo | (cs_hi << 16u32)).to_u64()
+    rt.init_aot_protos(call_sites)
+    let nlive = rt.aot_live_objs_len()
+    for row in 0u32..nlive {
+        if rt.aot_obj_slots_needs_ptr(row) {
+            let ptr = RtBridge.u64s_addr(rt.aot_obj_slots_slice(row).view_of())
+            rt.aot_set_obj_slots_ptr(row, ptr)
+        }
+        if rt.aot_arr_items_needs_ptr(row) {
+            let aptr = RtBridge.u64s_addr(rt.aot_arr_items_slice(row).view_of())
+            rt.aot_set_arr_items_ptr(row, aptr)
+        }
+    }
+    for _ in 0..n_protos {
+        let pid = read_u16_le(meta, mut pos)
+        let slot = read_u16_le(meta, mut pos)
+        rt.bind_aot_proto(pid, slot)
+    }
+    rt.aot_sync_existing_obj_calls()
+    refill_coalesced_nurseries(mut rt, 0u32, js.WVAL_UNDEFINED)
+    let _ = rt.aot_take_ptrs_dirty()
+    sync_all_aot_ptrs(rt, false)
+    let roots_addr = RtBridge.u64s_addr(rt.aot_roots_slice().view_of())
+    let ptrs_addr = RtBridge.aot_ptrs_addr()
+    RtBridge.set_aot_roots_base(roots_addr, ptrs_addr, 0u32)
+}
+
+priv fn ensure_reactor() -> u64 needs { RtBridge, std.Unsafe } {
     let h = RtBridge.reactor_get()
     if h != 0u64 { return h }
 
-    // Create full `AotRuntime` and register all ambient host bytes imports from `meta`.
+    save_box_key()
+
     let rt = js.AotRuntime.new(js.Limits {})
     let meta = load_meta()
     let pos: u64 = 0
@@ -177,70 +384,994 @@ priv fn ensure_reactor() -> u64 needs { RtBridge } {
         let arity = read_u8_at(meta, mut pos)
         let nb: [u8] = iname
         RtBridge.register_import(i.to_u32(), nb, nb.len().to_u32())
-        rt.define_bytes_fn(iname, arity)
+        rt.define_bytes_fn_idx(iname, arity, i.to_u32())
     }
 
-    // Parse export names before executing bytecode so `pos` advances to native descriptors.
     let n_exports = read_u16_le(meta, mut pos).to_u64()
     let export_names: Vec<str> = []
     for _ in 0..n_exports { export_names.push(read_str_le(meta, mut pos)) }
 
-    // Execute packed module top-level code under `ReactorHost` and bind native TIR functions.
     let bc = load_bytecode()
     provide { ReactorHost } { let _ = rt.run_packed(bc) }
+    rt.gc_major()
     bind_native_entries(mut rt, meta, mut pos)
+    bind_proto_entries(mut rt, meta, mut pos)
 
-    // Resolve and root every exported JS function handle, then store boxed `ReactorState`.
     let exports: Vec<js.Value> = []
     for en in export_names {
         let fv = provide { ReactorHost } { rt.lookup_global(en) }
         exports.push(fv)
     }
-    let nh = std.hot.box_new<ReactorState>(ReactorState { rt: move rt, reply: [], exports: move exports })
+    let nh = std.hot.box_new<ReactorBox>(ReactorBox { rts: [ReactorState { rt: move rt, reply: [], exports: move exports }] })
     RtBridge.reactor_set(nh)
     nh
 }
 
-/// bloodjs_initialize is the Wasm reactor `_initialize` entrypoint.
 @export("_initialize")
 pub fn bloodjs_initialize() {
-    provide { RtBridge } { let _ = ensure_reactor() }
+    provide { std.Unsafe } { provide { RtBridge } { let _ = ensure_reactor() } }
 }
 
-/// bloodjs_rt_run initializes and runs a non-reactor dynamic script, returning `0`.
 @export("__bloodjs_rt_run")
 pub fn bloodjs_rt_run() -> i64 {
-    provide { RtBridge } { let _ = ensure_reactor() }
+    provide { std.Unsafe } { provide { RtBridge } { let _ = ensure_reactor() } }
     0i64
 }
 
-/// bloodjs_rt_call_export invokes cached export `export_idx` with `size` and returns `(addr << 32) | len`.
 @export("__bloodjs_rt_call_export")
 pub fn bloodjs_rt_call_export(export_idx: u32, size: u32) -> u64 {
-    provide { RtBridge } {
-        // Take the boxed `ReactorState` and guard its return with `defer`.
-        let h = ensure_reactor()
-        let .Some(s) = std.hot.try_box_take<ReactorState>(h) else { return 0u64 }
-        defer { std.hot.box_put<ReactorState>(h, move s) }
-        if export_idx.to_u64() >= s.exports.len() { return 0u64 }
-
-        // Invoke the cached JS export and copy its returned `Uint8Array` into `s.reply`.
-        let mark = s.rt.root_mark()
-        let fv = s.exports[export_idx.to_u64()]
-        provide { ReactorHost } {
-            let res = s.rt.call_value(fv, [.Num(size.to_f64())])
-            if res is .Some(rv) {
-                if !s.rt.read_bytes_into(rv, mut s.reply) { s.reply.clear() }
-            } else {
-                s.reply.clear()
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let h = ensure_reactor()
+            let key = load_box_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return 0u64 }
+            let (lease, b) = std.hot.box_open(move ticket)
+            if export_idx.to_u64() >= b.rts[0].exports.len() {
+                std.hot.box_restore(move lease, move b)
+                return 0u64
             }
-        }
+            let mark = b.rts[0].rt.root_mark()
+            let fv = b.rts[0].exports[export_idx.to_u64()]
+            let wres: u64 = js.WVAL_UNDEFINED
 
-        // Release per-call GC roots and return packed `(addr << 32) | len`.
-        s.rt.root_release(mark)
-        let n = s.reply.len().to_u32()
-        if n == 0u32 { return 0u64 }
-        let addr = RtBridge.bytes_addr(s.reply)
-        (addr.to_u64() << 32u64) | n.to_u64()
+            if b.rts[0].rt.aot_proto_lookup(fv) is .Some((slot, crow)) {
+                if export_idx == 0u32 { b.rts[0].rt.aot_set_export0(slot, crow) }
+                sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                b.rts[0].rt.aot_write_root(0u32, js.value_to_wval(.Num(size.to_f64())))
+                b.rts[0].rt.aot_set_roots_sp(1u32)
+                std.hot.box_restore(move lease, move b)
+                wres = RtBridge.call_aot_proto(slot, js.WVAL_UNDEFINED, crow, 0u32, 1u32)
+                let .Claimed { value: ticket2 } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return 0u64 }
+                let (lease2, b2) = std.hot.box_open(move ticket2)
+                lease = move lease2
+                b = move b2
+                b.rts[0].rt.aot_set_roots_sp(0u32)
+                if wres == js.WVAL_FAULT { b.rts[0].rt.aot_clear_fault() }
+            } else {
+                let step = provide { ReactorHost } { b.rts[0].rt.exec_trampoline_start(fv, [.Num(size.to_f64())]) }
+                while step is .InvokeAot(call) {
+                    sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                    std.hot.box_restore(move lease, move b)
+                    let cres = RtBridge.call_aot_proto(call.slot, call.this_w, call.closure_row, call.args_base, call.argc)
+                    let .Claimed { value: ticket2 } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return 0u64 }
+                let (lease2, b2) = std.hot.box_open(move ticket2)
+                lease = move lease2
+                b = move b2
+                    step = provide { ReactorHost } { b.rts[0].rt.exec_trampoline_resume(call, cres) }
+                }
+                if step is .Done(dw) { wres = dw }
+                if wres == js.WVAL_FAULT { b.rts[0].rt.aot_clear_fault() }
+            }
+
+            b.rts[0].rt.aot_sync_nursery()
+            let reply = std.mem.replace(mut b.rts[0].reply, [])
+            if wres != js.WVAL_FAULT {
+                if !b.rts[0].rt.read_bytes_into(js.wval_to_value(wres), mut reply) { reply.clear() }
+            } else {
+                reply.clear()
+            }
+            b.rts[0].reply = move reply
+            b.rts[0].rt.root_release(mark)
+            let n = b.rts[0].reply.len().to_u32()
+            let out: u64 = if n == 0u32 { 0u64 } else {
+                let addr = RtBridge.bytes_addr(b.rts[0].reply)
+                (addr.to_u64() << 32u64) | n.to_u64()
+            }
+            std.hot.box_restore(move lease, move b)
+            out
+        }
+    }
+}
+
+@export("__bloodjs_rt_read_reply")
+pub fn bloodjs_rt_read_reply(wres: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return 0u64 }
+            let (lease, b) = std.hot.box_open(move ticket)
+            b.rts[0].rt.aot_sync_nursery()
+            let reply = std.mem.replace(mut b.rts[0].reply, [])
+            if wres != js.WVAL_FAULT {
+                if !b.rts[0].rt.read_bytes_into(js.wval_to_value(wres), mut reply) { reply.clear() }
+            } else {
+                reply.clear()
+            }
+            b.rts[0].reply = move reply
+            let n = b.rts[0].reply.len().to_u32()
+            let out: u64 = if n == 0u32 { 0u64 } else {
+                let addr = RtBridge.bytes_addr(b.rts[0].reply)
+                (addr.to_u64() << 32u64) | n.to_u64()
+            }
+            std.hot.box_restore(move lease, move b)
+            out
+        }
+    }
+}
+
+@export("__bjs_closure_cell")
+pub fn bjs_closure_cell(crow: u32, idx: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_closure_cell(crow, idx)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_get_const")
+pub fn bjs_get_const(idx: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_get_const(idx)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_get_cell")
+pub fn bjs_get_cell(cell_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_get_cell(cell_w)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_set_cell")
+pub fn bjs_set_cell(cell_w: u64, val_w: u64) {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return }
+            let (lease, b) = std.hot.box_open(move ticket)
+            b.rts[0].rt.rt_set_cell(cell_w, val_w)
+            std.hot.box_restore(move lease, move b)
+        }
+    }
+}
+
+@export("__bjs_box_cell")
+pub fn bjs_box_cell(sp: u32, val_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_box_cell(sp, val_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_get_prop")
+pub fn bjs_get_prop(sp: u32, obj_w: u64, name: u32, ic: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            sync_u8_ptr(mut b.rts[0].rt, obj_w)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_get_prop(sp, obj_w, name, ic) }
+            sync_obj_slots_ptr(mut b.rts[0].rt, obj_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_set_prop")
+pub fn bjs_set_prop(sp: u32, obj_w: u64, name: u32, ic: u32, val_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_set_prop(sp, obj_w, name, ic, val_w) }
+            sync_obj_slots_ptr(mut b.rts[0].rt, obj_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_def_field")
+pub fn bjs_def_field(sp: u32, obj_w: u64, name: u32, ic: u32, val_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_def_field(sp, obj_w, name, ic, val_w) }
+            sync_obj_slots_ptr(mut b.rts[0].rt, obj_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_get_global")
+pub fn bjs_get_global(sp: u32, name: u32, ic: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_get_global(sp, name, ic) }
+            let gw = b.rts[0].rt.aot_global_wval()
+            sync_obj_slots_ptr(mut b.rts[0].rt, gw)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_set_global")
+pub fn bjs_set_global(sp: u32, name: u32, val_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_set_global(sp, name, val_w) }
+            let gw = b.rts[0].rt.aot_global_wval()
+            sync_obj_slots_ptr(mut b.rts[0].rt, gw)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_typeof_global")
+pub fn bjs_typeof_global(sp: u32, name: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_typeof_global(sp, name) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_get_elem")
+pub fn bjs_get_elem(sp: u32, obj_w: u64, key_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            sync_u8_ptr(mut b.rts[0].rt, obj_w)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_get_elem(sp, obj_w, key_w) }
+            sync_arr_items_ptr(mut b.rts[0].rt, obj_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_set_elem")
+pub fn bjs_set_elem(sp: u32, obj_w: u64, key_w: u64, val_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            sync_u8_ptr(mut b.rts[0].rt, obj_w)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_set_elem(sp, obj_w, key_w, val_w) }
+            sync_arr_items_ptr(mut b.rts[0].rt, obj_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_def_elem")
+pub fn bjs_def_elem(sp: u32, obj_w: u64, key_w: u64, val_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_def_elem(sp, obj_w, key_w, val_w) }
+            sync_obj_slots_ptr(mut b.rts[0].rt, obj_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_new_obj")
+pub fn bjs_new_obj(sp: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_new_obj(sp)
+            refill_coalesced_nurseries(mut b.rts[0].rt, sp, r)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_new_obj_lit")
+pub fn bjs_new_obj_lit(sp: u32, vals_base: u32, count: u32, ic: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_new_obj_lit(sp, vals_base, count, ic)
+            sync_obj_slots_ptr(mut b.rts[0].rt, r)
+            refill_coalesced_nurseries(mut b.rts[0].rt, sp, r)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_new_array")
+pub fn bjs_new_array(sp: u32, base: u32, count: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_new_array(sp, base, count)
+            sync_arr_items_ptr(mut b.rts[0].rt, r)
+            refill_coalesced_nurseries(mut b.rts[0].rt, sp, r)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_array_push")
+pub fn bjs_array_push(sp: u32, arr_w: u64, val_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_array_push(sp, arr_w, val_w) }
+            sync_arr_items_ptr(mut b.rts[0].rt, arr_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_closure")
+pub fn bjs_closure(sp: u32, pid: u32, frame_base: u32, crow: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_closure(sp, pid, frame_base, crow)
+            refill_coalesced_nurseries(mut b.rts[0].rt, sp, r)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_add_slow")
+pub fn bjs_add_slow(sp: u32, a_w: u64, b_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_add_slow(sp, a_w, b_w) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_bin_slow")
+pub fn bjs_bin_slow(sp: u32, op_tag: u32, a_w: u64, b_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_bin_slow(sp, op_tag, a_w, b_w) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_unary_slow")
+pub fn bjs_unary_slow(sp: u32, kind: u32, a_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_unary_slow(sp, kind, a_w) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_strict_eq_slow")
+pub fn bjs_strict_eq_slow(a_w: u64, b_w: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return 0u32 }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_strict_eq_slow(a_w, b_w)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_truthy")
+pub fn bjs_truthy(v_w: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return 0u32 }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_truthy(v_w)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_concat")
+pub fn bjs_concat(sp: u32, base: u32, count: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_concat(sp, base, count) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_throw_val")
+pub fn bjs_throw_val(v_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_throw(v_w)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_throw_uninit")
+pub fn bjs_throw_uninit(name: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_throw_uninit(name)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_tick")
+pub fn bjs_tick(sp: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_tick(sp) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_call")
+pub fn bjs_call(sp: u32, callee_w: u64, this_w: u64, args_base: u32, argc: u32, cache_idx: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            if b.rts[0].rt.aot_proto_lookup_wval(callee_w) is .Some((slot, crow)) {
+                b.rts[0].rt.aot_cache_call_site(cache_idx, callee_w, slot, crow)
+                sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                b.rts[0].rt.aot_set_roots_sp(sp)
+                std.hot.box_restore(move lease, move b)
+                return RtBridge.call_aot_proto(slot, this_w, crow, args_base, argc)
+            }
+            let ntag = b.rts[0].rt.aot_native_ic_tag(callee_w)
+            if ntag != 0u32 {
+                b.rts[0].rt.aot_cache_native_site(cache_idx, callee_w, ntag)
+                if ntag == 12u32 { provide { ReactorHost } { b.rts[0].rt.aot_sync_perf_info(this_w) } }
+                if ntag >= 16u32 && ntag <= 27u32 { sync_dv_ptr(mut b.rts[0].rt, this_w) }
+            }
+            let fast_r = provide { ReactorHost } { b.rts[0].rt.rt_call_fast_native(sp, callee_w, this_w, args_base, argc) }
+            if fast_r != js.WVAL_MISS {
+                if fast_r != js.WVAL_FAULT {
+                    sync_arr_items_ptr(mut b.rts[0].rt, fast_r)
+                    sync_u8_ptr(mut b.rts[0].rt, fast_r)
+                }
+                sync_arr_items_ptr(mut b.rts[0].rt, this_w)
+                if ntag == 33u32 || ntag == 34u32 {
+                    sync_u8_ptr(mut b.rts[0].rt, this_w)
+                }
+                if ntag == 15u32 || (ntag >= 33u32 && ntag <= 35u32) {
+                    refill_coalesced_nurseries(mut b.rts[0].rt, sp, fast_r)
+                }
+                sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                std.hot.box_restore(move lease, move b)
+                return fast_r
+            }
+            if b.rts[0].rt.aot_hof_start(sp, callee_w, this_w, args_base, argc) is .Some(hst) {
+                let st = hst
+                while true {
+                    let hstep = provide { ReactorHost } { b.rts[0].rt.aot_hof_step(mut st) }
+                    if hstep is .Done(dw) {
+                        if dw != js.WVAL_FAULT { sync_arr_items_ptr(mut b.rts[0].rt, dw) }
+                        sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                        std.hot.box_restore(move lease, move b)
+                        return dw
+                    }
+                    sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                    std.hot.box_restore(move lease, move b)
+                    let rv = RtBridge.call_aot_proto(st.cb_slot, st.cb_this_w, st.cb_crow, st.args_base, st.argc)
+                    let .Claimed { value: ticket2 } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+                    let (lease2, b2) = std.hot.box_open(move ticket2)
+                    lease = move lease2
+                    b = move b2
+                    if provide { ReactorHost } { b.rts[0].rt.aot_hof_after(mut st, rv) } is .Some(done_w) {
+                        if done_w != js.WVAL_FAULT { sync_arr_items_ptr(mut b.rts[0].rt, done_w) }
+                        sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                        std.hot.box_restore(move lease, move b)
+                        return done_w
+                    }
+                }
+            }
+            let step = provide { ReactorHost } { b.rts[0].rt.rt_call_fallback_step(sp, callee_w, this_w, args_base, argc) }
+            while step is .InvokeAot(call) {
+                sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                std.hot.box_restore(move lease, move b)
+                let cres = RtBridge.call_aot_proto(call.slot, call.this_w, call.closure_row, call.args_base, call.argc)
+                let .Claimed { value: ticket2 } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+                let (lease2, b2) = std.hot.box_open(move ticket2)
+                lease = move lease2
+                b = move b2
+                step = provide { ReactorHost } { b.rts[0].rt.exec_trampoline_resume(call, cres) }
+            }
+            let r = if step is .Done(dw) { dw } else { js.WVAL_FAULT }
+            if (ntag >= 9u32 && ntag <= 11u32) || ntag == 30u32 || ntag == 31u32 { sync_map_info(mut b.rts[0].rt, this_w) }
+            if r != js.WVAL_FAULT {
+                sync_obj_slots_ptr(mut b.rts[0].rt, r)
+                sync_arr_items_ptr(mut b.rts[0].rt, r)
+                sync_u8_ptr(mut b.rts[0].rt, r)
+                sync_dv_ptr(mut b.rts[0].rt, r)
+            }
+            sync_arr_items_ptr(mut b.rts[0].rt, this_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_new")
+pub fn bjs_new(sp: u32, callee_w: u64, args_base: u32, argc: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            match provide { ReactorHost } { b.rts[0].rt.aot_new_start(sp, callee_w, args_base, argc) } {
+                .Direct { slot, crow, this_w } => {
+                    sync_obj_slots_ptr(mut b.rts[0].rt, this_w)
+                    refill_coalesced_nurseries(mut b.rts[0].rt, sp, this_w)
+                    sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                    std.hot.box_restore(move lease, move b)
+                    let rv = RtBridge.call_aot_proto(slot, this_w, crow, args_base, argc)
+                    return if rv == js.WVAL_FAULT {
+                        js.WVAL_FAULT
+                    } else if rv >> 48 == 0xFFFAu64 {
+                        rv
+                    } else {
+                        this_w
+                    }
+                }
+                .Done(out) => {
+                    sync_u8_ptr(mut b.rts[0].rt, out)
+                    sync_dv_ptr(mut b.rts[0].rt, out)
+                    refill_coalesced_nurseries(mut b.rts[0].rt, sp, out)
+                    sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                    std.hot.box_restore(move lease, move b)
+                    return out
+                }
+                .Fault => {
+                    sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                    std.hot.box_restore(move lease, move b)
+                    return js.WVAL_FAULT
+                }
+                .Fallback => {}
+            }
+            let step = provide { ReactorHost } { b.rts[0].rt.rt_new_fallback_step(sp, callee_w, args_base, argc) }
+            while step is .InvokeAot(call) {
+                sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                std.hot.box_restore(move lease, move b)
+                let cres = RtBridge.call_aot_proto(call.slot, call.this_w, call.closure_row, call.args_base, call.argc)
+                let .Claimed { value: ticket2 } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+                let (lease2, b2) = std.hot.box_open(move ticket2)
+                lease = move lease2
+                b = move b2
+                step = provide { ReactorHost } { b.rts[0].rt.exec_trampoline_resume(call, cres) }
+            }
+            let r = if step is .Done(dw) { dw } else { js.WVAL_FAULT }
+            sync_obj_slots_ptr(mut b.rts[0].rt, r)
+            sync_u8_ptr(mut b.rts[0].rt, r)
+            sync_dv_ptr(mut b.rts[0].rt, r)
+            refill_coalesced_nurseries(mut b.rts[0].rt, sp, r)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_now_ms")
+pub fn bjs_now_ms() -> f64 {
+    provide { RtBridge } { RtBridge.now_ms() }
+}
+
+@export("__bjs_catch_fault")
+pub fn bjs_catch_fault() -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_catch_fault()
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_throw_const")
+pub fn bjs_throw_const(name: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_throw_const(name)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_require_object")
+pub fn bjs_require_object(v_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_require_object(v_w)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_iter_init")
+pub fn bjs_iter_init(sp: u32, kind: u32, val_w: u64, dst_slot: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_iter_init(sp, kind, val_w, dst_slot) }
+            sync_arr_items_ptr(mut b.rts[0].rt, val_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_iter_next")
+pub fn bjs_iter_next(sp: u32, kind: u32, dst_slot: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_iter_next(sp, kind, dst_slot) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_iter_rest")
+pub fn bjs_iter_rest(sp: u32, dst_slot: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_iter_rest(sp, dst_slot) }
+            sync_arr_items_ptr(mut b.rts[0].rt, r)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_iter_close")
+pub fn bjs_iter_close(sp: u32, quiet: u32, dst_slot: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_iter_close(sp, quiet, dst_slot) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_def_spread")
+pub fn bjs_def_spread(sp: u32, obj_w: u64, src_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_def_spread(sp, obj_w, src_w) }
+            sync_obj_slots_ptr(mut b.rts[0].rt, obj_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_array_spread")
+pub fn bjs_array_spread(sp: u32, arr_w: u64, iter_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_array_spread(sp, arr_w, iter_w) }
+            sync_arr_items_ptr(mut b.rts[0].rt, arr_w)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_object_rest")
+pub fn bjs_object_rest(sp: u32, src_w: u64, keys_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_object_rest(sp, src_w, keys_w) }
+            sync_obj_slots_ptr(mut b.rts[0].rt, r)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_del_prop")
+pub fn bjs_del_prop(sp: u32, obj_w: u64, name: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_del_prop(sp, obj_w, name) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_del_elem")
+pub fn bjs_del_elem(sp: u32, obj_w: u64, key_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_del_elem(sp, obj_w, key_w) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_rest_array")
+pub fn bjs_rest_array(sp: u32, args_base: u32, argc: u32, params: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = b.rts[0].rt.rt_rest_array(sp, args_base, argc, params)
+            sync_arr_items_ptr(mut b.rts[0].rt, r)
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_regex")
+pub fn bjs_regex(sp: u32, pattern: u32, flags: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_regex(sp, pattern, flags) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_to_key")
+pub fn bjs_to_key(sp: u32, v_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_to_key(sp, v_w) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_def_proto")
+pub fn bjs_def_proto(obj_w: u64, proto_w: u64) {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return }
+            let (lease, b) = std.hot.box_open(move ticket)
+            b.rts[0].rt.rt_def_proto(obj_w, proto_w)
+            std.hot.box_restore(move lease, move b)
+        }
+    }
+}
+
+@export("__bjs_call_spread")
+pub fn bjs_call_spread(sp: u32, callee_w: u64, this_w: u64, arr_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let step = provide { ReactorHost } { b.rts[0].rt.rt_call_spread_step(sp, callee_w, this_w, arr_w) }
+            while step is .InvokeAot(call) {
+                sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+                std.hot.box_restore(move lease, move b)
+                let cres = RtBridge.call_aot_proto(call.slot, call.this_w, call.closure_row, call.args_base, call.argc)
+                let .Claimed { value: ticket2 } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+                let (lease2, b2) = std.hot.box_open(move ticket2)
+                lease = move lease2
+                b = move b2
+                step = provide { ReactorHost } { b.rts[0].rt.exec_trampoline_resume(call, cres) }
+            }
+            let r = if step is .Done(dw) { dw } else { js.WVAL_FAULT }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
+    }
+}
+
+@export("__bjs_new_spread")
+pub fn bjs_new_spread(sp: u32, callee_w: u64, arr_w: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { RtBridge } {
+            let (h, key) = load_reactor_and_key()
+            let .Claimed { value: ticket } = std.hot.try_box_ticket<ReactorBox>(h, key) else { return js.WVAL_FAULT }
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = provide { ReactorHost } { b.rts[0].rt.rt_new_spread(sp, callee_w, arr_w) }
+            sync_aot_ptrs_if_dirty(mut b.rts[0].rt)
+            std.hot.box_restore(move lease, move b)
+            r
+        }
     }
 }

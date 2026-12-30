@@ -42,6 +42,7 @@ priv fn bytes_value_owned(mut vm: Vm, code: Code, move bytes: Vec<u8>) -> Value 
     let at = vm.heap.views.add(View { elem: .Uint8, row, from: 0, len: size })
     let o = add_shaped(mut vm.heap, vm.realm.typed_shapes[1], .TypedArray(at))
     push_item(mut vm.heap, o, .Object(b))
+    sync_aot_typed_len(mut vm.heap, vm.heap.objs.index(o), at)
     .Object(o)
 }
 
@@ -241,6 +242,9 @@ priv fn text_decoder_decode(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
                     if n > MAX_STRING { fail text_refused(mut vm, code, n) }
                     set_kind(mut vm.heap, o, .TextDecoder { bits: bits & ~D_STARTED, held: 0 })
                     if n == 1 { return .Str(vm.heap.units[slice[0].to_u64()]) }
+                    if n <= 64 {
+                        if find_atom_ascii(vm.heap, slice) is .Some(atom_id) { return .Str(atom_id) }
+                    }
                     let s = ""
                     for i in 0..n { s.push_byte(slice[i] & 127) }
                     return .Str(add_str(mut vm.heap, .Ascii(move s)))
@@ -274,6 +278,7 @@ priv fn text_decoder_decode(mut vm: Vm, code: Code, a: Args) -> Value needs { Ho
     let keep: u32 = 0
     if d.text.len() > MAX_STRING { fail text_refused(mut vm, code, d.text.len()) }
     if stream {
+        if vm.heap.aot_fast && vm.heap.aot_td_cache.len() > 0 { vm.heap.aot_td_cache[0] = 0u64 }
         if bits2 & D_STARTED != 0 || d.any { next |= D_STARTED }
         for i in d.rest..input.len() { keep = keep << 8 | input[i].to_u32() }
         keep |= (input.len() - d.rest).to_u32() << 24

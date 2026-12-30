@@ -139,6 +139,16 @@ pub fn AotRuntime.define_bytes_fn(mut rt: AotRuntime, fn_name: str, length: u8) 
     define_global(mut rt.vm, fn_name, length, .HostBytesCall)
 }
 
+/// Registers a global binary host function `fn_name` with direct Wasm import index `idx`.
+pub fn AotRuntime.define_bytes_fn_idx(mut rt: AotRuntime, fn_name: str, length: u8, idx: u32) {
+    let key = name(mut rt.vm.heap, fn_name)
+    let _ = rt.vm.scope.remove(key.bits)
+    let g = rt.vm.realm.global
+    if shape_find(rt.vm.heap.shapes[rt.vm.heap.objs.get(g).shape], key) is .Some(at) { remove_prop(mut rt.vm.heap, g, at) }
+    let f = native_fn(mut rt.vm, fn_name, length, .HostBytesCall, [.Num(idx.to_f64())])
+    add_prop(mut rt.vm.heap, g, key, .Object(f), F_HIDDEN)
+}
+
 /// Links and executes a precompiled [[Module]] (from [[pack_module]]) without parsing at runtime.
 pub fn AotRuntime.run_packed(mut rt: AotRuntime, bytes: [u8]) -> Ending needs { Host } {
     let module_opt: Option<Module> = try unpack_module(bytes)
@@ -178,7 +188,7 @@ pub fn AotRuntime.run_packed(mut rt: AotRuntime, bytes: [u8]) -> Ending needs { 
             let ci = pair.1
             if ci.to_u64() < cells.len() {
                 let c = cells[ci]
-                let v: Value = rt.vm.heap.cells.slots[rt.vm.heap.cells.index(c)].value
+                let v: Value = cell_get(rt.vm.heap, c)
                 if !(v is .Hole) {
                     add_prop(mut rt.vm.heap, g, pair.0, v, F_HIDDEN)
                 }

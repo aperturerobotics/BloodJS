@@ -3,11 +3,17 @@
  * "wasi_snapshot_preview1". Compiled once; never rebuilt per mod. */
 #include <stdint.h>
 
-static uint64_t g_reactor_handle = 0;
+static uint32_t g_aot_ptrs[96];
+static uint64_t g_box_key[17];
 
-uint64_t bloodjs_reactor_get(void) { return g_reactor_handle; }
-void bloodjs_reactor_set(uint64_t h) { g_reactor_handle = h; }
+uint64_t bloodjs_reactor_get(void) { return g_box_key[0]; }
+void bloodjs_reactor_set(uint64_t h) { g_box_key[0] = h; }
 uint32_t bloodjs_bytes_addr(const uint8_t *p) { return (uint32_t)(uintptr_t)p; }
+uint32_t bloodjs_u32s_addr(const uint32_t *p) { return (uint32_t)(uintptr_t)p; }
+uint32_t bloodjs_u64s_addr(const uint64_t *p) { return (uint32_t)(uintptr_t)p; }
+uint32_t bloodjs_aot_ptrs_addr(void) { return (uint32_t)(uintptr_t)g_aot_ptrs; }
+void bloodjs_set_aot_ptr(uint32_t idx, uint32_t val) { if (idx < 96u) g_aot_ptrs[idx] = val; }
+uint64_t bloodjs_box_key_addr(void) { return (uint64_t)(uintptr_t)g_box_key; }
 
 #define BLOODJS_MAX_IMPORTS 64
 #define BLOODJS_MAX_IMPORT_NAME 64
@@ -46,6 +52,10 @@ __attribute__((import_module("aot"), import_name("call_aot_bytes")))
 extern double __aot_call_aot_bytes(uint32_t slot, uint8_t *buf, uint32_t len, uint32_t argc, double a0, double a1);
 __attribute__((import_module("aot"), import_name("call_aot_f64s")))
 extern double __aot_call_aot_f64s(uint32_t slot, const double *args, uint32_t count);
+__attribute__((import_module("aot"), import_name("set_aot_roots_base")))
+extern void __aot_set_aot_roots_base(uint32_t roots_addr, uint32_t ptrs_addr, uint32_t stress);
+__attribute__((import_module("aot"), import_name("call_aot_proto")))
+extern uint64_t __aot_call_aot_proto(uint32_t slot, uint64_t this_w, uint32_t crow, uint32_t args_slot, uint32_t argc);
 
 double bloodjs_now_ms(void) {
     uint64_t ns = 0;
@@ -67,6 +77,12 @@ double bloodjs_call_aot_bytes(uint32_t slot, uint8_t *buf, uint32_t len, uint32_
 }
 double bloodjs_call_aot_f64s(uint32_t slot, const double *args, uint32_t count) {
     return __aot_call_aot_f64s(slot, args, count);
+}
+void bloodjs_set_aot_roots_base(uint32_t roots_addr, uint32_t ptrs_addr, uint32_t stress) {
+    __aot_set_aot_roots_base(roots_addr, ptrs_addr, stress);
+}
+uint64_t bloodjs_call_aot_proto(uint32_t slot, uint64_t this_w, uint32_t crow, uint32_t args_slot, uint32_t argc) {
+    return __aot_call_aot_proto(slot, this_w, crow, args_slot, argc);
 }
 uint32_t bloodjs_host_call_named(const uint8_t *name, uint32_t name_len, uint8_t *data, uint32_t data_len) {
     for (uint32_t i = 0; i < g_imp_count; i++) {
@@ -94,6 +110,12 @@ double bloodjs_call_aot_bytes(uint32_t slot, uint8_t *buf, uint32_t len, uint32_
 }
 double bloodjs_call_aot_f64s(uint32_t slot, const double *args, uint32_t count) {
     (void)slot; (void)args; (void)count; return 0.0;
+}
+void bloodjs_set_aot_roots_base(uint32_t roots_addr, uint32_t ptrs_addr, uint32_t stress) {
+    (void)roots_addr; (void)ptrs_addr; (void)stress;
+}
+uint64_t bloodjs_call_aot_proto(uint32_t slot, uint64_t this_w, uint32_t crow, uint32_t args_slot, uint32_t argc) {
+    (void)slot; (void)this_w; (void)crow; (void)args_slot; (void)argc; return 0xFFF9000000000000ULL;
 }
 uint32_t bloodjs_host_call_named(const uint8_t *name, uint32_t name_len, uint8_t *data, uint32_t data_len) {
     (void)name; (void)name_len; (void)data; (void)data_len; return 0u;

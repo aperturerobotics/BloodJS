@@ -62,7 +62,7 @@ priv fn make_dense(mut vm: Vm, o: ObjId) -> bool {
     // Materialize dense element vector from sparse index slots.
     spend(mut vm.heap, length.to_u64() / 2)
     grow(mut vm.heap, length.to_u64() * 16)
-    let items: Vec<Value> = Vec.filled(length.to_u64(), .Hole)
+    let items: Vec<u64> = Vec.filled(length.to_u64(), WVAL_HOLE)
     for at in 0..vm.heap.shapes[s].props.len() {
         if key_index(vm.heap.shapes[s].props[at].key) is .Some(i) { items[i] = vm.heap.objs.slots[row].value.slots[at] }
     }
@@ -74,6 +74,8 @@ priv fn make_dense(mut vm: Vm, o: ObjId) -> bool {
     charge_old_obj(mut vm.heap, row, length.to_u64())
     vm.heap.objs.slots[row].value.items = move items
     vm.heap.objs.slots[row].value.kind = .Array
+    aot_invalidate_arr_ptr(mut vm.heap, row)
+    aot_sync_arr_len(mut vm.heap, row)
     true
 }
 

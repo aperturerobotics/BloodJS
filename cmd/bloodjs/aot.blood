@@ -526,8 +526,9 @@ priv fn run_aot_wasm_direct_hybrid(
         std.sys.Stdio.eprintln("$line:$col: ${e.message}")
         return 1
     } }
+    js.assign_module_ics(mut compiled)
     let packed = js.pack_module(compiled)
-    let out = js.emit_hybrid_user_wasm(move tir, packed, opts)
+    let out = js.emit_hybrid_user_wasm(move tir, compiled, packed, opts)
 
     // Write temporary `user_tir.wasm`, optionally optimize user Wasm in place, merge with `rt_wasm`, and clean up.
     let out_parent = (try std.path.parent(abs_out)).ok() ?? "."
@@ -538,7 +539,9 @@ priv fn run_aot_wasm_direct_hybrid(
         return 1
     }
     if args.wasm_opt is .Some(level) {
-        let opt_rc = invoke_wasm_opt(user_path, level)
+        // When many compiled bytecode prototypes are present, prefer fast `-O1` over `-O3` so per-mod build stays sub-second.
+        let eff_level = if out.protos_count > 32 && level == "O3" { "O1" } else { level }
+        let opt_rc = invoke_wasm_opt(user_path, eff_level)
         if opt_rc != 0 {
             if (try std.sys.Fs.remove(user_path)) is .Err(_) {}
             return opt_rc
@@ -549,7 +552,7 @@ priv fn run_aot_wasm_direct_hybrid(
     if merge_rc != 0 { return merge_rc }
 
     // Report merged hybrid diagnostics.
-    let info = "user=${out.bytes.len()}B natives=${out.native_count} bytecode=${out.bytecode_bytes}B"
+    let info = "user=${out.bytes.len()}B natives=${out.native_count} protos=${out.protos_count} bytecode=${out.bytecode_bytes}B"
     std.sys.Stdio.eprintln("bloodjs aot (direct hybrid wasm): $info + $rt_wasm -> $abs_out")
     0
 }
@@ -563,6 +566,7 @@ priv fn invoke_wasm_merge(rt_wasm: str, user_wasm: str, out_path: str) -> u8 nee
     std.sys.arg(mut cmd, "--enable-multivalue")
     std.sys.arg(mut cmd, "--enable-simd")
     std.sys.arg(mut cmd, "--enable-sign-ext")
+    std.sys.arg(mut cmd, "--enable-reference-types")
 
     // Attach runtime base, user TIR module, and merged output path.
     std.sys.arg(mut cmd, rt_wasm)
@@ -596,8 +600,9 @@ priv fn invoke_wasm_opt(wasm_path: str, level: str) -> u8 needs { std.sys.Proces
     std.sys.arg(mut cmd, "--enable-multivalue")
     std.sys.arg(mut cmd, "--enable-simd")
 
-    // Attach sign-ext plus input and in-place output paths.
+    // Attach sign-ext, reference-types, plus input and in-place output paths.
     std.sys.arg(mut cmd, "--enable-sign-ext")
+    std.sys.arg(mut cmd, "--enable-reference-types")
     std.sys.arg(mut cmd, wasm_path)
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, wasm_path)

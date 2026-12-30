@@ -90,10 +90,12 @@ pub const MAX_STRING: u64 = 16_777_216
 /// add_str allocates a flat string in the young generation.
 @inline
 priv fn add_str(mut h: Heap, move t: Text) -> StrId {
+    let slen = t.len().to_u32()
     charge(mut h, 1 + t.len() / 16)
     grow(mut h, STR_BYTES)
     let id = h.strs.add(Str { body: .Flat(move t), atom: .None })
     h.young_strs.push(id.slot)
+    sync_aot_str_new(mut h, id.slot, slen, 0u64)
     id
 }
 
@@ -154,6 +156,7 @@ priv fn concat(mut h: Heap, a: StrId, b: StrId) -> StrId {
         grow(mut h, STR_BYTES)
         let id = h.strs.add(Str { body: .Rope { left: a, right: b, len: (n + m).to_u32() }, atom: .None })
         h.young_strs.push(id.slot)
+        sync_aot_str_new(mut h, id.slot, (n + m).to_u32(), 0u64)
         return id
     }
     let out = TextBuilder.new()
@@ -179,6 +182,31 @@ priv fn strs_equal(mut h: Heap, a: StrId, b: StrId) -> bool {
     text_of(h, a) == text_of(h, b)
 }
 
+/// find_atom_ascii probes the atom table for an existing ASCII string equal to `bytes` without allocating.
+@overflow(wrap)
+priv fn find_atom_ascii(h: Heap, bytes: [u8]) -> Option<StrId> {
+    let hash: u32 = 0x811c9dc5
+    for x in bytes { hash = (hash ^ x.to_u32()) * 0x01000193 }
+    hash = hash ^ (hash >> 15)
+    let mask = h.atoms.table.len() - 1
+    let i = hash.to_u64() & mask
+    while h.atoms.table[i] != 0 {
+        let e = h.atoms.table[i]
+        if e >> 32 == hash.to_u64() {
+            let slot = entry_slot(e)
+            if h.strs.slots[slot].value.body is .Flat(.Ascii(have)) {
+                let hb: [u8] = have
+                if hb.len() == bytes.len() {
+                    let eq = for k in 0..hb.len() { if hb[k] != bytes[k] { break false } } else { true }
+                    if eq { return .Some(StrId { slot, gen: h.strs.slots[slot].gen }) }
+                }
+            }
+        }
+        i = (i + 1) & mask
+    }
+    .None
+}
+
 /// Where the interned string with text `t` and its `hash` is in the table, or the free place it would take.
 priv fn atom_place(h: Heap, t: Text, hash: u32) -> u64 {
     let mask = h.atoms.table.len() - 1
@@ -195,6 +223,7 @@ priv fn atom_place(h: Heap, t: Text, hash: u32) -> u64 {
 
 /// The slot of the string that table entry `e` names.
 @inline
+@overflow(wrap)
 priv fn entry_slot(e: u64) -> u32 { e.to_u32() - 1 }
 
 /// Makes flat string `s` the interned one with its text, at free place `i`.
@@ -214,9 +243,11 @@ priv fn intern(mut h: Heap, t: Text) -> StrId {
     let i = atom_place(h, t, hash)
     let e = h.atoms.table[i]
     if e != 0 { return StrId { slot: entry_slot(e), gen: h.strs.slots[entry_slot(e)].gen } }
+    let slen = t.len().to_u32()
     let id = h.strs.add(Str { body: .Flat(t.clone()), atom: .None })
     charge(mut h, 1 + t.len() / 16)
     take_place(mut h, i, hash, id)
+    sync_aot_str_new(mut h, id.slot, slen, name_key(id).bits)
     id
 }
 
@@ -230,10 +261,12 @@ priv fn atom_of(mut h: Heap, s: StrId) -> StrId {
     let e = h.atoms.table[i]
     if e == 0 {
         take_place(mut h, i, hash, s)
+        sync_aot_str_atom(mut h, s.slot, name_key(s).bits)
         return s
     }
     let a = StrId { slot: entry_slot(e), gen: h.strs.slots[entry_slot(e)].gen }
     h.strs.slots[s.slot].value.atom = .Some(a)
+    sync_aot_str_atom(mut h, s.slot, name_key(a).bits)
     a
 }
 

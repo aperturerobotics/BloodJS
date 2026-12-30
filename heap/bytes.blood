@@ -78,6 +78,19 @@ priv fn detach_buffer(mut h: Heap, row: u32) {
     h.buffer_bytes -= old
     h.buffers.rows[row].bytes = []
     h.buffers.rows[row].detached = true
+    if h.aot_fast {
+        for i in 0..h.aot_u8_lens.len() {
+            h.aot_u8_ptrs[i] = 0u32
+            h.aot_u8_lens[i] = 0xFFFF_FFFFu32
+            h.aot_dv_ptrs[i] = 0u32
+            h.aot_dv_lens[i] = 0u32
+            h.aot_typed_bufs[i] = 0u64
+            h.aot_typed_boffs[i] = 0xFFFF_FFFFu32
+            h.aot_typed_blens[i] = 0xFFFF_FFFFu32
+            h.aot_buf_ptrs[i] = 0u32
+            h.aot_buf_lens[i] = 0xFFFF_FFFFu32
+        }
+    }
 }
 
 /// `len` elements from byte `from` of buffer row `row` (or length-tracking when `len == AUTO_LEN`).

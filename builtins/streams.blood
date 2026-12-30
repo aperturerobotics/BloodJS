@@ -281,8 +281,7 @@ priv fn readable_error_inner(mut vm: Vm, code: Code, stream: ObjId, ctrl: ObjId,
     if item(vm.heap, stream, 3) is .Object(reader) {
         if item(vm.heap, reader, 1) is .Object(cp) { reject_promise(mut vm, cp, err) }
         if item(vm.heap, reader, 2) is .Object(reqs) {
-            let rrow = vm.heap.objs.index(reqs)
-            let pending = hold_obj(mut vm, new_array(mut vm, std.mem.take(mut vm.heap.objs.slots[rrow].value.items)))
+            let pending = hold_obj(mut vm, new_array(mut vm, take_items_values(mut vm.heap, reqs)))
             let pn = vm.heap.objs.get(pending).items.len()
             for pi in 0..pn {
                 tick(mut vm, code)?
@@ -302,8 +301,7 @@ priv fn readable_close_inner(mut vm: Vm, code: Code, stream: ObjId, ctrl: ObjId)
     if item(vm.heap, stream, 3) is .Object(reader) {
         if item(vm.heap, reader, 1) is .Object(cp) { settle(mut vm, cp, .Fulfilled, .Undefined) }
         if item(vm.heap, reader, 2) is .Object(reqs) {
-            let rrow = vm.heap.objs.index(reqs)
-            let pending = hold_obj(mut vm, new_array(mut vm, std.mem.take(mut vm.heap.objs.slots[rrow].value.items)))
+            let pending = hold_obj(mut vm, new_array(mut vm, take_items_values(mut vm.heap, reqs)))
             let pn = vm.heap.objs.get(pending).items.len()
             for pi in 0..pn {
                 tick(mut vm, code)?
@@ -337,7 +335,7 @@ priv fn readable_enqueue_inner(mut vm: Vm, code: Code, ctrl: ObjId, chunk: Value
                 spend(mut vm.heap, rlen / 8)
                 let first = item(vm.heap, reqs, 0)
                 let rest = vm.heap.objs.get(reqs).items.view_of()[1..rlen].to_vec()
-                set_items(mut vm.heap, reqs, rest)
+                set_items_raw(mut vm.heap, reqs, rest)
                 if first is .Object(rp) {
                     let res = iter_result(mut vm, chunk, false)
                     settle(mut vm, rp, .Fulfilled, res)
@@ -646,7 +644,7 @@ priv fn reader_read_inner(mut vm: Vm, code: Code, reader: ObjId) -> ObjId needs 
             let sz = if item(vm.heap, q, 1) is .Num(n) { n } else { 0.0 }
             let rest = vm.heap.objs.get(q).items.view_of()[2..qlen].to_vec()
             let rest_empty = rest.is_empty()
-            set_items(mut vm.heap, q, rest)
+            set_items_raw(mut vm.heap, q, rest)
             let cur = if item(vm.heap, ctrl, 7) is .Num(n) { n } else { 0.0 }
             set_item(mut vm.heap, ctrl, 7, .Num(std.f64.max(0.0, cur - sz)))
             let res = iter_result(mut vm, chunk, false)
@@ -1182,7 +1180,7 @@ priv fn writable_advance(mut vm: Vm, code: Code, stream: ObjId, ctrl: ObjId) nee
         let .Object(out) = item(vm.heap, wq, 3) else { break }
         let _ = hold_obj(mut vm, out)
         let rest = vm.heap.objs.get(wq).items.view_of()[4..qlen].to_vec()
-        set_items(mut vm.heap, wq, rest)
+        set_items_raw(mut vm.heap, wq, rest)
         set_item(mut vm.heap, ctrl, 10, .Bool(true))
 
         if kind == 0.0 {

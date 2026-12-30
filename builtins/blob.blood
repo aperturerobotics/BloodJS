@@ -414,7 +414,7 @@ priv fn form_data_set(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } f
     let k = scalar_text(mut vm, code, arg(vm, a, 0))?
     let _ = hold(mut vm, .Str(k))
     let v = hold(mut vm, form_data_entry_value(mut vm, code, a, "set")?)
-    let old = vm.heap.objs.get(o).items.clone()
+    let old = clone_items(vm.heap, o)
     let next: Vec<Value> = [.Undefined]
     let placed = false
     let i: u64 = 1
@@ -447,7 +447,7 @@ priv fn form_data_delete(mut vm: Vm, code: Code, a: Args) -> Value needs { Host 
     need_args(mut vm, code, a, "FormData.prototype.delete", 1)?
     let k = scalar_text(mut vm, code, arg(vm, a, 0))?
     let _ = hold(mut vm, .Str(k))
-    let old = vm.heap.objs.get(o).items.clone()
+    let old = clone_items(vm.heap, o)
     let next: Vec<Value> = [.Undefined]
     let i: u64 = 1
     while i + 1 < old.len() {

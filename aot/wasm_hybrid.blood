@@ -15,6 +15,8 @@ pub struct HybridUserWasmOutput {
     pub exports_count: u64
     /// native_count is the number of native TIR functions compiled directly to Wasm.
     pub native_count: u64
+    /// protos_count is the number of bytecode prototypes compiled directly to Wasm32.
+    pub protos_count: u64
     /// bytecode_bytes is the byte length of the embedded passive packed-bytecode segment.
     pub bytecode_bytes: u64
     /// opt_stats records TIR optimization pass counts when enabled.
@@ -68,16 +70,17 @@ priv struct HybridFnEmit {
 pub fn compile_to_hybrid_user_wasm(
     source: str, is_module: bool, opts: DirectWasmOptions
 ) -> HybridUserWasmOutput fails { SyntaxError } {
-    // Parse typed AST, lower to TIR, and precompile module bytecode.
+    // Parse typed AST, lower to TIR, normalize dense ICs, and precompile module bytecode.
     let ast = parse_typed(source, MAX_NESTING, is_module)?
     let tir = lower_tir(ast)
     let compiled = compile_ts(source, MAX_NESTING.to_u64() * 8192, is_module)?
+    assign_module_ics(mut compiled)
     let packed = pack_module(compiled)
-    emit_hybrid_user_wasm(move tir, packed, opts)
+    emit_hybrid_user_wasm(move tir, compiled, packed, opts)
 }
 
-/// emit_hybrid_user_wasm directly encodes a merge-ready `user_tir.wasm` module from `m` and `packed`.
-pub fn emit_hybrid_user_wasm(move m: TirModule, packed: [u8], opts: DirectWasmOptions) -> HybridUserWasmOutput {
+/// emit_hybrid_user_wasm directly encodes a merge-ready `user_tir.wasm` module from `m`, `compiled`, and `packed`.
+pub fn emit_hybrid_user_wasm(move m: TirModule, compiled: Module, packed: [u8], opts: DirectWasmOptions) -> HybridUserWasmOutput {
     // Optionally run TIR optimization passes before selecting native-eligible functions.
     let (tir, opt_stats) = if opts.run_tir_opt {
         optimize_tir_with_stats(move m)
@@ -86,15 +89,19 @@ pub fn emit_hybrid_user_wasm(move m: TirModule, packed: [u8], opts: DirectWasmOp
     }
     let native_tir_ids = filter_wasm_hybrid_natives(tir, hybrid_native_funcs(tir))
 
-    // Configure builder importing `"rt" "memory"`, `"rt"` entrypoints, and ambient host imports.
+    // Configure builder importing `"rt" "memory"`, `"rt"` entrypoints, proto helpers, and ambient host imports.
     let b = WasmModuleBuilder.new()
     b.set_import_memory("rt", "memory", 1u32)
     let rt_call_ty = b.add_type([WASM_I32, WASM_I32], [WASM_I64])
     let rt_call_fn = b.add_import_func("rt", "__bloodjs_rt_call_export", rt_call_ty)
+    let rt_read_reply_ty = b.add_type([WASM_I64], [WASM_I64])
+    let rt_read_reply_fn = b.add_import_func("rt", "__bloodjs_rt_read_reply", rt_read_reply_ty)
     let rt_run_ty = b.add_type([], [WASM_I64])
     let rt_run_fn = b.add_import_func("rt", "__bloodjs_rt_run", rt_run_ty)
+    let proto_imps = add_proto_rt_imports(mut b)
     let imp_mod = opts.import_module ?? "env"
     let host_imp_fns = reserve_hybrid_host_imports(mut b, tir, imp_mod)
+    let proto_globs = add_proto_wasm_globals(mut b)
 
     // Emit optional pure-Wasm trig helpers only when a native hybrid function calls `sin`/`cos`.
     let need_trig = hybrid_natives_need_trig(tir, native_tir_ids)
@@ -107,27 +114,38 @@ pub fn emit_hybrid_user_wasm(move m: TirModule, packed: [u8], opts: DirectWasmOp
         compile_hybrid_native_fn(mut b, tir, sl, sin_fn, cos_fn, native_wasm_by_tir)
     }
 
+    // Emit host_call dispatcher before compiling protos so `$w_call_ic` can invoke host bytes imports directly.
+    let host_call_fn = emit_hybrid_host_call_dispatch(mut b, tir, host_imp_fns)
+
+    // Compile eligible JS bytecode prototypes directly into native Wasm32 functions.
+    let (compiled_protos, call_sites) = compile_wasm_protos(mut b, compiled, proto_imps, proto_globs, host_call_fn)
+
     // Collect exported JS function names and attach passive bytecode (`seg 0`) and metadata (`seg 1`).
     let export_names = collect_export_names(tir)
-    let meta_bytes = encode_hybrid_meta(tir, export_names, slots)
+    let meta_bytes = encode_hybrid_meta(tir, export_names, slots, compiled_protos, call_sites)
     let bc_seg = b.add_passive_data(packed)
     let meta_seg = b.add_passive_data(meta_bytes)
 
-    // Emit all `"aot"` hooks required by `bloodjs-rt.wasm` (`bytecode_*`, `meta_*`, `host_call`, `call_aot*`).
+    // Emit all `"aot"` hooks required by `bloodjs-rt.wasm` (`bytecode_*`, `meta_*`, `call_aot*`).
     emit_passive_blob_exports(mut b, "bytecode_len", "bytecode_copy", packed.len().to_u32(), bc_seg)
     emit_passive_blob_exports(mut b, "meta_len", "meta_copy", meta_bytes.len().to_u32(), meta_seg)
-    emit_hybrid_host_call_dispatch(mut b, tir, host_imp_fns)
     emit_hybrid_call_aot_dispatch(mut b, tir, slots)
     emit_hybrid_call_aot_bytes_dispatch(mut b, tir, slots)
     emit_hybrid_call_aot_f64s_dispatch(mut b, tir, slots)
+    emit_proto_setup_export(mut b, proto_globs)
+    emit_proto_dispatch_export(mut b, compiled_protos)
 
     // Emit prefixed reactor exports (`<prefix><en>`) or script wrapper (`run`).
-    emit_hybrid_export_wrappers(mut b, export_names, opts.export_prefix, opts.script_export, rt_call_fn, rt_run_fn)
+    emit_hybrid_export_wrappers(
+        mut b, export_names, opts.export_prefix, opts.script_export,
+        rt_call_fn, rt_read_reply_fn, rt_run_fn, proto_globs, proto_imps, compiled_protos.len() > 0
+    )
     HybridUserWasmOutput {
         bytes: b.finish()
         imports_count: tir.imports.len()
         exports_count: export_names.len()
         native_count: slots.len()
+        protos_count: compiled_protos.len()
         bytecode_bytes: packed.len()
         opt_stats
     }
@@ -397,8 +415,10 @@ priv fn push_str_le(mut out: Vec<u8>, s: str) {
     for c in raw { out.push(c) }
 }
 
-/// encode_hybrid_meta serializes imports, exports, and native bindings for `bloodjs-rt.wasm`.
-priv fn encode_hybrid_meta(m: TirModule, export_names: [str], slots: [HybridNativeSlot]) -> Vec<u8> {
+/// encode_hybrid_meta serializes imports, exports, native TIR bindings, and compiled Wasm proto bindings.
+priv fn encode_hybrid_meta(
+    m: TirModule, export_names: [str], slots: [HybridNativeSlot], compiled_protos: [CompiledProtoSlot], call_sites: u32
+) -> Vec<u8> {
     // Encode ambient host import names and arities.
     let out: Vec<u8> = []
     push_u16_le(mut out, m.imports.len().to_u32())
@@ -433,6 +453,15 @@ priv fn encode_hybrid_meta(m: TirModule, export_names: [str], slots: [HybridNati
             }
         }
     }
+
+    // Encode direct-Wasm compiled prototype bindings (`proto_id`, `slot`) and total `call_sites`.
+    push_u16_le(mut out, compiled_protos.len().to_u32())
+    push_u16_le(mut out, call_sites & 0xFFFFu32)
+    push_u16_le(mut out, (call_sites >> 16u32) & 0xFFFFu32)
+    for cp in compiled_protos {
+        push_u16_le(mut out, cp.proto_id)
+        push_u16_le(mut out, cp.slot)
+    }
     out
 }
 
@@ -456,8 +485,8 @@ priv fn emit_passive_blob_exports(mut b: WasmModuleBuilder, len_name: str, copy_
     b.add_export(copy_name, WASM_EXPORT_FUNC, cfn)
 }
 
-/// emit_hybrid_host_call_dispatch emits `"aot" "host_call"(idx, ptr, len) -> i32` using `br_table`.
-priv fn emit_hybrid_host_call_dispatch(mut b: WasmModuleBuilder, m: TirModule, host_imp_fns: [u32]) {
+/// emit_hybrid_host_call_dispatch emits `"aot" "host_call"(idx, ptr, len) -> i32` using `br_table` and returns its func idx.
+priv fn emit_hybrid_host_call_dispatch(mut b: WasmModuleBuilder, m: TirModule, host_imp_fns: [u32]) -> u32 {
     // Return `0` immediately when no ambient host imports are declared.
     let ty = b.add_type([WASM_I32, WASM_I32, WASM_I32], [WASM_I32])
     let w = WasmBody.new()
@@ -466,7 +495,7 @@ priv fn emit_hybrid_host_call_dispatch(mut b: WasmModuleBuilder, m: TirModule, h
         w.i32_const(0i32)
         let f = b.add_func(ty, [], move w.buf)
         b.add_export("host_call", WASM_EXPORT_FUNC, f)
-        return
+        return f
     }
 
     // Emit nested blocks + O(1) `br_table` dispatching `idx in 0..n` to native Wasm imports.
@@ -488,6 +517,7 @@ priv fn emit_hybrid_host_call_dispatch(mut b: WasmModuleBuilder, m: TirModule, h
     w.i32_const(0i32)
     let f = b.add_func(ty, [], move w.buf)
     b.add_export("host_call", WASM_EXPORT_FUNC, f)
+    f
 }
 
 /// emit_hybrid_call_aot_dispatch emits `"aot" "call_aot"(slot, argc, a0..a3) -> f64` via `br_table`.
@@ -633,18 +663,77 @@ priv fn emit_hybrid_box_ret(mut w: WasmBody, ret_ty: TirTypeId) {
 }
 
 /// emit_hybrid_export_wrappers emits `<prefix><en>(size: i32) -> i64` wrappers (or script `run()`).
+/// Export 0 uses a zero-`rt-core`-crossing direct Wasm `call_indirect` fast path once initialized.
 priv fn emit_hybrid_export_wrappers(
-    mut b: WasmModuleBuilder, export_names: [str], export_prefix: str, script_export: Option<str>, rt_call_fn: u32, rt_run_fn: u32
+    mut b: WasmModuleBuilder, export_names: [str], export_prefix: str, script_export: Option<str>,
+    rt_call_fn: u32, rt_read_reply_fn: u32, rt_run_fn: u32,
+    globs: ProtoWasmGlobals, imps: ProtoRtImports, has_protos: bool
 ) {
-    // Emit one 3-instruction wrapper per exported reactor function.
     let exp_ty = b.add_type([WASM_I32], [WASM_I64])
+    let proto_ty = b.add_type([WASM_I64, WASM_I32, WASM_I32, WASM_I32], [WASM_I64])
     for ei in 0..export_names.len() {
         let w = WasmBody.new()
-        w.i32_const(ei.to_i32())
-        w.local_get(0u32)
-        w.call(rt_call_fn)
-        let f = b.add_func(exp_ty, [], move w.buf)
-        b.add_export("$export_prefix${export_names[ei]}", WASM_EXPORT_FUNC, f)
+        if ei == 0 && has_protos {
+            // Locals: 1=packed(i64), 2=wres(i64), 3=row(i32), 4=ulen(i32), 5=uptr(i32)
+            w.global_get(globs.g_ctor_globals_ptr)
+            w.if_op(WASM_VOID)
+            w.global_get(globs.g_ctor_globals_ptr); w.i64_load(48u32); w.local_tee(1u32) // packed = (crow<<32)|(slot+1)
+            w.i64_const(0i64); w.emit(0x52u8)
+            w.if_op(WASM_VOID)
+            w.global_get(globs.roots_base)
+            w.local_get(0u32); w.emit(0xB8u8); w.emit(0xBDu8) // f64(size) bits
+            w.i64_store(0u32)
+            w.i32_const(1i32); w.global_set(globs.sp)
+            w.i64_const(WVAL_UNDEFINED.to_i64())
+            w.local_get(1u32); w.i64_const(32i64); w.emit(0x88u8); w.emit(0xA7u8) // crow
+            w.i32_const(0i32) // args_base = 0
+            w.i32_const(1i32) // argc = 1
+            w.local_get(1u32); w.emit(0xA7u8); w.i32_const(1i32); w.emit(0x6Bu8) // slot
+            w.call_indirect(proto_ty); w.local_set(2u32) // wres
+            w.i32_const(0i32); w.global_set(globs.sp)
+            w.local_get(2u32); w.i64_const(WVAL_FAULT.to_i64()); w.emit(0x51u8)
+            w.if_op(WASM_VOID)
+            w.call(imps.catch_fault); w.drop()
+            w.i64_const(0i64); w.ret()
+            w.end_op()
+            w.local_get(2u32); w.i64_const(-2i64); w.emit(0x83u8)
+            w.i64_const(WVAL_UNDEFINED.to_i64()); w.emit(0x51u8) // undefined or null -> 0 reply
+            w.if_op(WASM_VOID); w.i64_const(0i64); w.ret(); w.end_op()
+            w.local_get(2u32); w.i64_const(48i64); w.emit(0x88u8); w.i64_const(0xFFFAi64); w.emit(0x51u8)
+            w.if_op(WASM_VOID)
+            w.local_get(2u32); w.emit(0xA7u8); w.i32_const(0x00FF_FFFFi32); w.emit(0x71u8); w.local_tee(3u32)
+            w.global_get(globs.g_objs_len); w.emit(0x49u8)
+            w.if_op(WASM_VOID)
+            w.global_get(globs.g_u8_lens_ptr); w.local_get(3u32); w.i32_const(2i32); w.emit(0x74u8); w.emit(0x6Au8)
+            w.i32_load(0u32); w.local_tee(4u32) // ulen
+            w.emit(0x45u8) // ulen == 0 -> empty reply!
+            w.if_op(WASM_VOID); w.i64_const(0i64); w.ret(); w.end_op()
+            w.local_get(4u32); w.i32_const(-1i32); w.emit(0x47u8) // ulen != -1
+            w.if_op(WASM_VOID)
+            w.global_get(globs.g_u8_ptrs_ptr); w.local_get(3u32); w.i32_const(2i32); w.emit(0x74u8); w.emit(0x6Au8)
+            w.i32_load(0u32); w.local_tee(5u32) // uptr != 0
+            w.if_op(WASM_VOID)
+            w.local_get(5u32); w.emit(0xADu8); w.i64_const(32i64); w.emit(0x86u8)
+            w.local_get(4u32); w.emit(0xADu8); w.emit(0x84u8); w.ret()
+            w.end_op()
+            w.end_op()
+            w.end_op()
+            w.end_op()
+            w.local_get(2u32); w.call(rt_read_reply_fn); w.ret()
+            w.end_op()
+            w.end_op()
+            w.i32_const(0i32)
+            w.local_get(0u32)
+            w.call(rt_call_fn)
+            let f = b.add_func(exp_ty, [WASM_I64, WASM_I64, WASM_I32, WASM_I32, WASM_I32], move w.buf)
+            b.add_export("$export_prefix${export_names[ei]}", WASM_EXPORT_FUNC, f)
+        } else {
+            w.i32_const(ei.to_i32())
+            w.local_get(0u32)
+            w.call(rt_call_fn)
+            let f = b.add_func(exp_ty, [], move w.buf)
+            b.add_export("$export_prefix${export_names[ei]}", WASM_EXPORT_FUNC, f)
+        }
     }
 
     // For non-reactor dynamic scripts, emit `<script_export>() -> i64` calling `rt.__bloodjs_rt_run`.

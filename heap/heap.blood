@@ -219,9 +219,10 @@ pub struct Obj {
     priv flags: u8
     priv kept: bool
     priv kind: Kind
-    /// Property values, in the shape's order.
-    priv slots: Vec<Value>
-    priv items: Vec<Value>
+    /// Property values as 64-bit NaN-boxed `WVal`s, in the shape's order.
+    priv slots: Vec<u64>
+    /// Dense array elements (and internal payload slots) as 64-bit NaN-boxed `WVal`s.
+    priv items: Vec<u64>
 }
 
 impl std.Default for Obj {
@@ -257,7 +258,11 @@ priv fn big_of(h: Heap, id: BigId) -> view std.bigint.BigInt from { h } {
 pub struct Heap {
     priv objs: Arena<ObjId, Obj>
     priv strs: Arena<StrId, Str>
-    priv cells: Arena<CellId, Value>
+    priv cells: Arena<CellId, u8>
+    /// cell_vals stores captured variable cell values as 64-bit NaN-boxed `WVal`s (indexed by `CellId.slot`).
+    priv cell_vals: Vec<u64>
+    /// cell_young holds `1` for young cells and `0` for tenured/free cells so Wasm `SetCell` skips write barriers safely.
+    priv cell_young: Vec<u8>
     priv bigs: Arena<BigId, Big>
     priv closures: Pool<Closure>
     priv maps: Pool<MapData>
@@ -309,19 +314,132 @@ pub struct Heap {
     priv rem_maps: Vec<u32>
     /// extra_roots lists young objects referenced from long-lived structures (shape prototypes, cached templates).
     priv extra_roots: Vec<ObjId>
+    /// aot_fast enables flat linear-memory shadow tables read directly by compiled Wasm32 prototypes.
+    priv aot_fast: bool
+    /// aot_ptrs_dirty signals that one of the flat AOT tables grew and its base pointer must be re-synced.
+    priv aot_ptrs_dirty: bool
+    /// aot_obj_shapes mirrors `objs[row].shape` (or `0` when free) for 1-load Wasm IC guards.
+    priv aot_obj_shapes: Vec<u32>
+    /// aot_obj_slots_ptrs caches the linear-memory address of `objs[row].slots[0]` (`0` when empty/uncached/reallocated).
+    priv aot_obj_slots_ptrs: Vec<u32>
+    /// aot_obj_meta packs `(slots_ptr << 32) | shape` per object slot for 1-load inlined Wasm IC hits.
+    priv aot_obj_meta: Vec<u64>
+    /// aot_obj_wr encodes fast-write eligibility per object (`1` = young non-proto, `2` = old non-proto, `0` = proto/frozen/free).
+    priv aot_obj_wr: Vec<u8>
+    /// aot_arr_lens mirrors `items.len()` for dense `Kind.Array` objects (`0xFFFF_FFFF` otherwise).
+    priv aot_arr_lens: Vec<u32>
+    /// aot_arr_ptrs caches the linear-memory address of `objs[row].items[0]` (`0` when empty/uncached/reallocated).
+    priv aot_arr_ptrs: Vec<u32>
+    /// aot_arr_iter_epoch holds a 1-element mirror of `Heap.epoch` when `Array.prototype[Symbol.iterator]` is pristine.
+    priv aot_arr_iter_epoch: Vec<u32>
+    /// aot_obj_call maps compiled non-constructor function objects to `(crow << 32) | (slot + 1)` (`0` otherwise).
+    priv aot_obj_call: Vec<u64>
+    /// aot_str_lens mirrors UTF-16 code-unit length per string slot for 1-load Wasm `str.length` and `truthy(str)`.
+    priv aot_str_lens: Vec<u32>
+    /// aot_str_atoms mirrors `name_key(atom).bits` per string slot (`0` when uninterned) for Wasm `===` and `Map` reads.
+    priv aot_str_atoms: Vec<u64>
+    /// aot_big_u64s mirrors non-negative `<= 64`-bit `BigInt` magnitudes for Wasm `===` and `Map` reads.
+    priv aot_big_u64s: Vec<u64>
+    /// aot_big_is_u64 holds `1` when `aot_big_u64s[row]` is valid (`0` for negative or `> 64`-bit BigInts).
+    priv aot_big_is_u64: Vec<u8>
+    /// aot_obj_mrow maps object slot `row` to `(1<<30)|mrow` (Map), `(2<<30)|mrow` (Set), or `0` (other).
+    priv aot_obj_mrow: Vec<u32>
+    /// aot_map_info holds 4 `u32`s per `maps` row: `(table_ptr, mask, entries_ptr, empty_ok)`.
+    priv aot_map_info: Vec<u32>
+    /// aot_u8_ptrs caches linear-memory byte pointers for fixed-length `Uint8Array` views (`0` otherwise).
+    priv aot_u8_ptrs: Vec<u32>
+    /// aot_u8_lens caches fixed element lengths for TypedArray views (`0xFFFF_FFFF` when uncached).
+    priv aot_u8_lens: Vec<u32>
+    /// aot_dv_ptrs caches linear-memory byte pointers for fixed-length non-detached `DataView` objects (`0` otherwise).
+    priv aot_dv_ptrs: Vec<u32>
+    /// aot_dv_lens caches byte lengths for fixed-length non-detached `DataView` objects (`0` otherwise).
+    priv aot_dv_lens: Vec<u32>
+    /// aot_typed_bufs caches `WVal` of the backing `ArrayBuffer` for fixed-length non-detached TypedArrays (`0` otherwise).
+    priv aot_typed_bufs: Vec<u64>
+    /// aot_typed_boffs caches `byteOffset` for fixed-length non-detached TypedArrays (`0xFFFF_FFFF` otherwise).
+    priv aot_typed_boffs: Vec<u32>
+    /// aot_typed_blens caches `byteLength` for fixed-length non-detached TypedArrays (`0xFFFF_FFFF` otherwise).
+    priv aot_typed_blens: Vec<u32>
+    /// aot_perf_info stores `[perf_obj_wval, origin_f64_bits]` for pure-Wasm `performance.now()`.
+    priv aot_perf_info: Vec<u64>
+    /// aot_small_bigs caches 256 tenured `WVal` singletons for `BigInt(0..255)` in pure Wasm.
+    priv aot_small_bigs: Vec<u64>
+    /// aot_small_big_ids keeps the 256 small `BigId`s rooted across major GC sweeps.
+    priv aot_small_big_ids: Vec<BigId>
+    /// aot_closure_cells packs captured cell `WVal`s for all closures (indexed by `aot_closure_offs`/`lens`).
+    priv aot_closure_cells: Vec<u64>
+    /// aot_closure_offs stores the starting index in `aot_closure_cells` for each closure row.
+    priv aot_closure_offs: Vec<u32>
+    /// aot_closure_lens stores the captured cell count for each closure row.
+    priv aot_closure_lens: Vec<u32>
+    /// aot_ic_proto_shapes mirrors monomorphic prototype-chain GetProp IC shapes (`0xFFFF_FFFF` when unset; cleared on `touch_proto`).
+    priv aot_ic_proto_shapes: Vec<u32>
+    /// aot_td_cache caches the last short (`<= 8` byte) UTF-8 `TextDecoder.decode` result `[td_w, len, bytes_u64, str_w]`.
+    priv aot_td_cache: Vec<u64>
+    /// aot_rem_cells logs old cell rows written with heap values by Wasm `SetCell` (`[0]=count`, `[1..65]=rows`).
+    priv aot_rem_cells: Vec<u32>
+    /// aot_nursery_meta holds `[nobj_cur, nobj_len, nobj_flushed, narr_cur, narr_len, narr_flushed, obj_shape, shape_dirty_len]`.
+    priv aot_nursery_meta: Vec<u32>
+    /// aot_nobj_wvals holds pre-allocated young plain object `WVal`s for zero-crossing Wasm allocation.
+    priv aot_nobj_wvals: Vec<u64>
+    /// aot_nobj_sptr holds cached `slots.as_ptr()` addresses for each entry in `aot_nobj_wvals`.
+    priv aot_nobj_sptr: Vec<u32>
+    /// aot_narr_wvals holds pre-allocated young empty Array `WVal`s for zero-crossing Wasm allocation.
+    priv aot_narr_wvals: Vec<u64>
+    /// aot_shape_dirty logs object rows whose `aot_obj_shapes[row]` transitioned in pure Wasm.
+    priv aot_shape_dirty: Vec<u32>
+    /// aot_ctor_meta holds 2 `u64`s per object row for pure-Wasm constructor dispatch (`(crow<<32)|(slot+1)`, `(csh<<32)|(off<<8)|nf`).
+    priv aot_ctor_meta: Vec<u64>
+    /// aot_buf_ptrs caches linear-memory byte pointers for fixed-length non-detached `ArrayBuffer` objects (`0` otherwise).
+    priv aot_buf_ptrs: Vec<u32>
+    /// aot_buf_lens caches byte lengths for fixed-length non-detached `ArrayBuffer` objects (`0xFFFF_FFFF` otherwise).
+    priv aot_buf_lens: Vec<u32>
+    /// aot_ctor_globals caches `[DataView_ctor_w, Uint8Array_ctor_w, data_view_shape, u8_typed_shape]` for pure-Wasm view construction.
+    priv aot_ctor_globals: Vec<u64>
+    /// aot_ndv_wvals holds pre-allocated `DataView` object `WVal`s for zero-crossing Wasm construction.
+    priv aot_ndv_wvals: Vec<u64>
+    /// aot_ndv_log records `[ab_w, (vlen<<32)|from]` per handed-out `DataView` nursery entry.
+    priv aot_ndv_log: Vec<u64>
+    /// aot_nu8_wvals holds pre-allocated `Uint8Array` subarray `WVal`s for zero-crossing Wasm `subarray`.
+    priv aot_nu8_wvals: Vec<u64>
+    /// aot_nu8_log records `[ab_w, (cnt<<32)|sub_from]` per handed-out `Uint8Array` subarray nursery entry.
+    priv aot_nu8_log: Vec<u64>
+    /// aot_nsu8_wvals holds pre-allocated 64-byte `Uint8Array` `WVal`s for zero-crossing `new Uint8Array(<=64)` / `slice`.
+    priv aot_nsu8_wvals: Vec<u64>
+    /// aot_nsu8_meta records `[ab_w, bptr]` per pre-allocated 64-byte `Uint8Array` nursery entry.
+    priv aot_nsu8_meta: Vec<u64>
+    /// aot_nsarr_wvals holds pre-allocated 32-element `Array` `WVal`s for zero-crossing `Array.prototype.slice()`.
+    priv aot_nsarr_wvals: Vec<u64>
+    /// aot_nsarr_ptrs caches `items.as_ptr()` for each pre-allocated 32-element `Array` nursery entry.
+    priv aot_nsarr_ptrs: Vec<u32>
+    /// aot_nclos_wvals holds pre-allocated arrow closure object `WVal`s for zero-crossing Wasm `.Closure`.
+    priv aot_nclos_wvals: Vec<u64>
+    /// aot_nclos_meta holds `[crow, cells_off]` per pre-allocated closure nursery entry.
+    priv aot_nclos_meta: Vec<u32>
+    /// aot_nclos_log records `[pid, ncells]` per handed-out closure nursery entry.
+    priv aot_nclos_log: Vec<u32>
+    /// aot_nbig_wvals holds pre-allocated young `u64` `BigInt` `WVal`s for zero-crossing Wasm `BigInt(x)`.
+    priv aot_nbig_wvals: Vec<u64>
+    /// aot_epoch holds a 1-element linear-memory mirror of `Heap.epoch` for Wasm prototype IC guards.
+    priv aot_epoch: Vec<u32>
+    /// aot_global_row is the arena slot index of the realm's global object (`0xFFFF_FFFF` when unset).
+    priv aot_global_row: u32
+    /// free_small_bufs recycles swept 64-byte `ArrayBuffer` backing vectors for `nsu8` nursery refills.
+    priv free_small_bufs: Vec<Vec<u8>>
 }
 
 impl std.Default for Value { fn default() -> Self { .Undefined } }
 
 pub fn Heap.new() -> Heap {
     let h = Heap {
-        objs: Arena.new(), strs: Arena.new(), cells: Arena.new(), bigs: Arena.new()
+        objs: Arena.new(), strs: Arena.new(), cells: Arena.new(), cell_vals: [], cell_young: [], bigs: Arena.new()
         closures: Pool.new(), maps: Pool.new(), promises: Pool.new(), coroutines: Pool.new(), regexps: Pool.new(), formats: Pool.new()
         buffers: Pool.new(), views: Pool.new(), weak_refs: Pool.new(), registries: Pool.new(), pending_finalizers: [], pending_finalizer_head: 0, pending_finalizer_live: 0, buffer_bytes: 0
         shapes: [std.Default.default()], free_shapes: [], retired: [], symbols: [], free_symbols: []
         atoms: Atoms { table: Vec.filled(1024, 0), count: 0 }, units: [], blank: .Ascii(""), debt: 0, old_debt: 0, fuel: 0, epoch: 1
         young_objs: [], young_strs: [], young_cells: [], young_bigs: []
         rem_objs: [], rem_cells: [], rem_maps: [], extra_roots: []
+        aot_fast: false, aot_ptrs_dirty: false, aot_obj_shapes: [], aot_obj_slots_ptrs: [], aot_obj_meta: [], aot_obj_wr: [], aot_arr_lens: [], aot_arr_ptrs: [], aot_arr_iter_epoch: [0u32, 0u32, 0u32], aot_obj_call: [], aot_str_lens: [], aot_str_atoms: [], aot_big_u64s: [], aot_big_is_u64: [], aot_obj_mrow: [], aot_map_info: [], aot_u8_ptrs: [], aot_u8_lens: [], aot_dv_ptrs: [], aot_dv_lens: [], aot_typed_bufs: [], aot_typed_boffs: [], aot_typed_blens: [], aot_perf_info: [0u64, 0u64, 0u64], aot_small_bigs: [], aot_small_big_ids: [], aot_closure_cells: [], aot_closure_offs: [], aot_closure_lens: [], aot_ic_proto_shapes: [], aot_td_cache: [0u64, 0u64, 0u64, 0u64], aot_rem_cells: [], aot_nursery_meta: [], aot_nobj_wvals: [], aot_nobj_sptr: [], aot_narr_wvals: [], aot_shape_dirty: [], aot_ctor_meta: [], aot_buf_ptrs: [], aot_buf_lens: [], aot_ctor_globals: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64], aot_ndv_wvals: [], aot_ndv_log: [], aot_nu8_wvals: [], aot_nu8_log: [], aot_nsu8_wvals: [], aot_nsu8_meta: [], aot_nsarr_wvals: [], aot_nsarr_ptrs: [], aot_nclos_wvals: [], aot_nclos_meta: [], aot_nclos_log: [], aot_nbig_wvals: [], aot_epoch: [1u32], aot_global_row: 0xFFFF_FFFFu32, free_small_bufs: []
     }
     for u in 0..128u64 {
         let s = ""
@@ -391,10 +509,535 @@ priv fn charge_old_map(mut h: Heap, row: u32, slots: u64) {
     if h.maps.rows[row].gc & MAP_OLD != 0 { h.old_debt += slots }
 }
 
+/// cell_get reads the value stored in captured cell `c`.
+@inline(always)
+priv fn cell_get(h: Heap, c: CellId) -> Value { wval_to_value(h.cell_vals[h.cells.index(c)]) }
+
+/// cell_get_row reads the value stored in cell slot `row`.
+@inline(always)
+priv fn cell_get_row(h: Heap, row: u32) -> Value { wval_to_value(h.cell_vals[row]) }
+
+/// obj_slot reads own property slot `i` of object slot `row` as a [[Value]].
+@inline(always)
+priv fn obj_slot(h: Heap, row: u32, i: u64) -> Value { wval_to_value(h.objs.slots[row].value.slots[i]) }
+
+/// obj_set_slot stores `v` into own property slot `i` of object slot `row` and bumps `epoch` if prototype.
+@inline(always)
+priv fn obj_set_slot(mut h: Heap, row: u32, i: u64, v: Value) {
+    h.objs.slots[row].value.slots[i] = value_to_wval(v)
+    if h.aot_fast {
+        match h.objs.slots[row].value.kind {
+            .Function(_) => {
+                let cm = row.to_u64() * 2
+                if cm < h.aot_ctor_meta.len() { h.aot_ctor_meta[cm] = 0u64 }
+            }
+            .Native(.DataViewConstructor) => { if h.aot_ctor_globals.len() >= 2 { h.aot_ctor_globals[0] = 0u64 } }
+            .Native(.TypedConstructor) => { if h.aot_ctor_globals.len() >= 2 { h.aot_ctor_globals[1] = 0u64 } }
+            _ => {}
+        }
+    }
+    touch_proto(mut h, row)
+}
+
+/// obj_push_slot writes newly added property `w` at slot index `idx`, reusing pre-sized nursery slot capacity when present.
+@inline(always)
+priv fn obj_push_slot(mut h: Heap, row: u32, idx: u64, w: u64) {
+    if idx < h.objs.slots[row].value.slots.len() {
+        h.objs.slots[row].value.slots[idx] = w
+    } else {
+        let old_cap = h.objs.slots[row].value.slots.cap()
+        h.objs.slots[row].value.slots.push(w)
+        if h.objs.slots[row].value.slots.cap() != old_cap { aot_invalidate_obj_slots(mut h, row) }
+    }
+}
+
+/// sync_aot_nursery flushes handed-out Wasm nursery objects/arrays/views/closures and pure-Wasm shape transitions into `Heap`.
+@inline(always)
+priv fn sync_aot_nursery(mut h: Heap) {
+    if !h.aot_fast || h.aot_nursery_meta.len() < 26 { return }
+    if h.aot_nursery_meta[0] != h.aot_nursery_meta[2]
+        || h.aot_nursery_meta[3] != h.aot_nursery_meta[5]
+        || h.aot_nursery_meta[7] != 0u32
+        || h.aot_nursery_meta[8] != h.aot_nursery_meta[10]
+        || h.aot_nursery_meta[11] != h.aot_nursery_meta[13]
+        || h.aot_nursery_meta[14] != h.aot_nursery_meta[16]
+        || h.aot_nursery_meta[17] != h.aot_nursery_meta[19]
+        || h.aot_nursery_meta[20] != h.aot_nursery_meta[22]
+        || h.aot_nursery_meta[23] != h.aot_nursery_meta[25]
+    {
+        sync_aot_nursery_slow(mut h)
+    }
+}
+
+@inline(never)
+priv fn sync_aot_nursery_slow(mut h: Heap) {
+    let f = h.aot_nursery_meta[2].to_u64()
+    let c = h.aot_nursery_meta[0].to_u64()
+    if c > f {
+        for i in f..c {
+            let row = (h.aot_nobj_wvals[i] & 0x00FF_FFFFu64).to_u32()
+            h.objs.slots[row].value.shape = h.aot_obj_shapes[row]
+            h.young_objs.push(row)
+        }
+        charge(mut h, (c - f) * 3)
+        grow(mut h, (c - f) * (OBJ_BYTES - 48))
+        h.aot_nursery_meta[2] = c.to_u32()
+    }
+    let af = h.aot_nursery_meta[5].to_u64()
+    let ac = h.aot_nursery_meta[3].to_u64()
+    if ac > af {
+        for i in af..ac {
+            let row = (h.aot_narr_wvals[i] & 0x00FF_FFFFu64).to_u32()
+            h.young_objs.push(row)
+        }
+        charge(mut h, (ac - af) * 3)
+        grow(mut h, (ac - af) * (OBJ_BYTES - 48))
+        h.aot_nursery_meta[5] = ac.to_u32()
+    }
+    // Flush small-buffer `Uint8Array(<=64)` nursery before `DataView`/`subarray` nurseries that may reference them.
+    let suf = h.aot_nursery_meta[16].to_u64()
+    let suc = h.aot_nursery_meta[14].to_u64()
+    if suc > suf {
+        for i in suf..suc {
+            let u8_row = (h.aot_nsu8_wvals[i] & 0x00FF_FFFFu64).to_u32()
+            let ab_row = (h.aot_nsu8_meta[i * 2] & 0x00FF_FFFFu64).to_u32()
+            let new_len = h.aot_u8_lens[u8_row].to_u64()
+            if h.objs.slots[u8_row].value.kind is .TypedArray(vrow) {
+                h.views.rows[vrow].len = new_len
+                let brow = h.views.rows[vrow].row
+                let cur_len = h.buffers.rows[brow].bytes.len()
+                if new_len < cur_len {
+                    h.buffers.rows[brow].bytes.truncate(new_len)
+                    h.buffer_bytes -= cur_len - new_len
+                }
+            }
+            h.young_objs.push(ab_row)
+            h.young_objs.push(u8_row)
+            charge(mut h, 6 + new_len / 16)
+        }
+        h.aot_nursery_meta[16] = suc.to_u32()
+    }
+    let dvf = h.aot_nursery_meta[10].to_u64()
+    let dvc = h.aot_nursery_meta[8].to_u64()
+    if dvc > dvf {
+        for i in dvf..dvc {
+            let dv_row = (h.aot_ndv_wvals[i] & 0x00FF_FFFFu64).to_u32()
+            let ab_w = h.aot_ndv_log[i * 2]
+            let ab_row = (ab_w & 0x00FF_FFFFu64).to_u32()
+            let packed = h.aot_ndv_log[i * 2 + 1]
+            let from = packed & 0xFFFF_FFFFu64
+            let vlen = packed >> 32u64
+            if h.objs.slots[ab_row].value.kind is .ArrayBuffer(brow) {
+                if h.objs.slots[dv_row].value.kind is .DataView(vrow) {
+                    h.views.rows[vrow].row = brow
+                    h.views.rows[vrow].from = from
+                    h.views.rows[vrow].len = vlen
+                }
+                if !h.objs.slots[dv_row].value.items.is_empty() {
+                    h.objs.slots[dv_row].value.items[0] = ab_w
+                }
+            }
+            h.young_objs.push(dv_row)
+        }
+        charge(mut h, (dvc - dvf) * 3)
+        h.aot_nursery_meta[10] = dvc.to_u32()
+    }
+    let u8f = h.aot_nursery_meta[13].to_u64()
+    let u8c = h.aot_nursery_meta[11].to_u64()
+    if u8c > u8f {
+        for i in u8f..u8c {
+            let sub_row = (h.aot_nu8_wvals[i] & 0x00FF_FFFFu64).to_u32()
+            let ab_w = h.aot_nu8_log[i * 2]
+            let ab_row = (ab_w & 0x00FF_FFFFu64).to_u32()
+            let packed = h.aot_nu8_log[i * 2 + 1]
+            let sub_from = packed & 0xFFFF_FFFFu64
+            let cnt = packed >> 32u64
+            if h.objs.slots[ab_row].value.kind is .ArrayBuffer(brow) {
+                if h.objs.slots[sub_row].value.kind is .TypedArray(vrow) {
+                    h.views.rows[vrow].row = brow
+                    h.views.rows[vrow].from = sub_from
+                    h.views.rows[vrow].len = cnt
+                }
+                if !h.objs.slots[sub_row].value.items.is_empty() {
+                    h.objs.slots[sub_row].value.items[0] = ab_w
+                }
+            }
+            h.young_objs.push(sub_row)
+        }
+        charge(mut h, (u8c - u8f) * 3)
+        h.aot_nursery_meta[13] = u8c.to_u32()
+    }
+    let saf = h.aot_nursery_meta[19].to_u64()
+    let sac = h.aot_nursery_meta[17].to_u64()
+    if sac > saf {
+        for i in saf..sac {
+            let row = (h.aot_nsarr_wvals[i] & 0x00FF_FFFFu64).to_u32()
+            let new_len = h.aot_arr_lens[row].to_u64()
+            if new_len < h.objs.slots[row].value.items.len() {
+                h.objs.slots[row].value.items.truncate(new_len)
+            }
+            h.young_objs.push(row)
+            charge(mut h, 3 + new_len)
+        }
+        h.aot_nursery_meta[19] = sac.to_u32()
+    }
+    let cf = h.aot_nursery_meta[22].to_u64()
+    let cc = h.aot_nursery_meta[20].to_u64()
+    if cc > cf {
+        for i in cf..cc {
+            let fn_row = (h.aot_nclos_wvals[i] & 0x00FF_FFFFu64).to_u32()
+            let crow = h.aot_nclos_meta[i * 2]
+            let coff = h.aot_nclos_meta[i * 2 + 1].to_u64()
+            let pid = h.aot_nclos_log[i * 2]
+            let ncells = h.aot_nclos_log[i * 2 + 1].to_u64()
+            h.closures.rows[crow].proto = pid
+            h.closures.rows[crow].cells.clear()
+            for j in 0..ncells {
+                if wval_to_value(h.aot_closure_cells[coff + j]) is .Cell(cid) {
+                    h.closures.rows[crow].cells.push(cid)
+                }
+            }
+            h.young_objs.push(fn_row)
+        }
+        charge(mut h, (cc - cf) * 4)
+        h.aot_nursery_meta[22] = cc.to_u32()
+    }
+    let bf = h.aot_nursery_meta[25].to_u64()
+    let bc = h.aot_nursery_meta[23].to_u64()
+    if bc > bf {
+        for i in bf..bc {
+            let row = (h.aot_nbig_wvals[i] & 0x00FF_FFFFu64).to_u32()
+            h.bigs.slots[row].value.n = std.bigint.BigInt.from_u64(h.aot_big_u64s[row])
+            h.young_bigs.push(row)
+        }
+        charge(mut h, (bc - bf) * 2)
+        h.aot_nursery_meta[25] = bc.to_u32()
+    }
+    let dn = h.aot_nursery_meta[7].to_u64()
+    if dn > 0 {
+        for i in 0..dn {
+            let row = h.aot_shape_dirty[i]
+            h.objs.slots[row].value.shape = h.aot_obj_shapes[row]
+        }
+        charge(mut h, dn)
+        h.aot_nursery_meta[7] = 0u32
+    }
+    drain_aot_rem_cells(mut h)
+}
+
+/// drain_aot_rem_cells moves old cell rows logged by Wasm `SetCell` into `Heap.rem_cells` before GC.
+@inline
+priv fn drain_aot_rem_cells(mut h: Heap) {
+    if !h.aot_fast || h.aot_rem_cells.is_empty() { return }
+    let n = h.aot_rem_cells[0].to_u64()
+    if n == 0 { return }
+    let lim = std.num.min(n, h.aot_rem_cells.len() - 1)
+    for i in 0..lim {
+        let row = h.aot_rem_cells[i + 1]
+        if row.to_u64() < h.cells.slots.len() && h.cells.slots[row].gen & 1 == 1 {
+            let gc = h.cells.slots[row].gc
+            if gc & (GC_OLD | GC_REM) == GC_OLD {
+                h.cells.slots[row].gc = gc | GC_REM
+                h.rem_cells.push(row)
+            }
+        }
+    }
+    h.aot_rem_cells[0] = 0u32
+}
+
+/// aot_invalidate_obj_slots clears the cached `slots` base pointer for `row` after a backing-buffer reallocation or free.
+@inline(always)
+priv fn aot_invalidate_obj_slots(mut h: Heap, row: u32) {
+    if h.aot_fast && row.to_u64() < h.aot_obj_slots_ptrs.len() {
+        h.aot_obj_slots_ptrs[row] = 0u32
+        h.aot_obj_meta[row] = 0u64
+    }
+}
+
+/// aot_clear_obj_wr disables Wasm fast-path writes on `row` (for prototypes and frozen objects).
+@inline(always)
+priv fn aot_clear_obj_wr(mut h: Heap, row: u32) {
+    if h.aot_fast && row.to_u64() < h.aot_obj_wr.len() { h.aot_obj_wr[row] = 0u8 }
+}
+
+/// obj_item reads dense element `i` of object slot `row` as a [[Value]].
+@inline(always)
+priv fn obj_item(h: Heap, row: u32, i: u64) -> Value { wval_to_value(h.objs.slots[row].value.items[i]) }
+
+/// obj_set_item stores `v` into dense element `i` of object slot `row`.
+@inline(always)
+priv fn obj_set_item(mut h: Heap, row: u32, i: u64, v: Value) {
+    h.objs.slots[row].value.items[i] = value_to_wval(v)
+}
+
+/// aot_invalidate_arr_ptr clears the cached `items` base pointer for `row` after reallocation, swap, or free.
+@inline(always)
+priv fn aot_invalidate_arr_ptr(mut h: Heap, row: u32) {
+    if h.aot_fast && row.to_u64() < h.aot_arr_ptrs.len() { h.aot_arr_ptrs[row] = 0u32 }
+}
+
+/// aot_set_obj_call records compiled non-constructor `(crow, slot)` for function object `row`.
+@inline(always)
+priv fn aot_set_obj_call(mut h: Heap, row: u32, crow: u32, slot: u32) {
+    if h.aot_fast && row.to_u64() < h.aot_obj_call.len() {
+        h.aot_obj_call[row] = (crow.to_u64() << 32u64) | (slot + 1u32).to_u64()
+    }
+}
+
+/// aot_sync_arr_len updates `Heap.aot_arr_lens[row]` when a dense `Kind.Array`'s length or kind changes.
+@inline(always)
+priv fn aot_sync_arr_len(mut h: Heap, row: u32) {
+    if h.aot_fast && row.to_u64() < h.aot_arr_lens.len() {
+        if h.objs.slots[row].value.kind is .Array {
+            h.aot_arr_lens[row] = h.objs.slots[row].value.items.len().to_u32()
+        } else {
+            h.aot_arr_lens[row] = 0xFFFF_FFFFu32
+            h.aot_arr_ptrs[row] = 0u32
+        }
+    }
+}
+
+/// sync_aot_str_new updates `Heap.aot_str_lens[row]` and `aot_str_atoms[row]` when a string slot is allocated.
+@inline
+priv fn sync_aot_str_new(mut h: Heap, row: u32, len: u32, atom_bits: u64) {
+    if !h.aot_fast { return }
+    let idx = row.to_u64()
+    if idx >= h.aot_str_lens.len() {
+        let want = std.num.max(idx + 1, h.aot_str_lens.len() * 2 + 256)
+        let extra = want - h.aot_str_lens.len()
+        h.aot_str_lens.reserve(extra)
+        h.aot_str_atoms.reserve(extra)
+        for _ in 0..extra {
+            h.aot_str_lens.push(0u32)
+            h.aot_str_atoms.push(0u64)
+        }
+        h.aot_ptrs_dirty = true
+    }
+    h.aot_str_lens[idx] = len
+    h.aot_str_atoms[idx] = atom_bits
+}
+
+/// sync_aot_str_atom records the interned atom key for string slot `row`.
+@inline
+priv fn sync_aot_str_atom(mut h: Heap, row: u32, atom_bits: u64) {
+    if h.aot_fast && row.to_u64() < h.aot_str_atoms.len() { h.aot_str_atoms[row] = atom_bits }
+}
+
+/// sync_aot_big_new records 64-bit unsigned BigInt metadata for fast Wasm `===` and `Map` lookup.
+@inline
+priv fn sync_aot_big_new(mut h: Heap, row: u32) {
+    if !h.aot_fast { return }
+    let idx = row.to_u64()
+    if idx >= h.aot_big_u64s.len() {
+        let want = std.num.max(idx + 1, h.aot_big_u64s.len() * 2 + 64)
+        let extra = want - h.aot_big_u64s.len()
+        h.aot_big_u64s.reserve(extra)
+        h.aot_big_is_u64.reserve(extra)
+        for _ in 0..extra {
+            h.aot_big_u64s.push(0u64)
+            h.aot_big_is_u64.push(0u8)
+        }
+        h.aot_ptrs_dirty = true
+    }
+    let x = h.bigs.slots[row].value.n
+    if x.bit_len() <= 64 && !x.is_neg() {
+        h.aot_big_u64s[idx] = x.to_u64_wrapping()
+        h.aot_big_is_u64[idx] = 1u8
+    } else {
+        h.aot_big_u64s[idx] = 0u64
+        h.aot_big_is_u64[idx] = 0u8
+    }
+}
+
+/// aot_invalidate_map_row clears `aot_map_info` for `mrow` whenever `MapData.aot_dirty` is set.
+@inline
+priv fn aot_invalidate_map_row(mut h: Heap, mrow: u32) {
+    if !h.aot_fast { return }
+    if h.maps.rows[mrow].aot_dirty {
+        h.maps.rows[mrow].aot_dirty = false
+        let base = mrow.to_u64() * 4
+        if base + 3 < h.aot_map_info.len() {
+            h.aot_map_info[base] = 0u32
+            h.aot_map_info[base + 3] = 0u32
+        }
+    }
+}
+
+/// aot_clear_map_row unconditionally clears `aot_map_info` for freed `mrow`.
+@inline
+priv fn aot_clear_map_row(mut h: Heap, mrow: u32) {
+    if !h.aot_fast { return }
+    let base = mrow.to_u64() * 4
+    if base + 3 < h.aot_map_info.len() {
+        h.aot_map_info[base] = 0u32
+        h.aot_map_info[base + 3] = 0u32
+    }
+}
+
+/// sync_aot_obj_new initializes flat AOT shape/slot-ptr/wr/arr/mrow/u8 entries for newly allocated object slot `row`.
+@inline
+priv fn sync_aot_obj_new(mut h: Heap, row: u32, shape: u32, kind: Kind) {
+    if !h.aot_fast { return }
+    let idx = row.to_u64()
+    if idx >= h.aot_obj_shapes.len() {
+        let want = std.num.max(idx + 1, h.aot_obj_shapes.len() * 2 + 256)
+        let extra = want - h.aot_obj_shapes.len()
+        h.aot_obj_shapes.reserve(extra)
+        h.aot_obj_slots_ptrs.reserve(extra)
+        h.aot_obj_meta.reserve(extra)
+        h.aot_obj_wr.reserve(extra)
+        h.aot_arr_lens.reserve(extra)
+        h.aot_arr_ptrs.reserve(extra)
+        h.aot_obj_call.reserve(extra)
+        h.aot_ctor_meta.reserve(extra * 2)
+        h.aot_obj_mrow.reserve(extra)
+        h.aot_u8_ptrs.reserve(extra)
+        h.aot_u8_lens.reserve(extra)
+        h.aot_dv_ptrs.reserve(extra)
+        h.aot_dv_lens.reserve(extra)
+        h.aot_typed_bufs.reserve(extra)
+        h.aot_typed_boffs.reserve(extra)
+        h.aot_typed_blens.reserve(extra)
+        h.aot_buf_ptrs.reserve(extra)
+        h.aot_buf_lens.reserve(extra)
+        for _ in 0..extra {
+            h.aot_obj_shapes.push(0u32)
+            h.aot_obj_slots_ptrs.push(0u32)
+            h.aot_obj_meta.push(0u64)
+            h.aot_obj_wr.push(0u8)
+            h.aot_arr_lens.push(0xFFFF_FFFFu32)
+            h.aot_arr_ptrs.push(0u32)
+            h.aot_obj_call.push(0u64)
+            h.aot_ctor_meta.push(0u64)
+            h.aot_ctor_meta.push(0u64)
+            h.aot_obj_mrow.push(0u32)
+            h.aot_u8_ptrs.push(0u32)
+            h.aot_u8_lens.push(0xFFFF_FFFFu32)
+            h.aot_dv_ptrs.push(0u32)
+            h.aot_dv_lens.push(0u32)
+            h.aot_typed_bufs.push(0u64)
+            h.aot_typed_boffs.push(0xFFFF_FFFFu32)
+            h.aot_typed_blens.push(0xFFFF_FFFFu32)
+            h.aot_buf_ptrs.push(0u32)
+            h.aot_buf_lens.push(0xFFFF_FFFFu32)
+        }
+        h.aot_ptrs_dirty = true
+    }
+    h.aot_obj_shapes[idx] = shape
+    h.aot_obj_slots_ptrs[idx] = 0u32
+    h.aot_obj_meta[idx] = 0u64
+    h.aot_obj_wr[idx] = 1u8
+    h.aot_arr_lens[idx] = if kind is .Array { 0u32 } else { 0xFFFF_FFFFu32 }
+    h.aot_arr_ptrs[idx] = 0u32
+    h.aot_obj_call[idx] = 0u64
+    h.aot_ctor_meta[idx * 2] = 0u64
+    h.aot_ctor_meta[idx * 2 + 1] = 0u64
+    h.aot_obj_mrow[idx] = match kind {
+        .Map(mr) => 0x4000_0000u32 | mr
+        .Set(mr) => 0x8000_0000u32 | mr
+        _ => 0u32
+    }
+    h.aot_u8_ptrs[idx] = 0u32
+    h.aot_u8_lens[idx] = 0xFFFF_FFFFu32
+    h.aot_dv_ptrs[idx] = 0u32
+    h.aot_dv_lens[idx] = 0u32
+    h.aot_typed_bufs[idx] = 0u64
+    h.aot_typed_boffs[idx] = 0xFFFF_FFFFu32
+    h.aot_typed_blens[idx] = 0xFFFF_FFFFu32
+    h.aot_buf_ptrs[idx] = 0u32
+    h.aot_buf_lens[idx] = 0xFFFF_FFFFu32
+}
+
+/// sync_aot_obj_shape updates `Heap.aot_obj_shapes[row]` when an object's shape transitions.
+@inline
+priv fn sync_aot_obj_shape(mut h: Heap, row: u32, shape: u32) {
+    if !h.aot_fast { return }
+    let idx = row.to_u64()
+    if idx < h.aot_obj_shapes.len() {
+        h.aot_obj_shapes[idx] = shape
+        let sptr = h.aot_obj_slots_ptrs[idx]
+        h.aot_obj_meta[idx] = if sptr != 0u32 { (sptr.to_u64() << 32u64) | shape.to_u64() } else { 0u64 }
+    }
+}
+
+/// add_closure allocates a closure row in `h.closures` and mirrors all captured cells into packed `Heap.aot_closure_cells`.
+@inline
+priv fn add_closure(mut h: Heap, proto: u32, move cells: Vec<CellId>, home: Option<ObjId>) -> u32 {
+    let row = h.closures.add(Closure { proto, cells: move cells, home })
+    if h.aot_fast {
+        let idx = row.to_u64()
+        if idx >= h.aot_closure_offs.len() {
+            let want = std.num.max(idx + 1, h.aot_closure_offs.len() * 2 + 64)
+            let extra = want - h.aot_closure_offs.len()
+            h.aot_closure_offs.reserve(extra)
+            h.aot_closure_lens.reserve(extra)
+            for _ in 0..extra {
+                h.aot_closure_offs.push(0u32)
+                h.aot_closure_lens.push(0u32)
+            }
+            h.aot_ptrs_dirty = true
+        }
+        let n = h.closures.rows[row].cells.len()
+        if n == 0 {
+            h.aot_closure_offs[idx] = 0u32
+            h.aot_closure_lens[idx] = 0u32
+        } else {
+            let off = h.aot_closure_cells.len().to_u32()
+            let old_cap = h.aot_closure_cells.cap()
+            if h.aot_closure_cells.len() + n > old_cap {
+                h.aot_closure_cells.reserve(std.num.max(n, old_cap + 128))
+            }
+            for ci in 0..n {
+                h.aot_closure_cells.push(value_to_wval(.Cell(h.closures.rows[row].cells[ci])))
+            }
+            if h.aot_closure_cells.cap() != old_cap { h.aot_ptrs_dirty = true }
+            h.aot_closure_offs[idx] = off
+            h.aot_closure_lens[idx] = n.to_u32()
+        }
+    }
+    row
+}
+
+/// compact_aot_closures rebuilds packed `aot_closure_cells/offs/lens` from live closures after major GC.
+priv fn compact_aot_closures(mut h: Heap) {
+    if !h.aot_fast { return }
+    let nclos = std.num.max(h.closures.rows.len(), 64)
+    let offs: Vec<u32> = Vec.filled(nclos, 0u32)
+    let lens: Vec<u32> = Vec.filled(nclos, 0u32)
+    let packed: Vec<u64> = []
+    for i in 0..h.closures.rows.len() {
+        let n = h.closures.rows[i].cells.len()
+        if n > 0 {
+            offs[i] = packed.len().to_u32()
+            lens[i] = n.to_u32()
+            for j in 0..n { packed.push(value_to_wval(.Cell(h.closures.rows[i].cells[j]))) }
+        }
+    }
+    if packed.is_empty() { packed.push(WVAL_UNDEFINED) }
+    h.aot_closure_cells = move packed
+    h.aot_closure_offs = move offs
+    h.aot_closure_lens = move lens
+    h.aot_ptrs_dirty = true
+}
+
 /// add_cell allocates a captured variable cell in the young generation.
 @inline
 priv fn add_cell(mut h: Heap, v: Value) -> CellId {
-    let id = h.cells.add(v)
+    let id = h.cells.add(0u8)
+    let idx = id.slot.to_u64()
+    if idx >= h.cell_vals.len() {
+        let want = std.num.max(idx + 1, h.cell_vals.len() * 2 + 64)
+        let extra = want - h.cell_vals.len()
+        h.cell_vals.reserve(extra)
+        h.cell_young.reserve(extra)
+        for _ in 0..extra {
+            h.cell_vals.push(WVAL_UNDEFINED)
+            h.cell_young.push(0u8)
+        }
+        if h.aot_fast { h.aot_ptrs_dirty = true }
+    }
+    h.cell_vals[idx] = value_to_wval(v)
+    h.cell_young[idx] = 1u8
     h.young_cells.push(id.slot)
     id
 }
@@ -404,6 +1047,7 @@ priv fn add_cell(mut h: Heap, v: Value) -> CellId {
 priv fn add_big_slot(mut h: Heap, move n: std.bigint.BigInt) -> BigId {
     let id = h.bigs.add(Big { n: move n })
     h.young_bigs.push(id.slot)
+    sync_aot_big_new(mut h, id.slot)
     id
 }
 
@@ -411,7 +1055,35 @@ priv fn add_big_slot(mut h: Heap, move n: std.bigint.BigInt) -> BigId {
 priv fn add_old_big(mut h: Heap, move n: std.bigint.BigInt) -> BigId {
     let id = h.bigs.add(Big { n: move n })
     h.bigs.slots[id.slot].gc = GC_OLD
+    sync_aot_big_new(mut h, id.slot)
     id
+}
+
+/// reserve_aot_bigs ensures `h.bigs.slots` and flat `aot_big_*` tables can hold `extra` additional nursery BigInts.
+priv fn reserve_aot_bigs(mut h: Heap, extra: u64) {
+    let grow_slots = if extra > h.bigs.free.len() { extra - h.bigs.free.len() } else { 0 }
+    let need = h.bigs.slots.len() + grow_slots
+    if h.bigs.slots.cap() < need { h.bigs.slots.reserve(need - h.bigs.slots.len()) }
+    if h.aot_fast && need > h.aot_big_u64s.len() {
+        let want = std.num.max(need, h.aot_big_u64s.len() * 2 + 64)
+        let add = want - h.aot_big_u64s.len()
+        h.aot_big_u64s.reserve(add)
+        h.aot_big_is_u64.reserve(add)
+        for _ in 0..add {
+            h.aot_big_u64s.push(0u64)
+            h.aot_big_is_u64.push(0u8)
+        }
+        h.aot_ptrs_dirty = true
+    }
+}
+
+/// add_nursery_big allocates an uncharged, unqueued young `u64` BigInt slot for the pure-Wasm `nbig` nursery.
+priv fn add_nursery_big(mut h: Heap) -> (u32, BigId) {
+    let id = h.bigs.add(Big { n: std.bigint.BigInt.zero() })
+    let at = id.slot
+    h.aot_big_u64s[at] = 0u64
+    h.aot_big_is_u64[at] = 1u8
+    (at, id)
 }
 
 /// Counts an allocation of `n` slots.
@@ -519,6 +1191,7 @@ priv fn root_shape(mut h: Heap, proto: Option<ObjId>, kind: Kind) -> u32 {
     if h.objs.slots[at].value.flags & O_PROTO == 0 && h.objs.slots[at].gc & GC_OLD == 0 { h.extra_roots.push(p) }
     h.objs.slots[at].value.root = s
     h.objs.slots[at].value.flags |= O_PROTO
+    aot_clear_obj_wr(mut h, at)
     s
 }
 
@@ -545,6 +1218,7 @@ priv fn own_shape(mut h: Heap, at: u32) {
     let c = Shape { proto: h.shapes[s].proto, props: h.shapes[s].props.clone(), index: h.shapes[s].index.clone(), indexed: h.shapes[s].indexed, live: true, ..std.Default.default() }
     let to = add_shape(mut h, move c)
     h.objs.slots[at].value.shape = to
+    sync_aot_obj_shape(mut h, at, to)
 }
 
 /// Replaces an unshared shape by a copy under a new number, so no cache filled for the old matches.
@@ -557,12 +1231,19 @@ priv fn renumber_shape(mut h: Heap, at: u32) {
     // A cache may still name the old number, so it stays out of use until a collection clears them.
     h.retired.push(s)
     h.objs.slots[at].value.shape = to
+    sync_aot_obj_shape(mut h, at, to)
 }
 
 /// Notes that the keys of the object at `at` changed, if any cache could have relied on them.
 @inline(always)
 priv fn touch_proto(mut h: Heap, at: u32) {
-    if h.objs.slots[at].value.flags & O_PROTO != 0 { h.epoch += 1 }
+    if h.objs.slots[at].value.flags & O_PROTO != 0 {
+        h.epoch += 1
+        if h.aot_fast {
+            if h.aot_epoch.len() > 0 { h.aot_epoch[0] = h.epoch }
+            for i in 0..h.aot_ic_proto_shapes.len() { h.aot_ic_proto_shapes[i] = 0xFFFF_FFFFu32 }
+        }
+    }
 }
 
 // Objects.
@@ -585,12 +1266,150 @@ priv fn add_shaped(mut h: Heap, shape: u32, kind: Kind) -> ObjId {
         h.objs.slots[at].value.flags = O_EXTENSIBLE
         h.objs.slots[at].value.kind = kind
         h.young_objs.push(at)
+        sync_aot_obj_new(mut h, at, shape, kind)
         return ObjId.of(at, gen)
     }
     let at = h.objs.slots.len().to_u32()
     h.objs.slots.push(Slot<Obj> { gen: 1, gc: 0, value: Obj { shape, root: 0, flags: O_EXTENSIBLE, kept: false, kind, slots: [], items: [] } })
     h.young_objs.push(at)
+    sync_aot_obj_new(mut h, at, shape, kind)
     ObjId.of(at, 1)
+}
+
+/// reserve_aot_objs ensures `h.objs.slots` and all flat `aot_*` object tables have room for `extra` fresh slots without per-object checks.
+priv fn reserve_aot_objs(mut h: Heap, extra: u64) {
+    let grow_slots = if extra > h.objs.free.len() { extra - h.objs.free.len() } else { 0 }
+    let need = h.objs.slots.len() + grow_slots
+    if h.objs.slots.cap() < need { h.objs.slots.reserve(need - h.objs.slots.len()) }
+    if h.aot_fast && need > h.aot_obj_shapes.len() {
+        let want = std.num.max(need, h.aot_obj_shapes.len() * 2 + 256)
+        let add = want - h.aot_obj_shapes.len()
+        h.aot_obj_shapes.reserve(add)
+        h.aot_obj_slots_ptrs.reserve(add)
+        h.aot_obj_meta.reserve(add)
+        h.aot_obj_wr.reserve(add)
+        h.aot_arr_lens.reserve(add)
+        h.aot_arr_ptrs.reserve(add)
+        h.aot_obj_call.reserve(add)
+        h.aot_ctor_meta.reserve(add * 2)
+        h.aot_obj_mrow.reserve(add)
+        h.aot_u8_ptrs.reserve(add)
+        h.aot_u8_lens.reserve(add)
+        h.aot_dv_ptrs.reserve(add)
+        h.aot_dv_lens.reserve(add)
+        h.aot_typed_bufs.reserve(add)
+        h.aot_typed_boffs.reserve(add)
+        h.aot_typed_blens.reserve(add)
+        h.aot_buf_ptrs.reserve(add)
+        h.aot_buf_lens.reserve(add)
+        for _ in 0..add {
+            h.aot_obj_shapes.push(0u32)
+            h.aot_obj_slots_ptrs.push(0u32)
+            h.aot_obj_meta.push(0u64)
+            h.aot_obj_wr.push(0u8)
+            h.aot_arr_lens.push(0xFFFF_FFFFu32)
+            h.aot_arr_ptrs.push(0u32)
+            h.aot_obj_call.push(0u64)
+            h.aot_ctor_meta.push(0u64)
+            h.aot_ctor_meta.push(0u64)
+            h.aot_obj_mrow.push(0u32)
+            h.aot_u8_ptrs.push(0u32)
+            h.aot_u8_lens.push(0xFFFF_FFFFu32)
+            h.aot_dv_ptrs.push(0u32)
+            h.aot_dv_lens.push(0u32)
+            h.aot_typed_bufs.push(0u64)
+            h.aot_typed_boffs.push(0xFFFF_FFFFu32)
+            h.aot_typed_blens.push(0xFFFF_FFFFu32)
+            h.aot_buf_ptrs.push(0u32)
+            h.aot_buf_lens.push(0xFFFF_FFFFu32)
+        }
+        h.aot_ptrs_dirty = true
+    }
+}
+
+/// sync_aot_obj_nursery_fast initializes only the non-default AOT mirror entries for a clean/fresh nursery slot `at`.
+@inline(always)
+priv fn sync_aot_obj_nursery_fast(mut h: Heap, at: u32, shape: u32, wr: u8, arr_len: u32) {
+    let idx = at.to_u64()
+    h.aot_obj_shapes[idx] = shape
+    h.aot_obj_wr[idx] = wr
+    h.aot_arr_lens[idx] = arr_len
+}
+
+/// add_nursery_plain allocates an uncharged, unqueued plain object with 8 pre-sized slots for the Wasm nursery.
+priv fn add_nursery_plain(mut h: Heap, shape: u32) -> (u32, ObjId) {
+    if h.objs.free.try_pop() is .Some(at) {
+        let gen = (h.objs.slots[at].gen + 1) & GEN_MASK
+        h.objs.slots[at].gen = gen
+        h.objs.slots[at].gc = 0
+        h.objs.slots[at].value.shape = shape
+        h.objs.slots[at].value.root = 0
+        h.objs.slots[at].value.flags = O_EXTENSIBLE
+        h.objs.slots[at].value.kind = .Plain
+        if h.objs.slots[at].value.slots.cap() < 8 { h.objs.slots[at].value.slots.reserve(8) }
+        h.objs.slots[at].value.slots.clear()
+        for _ in 0..8 { h.objs.slots[at].value.slots.push(WVAL_UNDEFINED) }
+        sync_aot_obj_nursery_fast(mut h, at, shape, 3u8, 0xFFFF_FFFFu32)
+        return (at, ObjId.of(at, gen))
+    }
+    let at = h.objs.slots.len().to_u32()
+    h.objs.slots.push(Slot<Obj> {
+        gen: 1, gc: 0
+        value: Obj { shape, root: 0, flags: O_EXTENSIBLE, kept: false, kind: .Plain, slots: Vec.filled(8, WVAL_UNDEFINED), items: [] }
+    })
+    sync_aot_obj_nursery_fast(mut h, at, shape, 3u8, 0xFFFF_FFFFu32)
+    (at, ObjId.of(at, 1))
+}
+
+/// add_nursery_array allocates an uncharged, unqueued empty dense Array for the Wasm nursery.
+priv fn add_nursery_array(mut h: Heap, shape: u32) -> (u32, ObjId) {
+    if h.objs.free.try_pop() is .Some(at) {
+        let gen = (h.objs.slots[at].gen + 1) & GEN_MASK
+        h.objs.slots[at].gen = gen
+        h.objs.slots[at].gc = 0
+        h.objs.slots[at].value.shape = shape
+        h.objs.slots[at].value.root = 0
+        h.objs.slots[at].value.flags = O_EXTENSIBLE
+        h.objs.slots[at].value.kind = .Array
+        sync_aot_obj_nursery_fast(mut h, at, shape, 1u8, 0u32)
+        return (at, ObjId.of(at, gen))
+    }
+    let at = h.objs.slots.len().to_u32()
+    h.objs.slots.push(Slot<Obj> {
+        gen: 1, gc: 0
+        value: Obj { shape, root: 0, flags: O_EXTENSIBLE, kept: false, kind: .Array, slots: [], items: [] }
+    })
+    sync_aot_obj_nursery_fast(mut h, at, shape, 1u8, 0u32)
+    (at, ObjId.of(at, 1))
+}
+
+/// add_nursery_obj allocates an uncharged, unqueued object of `kind` with `shape` and pre-filled `items` for Wasm nurseries.
+priv fn add_nursery_obj(mut h: Heap, shape: u32, kind: Kind, item_cap: u64) -> (u32, ObjId) {
+    let alen = if kind is .Array { 0u32 } else { 0xFFFF_FFFFu32 }
+    if h.objs.free.try_pop() is .Some(at) {
+        let gen = (h.objs.slots[at].gen + 1) & GEN_MASK
+        h.objs.slots[at].gen = gen
+        h.objs.slots[at].gc = 0
+        h.objs.slots[at].value.shape = shape
+        h.objs.slots[at].value.root = 0
+        h.objs.slots[at].value.flags = O_EXTENSIBLE
+        h.objs.slots[at].value.kind = kind
+        h.objs.slots[at].value.items.clear()
+        if item_cap > 0 {
+            if h.objs.slots[at].value.items.cap() < item_cap { h.objs.slots[at].value.items.reserve(item_cap) }
+            for _ in 0..item_cap { h.objs.slots[at].value.items.push(WVAL_UNDEFINED) }
+        }
+        sync_aot_obj_nursery_fast(mut h, at, shape, 1u8, alen)
+        return (at, ObjId.of(at, gen))
+    }
+    let at = h.objs.slots.len().to_u32()
+    let items: Vec<u64> = if item_cap > 0 { Vec.filled(item_cap, WVAL_UNDEFINED) } else { [] }
+    h.objs.slots.push(Slot<Obj> {
+        gen: 1, gc: 0
+        value: Obj { shape, root: 0, flags: O_EXTENSIBLE, kept: false, kind, slots: [], items: move items }
+    })
+    sync_aot_obj_nursery_fast(mut h, at, shape, 1u8, alen)
+    (at, ObjId.of(at, 1))
 }
 
 @inline(always) priv fn kind_of(h: Heap, id: ObjId) -> Kind { h.objs.get(id).kind }
@@ -603,25 +1422,36 @@ priv fn add_shaped(mut h: Heap, shape: u32, kind: Kind) -> ObjId {
 @inline(always)
 priv fn item(h: Heap, id: ObjId, i: u64) -> Value {
     let o = h.objs.get(id)
-    if i < o.items.len() { o.items[i] } else { .Undefined }
+    if i < o.items.len() { wval_to_value(o.items[i]) } else { .Undefined }
 }
 
 @inline(always) priv fn set_kind(mut h: Heap, id: ObjId, kind: Kind) {
     let at = h.objs.index(id)
     h.objs.slots[at].value.kind = kind
+    aot_sync_arr_len(mut h, at)
+    if h.aot_fast && at.to_u64() < h.aot_obj_mrow.len() {
+        h.aot_obj_mrow[at] = match kind {
+            .Map(mr) => 0x4000_0000u32 | mr
+            .Set(mr) => 0x8000_0000u32 | mr
+            _ => 0u32
+        }
+    }
 }
 
 @inline(always) priv fn set_item(mut h: Heap, id: ObjId, i: u64, v: Value) {
     let at = h.objs.index(id)
     wb_obj_val(mut h, at, v)
-    h.objs.slots[at].value.items[i] = v
+    h.objs.slots[at].value.items[i] = value_to_wval(v)
 }
 
 @inline(always) priv fn push_item(mut h: Heap, id: ObjId, v: Value) {
     let at = h.objs.index(id)
     wb_obj_val(mut h, at, v)
     charge_old_obj(mut h, at, 1)
-    h.objs.slots[at].value.items.push(v)
+    let old_cap = h.objs.slots[at].value.items.cap()
+    h.objs.slots[at].value.items.push(value_to_wval(v))
+    if h.objs.slots[at].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut h, at) }
+    aot_sync_arr_len(mut h, at)
 }
 
 priv fn set_items(mut h: Heap, id: ObjId, move items: Vec<Value>) {
@@ -632,7 +1462,40 @@ priv fn set_items(mut h: Heap, id: ObjId, move items: Vec<Value>) {
     charge(mut h, new_len / 4)
     wb_obj_row(mut h, at)
     if new_len > old_len { charge_old_obj(mut h, at, new_len - old_len) }
+    let packed: Vec<u64> = Vec.with_capacity(new_len)
+    for v in items { packed.push(value_to_wval(v)) }
+    h.objs.slots[at].value.items = move packed
+    aot_invalidate_arr_ptr(mut h, at)
+    aot_sync_arr_len(mut h, at)
+}
+
+priv fn set_items_raw(mut h: Heap, id: ObjId, move items: Vec<u64>) {
+    let at = h.objs.index(id)
+    let old_len = h.objs.slots[at].value.items.len()
+    let new_len = items.len()
+    charge(mut h, new_len / 4)
+    wb_obj_row(mut h, at)
+    if new_len > old_len { charge_old_obj(mut h, at, new_len - old_len) }
     h.objs.slots[at].value.items = move items
+    aot_invalidate_arr_ptr(mut h, at)
+    aot_sync_arr_len(mut h, at)
+}
+
+priv fn clone_items(h: Heap, id: ObjId) -> Vec<Value> {
+    let raw: [u64] = h.objs.get(id).items
+    let out: Vec<Value> = Vec.with_capacity(raw.len())
+    for w in raw { out.push(wval_to_value(w)) }
+    out
+}
+
+priv fn take_items_values(mut h: Heap, id: ObjId) -> Vec<Value> {
+    let at = h.objs.index(id)
+    let raw = std.mem.take(mut h.objs.slots[at].value.items)
+    aot_invalidate_arr_ptr(mut h, at)
+    aot_sync_arr_len(mut h, at)
+    let out: Vec<Value> = Vec.with_capacity(raw.len())
+    for w in raw { out.push(wval_to_value(w)) }
+    out
 }
 
 priv fn last_item(h: Heap, id: ObjId) -> Option<Value> {
@@ -643,6 +1506,7 @@ priv fn last_item(h: Heap, id: ObjId) -> Option<Value> {
 priv fn drop_item(mut h: Heap, id: ObjId) {
     let at = h.objs.index(id)
     let _ = h.objs.slots[at].value.items.try_pop()
+    aot_sync_arr_len(mut h, at)
 }
 
 /// Points `id` at another prototype.
@@ -652,12 +1516,15 @@ priv fn set_proto(mut h: Heap, id: ObjId, proto: Option<ObjId>) {
         let i = h.objs.index(p)
         if h.objs.slots[i].value.flags & O_PROTO == 0 && h.objs.slots[i].gc & GC_OLD == 0 { h.extra_roots.push(p) }
         h.objs.slots[i].value.flags |= O_PROTO
+        aot_clear_obj_wr(mut h, i)
     }
     touch_proto(mut h, at)
     let s = h.objs.slots[at].value.shape
     if h.shapes[s].props.is_empty() && h.shapes[s].shared {
         let kind = h.objs.slots[at].value.kind
-        h.objs.slots[at].value.shape = root_shape(mut h, proto, kind)
+        let rs = root_shape(mut h, proto, kind)
+        h.objs.slots[at].value.shape = rs
+        sync_aot_obj_shape(mut h, at, rs)
         return
     }
     own_shape(mut h, at)
@@ -680,9 +1547,23 @@ priv fn add_prop(mut h: Heap, id: ObjId, key: Key, v: Value, flags: Flags) {
         shape_push(mut h.shapes[s], key, flags)
     }
     touch_proto(mut h, at)
+    if h.aot_fast {
+        match h.objs.slots[at].value.kind {
+            .Function(_) => {
+                let cm = at.to_u64() * 2
+                if cm < h.aot_ctor_meta.len() { h.aot_ctor_meta[cm] = 0u64 }
+            }
+            .Native(.DataViewConstructor) => { if h.aot_ctor_globals.len() >= 2 { h.aot_ctor_globals[0] = 0u64 } }
+            .Native(.TypedConstructor) => { if h.aot_ctor_globals.len() >= 2 { h.aot_ctor_globals[1] = 0u64 } }
+            _ => {}
+        }
+    }
     wb_obj_val(mut h, at, v)
     charge_old_obj(mut h, at, 1)
-    h.objs.slots[at].value.slots.push(v)
+    let cur_shape = h.objs.slots[at].value.shape
+    let slot_idx = h.shapes[cur_shape].props.len() - 1
+    obj_push_slot(mut h, at, slot_idx, value_to_wval(v))
+    sync_aot_obj_shape(mut h, at, cur_shape)
 }
 
 /// Changes the flags of the property in slot `i`.
@@ -702,9 +1583,20 @@ priv fn remove_prop(mut h: Heap, id: ObjId, i: u32) {
     own_shape(mut h, at)
     renumber_shape(mut h, at)
     touch_proto(mut h, at)
+    if h.aot_fast {
+        match h.objs.slots[at].value.kind {
+            .Function(_) => {
+                let cm = at.to_u64() * 2
+                if cm < h.aot_ctor_meta.len() { h.aot_ctor_meta[cm] = 0u64 }
+            }
+            .Native(.DataViewConstructor) => { if h.aot_ctor_globals.len() >= 2 { h.aot_ctor_globals[0] = 0u64 } }
+            .Native(.TypedConstructor) => { if h.aot_ctor_globals.len() >= 2 { h.aot_ctor_globals[1] = 0u64 } }
+            _ => {}
+        }
+    }
     let s = h.objs.slots[at].value.shape
     h.shapes[s].props[i].key = KEY_GONE
-    h.objs.slots[at].value.slots[i] = .Undefined
+    h.objs.slots[at].value.slots[i] = WVAL_UNDEFINED
     h.shapes[s].gone += 1
     let n = h.shapes[s].props.len()
     if n <= SCAN_MAX || h.shapes[s].gone.to_u64() * 2 > n { squeeze(mut h, at, 0xffff_ffff) }
@@ -729,11 +1621,14 @@ priv fn squeeze(mut h: Heap, at: u32, from: u32) {
         if key == KEY_GONE { continue }
         if key_index(key) is .Some(k) { if k >= from { continue } }
         h.shapes[s].props[kept] = h.shapes[s].props[i]
-        h.objs.slots[at].value.slots[kept] = h.objs.slots[at].value.slots[i]
+        let sv = h.objs.slots[at].value.slots[i]
+        h.objs.slots[at].value.slots[kept] = sv
         kept += 1
     }
     h.shapes[s].gone = 0
     h.shapes[s].props.truncate(kept)
     h.objs.slots[at].value.slots.truncate(kept)
+    if h.aot_fast && at.to_u64() < h.aot_obj_wr.len() && h.aot_obj_wr[at] == 3u8 { h.aot_obj_wr[at] = 1u8 }
+    aot_invalidate_obj_slots(mut h, at)
     shape_reindex(mut h.shapes[s])
 }

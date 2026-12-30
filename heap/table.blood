@@ -18,6 +18,10 @@ priv struct MapData {
     entries: Vec<Entry>
     /// Positions in `entries` plus one, by hash.
     table: Vec<u32>
+    /// aot_entries mirrors `(id.bits, id.kind, wval(value))` per entry (3 `u64`s each) for pure-Wasm Map/Set reads.
+    aot_entries: Vec<u64>
+    /// aot_dirty signals that `table` or `aot_entries` reallocated and `Heap.aot_map_info` must be invalidated.
+    aot_dirty: bool
     live: u64
     /// Iterators part way through. While there are any, a removed entry keeps its place, so that they
     /// keep theirs.
@@ -27,7 +31,7 @@ priv struct MapData {
 }
 
 impl std.Default for MapData {
-    fn default() -> Self { MapData { entries: [], table: [], live: 0, open: 0, gc: 0 } }
+    fn default() -> Self { MapData { entries: [], table: [], aot_entries: [], aot_dirty: false, live: 0, open: 0, gc: 0 } }
 }
 
 /// bigint_ident returns a compact 64-bit [[Ident]] for small `BigInt`s, falling back to interned decimal text for wider values.
@@ -84,6 +88,7 @@ priv fn lookup_ident(mut h: Heap, v: Value) -> Option<Ident> {
             if e == 0 { return .None }
             let a = StrId { slot: entry_slot(e), gen: h.strs.slots[entry_slot(e)].gen }
             h.strs.slots[s.slot].value.atom = .Some(a)
+            sync_aot_str_atom(mut h, s.slot, name_key(a).bits)
             .Some(Ident { kind: 4, bits: name_key(a).bits })
         }
         .BigInt(b) => {
@@ -130,6 +135,7 @@ priv fn map_put(mut m: MapData, i: Ident, key: Value, value: Value) {
             let e = m.table[at].to_u64() - 1
             if ident_eq(m.entries[e].id, i) {
                 m.entries[e].value = value
+                if e * 3 + 2 < m.aot_entries.len() { m.aot_entries[e * 3 + 2] = value_to_wval(value) }
                 return
             }
             at = (at + 1) & mask
@@ -139,6 +145,16 @@ priv fn map_put(mut m: MapData, i: Ident, key: Value, value: Value) {
         if (m.live + 1) * 2 <= m.table.len() && (m.open != 0 || m.entries.len() < m.table.len()) {
             let idx = m.entries.len()
             m.entries.push(Entry { id: i, key, value, live: true })
+            let old_cap = m.aot_entries.cap()
+            if m.aot_entries.len() == idx * 3 {
+                m.aot_entries.push(i.bits)
+                m.aot_entries.push(i.kind.to_u64())
+                m.aot_entries.push(value_to_wval(value))
+                if m.aot_entries.cap() != old_cap { m.aot_dirty = true }
+            } else {
+                m.aot_dirty = true
+            }
+            if m.live == 0 { m.aot_dirty = true }
             m.live += 1
             m.table[at] = idx.to_u32() + 1
             return
@@ -148,6 +164,10 @@ priv fn map_put(mut m: MapData, i: Ident, key: Value, value: Value) {
     // Grow or compact before appending the new entry.
     map_grow(mut m)
     m.entries.push(Entry { id: i, key, value, live: true })
+    m.aot_entries.push(i.bits)
+    m.aot_entries.push(i.kind.to_u64())
+    m.aot_entries.push(value_to_wval(value))
+    m.aot_dirty = true
     m.live += 1
     map_place(mut m, m.entries.len() - 1)
 }
@@ -161,16 +181,21 @@ priv fn map_place(mut m: MapData, e: u64) {
     m.table[at] = e.to_u32() + 1
 }
 
-/// map_grow rebuilds `m.table` for live entries, compacting dead `entries` when no iterator is open.
+/// map_grow rebuilds `m.table` and `m.aot_entries` for live entries, compacting dead `entries` when no iterator is open.
 @inline(never)
 priv fn map_grow(mut m: MapData) {
     if m.open == 0 && m.live < m.entries.len() { m.entries.retain { e => e.live } }
     let size: u64 = 8
     while size < (m.live + 1) * 4 { size *= 2 }
     m.table = Vec.filled(size, 0)
+    m.aot_entries = Vec.with_capacity(std.num.max(m.entries.len() * 3 + 3, 24))
     for e in 0..m.entries.len() {
+        m.aot_entries.push(m.entries[e].id.bits)
+        m.aot_entries.push(m.entries[e].id.kind.to_u64())
+        m.aot_entries.push(value_to_wval(m.entries[e].value))
         if m.entries[e].live { map_place(mut m, e) }
     }
+    m.aot_dirty = true
 }
 
 /// map_remove removes the entry for `i` using backward-shift deletion so zero tombstones accumulate.
@@ -200,6 +225,11 @@ priv fn map_remove(mut m: MapData, i: Ident) -> bool {
     m.live -= 1
     if m.open == 0 && found_e + 1 == m.entries.len() {
         let _ = m.entries.try_pop()
+        if m.aot_entries.len() == (found_e + 1) * 3 {
+            let _ = m.aot_entries.try_pop()
+            let _ = m.aot_entries.try_pop()
+            let _ = m.aot_entries.try_pop()
+        }
     }
 
     // Close the gap in `m.table` by shifting subsequent displaced entries backward toward their home slots.
@@ -232,6 +262,8 @@ priv fn map_clear(mut m: MapData) {
         }
     }
     m.table = []
+    m.aot_entries.clear()
+    m.aot_dirty = true
     m.live = 0
     if !m.entries.is_empty() { map_grow(mut m) }
 }

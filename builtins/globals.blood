@@ -463,7 +463,7 @@ priv const SHOWN_GAP: u32 = 100
 priv fn show_object(mut vm: Vm, code: Code, mut out: str, o: ObjId, seen: Vec<ObjId>) {
     match kind_of(vm.heap, o) {
         .Array => {
-            let items = vm.heap.objs.get(o).items.clone()
+            let items = clone_items(vm.heap, o)
             out.push("[")
             for i in 0..items.len() {
                 if i > 0 { out.push(",") }

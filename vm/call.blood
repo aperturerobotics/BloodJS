@@ -228,9 +228,9 @@ priv fn unwrap_bound(mut vm: Vm, code: Code, argc: u64, target: Option<Value>) -
     if callee is .Object(f) && kind_of(vm.heap, f) is .Bound {
         let row = vm.heap.objs.index(f)
         if vm.heap.objs.slots[row].value.items.len() == 2 {
-            let inner = vm.heap.objs.slots[row].value.items[0]
+            let inner = obj_item(vm.heap, row, 0)
             if !(inner is .Object(next) && kind_of(vm.heap, next) is .Bound) {
-                let bound_this = vm.heap.objs.slots[row].value.items[1]
+                let bound_this = obj_item(vm.heap, row, 1)
                 spend(mut vm.heap, (argc + 2) / 16)
                 tick(mut vm, code)?
                 if target is .None { vm.stack[at + 1] = bound_this }
@@ -260,7 +260,7 @@ priv fn unwrap_bound(mut vm: Vm, code: Code, argc: u64, target: Option<Value>) -
     vm.stack.push(this)
     for i in 0..chain.len() {
         let row = vm.heap.objs.index(chain[chain.len() - 1 - i])
-        for k in 2..vm.heap.objs.slots[row].value.items.len() { vm.stack.push(vm.heap.objs.slots[row].value.items[k]) }
+        for k in 2..vm.heap.objs.slots[row].value.items.len() { vm.stack.push(obj_item(vm.heap, row, k)) }
     }
     vm.stack.append_copy(rest)
     to
@@ -542,12 +542,14 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
         .MapClearAll => {
             if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Map(row) {
                 map_clear(mut vm.heap.maps.rows[row])
+                aot_invalidate_map_row(mut vm.heap, row)
                 return .Some(.Undefined)
             }
         }
         .SetClear => {
             if vm.stack[base - 1] is .Object(o) && kind_of(vm.heap, o) is .Set(row) {
                 map_clear(mut vm.heap.maps.rows[row])
+                aot_invalidate_map_row(mut vm.heap, row)
                 return .Some(.Undefined)
             }
         }
@@ -600,7 +602,10 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
                         let v = vm.stack[base]
                         wb_obj_val(mut vm.heap, row, v)
                         charge_old_obj(mut vm.heap, row, 1)
-                        vm.heap.objs.slots[row].value.items.push(v)
+                        let old_cap = vm.heap.objs.slots[row].value.items.cap()
+                        vm.heap.objs.slots[row].value.items.push(value_to_wval(v))
+                        if vm.heap.objs.slots[row].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut vm.heap, row) }
+                        aot_sync_arr_len(mut vm.heap, row)
                         return .Some(.Num((len + 1).to_f64()))
                     }
                 }
@@ -612,9 +617,10 @@ priv fn try_fast_native(mut vm: Vm, n: Native, base: u64, argc: u64) -> Option<V
                 let len = vm.heap.objs.slots[row].value.items.len()
                 if len > 0 && vm.heap.objs.slots[row].value.kind is .Array && is_open(vm, o) {
                     let last = vm.heap.objs.slots[row].value.items[len - 1]
-                    if !(last is .Hole) {
+                    if last != WVAL_HOLE {
                         let _ = vm.heap.objs.slots[row].value.items.try_pop()
-                        return .Some(last)
+                        aot_sync_arr_len(mut vm.heap, row)
+                        return .Some(wval_to_value(last))
                     }
                 }
             }
@@ -872,10 +878,11 @@ priv fn try_fast_object_keys(mut vm: Vm, base: u64, argc: u64) -> Option<Value> 
     for i in 0..count {
         let prop = vm.heap.shapes[shape].props[i]
         if is_name(prop.key) && has(prop.flags, ENUMERABLE) {
-            vm.heap.objs.slots[dst].value.items.push(.Str(key_str(prop.key)))
+            vm.heap.objs.slots[dst].value.items.push(value_to_wval(.Str(key_str(prop.key))))
             n += 1
         }
     }
+    aot_sync_arr_len(mut vm.heap, dst)
     charge(mut vm.heap, n)
     spend(mut vm.heap, count)
     .Some(.Object(out))
@@ -911,7 +918,7 @@ priv fn try_fast_array_slice(mut vm: Vm, base: u64, argc: u64) -> Option<Value> 
     let cnt = end - from
     if !has_room(vm, cnt) || vm.heap.fuel <= (cnt / 2).to_i64() { return .None }
     for i in from..end {
-        if vm.heap.objs.slots[src].value.items[i] is .Hole { return .None }
+        if vm.heap.objs.slots[src].value.items[i] == WVAL_HOLE { return .None }
     }
     spend(mut vm.heap, cnt / 2)
     grow(mut vm.heap, cnt * 16)
@@ -925,6 +932,7 @@ priv fn try_fast_array_slice(mut vm: Vm, base: u64, argc: u64) -> Option<Value> 
         let x = vm.heap.objs.slots[src2].value.items[i]
         vm.heap.objs.slots[dst].value.items.push(x)
     }
+    aot_sync_arr_len(mut vm.heap, dst)
     .Some(.Object(out))
 }
 
@@ -1139,7 +1147,7 @@ priv fn try_exec_leaf(mut vm: Vm, code: Code, f: Value, argc: u32, a0: Value, a1
             .GetCell(slot) => {
                 if sp >= 2 || slot < nparams || slot - nparams >= ncaps { return .None }
                 let c = vm.heap.closures.rows[row].cells[slot - nparams]
-                let v: Value = vm.heap.cells.slots[vm.heap.cells.index(c)].value
+                let v: Value = cell_get(vm.heap, c)
                 if sp == 0 { s0 = v } else { s1 = v }
                 sp += 1
             }
@@ -1154,7 +1162,7 @@ priv fn try_exec_leaf(mut vm: Vm, code: Code, f: Value, argc: u32, a0: Value, a1
             .GetCellProp { slot, ic, .. } => {
                 if sp >= 2 || slot < nparams || slot - nparams >= ncaps { return .None }
                 let c = vm.heap.closures.rows[row].cells[slot - nparams]
-                let v: Value = vm.heap.cells.slots[vm.heap.cells.index(c)].value
+                let v: Value = cell_get(vm.heap, c)
                 let .Object(o) = v else { return .None }
                 let .Some(x) = ic_get(vm, o, ic) else { return .None }
                 if sp == 0 { s0 = x } else { s1 = x }
@@ -1305,6 +1313,8 @@ priv fn finish_js_call(
     }
 
     // Mark the entry boundary and execute until it returns or throws.
+    let prev_tramp = vm.aot_trampoline_ok
+    vm.aot_trampoline_ok = false
     vm.frames[floor].entry = true
     let r = try exec(mut vm, code, roots)
     if r is .Err(Fault.Throw(err)) {
@@ -1312,6 +1322,7 @@ priv fn finish_js_call(
         release(mut vm, roots)
         r = try run_thrown(mut vm, code, floor, depth + 1, roots, err)
     }
+    vm.aot_trampoline_ok = prev_tramp
 
     // Restore native depth and roots, then pop the call result or propagate the fault.
     vm.depth = depth
@@ -1341,8 +1352,12 @@ priv fn finish_call(mut vm: Vm, code: Code, floor: u64, argc: u64, target: Optio
 
     let entered = if target is .Some(t) { enter_new(mut vm, code, argc, t)? } else { enter_call(mut vm, code, argc)? }
     if entered == .Value { return }
+    let prev_tramp = vm.aot_trampoline_ok
+    vm.aot_trampoline_ok = false
     vm.frames[floor].entry = true
-    let _ = run(mut vm, code, floor, .None)?
+    let res = try run(mut vm, code, floor, .None)
+    vm.aot_trampoline_ok = prev_tramp
+    let _ = res?
 }
 
 // Constructing.
@@ -1434,7 +1449,7 @@ priv fn target_proto(mut vm: Vm, code: Code, target: Value, other: ObjId) -> Obj
     if vm.heap.objs.slots[row].value.flags & O_LAZY == 0 && vm.heap.objs.slots[row].value.kind is .Function(_) {
         let shape = vm.heap.objs.slots[row].value.shape
         if vm.heap.shapes[shape].props.len() > 2 && vm.heap.shapes[shape].props[2].key == K_PROTOTYPE && !has(vm.heap.shapes[shape].props[2].flags, ACCESSOR) {
-            let pv = vm.heap.objs.slots[row].value.slots[2]
+            let pv = obj_slot(vm.heap, row, 2)
             return if pv is .Object(p) { p } else { other }
         }
         if find_own_data(vm, t, K_PROTOTYPE) is .Some(pv) {
@@ -1488,7 +1503,7 @@ priv fn make_closure(mut vm: Vm, code: Code, proto: u32) -> ObjId {
             if kind_of(vm.heap, me) is .Function(row) { home = vm.heap.closures.rows[row].home }
         }
     }
-    let row = vm.heap.closures.add(Closure { proto, cells: move cells, home })
+    let row = add_closure(mut vm.heap, proto, move cells, home)
     let parent = if proto_is_generator(vm, code, proto) {
         if proto_is_async(vm, code, proto) { vm.realm.async_generator_function } else { vm.realm.generator_function }
     } else if proto_is_async(vm, code, proto) {
@@ -1513,7 +1528,7 @@ priv fn make_closure(mut vm: Vm, code: Code, proto: u32) -> ObjId {
 
 /// Creates a top-level dynamic closure for `proto` with prototype `parent` and no captured cells.
 priv fn make_dyn_closure(mut vm: Vm, proto: u32, parent: ObjId) -> ObjId {
-    let row = vm.heap.closures.add(Closure { proto, cells: [], home: .None })
+    let row = add_closure(mut vm.heap, proto, [], .None)
     let obj_kind: Kind = if proto.to_u64() < vm.aot_slots.len() && vm.aot_slots[proto] != 0u32 {
         .AotFunction { row, entry: vm.aot_slots[proto] }
     } else {
@@ -1559,10 +1574,10 @@ priv fn name_function(mut vm: Vm, code: Code, f: Value, k: Value) {
     let shape = vm.heap.objs.slots[at].value.shape
     if shape_find(vm.heap.shapes[shape], K_NAME) is .Some(i) {
         // A class may have a static member called `name` by now, which stays.
-        if vm.heap.objs.slots[at].value.slots[i] is .Str(old) {
+        if obj_slot(vm.heap, at, i.to_u64()) is .Str(old) {
             if name_key(old) == pname {
                 wb_obj_val(mut vm.heap, at, v)
-                vm.heap.objs.slots[at].value.slots[i] = v
+                obj_set_slot(mut vm.heap, at, i.to_u64(), v)
             }
         }
     }

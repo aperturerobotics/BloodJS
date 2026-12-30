@@ -832,3 +832,161 @@ run();
         std.test.assert_eq("unpacked BJS2 executes identically", res, .Returned("45090"))
     }
 }
+
+test "WVal round-trip and AOT nursery refill + minor GC recycling stay sound under normal and stress GC" {
+    // Verify NaN-boxed WVal encoding preserves every JS primitive and arena handle.
+    std.test.assert_eq("WVal Undefined", wval_to_value(value_to_wval(.Undefined)) is .Undefined, true)
+    std.test.assert_eq("WVal Null", wval_to_value(value_to_wval(.Null)) is .Null, true)
+    std.test.assert_eq("WVal Bool false", wval_to_value(value_to_wval(.Bool(false))) is .Bool(false), true)
+    std.test.assert_eq("WVal Bool true", wval_to_value(value_to_wval(.Bool(true))) is .Bool(true), true)
+    std.test.assert_eq("WVal Hole", wval_to_value(value_to_wval(.Hole)) is .Hole, true)
+    let num_val = wval_to_value(value_to_wval(.Num(42.5)))
+    std.test.assert_eq("WVal Num", num_val is .Num(x) && x == 42.5, true)
+    let nan_val = wval_to_value(value_to_wval(.Num(0.0 / 0.0)))
+    std.test.assert_eq("WVal canonical NaN", nan_val is .Num(x) && x.is_nan(), true)
+
+    let src = r#"
+globalThis.check = function(n) {
+    const out = [];
+    for (let i = 0; i < n; i++) {
+        const u = new Uint8Array(32);
+        const dv = new DataView(u.buffer);
+        dv.setUint32(0, i + 2048, true);
+        const b = BigInt(dv.getUint32(0, true));
+        out.push(Number(b));
+    }
+    return out[out.length - 1];
+};
+"#
+    let module = compile_ts(src, MAX_NESTING.to_u64() * 8192, false) catch { e => {
+        std.test.assert_eq("compile_ts failed: ${e.message}", true, false)
+        return
+    } }
+    let packed = pack_module(module)
+    for stress in [false, true] {
+        provide { Host.Null } {
+            let rt = AotRuntime.new(Limits { stress })
+            let _ = rt.run_packed(packed)
+            rt.init_aot_protos(16u64)
+            if !stress {
+                std.test.assert_eq("nurseries empty before initial refill", rt.aot_any_nursery_empty(), true)
+                let (f0, t0) = rt.aot_nobj_refill_begin(true)
+                std.test.assert_eq("nobj refill populated 8192 entries", (f0, t0), (0u32, 8192u32))
+                rt.aot_refill_narr_nursery(true)
+                rt.aot_refill_ndv_nursery(true)
+                rt.aot_refill_nu8_nursery(true)
+                let (f1, t1) = rt.aot_nsu8_refill_begin(true)
+                std.test.assert_eq("nsu8 refill populated 2048 entries", (f1, t1), (0u32, 2048u32))
+                let (f2, t2) = rt.aot_nsarr_refill_begin(true)
+                std.test.assert_eq("nsarr refill populated 1024 entries", (f2, t2), (0u32, 1024u32))
+                rt.aot_refill_nclos_nursery(true)
+                rt.aot_refill_nbig_nursery(true)
+                std.test.assert_eq("all 8 nurseries populated after coalesced refill", rt.aot_any_nursery_empty(), false)
+                rt.aot_gc_minor_before_refill(0u32, WVAL_UNDEFINED)
+                rt.aot_sync_nursery()
+            }
+            let .Some(rv) = rt.call_global("check", [.Num(20.0)]) else {
+                std.test.assert_eq("check returned value", true, false)
+                return
+            }
+            std.test.assert_eq("BigInt/DataView/Uint8Array loop matches", rt.unbox_f64(rv), 2067.0)
+        }
+    }
+}
+
+test "compile_to_hybrid_user_wasm compiles direct Wasm32 protos across literals, BigInt, DataView, closures, and try/catch" {
+    let src = r#"
+declare function host_send(data: Uint8Array): number;
+declare function host_recv(data: Uint8Array): void;
+
+class Packet {
+    tag: number = 7;
+    tick: bigint = 0n;
+    constructor(tick: bigint) { this.tick = tick; }
+    read(): number { return this.tag + Number(this.tick); }
+}
+
+function makeObj(flag: boolean, opt: number | undefined) {
+    try {
+        return {
+            nanVal: +(undefined as any),
+            a: flag ? 10 : 20,
+            b: opt ?? 30
+        };
+    } catch (_e) {
+        return { nanVal: 0, a: 0, b: 0 };
+    }
+}
+
+function runAll(baseTick: number, items: number[] | null): number {
+    let total = 0;
+    for (const v of items ?? []) total += v;
+    const mapped = (items ?? [1, 2, 3]).map((x) => x + 1).filter((x) => x > 2);
+    const m = new Map<bigint, number>();
+    for (const _k of m) total += 100;
+    const big = BigInt(baseTick) | (BigInt(0) << 32n);
+    m.set(big, mapped.length);
+    const pkt = new Packet(big);
+    const u = new Uint8Array(16);
+    const dv = new DataView(u.buffer);
+    dv.setUint32(0, baseTick, true);
+    const sub = u.subarray(0, 8);
+    const copy = sub.slice(0, 4);
+    const obj = makeObj(true, undefined);
+    let acc = 0;
+    const bump = (d: number) => { acc += d; return acc; };
+    bump(copy[0] + obj.a + obj.b + (m.get(big) ?? 0) + (Number.isNaN(obj.nanVal) ? 1 : 0));
+    return pkt.read() + acc + total + (items ? items.slice().length : 0);
+}
+
+export function event(size: number): Uint8Array {
+    const req = new Uint8Array(size);
+    host_recv(req);
+    const v = runAll(4096, null) + runAll(5000, [4, 5]);
+    const out = new Uint8Array(4);
+    new DataView(out.buffer).setUint32(0, v >>> 0, true);
+    host_send(out);
+    return out;
+}
+"#
+    let out = compile_to_hybrid_user_wasm(src, true, DirectWasmOptions {
+        import_module: .Some("host"), export_prefix: "app_"
+    }) catch { e => {
+        std.test.assert_eq("compile_to_hybrid_user_wasm failed: ${e.message}", true, false)
+        return
+    } }
+    std.test.assert_eq("wasm magic byte 0", out.bytes[0], 0x00u8)
+    std.test.assert_eq("wasm magic byte 1", out.bytes[1], 0x61u8)
+    std.test.assert_eq("wasm magic byte 2", out.bytes[2], 0x73u8)
+    std.test.assert_eq("wasm magic byte 3", out.bytes[3], 0x6Du8)
+    std.test.assert_eq("compiled direct Wasm32 protos", out.protos_count >= 7, true)
+    std.test.assert_eq("2 host imports", out.imports_count, 2)
+    std.test.assert_eq("1 reactor export", out.exports_count, 1)
+
+    // Verify exact interpreter semantics under Limits.stress on the same program.
+    let module = compile_ts(src, MAX_NESTING.to_u64() * 8192, true) catch { e => {
+        std.test.assert_eq("compile_ts failed: ${e.message}", true, false)
+        return
+    } }
+    let packed = pack_module(module)
+    provide { EchoBytesHost } {
+        let rt = AotRuntime.new(Limits { stress: true })
+        rt.define_bytes_fn("host_send", 1u8)
+        rt.define_bytes_fn("host_recv", 1u8)
+        let _ = rt.run_packed(packed)
+        let .Some(resp) = rt.call_global("event", [.Num(4.0)]) else {
+            std.test.assert_eq("event returned Uint8Array", true, false)
+            return
+        }
+        let .Some(bytes) = rt.read_bytes(resp) else {
+            std.test.assert_eq("read_bytes succeeded", true, false)
+            return
+        }
+        std.test.assert_eq("response is 4 bytes", bytes.len(), 4)
+        let got = bytes[0].to_u32() | (bytes[1].to_u32() << 8u32) | (bytes[2].to_u32() << 16u32) | (bytes[3].to_u32() << 24u32)
+        // runAll(4096, null): pkt=7+4096=4103, copy[0]=0, obj.a=10, obj.b=30, m.get=2, NaN=1 => acc=43, total=0, slice=0 => 4146
+        // runAll(5000, [4,5]): pkt=7+5000=5007, copy[0]=5000&255=136, obj.a=10, obj.b=30, m.get=2, NaN=1 => acc=179, total=9, slice=2 => 5197
+        // sum = 4146 + 5197 = 9343
+        std.test.assert_eq("event result matches exact JS semantics", got, 9343u32)
+    }
+}

@@ -17,10 +17,17 @@ priv const NO_GUARD: IterGuard = IterGuard { epoch: 0, values: 0, next: 0 }
 priv fn arrays_pristine(mut vm: Vm) -> bool {
     if vm.iter_guard.epoch != vm.heap.epoch { refresh_guard(mut vm) }
     let g = vm.iter_guard
-    if g.epoch == 0 { return false }
+    if g.epoch == 0 {
+        if vm.heap.aot_fast && vm.heap.aot_arr_iter_epoch.len() > 0 { vm.heap.aot_arr_iter_epoch[0] = 0u32 }
+        return false
+    }
     let a = vm.realm.array_values
     let b = vm.realm.iter_next
-    is_same_obj(slot_value(vm, vm.realm.array, g.values), a) && is_same_obj(slot_value(vm, vm.realm.array_iter, g.next), b)
+    let ok = is_same_obj(slot_value(vm, vm.realm.array, g.values), a) && is_same_obj(slot_value(vm, vm.realm.array_iter, g.next), b)
+    if vm.heap.aot_fast && vm.heap.aot_arr_iter_epoch.len() > 0 {
+        vm.heap.aot_arr_iter_epoch[0] = if ok { vm.heap.epoch } else { 0u32 }
+    }
+    ok
 }
 
 @inline
@@ -113,9 +120,9 @@ priv fn iter_next(mut vm: Vm, code: Code, at: u32) -> Option<Value> needs { Host
             let row = vm.heap.objs.index(o)
             let n = i.to_u64()
             if n < vm.heap.objs.slots[row].value.items.len() {
-                let v = vm.heap.objs.slots[row].value.items[n]
+                let w = vm.heap.objs.slots[row].value.items[n]
                 vm.stack[at + 1] = .Num(i + 1.0)
-                return .Some(if v is .Hole { get_index(mut vm, code, o, n)? } else { v })
+                return .Some(if w == WVAL_HOLE { get_index(mut vm, code, o, n)? } else { wval_to_value(w) })
             }
             if vm.heap.objs.slots[row].value.kind is .Sparse { .. } { return next_far(mut vm, code, at, o, i)? }
             vm.stack[at] = .Undefined
@@ -134,8 +141,8 @@ priv fn push_next(mut vm: Vm, code: Code, at: u32) -> bool needs { Host } fails 
             let n = i.to_u64()
             if n < vm.heap.objs.slots[row].value.items.len() {
                 vm.stack[at + 1] = .Num(i + 1.0)
-                let v = vm.heap.objs.slots[row].value.items[n]
-                push(mut vm, if v is .Hole { get_index(mut vm, code, o, n)? } else { v })
+                let w = vm.heap.objs.slots[row].value.items[n]
+                push(mut vm, if w == WVAL_HOLE { get_index(mut vm, code, o, n)? } else { wval_to_value(w) })
                 return true
             }
         }
@@ -225,10 +232,10 @@ priv fn step_array(mut vm: Vm, code: Code, it: ObjId, at: u32, mode: IterMode) -
     let .Object(o) = item(vm.heap, it, 0) else { return .None }
     let row = vm.heap.objs.index(o)
     if mode == .Values && at.to_u64() < vm.heap.objs.slots[row].value.items.len() && vm.heap.objs.slots[row].value.kind is .Array {
-        let v = vm.heap.objs.slots[row].value.items[at]
-        if !(v is .Hole) {
+        let w = vm.heap.objs.slots[row].value.items[at]
+        if w != WVAL_HOLE {
             set_kind(mut vm.heap, it, .ArrayIter { at: at + 1, mode })
-            return .Some(v)
+            return .Some(wval_to_value(w))
         }
     }
 
@@ -282,7 +289,7 @@ priv fn array_spread(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
         check_length(mut vm, code, vm.heap.objs.get(a).items.len() + vm.heap.objs.get(o).items.len())?
         take_room(mut vm, vm.heap.objs.get(o).items.len())?
         let items = vm.heap.objs.get(o).items.clone()
-        for x in items { push_item(mut vm.heap, a, if x is .Hole { .Undefined } else { x }) }
+        for w in items { push_item(mut vm.heap, a, if w == WVAL_HOLE { .Undefined } else { wval_to_value(w) }) }
         let _ = pop(mut vm)
         stop_if_spent(mut vm, code)?
         return

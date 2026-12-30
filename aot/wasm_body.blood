@@ -65,6 +65,13 @@ pub fn WasmBody.ret(mut b: WasmBody) { b.buf.push(0x0Fu8) }
 /// call emits `call <func_idx>`.
 pub fn WasmBody.call(mut b: WasmBody, func_idx: u32) { b.buf.push(0x10u8); encode_u32_leb(mut b.buf, func_idx) }
 
+/// call_indirect emits `call_indirect <type_idx> 0`.
+pub fn WasmBody.call_indirect(mut b: WasmBody, type_idx: u32) {
+    b.buf.push(0x11u8)
+    encode_u32_leb(mut b.buf, type_idx)
+    b.buf.push(0x00u8)
+}
+
 /// drop emits `drop`.
 pub fn WasmBody.drop(mut b: WasmBody) { b.buf.push(0x1Au8) }
 

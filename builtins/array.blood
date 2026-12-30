@@ -28,8 +28,9 @@ priv fn install_array(mut vm: Vm) {
     getter(mut vm, f, S_SPECIES, "[Symbol.species]", .ReturnThis)
     let f_at = vm.heap.objs.index(f)
     vm.heap.objs.slots[f_at].value.flags |= O_PROTO
+    aot_clear_obj_wr(mut vm.heap, f_at)
     if shape_find(vm.heap.shapes[vm.heap.objs.slots[f_at].value.shape], S_SPECIES) is .Some(sp_slot) {
-        vm.realm.array_species_pair = vm.heap.objs.slots[f_at].value.slots[sp_slot]
+        vm.realm.array_species_pair = obj_slot(vm.heap, f_at, sp_slot.to_u64())
     }
     methods(mut vm, f, [("isArray", 1, .ArrayIsArray), ("of", 0, .ArrayOf), ("from", 1, .ArrayFrom), ("fromAsync", 1, .ArrayFromAsync)])
 }
@@ -125,8 +126,8 @@ priv fn pos_key(mut vm: Vm, i: u64) -> Key { if i < 4294967295 { index_key(i.to_
 priv fn get_index(mut vm: Vm, code: Code, o: ObjId, i: u64) -> Value needs { Host } fails { Fault } {
     let row = vm.heap.objs.index(o)
     if vm.heap.objs.slots[row].value.kind is .Array && i < vm.heap.objs.slots[row].value.items.len() {
-        let v = vm.heap.objs.slots[row].value.items[i]
-        if !(v is .Hole) { return v }
+        let w = vm.heap.objs.slots[row].value.items[i]
+        if w != WVAL_HOLE { return wval_to_value(w) }
     }
     if typed_view(vm.heap, o) is .Some(w) { if i < view_len(vm.heap, w) { return read_elem(mut vm, w, i) } }
     let k = pos_key(mut vm, i)
@@ -137,7 +138,7 @@ priv fn get_index(mut vm: Vm, code: Code, o: ObjId, i: u64) -> Value needs { Hos
 priv fn has_index(mut vm: Vm, code: Code, o: ObjId, i: u64) -> bool needs { Host } fails { Fault } {
     let row = vm.heap.objs.index(o)
     if vm.heap.objs.slots[row].value.kind is .Array && i < vm.heap.objs.slots[row].value.items.len() {
-        if !(vm.heap.objs.slots[row].value.items[i] is .Hole) { return true }
+        if vm.heap.objs.slots[row].value.items[i] != WVAL_HOLE { return true }
     }
     let k = pos_key(mut vm, i)
     has_prop(mut vm, code, o, k)?
@@ -224,14 +225,11 @@ priv fn write_length(mut vm: Vm, code: Code, o: ObjId, n: u64) needs { Host } fa
 
 /// Takes array `o`'s items to work on; [[put_items]] gives them back.
 priv fn take_items(mut vm: Vm, o: ObjId) -> Vec<Value> {
-    let row = vm.heap.objs.index(o)
-    std.mem.take(mut vm.heap.objs.slots[row].value.items)
+    take_items_values(mut vm.heap, o)
 }
 
 priv fn put_items(mut vm: Vm, o: ObjId, move items: Vec<Value>) {
-    let row = vm.heap.objs.index(o)
-    wb_obj_row(mut vm.heap, row)
-    vm.heap.objs.slots[row].value.items = move items
+    set_items(mut vm.heap, o, move items)
 }
 
 /// Resolves relative index argument `i` against length `n`, taking `other` when it is absent.
@@ -331,7 +329,10 @@ priv fn array_push(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     charge(mut vm.heap, a.count.to_u64())
     wb_obj_row(mut vm.heap, row)
     charge_old_obj(mut vm.heap, row, a.count.to_u64())
-    for i in 0..a.count { vm.heap.objs.slots[row].value.items.push(vm.stack[a.base + i]) }
+    let old_cap = vm.heap.objs.slots[row].value.items.cap()
+    for i in 0..a.count { vm.heap.objs.slots[row].value.items.push(value_to_wval(vm.stack[a.base + i])) }
+    if vm.heap.objs.slots[row].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut vm.heap, row) }
+    aot_sync_arr_len(mut vm.heap, row)
     .Num((n + a.count.to_u64()).to_f64())
 }
 
@@ -341,8 +342,10 @@ priv fn array_pop(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
     let n = vm.heap.objs.slots[row].value.items.len()
 
     // An element that is there asks no prototype.
-    if n == 0 || !is_open(vm, o) || vm.heap.objs.slots[row].value.items[n - 1] is .Hole { return pop_far(mut vm, code, o)? }
-    vm.heap.objs.slots[row].value.items.try_pop() ?? .Undefined
+    if n == 0 || !is_open(vm, o) || vm.heap.objs.slots[row].value.items[n - 1] == WVAL_HOLE { return pop_far(mut vm, code, o)? }
+    let r = vm.heap.objs.slots[row].value.items.try_pop() ?? WVAL_UNDEFINED
+    aot_sync_arr_len(mut vm.heap, row)
+    wval_to_value(r)
 }
 
 priv fn array_shift(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails { Fault } {
@@ -350,8 +353,9 @@ priv fn array_shift(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
     if moves_plainly(mut vm, code, o)? {
         let row = vm.heap.objs.index(o)
         vm.heap.fuel -= (vm.heap.objs.slots[row].value.items.len() / 64).to_i64()
-        let v = vm.heap.objs.slots[row].value.items.try_remove(0) ?? .Undefined
-        return if v is .Hole { .Undefined } else { v }
+        let w = vm.heap.objs.slots[row].value.items.try_remove(0) ?? WVAL_UNDEFINED
+        aot_sync_arr_len(mut vm.heap, row)
+        return if w == WVAL_HOLE { .Undefined } else { wval_to_value(w) }
     }
     let n = length_of(mut vm, code, o)?.to_u64()
     if n == 0 {
@@ -450,7 +454,8 @@ priv fn array_fill(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
         tick(mut vm, code)?
         let row = vm.heap.objs.index(o)
         wb_obj_val(mut vm.heap, row, v)
-        for i in from..to { vm.heap.objs.slots[row].value.items[i] = v }
+        let vw = value_to_wval(v)
+        for i in from..to { vm.heap.objs.slots[row].value.items[i] = vw }
         return .Object(o)
     }
     for i in from..to {
@@ -657,7 +662,7 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
         let items_len = vm.heap.objs.slots[src].value.items.len()
         if to <= items_len && !vm.heap.shapes[vm.heap.objs.slots[src].value.shape].indexed {
             let dense = for i in from..to {
-                if vm.heap.objs.slots[src].value.items[i] is .Hole { break false }
+                if vm.heap.objs.slots[src].value.items[i] == WVAL_HOLE { break false }
             } else { true }
             if dense {
                 let cnt = to - from
@@ -670,6 +675,7 @@ priv fn array_slice(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fai
                     let x = vm.heap.objs.slots[src2].value.items[i]
                     vm.heap.objs.slots[dst].value.items.push(x)
                 }
+                aot_sync_arr_len(mut vm.heap, dst)
                 return .Object(out)
             }
         }
@@ -741,7 +747,10 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
                     let row = vm.heap.objs.index(out)
                     wb_obj_row(mut vm.heap, row)
                     charge_old_obj(mut vm.heap, row, items.len())
+                    let old_cap = vm.heap.objs.slots[row].value.items.cap()
                     vm.heap.objs.slots[row].value.items.append_move(move items)
+                    if vm.heap.objs.slots[row].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut vm.heap, row) }
+                    aot_sync_arr_len(mut vm.heap, row)
                     continue
                 }
                 if kind_of(vm.heap, o) is .Sparse { .. } {
@@ -749,7 +758,10 @@ priv fn array_concat(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
                     let row = vm.heap.objs.index(out)
                     take_room(mut vm, n.to_u64())?
                     charge_old_obj(mut vm.heap, row, n.to_u64())
-                    vm.heap.objs.slots[row].value.items.append_move(Vec.filled(n.to_u64(), .Hole))
+                    let old_cap = vm.heap.objs.slots[row].value.items.cap()
+                    vm.heap.objs.slots[row].value.items.append_move(Vec.filled(n.to_u64(), WVAL_HOLE))
+                    if vm.heap.objs.slots[row].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut vm.heap, row) }
+                    aot_sync_arr_len(mut vm.heap, row)
                     let k: u64 = 0
                     while visit(mut vm, o, mut k, n.to_u64(), false) is .Some(j) { copy_elem(mut vm, code, out, start + j, o, j)? }
                     continue
@@ -907,24 +919,25 @@ priv fn array_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
         if kind_of(vm.heap, o) is .Array {
             let row = vm.heap.objs.index(o)
             if k < vm.heap.objs.slots[row].value.items.len() {
-                let v = vm.heap.objs.slots[row].value.items[k]
-                if !(v is .Hole) {
+                let w = vm.heap.objs.slots[row].value.items[k]
+                if w != WVAL_HOLE {
+                    let v = wval_to_value(w)
                     let r = call3(mut vm, code, f, this_arg, v, .Num(k.to_f64()), .Object(o))?
                     if r is .Object(x) && kind_of(vm.heap, x) is .Array {
                         let xrow = vm.heap.objs.index(x)
                         let xlen = vm.heap.objs.slots[xrow].value.items.len()
                         if xlen == 1 {
-                            let xv = vm.heap.objs.slots[xrow].value.items[0]
-                            if !(xv is .Hole) {
+                            let xw = vm.heap.objs.slots[xrow].value.items[0]
+                            if xw != WVAL_HOLE {
                                 check_length(mut vm, code, vm.heap.objs.get(out).items.len() + 1)?
                                 vm.heap.debt += 1
-                                push_item(mut vm.heap, out, xv)
+                                push_item(mut vm.heap, out, wval_to_value(xw))
                             } else {
                                 flatten_into(mut vm, code, out, x, 0.0)?
                             }
                         } else if xlen > 1 {
                             let all_dense = for xi in 0..xlen {
-                                if vm.heap.objs.slots[xrow].value.items[xi] is .Hole { break false }
+                                if vm.heap.objs.slots[xrow].value.items[xi] == WVAL_HOLE { break false }
                             } else {
                                 true
                             }
@@ -933,7 +946,7 @@ priv fn array_flat_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } 
                                 vm.heap.debt += xlen
                                 spend(mut vm.heap, xlen)
                                 for xi in 0..xlen {
-                                    let xv = vm.heap.objs.slots[xrow].value.items[xi]
+                                    let xv = obj_item(vm.heap, xrow, xi)
                                     push_item(mut vm.heap, out, xv)
                                 }
                             } else {
@@ -1067,8 +1080,9 @@ priv fn array_map(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails
         if kind_of(vm.heap, o) is .Array {
             let row = vm.heap.objs.index(o)
             if i < vm.heap.objs.slots[row].value.items.len() {
-                let v = vm.heap.objs.slots[row].value.items[i]
-                if !(v is .Hole) {
+                let w = vm.heap.objs.slots[row].value.items[i]
+                if w != WVAL_HOLE {
+                    let v = wval_to_value(w)
                     let r = call3(mut vm, code, f, this, v, .Num(i.to_f64()), .Object(o))?
                     vm.heap.debt += 1
                     push_item(mut vm.heap, out, r)
@@ -1125,8 +1139,9 @@ priv fn array_filter(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fa
         if kind_of(vm.heap, o) is .Array {
             let row = vm.heap.objs.index(o)
             if k < vm.heap.objs.slots[row].value.items.len() {
-                let v = vm.heap.objs.slots[row].value.items[k]
-                if !(v is .Hole) {
+                let w = vm.heap.objs.slots[row].value.items[k]
+                if w != WVAL_HOLE {
+                    let v = wval_to_value(w)
                     let floor = vm.roots.len()
                     let _ = hold(mut vm, v)
                     let r = call3(mut vm, code, f, this, v, .Num(k.to_f64()), .Object(o))?
@@ -1178,8 +1193,9 @@ priv fn fold(mut vm: Vm, code: Code, a: Args, back: bool, name: str) -> Value ne
         if !back && kind_of(vm.heap, o) is .Array {
             let row = vm.heap.objs.index(o)
             if k < vm.heap.objs.slots[row].value.items.len() {
-                let v = vm.heap.objs.slots[row].value.items[k]
-                if !(v is .Hole) {
+                let w = vm.heap.objs.slots[row].value.items[k]
+                if w != WVAL_HOLE {
+                    let v = wval_to_value(w)
                     let _ = hold(mut vm, acc)
                     acc = call4(mut vm, code, f, .Undefined, acc, v, .Num(k.to_f64()), .Object(o))?
                     release(mut vm, floor)
@@ -1219,8 +1235,8 @@ priv fn array_at(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fails 
 priv fn dense_item(vm: Vm, o: ObjId, i: u64) -> Option<Value> {
     let row = vm.heap.objs.index(o)
     if vm.heap.objs.slots[row].value.kind is .Array && i < vm.heap.objs.slots[row].value.items.len() {
-        let x = vm.heap.objs.slots[row].value.items[i]
-        if !(x is .Hole) { return .Some(x) }
+        let w = vm.heap.objs.slots[row].value.items[i]
+        if w != WVAL_HOLE { return .Some(wval_to_value(w)) }
     }
     .None
 }
@@ -1461,7 +1477,7 @@ priv fn text_in_order(mut vm: Vm, code: Code, x: StrId, y: StrId) -> bool needs 
 
 /// Sorts held array `c`, converting its elements to strings once when there is no comparator.
 priv fn sort_copy(mut vm: Vm, code: Code, c: ObjId, f: Value) -> Vec<Value> needs { Host } fails { Fault } {
-    let items = vm.heap.objs.get(c).items.clone()
+    let items = clone_items(vm.heap, c)
     let numbers = f is .Undefined
     for v in items {
         if !(v is .Num(n) && n >= 0.0 && n < 10.0 && n.trunc() == n) && !(v is .Str(_) | .Undefined) { numbers = false }
@@ -1504,8 +1520,8 @@ priv fn array_sort(mut vm: Vm, code: Code, a: Args) -> Value needs { Host } fail
     let c = hold_obj(mut vm, new_array(mut vm, []))
     if moves_plainly(mut vm, code, o)? {
         let all = vm.heap.objs.get(o).items.clone()
-        all.retain { v => !(v is .Hole) }
-        put_items(mut vm, c, move all)
+        all.retain { w => w != WVAL_HOLE }
+        set_items_raw(mut vm.heap, c, move all)
     } else {
         let k: u64 = 0
         while visit(mut vm, o, mut k, n, false) is .Some(i) {

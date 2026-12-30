@@ -342,7 +342,7 @@ priv fn set_last_index(mut vm: Vm, code: Code, o: ObjId, x: f64) fails { Fault }
     let row = vm.heap.objs.index(o)
     let shape = vm.heap.objs.slots[row].value.shape
     if !has(vm.heap.shapes[shape].props[LAST_INDEX_SLOT].flags, WRITABLE) { fail read_only(mut vm, code, K_LAST_INDEX) }
-    vm.heap.objs.slots[row].value.slots[LAST_INDEX_SLOT] = .Num(x)
+    obj_set_slot(mut vm.heap, row, LAST_INDEX_SLOT.to_u64(), .Num(x))
 }
 
 /// Whether `flags` has the flag `letter`.

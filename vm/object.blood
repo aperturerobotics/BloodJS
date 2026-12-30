@@ -43,8 +43,8 @@ priv fn own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Own {
     match vm.heap.objs.slots[row].value.kind {
         .Array => {
             if key_index(key) is .Some(i) {
-                let items: [Value] = vm.heap.objs.slots[row].value.items
-                if i.to_u64() < items.len() && !(items[i] is .Hole) { return .Elem(i) }
+                let items: [u64] = vm.heap.objs.slots[row].value.items
+                if i.to_u64() < items.len() && items[i] != WVAL_HOLE { return .Elem(i) }
                 return .Missing
             }
             if key == K_LENGTH { return .Length }
@@ -52,8 +52,8 @@ priv fn own(mut vm: Vm, code: Code, o: ObjId, key: Key) -> Own {
         .Sparse { .. } => { if key == K_LENGTH { return .Length } }
         .Arguments => {
             if key_index(key) is .Some(i) {
-                let items: [Value] = vm.heap.objs.slots[row].value.items
-                if i.to_u64() < items.len() && !(items[i] is .Hole) { return .Elem(i) }
+                let items: [u64] = vm.heap.objs.slots[row].value.items
+                if i.to_u64() < items.len() && items[i] != WVAL_HOLE { return .Elem(i) }
             }
         }
         .String(s) => {
@@ -110,7 +110,7 @@ priv fn add_missing(mut h: Heap, o: ObjId, key: Key, v: Value, flags: Flags) {
 }
 
 @inline(always)
-priv fn slot_value(vm: Vm, o: ObjId, at: u32) -> Value { vm.heap.objs.get(o).slots[at] }
+priv fn slot_value(vm: Vm, o: ObjId, at: u32) -> Value { wval_to_value(vm.heap.objs.get(o).slots[at]) }
 
 /// The length of an array or `String` object.
 priv fn own_length(vm: Vm, o: ObjId) -> Value { .Num(own_count(vm, o)) }
@@ -179,7 +179,7 @@ priv fn get_likely(mut vm: Vm, code: Code, o: ObjId, key: Key, i: u64) -> Value 
         let shape = vm.heap.objs.slots[row].value.shape
         if i < vm.heap.shapes[shape].props.len() {
             let p = vm.heap.shapes[shape].props[i]
-            if p.key == key && !has(p.flags, ACCESSOR) { return vm.heap.objs.slots[row].value.slots[i] }
+            if p.key == key && !has(p.flags, ACCESSOR) { return obj_slot(vm.heap, row, i) }
         }
     }
     get(mut vm, code, .Object(o), o, key)?
@@ -356,7 +356,7 @@ priv fn try_set(mut vm: Vm, code: Code, o: ObjId, key: Key, v: Value, recv: Valu
                 if recv is .Object(r) && r == at {
                     let row = vm.heap.objs.index(at)
                     wb_obj_val(mut vm.heap, row, v)
-                    vm.heap.objs.slots[row].value.slots[slot] = v
+                    obj_set_slot(mut vm.heap, row, slot.to_u64(), v)
                     return .Done
                 }
                 break
@@ -454,7 +454,7 @@ priv fn add_elem(mut vm: Vm, o: ObjId, i: u64, v: Value) -> bool fails { Fault }
     let n = vm.heap.objs.slots[row].value.items.len()
     if i < n {
         wb_obj_val(mut vm.heap, row, v)
-        vm.heap.objs.slots[row].value.items[i] = v
+        vm.heap.objs.slots[row].value.items[i] = value_to_wval(v)
         return true
     }
     if vm.heap.objs.slots[row].value.flags & (O_FIXED_LENGTH | O_SEALED) != 0 { return false }
@@ -467,9 +467,12 @@ priv fn add_elem(mut vm: Vm, o: ObjId, i: u64, v: Value) -> bool fails { Fault }
     if i > n { take_room(mut vm, i - n)? }
     charge(mut vm.heap, 1)
     charge_old_obj(mut vm.heap, row, i - n + 1)
-    for _ in n..i { vm.heap.objs.slots[row].value.items.push(.Hole) }
+    let old_cap = vm.heap.objs.slots[row].value.items.cap()
+    for _ in n..i { vm.heap.objs.slots[row].value.items.push(WVAL_HOLE) }
     wb_obj_val(mut vm.heap, row, v)
-    vm.heap.objs.slots[row].value.items.push(v)
+    vm.heap.objs.slots[row].value.items.push(value_to_wval(v))
+    if vm.heap.objs.slots[row].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut vm.heap, row) }
+    aot_sync_arr_len(mut vm.heap, row)
     true
 }
 
@@ -493,10 +496,11 @@ priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { H
         let end = to
         if vm.heap.objs.slots[row].value.flags & O_SEALED != 0 {
             end = have
-            while end > to && vm.heap.objs.slots[row].value.items[end - 1] is .Hole { end -= 1 }
+            while end > to && vm.heap.objs.slots[row].value.items[end - 1] == WVAL_HOLE { end -= 1 }
             spend(mut vm.heap, (have - end) / 16)
         }
         vm.heap.objs.slots[row].value.items.truncate(end)
+        aot_sync_arr_len(mut vm.heap, row)
         return end == to
     }
 
@@ -508,7 +512,10 @@ priv fn set_length(mut vm: Vm, code: Code, o: ObjId, v: Value) -> bool needs { H
     }
     take_room(mut vm, to - have)?
     charge_old_obj(mut vm.heap, row, to - have)
-    for _ in have..to { vm.heap.objs.slots[row].value.items.push(.Hole) }
+    let old_cap = vm.heap.objs.slots[row].value.items.cap()
+    for _ in have..to { vm.heap.objs.slots[row].value.items.push(WVAL_HOLE) }
+    if vm.heap.objs.slots[row].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut vm.heap, row) }
+    aot_sync_arr_len(mut vm.heap, row)
     true
 }
 
@@ -611,7 +618,7 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
             set_flags(mut vm.heap, o, at, next)
             let row = vm.heap.objs.index(o)
             wb_obj_val(mut vm.heap, row, v)
-            vm.heap.objs.slots[row].value.slots[at] = v
+            obj_set_slot(mut vm.heap, row, at.to_u64(), v)
             if accessor { touch_proto(mut vm.heap, row) }
             return true
         }
@@ -644,6 +651,7 @@ priv fn define(mut vm: Vm, code: Code, o: ObjId, key: Key, d: Desc) -> bool need
             if d.writable == .Some(false) {
                 let row = vm.heap.objs.index(o)
                 vm.heap.objs.slots[row].value.flags |= O_FIXED_LENGTH
+                aot_clear_obj_wr(mut vm.heap, row)
             }
             return true
         }
@@ -714,9 +722,9 @@ priv fn plain_keys(mut vm: Vm, code: Code, o: ObjId) -> Vec<Key> {
     let length = false
     match vm.heap.objs.slots[row].value.kind {
         .Array | .Arguments => {
-            let items: [Value] = vm.heap.objs.slots[row].value.items
+            let items: [u64] = vm.heap.objs.slots[row].value.items
             for i in 0..items.len() {
-                if !(items[i] is .Hole) { out.push(index_key(i.to_u32())) }
+                if items[i] != WVAL_HOLE { out.push(index_key(i.to_u32())) }
             }
             length = vm.heap.objs.slots[row].value.kind is .Array
         }
@@ -813,11 +821,14 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
                         wb_obj_row(mut vm.heap, orow)
                         charge_old_obj(mut vm.heap, orow, n)
                         vm.heap.objs.slots[orow].value.shape = shape
-                        if vm.heap.objs.slots[orow].value.slots.cap() < n { vm.heap.objs.slots[orow].value.slots.reserve(n) }
+                        sync_aot_obj_shape(mut vm.heap, orow, shape)
+                        let old_cap = vm.heap.objs.slots[orow].value.slots.cap()
+                        if old_cap < n { vm.heap.objs.slots[orow].value.slots.reserve(n) }
                         for i in 0..n {
                             let x = vm.heap.objs.slots[row].value.slots[i]
                             vm.heap.objs.slots[orow].value.slots.push(x)
                         }
+                        if vm.heap.objs.slots[orow].value.slots.cap() != old_cap { aot_invalidate_obj_slots(mut vm.heap, orow) }
                         return
                     }
                 }
@@ -857,7 +868,7 @@ priv fn copy_props(mut vm: Vm, code: Code, o: ObjId, v: Value, skip: Vec<Key>) n
                     if !has(prop.flags, ENUMERABLE) { continue }
                     let excluded = match skip_set { .Some(set) => set.contains(prop.key.bits), .None => skip.contains(prop.key) }
                     if excluded { continue }
-                    let x = vm.heap.objs.slots[row].value.slots[i]
+                    let x = obj_slot(vm.heap, row, i)
                     define_field(mut vm, code, o, prop.key, x)?
                 }
                 vm.roots.truncate(floor)
@@ -886,8 +897,11 @@ priv fn restrict(mut vm: Vm, code: Code, o: ObjId, seal: bool, freeze: bool) {
     let row = vm.heap.objs.index(o)
     if vm.heap.objs.slots[row].value.flags & O_LAZY != 0 { make_lazy(mut vm, code, o) }
     vm.heap.objs.slots[row].value.flags &= ~O_EXTENSIBLE
+    aot_clear_obj_wr(mut vm.heap, row)
     if seal { vm.heap.objs.slots[row].value.flags |= O_SEALED }
-    if freeze { vm.heap.objs.slots[row].value.flags |= O_FROZEN | O_SEALED }
+    if freeze {
+        vm.heap.objs.slots[row].value.flags |= O_FROZEN | O_SEALED
+    }
     if seal || freeze {
         own_shape(mut vm.heap, row)
         touch_proto(mut vm.heap, row)

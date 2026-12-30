@@ -99,6 +99,8 @@ pub struct WasmModuleBuilder {
     pub max_pages: Option<u32> = .None
     /// globals stores module globals.
     pub globals: Vec<WasmGlobalDef>
+    /// table_funcs optionally populates an active funcref table (section 4 + section 9) at offset 0.
+    pub table_funcs: Vec<u32>
     /// exports stores module exports.
     pub exports: Vec<WasmExportDef>
     /// data_segs stores active linear-memory data segments.
@@ -109,7 +111,7 @@ pub struct WasmModuleBuilder {
 pub fn WasmModuleBuilder.new() -> WasmModuleBuilder {
     WasmModuleBuilder {
         types: [], imports: [], funcs: [], has_memory: true, import_memory: .None, min_pages: 2u32, max_pages: .None
-        globals: [], exports: [], data_segs: []
+        globals: [], table_funcs: [], exports: [], data_segs: []
     }
 }
 
@@ -171,6 +173,11 @@ pub fn WasmModuleBuilder.add_global_i32(mut m: WasmModuleBuilder, is_mut: bool, 
     idx
 }
 
+/// set_table_funcs populates the module's funcref table (indices `0..funcs.len()`) for `call_indirect`.
+pub fn WasmModuleBuilder.set_table_funcs(mut m: WasmModuleBuilder, funcs: [u32]) {
+    m.table_funcs = funcs.to_vec()
+}
+
 /// add_export appends an export entry to the module.
 pub fn WasmModuleBuilder.add_export(mut m: WasmModuleBuilder, name: str, kind: u8, index: u32) {
     m.exports.push(WasmExportDef { name: name.clone(), kind, index })
@@ -199,15 +206,17 @@ pub fn WasmModuleBuilder.finish(m: WasmModuleBuilder) -> Vec<u8> {
     // Emit the 8-byte Wasm binary magic header (`\0asm`, version 1).
     let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
 
-    // Emit Type (1), Import (2), Function (3), Memory (5), Global (6), and Export (7) sections.
+    // Emit Type (1), Import (2), Function (3), Table (4), Memory (5), Global (6), Export (7), and Element (9).
     if m.types.len() > 0 { write_section(mut out, 1u8, encode_type_section(m.types)) }
     if m.imports.len() > 0 || m.import_memory is .Some(_) {
         write_section(mut out, 2u8, encode_import_section(m.imports, m.import_memory))
     }
     if m.funcs.len() > 0 { write_section(mut out, 3u8, encode_func_section(m.funcs)) }
+    if m.table_funcs.len() > 0 { write_section(mut out, 4u8, encode_table_section(m.table_funcs.len().to_u32())) }
     if m.has_memory { write_section(mut out, 5u8, encode_memory_section(m.min_pages, m.max_pages)) }
     if m.globals.len() > 0 { write_section(mut out, 6u8, encode_global_section(m.globals)) }
     if m.exports.len() > 0 { write_section(mut out, 7u8, encode_export_section(m.exports)) }
+    if m.table_funcs.len() > 0 { write_section(mut out, 9u8, encode_element_section(m.table_funcs)) }
 
     // Emit DataCount (12) before Code (10) whenever any passive segment is present, then Code (10) and Data (11).
     let has_passive = false
@@ -324,6 +333,21 @@ priv fn encode_func_section(funcs: [WasmFuncDef]) -> Vec<u8> {
     let out: Vec<u8> = []
     encode_u32_leb(mut out, funcs.len().to_u32())
     for f in funcs { encode_u32_leb(mut out, f.type_idx) }
+    out
+}
+
+/// encode_table_section encodes Wasm Section 4 (Table) with one `funcref` table of `min_elems`.
+priv fn encode_table_section(min_elems: u32) -> Vec<u8> {
+    let out: Vec<u8> = [1u8, 0x70u8, 0x00u8]
+    encode_u32_leb(mut out, min_elems)
+    out
+}
+
+/// encode_element_section encodes Wasm Section 9 (Element) populating table 0 from offset 0.
+priv fn encode_element_section(funcs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = [1u8, 0x00u8, 0x41u8, 0x00u8, 0x0Bu8]
+    encode_u32_leb(mut out, funcs.len().to_u32())
+    for f in funcs { encode_u32_leb(mut out, f) }
     out
 }
 

@@ -325,7 +325,7 @@ priv fn perf_clear(mut vm: Vm, code: Code, a: Args, prop: str, etype: str) -> Va
         .Some(s)
     }
     if perf_entries_array(vm, perf) is .Some(arr) {
-        let old = vm.heap.objs.get(arr).items.clone()
+        let old = clone_items(vm.heap, arr)
         let keep: Vec<Value> = []
         for v in old {
             tick(mut vm, code)?

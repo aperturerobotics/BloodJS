@@ -131,6 +131,7 @@ priv fn new_view_opt(mut vm: Vm, buffer: ObjId, elem: Elem, from: u64, len: Opti
         add_obj(mut vm.heap, .Some(proto), kind)
     }
     push_item(mut vm.heap, o, .Object(buffer))
+    if !is_data { sync_aot_typed_len(mut vm.heap, vm.heap.objs.index(o), at) }
     o
 }
 
@@ -847,7 +848,7 @@ priv fn sort_view(mut vm: Vm, code: Code, w: View, to: View, f: Value) needs { H
         let v = read_elem(mut vm, w, i)
         push_item(mut vm.heap, c, v)
     }
-    let out = sort_values(mut vm, code, vm.heap.objs.get(c).items.clone(), f)?
+    let out = sort_values(mut vm, code, clone_items(vm.heap, c), f)?
     for i in 0..out.len() {
         let bits = to_elem(mut vm, code, to.elem, out[i])?
         if i < view_len(vm.heap, to) { set_view_bits(mut vm.heap, to, i, bits) }

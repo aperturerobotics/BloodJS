@@ -60,7 +60,7 @@ priv fn make_headers_from(mut vm: Vm, code: Code, init: Value) -> ObjId needs { 
 
 priv fn clone_headers_obj(mut vm: Vm, src: ObjId) -> ObjId {
     let h = add_obj(mut vm.heap, .Some(vm.realm.headers), .Headers)
-    set_items(mut vm.heap, h, vm.heap.objs.get(src).items.clone())
+    set_items_raw(mut vm.heap, h, vm.heap.objs.get(src).items.clone())
     h
 }
 

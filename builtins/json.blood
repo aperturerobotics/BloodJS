@@ -339,7 +339,10 @@ priv fn put_json(mut vm: Vm, code: Code, p: Open, into: ObjId, v: Value, use_hin
         vm.heap.objs.slots[at].value.shape = p.next_shape
         wb_obj_val(mut vm.heap, at, v)
         charge_old_obj(mut vm.heap, at, 1)
-        vm.heap.objs.slots[at].value.slots.push(v)
+        let old_cap = vm.heap.objs.slots[at].value.slots.cap()
+        vm.heap.objs.slots[at].value.slots.push(value_to_wval(v))
+        if vm.heap.objs.slots[at].value.slots.cap() != old_cap { aot_invalidate_obj_slots(mut vm.heap, at) }
+        sync_aot_obj_shape(mut vm.heap, at, p.next_shape)
         return
     }
     let from = vm.heap.objs.slots[at].value.shape
@@ -350,7 +353,10 @@ priv fn put_json(mut vm: Vm, code: Code, p: Open, into: ObjId, v: Value, use_hin
             vm.heap.objs.slots[at].value.shape = to
             wb_obj_val(mut vm.heap, at, v)
             charge_old_obj(mut vm.heap, at, 1)
-            vm.heap.objs.slots[at].value.slots.push(v)
+            let old_cap = vm.heap.objs.slots[at].value.slots.cap()
+            vm.heap.objs.slots[at].value.slots.push(value_to_wval(v))
+            if vm.heap.objs.slots[at].value.slots.cap() != old_cap { aot_invalidate_obj_slots(mut vm.heap, at) }
+            sync_aot_obj_shape(mut vm.heap, at, to)
             return
         }
     }
@@ -827,8 +833,9 @@ priv fn write_object(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) needs { Ho
             if no_rep && kind_of(vm.heap, o) is .Array {
                 let row = vm.heap.objs.index(o)
                 if i < vm.heap.objs.slots[row].value.items.len() {
-                    let v = vm.heap.objs.slots[row].value.items[i]
-                    if !(v is .Hole) {
+                    let wi = vm.heap.objs.slots[row].value.items[i]
+                    if wi != WVAL_HOLE {
+                        let v = wval_to_value(wi)
                         if v is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined {
                             write_json(mut vm, code, mut w, v)?
                             continue
@@ -896,7 +903,7 @@ priv fn write_plain_verified(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) ne
     for i in 0..count {
         let prop = vm.heap.shapes[shape].props[i]
         if !has(prop.flags, ENUMERABLE) { continue }
-        let v = vm.heap.objs.slots[row].value.slots[i]
+        let v = obj_slot(vm.heap, row, i)
         if v is .Undefined | .Symbol(_) | .Hole { continue }
         if any {
             if !w.out.is_wide { w.out.ascii.push_byte(',') } else { w.out.push_unit(',') }
@@ -933,7 +940,7 @@ priv fn write_plain_verified(mut vm: Vm, code: Code, mut w: Writer, o: ObjId) ne
                             if !w.out.is_wide { w.out.ascii.push_byte(',') } else { w.out.push_unit(',') }
                         }
                         if has_gap { new_line(mut w) }
-                        match vm.heap.objs.slots[crow].value.items[ai] {
+                        match obj_item(vm.heap, crow, ai) {
                             .Undefined | .Null | .Hole => if !w.out.is_wide { w.out.ascii.push("null") } else { w.out.push_str("null") }
                             .Bool(b) => {
                                 let lit = if b { "true" } else { "false" }
@@ -1056,7 +1063,7 @@ priv fn plain_shape_direct_depth(mut vm: Vm, code: Code, o: ObjId, depth: u32) -
         let p = vm.heap.shapes[shape].props[i]
         if has(p.flags, ACCESSOR) || is_symbol(p.key) { return false }
         if !has(p.flags, ENUMERABLE) { continue }
-        let v = vm.heap.objs.slots[row].value.slots[i]
+        let v = obj_slot(vm.heap, row, i)
         if v is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined | .Symbol(_) | .Hole { continue }
         if v is .Object(child) {
             let crow = vm.heap.objs.index(child)
@@ -1069,7 +1076,8 @@ priv fn plain_shape_direct_depth(mut vm: Vm, code: Code, o: ObjId, depth: u32) -
                         let len = vm.heap.objs.slots[crow].value.items.len()
                         if len <= 32 {
                             spend(mut vm.heap, len)
-                            let ok = for item in vm.heap.objs.slots[crow].value.items {
+                            let ok = for iw in vm.heap.objs.slots[crow].value.items {
+                                let item = wval_to_value(iw)
                                 if !(item is .Num(_) | .Str(_) | .Bool(_) | .Null | .Undefined) { break false }
                             } else { true }
                             if ok { continue }

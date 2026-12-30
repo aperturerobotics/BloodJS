@@ -1,0 +1,3641 @@
+/// Runtime bridge for direct bytecode-to-Wasm32 AOT prototypes (`WVal` NaN-boxed `u64` ABI).
+/// Every JS `Value` fits in one 64-bit register (`WVal`), with IEEE-754 numbers below
+/// `WVAL_NUM_LIMIT` (`0xFFF9_0000_0000_0000`) and tagged primitives/handles above it.
+/// Live heap references held in compiled Wasm frames are mirrored into `Vm.aot_roots`, which
+/// both minor and major GC scan as roots so direct-Wasm execution stays sound under `Limits.stress`.
+namespace js
+
+/// WVAL_NUM_LIMIT is the lowest non-numeric NaN-boxed tag (`< WVAL_NUM_LIMIT` is an IEEE-754 `f64`).
+/// Using `0xFFF9` leaves both positive (`0x7FF8`) and negative (`0xFFF8`) hardware quiet NaNs numeric.
+pub const WVAL_NUM_LIMIT: u64 = 0xFFF9_0000_0000_0000u64
+/// WVAL_CANON_NAN is the canonical positive quiet NaN bit pattern.
+pub const WVAL_CANON_NAN: u64 = 0x7FF8_0000_0000_0000u64
+/// WVAL_UNDEFINED encodes `Value.Undefined`.
+pub const WVAL_UNDEFINED: u64 = 0xFFF9_0000_0000_0000u64
+/// WVAL_NULL encodes `Value.Null`.
+pub const WVAL_NULL: u64 = 0xFFF9_0000_0000_0001u64
+/// WVAL_FALSE encodes `Value.Bool(false)`.
+pub const WVAL_FALSE: u64 = 0xFFF9_0000_0000_0002u64
+/// WVAL_TRUE encodes `Value.Bool(true)`.
+pub const WVAL_TRUE: u64 = 0xFFF9_0000_0000_0003u64
+/// WVAL_HOLE encodes `Value.Hole`.
+pub const WVAL_HOLE: u64 = 0xFFF9_0000_0000_0004u64
+/// WVAL_TAG_OBJ is the high-16-bit tag for `Value.Object(ObjId)`.
+pub const WVAL_TAG_OBJ: u64 = 0xFFFA_0000_0000_0000u64
+/// WVAL_TAG_STR is the high-16-bit tag for `Value.Str(StrId)`.
+pub const WVAL_TAG_STR: u64 = 0xFFFB_0000_0000_0000u64
+/// WVAL_TAG_CELL is the high-16-bit tag for `Value.Cell(CellId)`.
+pub const WVAL_TAG_CELL: u64 = 0xFFFC_0000_0000_0000u64
+/// WVAL_TAG_SYM is the high-16-bit tag for `Value.Symbol(SymbolId)`.
+pub const WVAL_TAG_SYM: u64 = 0xFFFD_0000_0000_0000u64
+/// WVAL_TAG_BIG is the high-16-bit tag for `Value.BigInt(BigId)`.
+pub const WVAL_TAG_BIG: u64 = 0xFFFE_0000_0000_0000u64
+/// WVAL_FAULT signals that an AOT runtime helper raised a `Fault` stored in `Vm.aot_fault`.
+pub const WVAL_FAULT: u64 = 0xFFFF_0000_0000_0000u64
+/// WVAL_MISS signals a fast-path miss in a pure-Wasm AOT helper (caller spills stack and invokes `rt`).
+pub const WVAL_MISS: u64 = 0xFFFF_0000_0000_0001u64
+
+/// HofKind identifies a higher-order built-in method dispatched re-entrantly to compiled Wasm callbacks.
+@derive(Copy, Eq)
+pub enum HofKind {
+    ArrayForEach, ArrayMap, ArrayFilter, ArrayFlatMap, ArrayFind, ArrayFindIndex, ArraySome, ArrayEvery, ArrayReduce
+    MapForEach, SetForEach, ArraySort
+}
+
+/// HofState holds the stack-allocated loop state for one active re-entrant AOT HOF invocation.
+pub struct HofState {
+    pub kind: HofKind
+    pub cb_slot: u32
+    pub cb_crow: u32
+    pub cb_this_w: u64
+    pub base_sp: u32
+    pub args_base: u32
+    pub argc: u32
+    pub idx: u32
+    pub limit: u32
+    pub sort_width: u32
+    pub sort_left: u32
+    pub sort_mid: u32
+    pub sort_right: u32
+    pub sort_i: u32
+    pub sort_j: u32
+    pub sort_dst: u32
+}
+
+/// HofStep reports whether the next HOF iteration invokes the compiled callback or finishes with `wval`.
+@derive(Copy)
+pub enum HofStep {
+    Call
+    Done(u64)
+}
+
+priv const WVAL_ID_LIMIT: u32 = 0x0100_0000u32
+priv const WVAL_SLOT_MASK: u64 = 0x00FF_FFFFu64
+
+/// AOT_ROOTS_CAPACITY is the fixed slot count of `Vm.aot_roots` (never reallocated after init).
+pub const AOT_ROOTS_CAPACITY: u64 = 8192
+
+/// AotProtoCall describes a pending invocation of a compiled Wasm prototype yielded by `exec()`.
+@derive(Copy)
+pub struct AotProtoCall {
+    pub slot: u32
+    pub this_w: u64
+    pub closure_row: u32
+    pub args_base: u32
+    pub argc: u32
+    pub restore_sp: u32
+    pub dst_stack: u64
+    pub floor: u64
+    pub slen: u64
+}
+
+/// TrampolineStep reports the outcome of one bytecode-to-AOT trampoline step.
+@derive(Copy)
+pub enum TrampolineStep {
+    /// Done finishes the call with return value `wval` (or `WVAL_FAULT` on exception).
+    Done(u64)
+    /// InvokeAot asks the reactor host to invoke compiled Wasm proto `call` and then resume.
+    InvokeAot(AotProtoCall)
+}
+
+/// AotNewStart reports whether `new callee(...args)` can invoke a compiled AOT constructor directly.
+@derive(Copy)
+pub enum AotNewStart {
+    /// Direct invokes compiled constructor `(slot, crow)` with freshly allocated receiver `this_w`.
+    Direct { slot: u32, crow: u32, this_w: u64 }
+    /// Done finishes a fast-pathed native constructor (e.g. `Uint8Array`, `DataView`, `Map`, `Set`) with `obj_w`.
+    Done(u64)
+    /// Fallback delegates to `rt_new_fallback_step` (natives, derived classes, complex field initializers, proxies).
+    Fallback
+    /// Fault signals that construction raised an exception stored in `Vm.aot_fault`.
+    Fault
+}
+
+/// value_to_wval encodes a BloodJS [[Value]] into a 64-bit NaN-boxed `WVal`.
+/// Returns `WVAL_FAULT` only if an arena slot or generation exceeds 24 bits.
+@inline
+pub fn value_to_wval(v: Value) -> u64 {
+    match v {
+        .Num(x) => if x.is_nan() { WVAL_CANON_NAN } else { x.to_bits() }
+        .Undefined => WVAL_UNDEFINED
+        .Null => WVAL_NULL
+        .Bool(b) => if b { WVAL_TRUE } else { WVAL_FALSE }
+        .Hole => WVAL_HOLE
+        .Object(o) => {
+            if o.slot >= WVAL_ID_LIMIT || o.gen >= WVAL_ID_LIMIT { return WVAL_FAULT }
+            WVAL_TAG_OBJ | (o.gen.to_u64() << 24) | o.slot.to_u64()
+        }
+        .Str(s) => {
+            if s.slot >= WVAL_ID_LIMIT || s.gen >= WVAL_ID_LIMIT { return WVAL_FAULT }
+            WVAL_TAG_STR | (s.gen.to_u64() << 24) | s.slot.to_u64()
+        }
+        .Cell(c) => {
+            if c.slot >= WVAL_ID_LIMIT || c.gen >= WVAL_ID_LIMIT { return WVAL_FAULT }
+            WVAL_TAG_CELL | (c.gen.to_u64() << 24) | c.slot.to_u64()
+        }
+        .Symbol(s) => WVAL_TAG_SYM | s.at.to_u64()
+        .BigInt(b) => {
+            if b.slot >= WVAL_ID_LIMIT || b.gen >= WVAL_ID_LIMIT { return WVAL_FAULT }
+            WVAL_TAG_BIG | (b.gen.to_u64() << 24) | b.slot.to_u64()
+        }
+    }
+}
+
+/// wval_to_value decodes a 64-bit NaN-boxed `WVal` back into a BloodJS [[Value]].
+@inline
+pub fn wval_to_value(w: u64) -> Value {
+    if w < WVAL_NUM_LIMIT { return .Num(std.f64.from_bits(w)) }
+    let tag = w >> 48
+    if tag == 0xFFF9u64 {
+        let low = w & 0xFFFFu64
+        if low == 0u64 { return .Undefined }
+        if low == 1u64 { return .Null }
+        if low == 2u64 { return .Bool(false) }
+        if low == 3u64 { return .Bool(true) }
+        return .Hole
+    }
+    let slot = (w & WVAL_SLOT_MASK).to_u32()
+    let gen = ((w >> 24) & WVAL_SLOT_MASK).to_u32()
+    if tag == 0xFFFAu64 { return .Object(ObjId { slot, gen }) }
+    if tag == 0xFFFBu64 { return .Str(StrId { slot, gen }) }
+    if tag == 0xFFFCu64 { return .Cell(CellId { slot, gen }) }
+    if tag == 0xFFFDu64 { return .Symbol(SymbolId { at: w.to_u32() }) }
+    if tag == 0xFFFEu64 { return .BigInt(BigId { slot, gen }) }
+    .Undefined
+}
+
+/// init_aot_protos allocates the fixed `aot_roots` shadow stack, proto dispatch table,
+/// and flat linear-memory fast tables snapshotting all objects, cells, and constants created during init.
+pub fn AotRuntime.init_aot_protos(mut rt: AotRuntime, call_sites: u64) {
+    if rt.vm.aot_roots.len() < AOT_ROOTS_CAPACITY {
+        rt.vm.aot_roots = Vec.filled(AOT_ROOTS_CAPACITY, WVAL_UNDEFINED)
+    }
+    rt.vm.aot_roots_sp = 0u32
+    rt.vm.aot_fault = .None
+    rt.vm.aot_proto_slots = Vec.filled(rt.code.protos.len(), 0u32)
+
+    // Snapshot immutable linked constants as `WVal`s.
+    let consts: Vec<u64> = Vec.with_capacity(rt.code.consts.len())
+    for c in rt.code.consts { consts.push(value_to_wval(c)) }
+    rt.vm.aot_consts = move consts
+
+    // Ensure flat cell arrays cover all live cells (authoritative storage; no shadow mirror).
+    if rt.vm.heap.cell_vals.is_empty() {
+        rt.vm.heap.cell_vals = Vec.filled(64, WVAL_UNDEFINED)
+        rt.vm.heap.cell_young = Vec.filled(64, 0u8)
+    }
+
+    // Snapshot all existing heap objects (`shape`, `wr`, `arr_len`, `arr_ptr`, `obj_call`, `slots_ptrs`, `mrow`, `u8`), strings, bigints, and maps.
+    let nobjs = std.num.max(rt.vm.heap.objs.slots.len() + 26624, 32768)
+    if rt.vm.heap.objs.slots.cap() < nobjs { rt.vm.heap.objs.slots.reserve(nobjs - rt.vm.heap.objs.slots.len()) }
+    if rt.vm.heap.views.rows.cap() < 6144 { rt.vm.heap.views.rows.reserve(6144) }
+    if rt.vm.heap.buffers.rows.cap() < 3072 { rt.vm.heap.buffers.rows.reserve(3072) }
+    if rt.vm.heap.closures.rows.cap() < 2048 { rt.vm.heap.closures.rows.reserve(2048) }
+    let oshapes: Vec<u32> = Vec.filled(nobjs, 0u32)
+    let osptrs: Vec<u32> = Vec.filled(nobjs, 0u32)
+    let ometa: Vec<u64> = Vec.filled(nobjs, 0u64)
+    let owr: Vec<u8> = Vec.filled(nobjs, 0u8)
+    let alens: Vec<u32> = Vec.filled(nobjs, 0xFFFF_FFFFu32)
+    let aptrs: Vec<u32> = Vec.filled(nobjs, 0u32)
+    let ocall: Vec<u64> = Vec.filled(nobjs, 0u64)
+    let omrow: Vec<u32> = Vec.filled(nobjs, 0u32)
+    let u8p: Vec<u32> = Vec.filled(nobjs, 0u32)
+    let u8l: Vec<u32> = Vec.filled(nobjs, 0xFFFF_FFFFu32)
+    let dvp: Vec<u32> = Vec.filled(nobjs, 0u32)
+    let dvl: Vec<u32> = Vec.filled(nobjs, 0u32)
+    let tbufs: Vec<u64> = Vec.filled(nobjs, 0u64)
+    let tboffs: Vec<u32> = Vec.filled(nobjs, 0xFFFF_FFFFu32)
+    let tblens: Vec<u32> = Vec.filled(nobjs, 0xFFFF_FFFFu32)
+    for i in 0..rt.vm.heap.objs.slots.len() {
+        if rt.vm.heap.objs.slots[i].gen & 1 == 1 {
+            let sh = rt.vm.heap.objs.slots[i].value.shape
+            oshapes[i] = sh
+            ometa[i] = 0u64
+            let f = rt.vm.heap.objs.slots[i].value.flags
+            if f & (O_PROTO | O_FROZEN | O_SEALED | O_FIXED_LENGTH) == 0 && f & O_EXTENSIBLE != 0 {
+                owr[i] = if rt.vm.heap.objs.slots[i].gc & GC_OLD == 0 { 1u8 } else { 2u8 }
+            }
+            match rt.vm.heap.objs.slots[i].value.kind {
+                .Array => { alens[i] = rt.vm.heap.objs.slots[i].value.items.len().to_u32() }
+                .Map(mr) => { omrow[i] = 0x4000_0000u32 | mr }
+                .Set(mr) => { omrow[i] = 0x8000_0000u32 | mr }
+                _ => {}
+            }
+        }
+    }
+    let nstrs = std.num.max(rt.vm.heap.strs.slots.len(), 256)
+    let slens: Vec<u32> = Vec.filled(nstrs, 0u32)
+    let satoms: Vec<u64> = Vec.filled(nstrs, 0u64)
+    for i in 0..rt.vm.heap.strs.slots.len() {
+        if rt.vm.heap.strs.slots[i].gen & 1 == 1 {
+            slens[i] = match rt.vm.heap.strs.slots[i].value.body {
+                .Flat(t) => t.len().to_u32()
+                .Rope { len, .. } => len
+            }
+            if rt.vm.heap.strs.slots[i].value.atom is .Some(a) {
+                satoms[i] = name_key(a).bits
+            }
+        }
+    }
+    let nbigs = std.num.max(rt.vm.heap.bigs.slots.len(), 64)
+    let bu64s: Vec<u64> = Vec.filled(nbigs, 0u64)
+    let bisu64: Vec<u8> = Vec.filled(nbigs, 0u8)
+    for i in 0..rt.vm.heap.bigs.slots.len() {
+        if rt.vm.heap.bigs.slots[i].gen & 1 == 1 {
+            let x = rt.vm.heap.bigs.slots[i].value.n
+            if x.bit_len() <= 64 && !x.is_neg() {
+                bu64s[i] = x.to_u64_wrapping()
+                bisu64[i] = 1u8
+            }
+        }
+    }
+    let nmaps = std.num.max(rt.vm.heap.maps.rows.len(), 32)
+    let minfo: Vec<u32> = Vec.filled(nmaps * 4, 0u32)
+    for mi in 0..rt.vm.heap.maps.rows.len() {
+        if rt.vm.heap.maps.rows[mi].live == 0 || rt.vm.heap.maps.rows[mi].table.is_empty() {
+            minfo[mi * 4 + 1] = 0xFFFF_FFFFu32
+            minfo[mi * 4 + 3] = 1u32
+        }
+    }
+    // Snapshot all existing closure captured cells into packed flat arrays (uncapped).
+    let nclos = std.num.max(rt.vm.heap.closures.rows.len() + 2048, 3072)
+    let coffs: Vec<u32> = Vec.filled(nclos, 0u32)
+    let clens: Vec<u32> = Vec.filled(nclos, 0u32)
+    let aclos: Vec<u64> = Vec.with_capacity(12288)
+    for i in 0..rt.vm.heap.closures.rows.len() {
+        let cn = rt.vm.heap.closures.rows[i].cells.len()
+        if cn > 0 {
+            coffs[i] = aclos.len().to_u32()
+            clens[i] = cn.to_u32()
+            for j in 0..cn { aclos.push(value_to_wval(.Cell(rt.vm.heap.closures.rows[i].cells[j]))) }
+        }
+    }
+    if aclos.is_empty() { aclos.push(WVAL_UNDEFINED) }
+    rt.vm.heap.aot_closure_cells = move aclos
+    rt.vm.heap.aot_closure_offs = move coffs
+    rt.vm.heap.aot_closure_lens = move clens
+    rt.vm.heap.aot_epoch = [rt.vm.heap.epoch]
+    rt.vm.heap.aot_global_row = rt.vm.heap.objs.index(rt.vm.realm.global)
+    rt.vm.heap.aot_obj_shapes = move oshapes
+    rt.vm.heap.aot_obj_slots_ptrs = move osptrs
+    rt.vm.heap.aot_obj_meta = move ometa
+    rt.vm.heap.aot_obj_wr = move owr
+    rt.vm.heap.aot_arr_lens = move alens
+    rt.vm.heap.aot_arr_ptrs = move aptrs
+    rt.vm.heap.aot_arr_iter_epoch = [0u32, 0u32, 0u32]
+    rt.vm.heap.aot_obj_call = move ocall
+    let map_sh = root_shape(mut rt.vm.heap, .Some(rt.vm.realm.map), .Map(0))
+    let set_sh = root_shape(mut rt.vm.heap, .Some(rt.vm.realm.set), .Set(0))
+    rt.vm.heap.aot_ctor_meta = Vec.filled(nobjs * 2, 0u64)
+    rt.vm.heap.aot_buf_ptrs = Vec.filled(nobjs, 0u32)
+    rt.vm.heap.aot_buf_lens = Vec.filled(nobjs, 0xFFFF_FFFFu32)
+    rt.vm.heap.aot_ctor_globals = [
+        0u64, 0u64, rt.vm.realm.data_view_shape.to_u64(), rt.vm.realm.typed_shapes[1].to_u64(),
+        map_sh.to_u64(), set_sh.to_u64(), 0u64, 0u64
+    ]
+    rt.vm.heap.aot_rem_cells = Vec.filled(1025, 0u32)
+    let nmeta: Vec<u32> = Vec.filled(28, 0u32)
+    nmeta[6] = rt.vm.realm.object_shape
+    rt.vm.heap.aot_nursery_meta = move nmeta
+    rt.vm.heap.aot_nobj_wvals = Vec.filled(8192, WVAL_UNDEFINED)
+    rt.vm.heap.aot_nobj_sptr = Vec.filled(8192, 0u32)
+    rt.vm.heap.aot_narr_wvals = Vec.filled(4096, WVAL_UNDEFINED)
+    rt.vm.heap.aot_shape_dirty = Vec.filled(4096, 0u32)
+    rt.vm.heap.aot_ndv_wvals = Vec.filled(2048, WVAL_UNDEFINED)
+    rt.vm.heap.aot_ndv_log = Vec.filled(4096, 0u64)
+    rt.vm.heap.aot_nu8_wvals = Vec.filled(2048, WVAL_UNDEFINED)
+    rt.vm.heap.aot_nu8_log = Vec.filled(4096, 0u64)
+    rt.vm.heap.aot_nsu8_wvals = Vec.filled(2048, WVAL_UNDEFINED)
+    rt.vm.heap.aot_nsu8_meta = Vec.filled(4096, 0u64)
+    rt.vm.heap.aot_nsarr_wvals = Vec.filled(1024, WVAL_UNDEFINED)
+    rt.vm.heap.aot_nsarr_ptrs = Vec.filled(1024, 0u32)
+    rt.vm.heap.aot_nclos_wvals = Vec.filled(1024, WVAL_UNDEFINED)
+    rt.vm.heap.aot_nclos_meta = Vec.filled(2048, 0u32)
+    rt.vm.heap.aot_nclos_log = Vec.filled(2048, 0u32)
+    rt.vm.heap.aot_nbig_wvals = Vec.filled(2048, WVAL_UNDEFINED)
+    rt.vm.heap.aot_str_lens = move slens
+    rt.vm.heap.aot_str_atoms = move satoms
+    rt.vm.heap.aot_big_u64s = move bu64s
+    rt.vm.heap.aot_big_is_u64 = move bisu64
+    rt.vm.heap.aot_obj_mrow = move omrow
+    rt.vm.heap.aot_map_info = move minfo
+    rt.vm.heap.aot_u8_ptrs = move u8p
+    rt.vm.heap.aot_u8_lens = move u8l
+    rt.vm.heap.aot_dv_ptrs = move dvp
+    rt.vm.heap.aot_dv_lens = move dvl
+    rt.vm.heap.aot_typed_bufs = move tbufs
+    rt.vm.heap.aot_typed_boffs = move tboffs
+    rt.vm.heap.aot_typed_blens = move tblens
+    rt.vm.heap.aot_perf_info = [0u64, 0u64, 0u64]
+    let sbigs: Vec<u64> = Vec.with_capacity(256)
+    let sbids: Vec<BigId> = Vec.with_capacity(256)
+    for k in 0u64..256u64 {
+        let bid = add_old_big(mut rt.vm.heap, std.bigint.BigInt.from_u64(k))
+        sbids.push(bid)
+        sbigs.push(value_to_wval(.BigInt(bid)))
+    }
+    rt.vm.heap.aot_small_bigs = move sbigs
+    rt.vm.heap.aot_small_big_ids = move sbids
+    // Refresh big tables so the 256 small BigInts + 2048 nursery BigInts fit without resizing.
+    let nbigs2 = std.num.max(rt.vm.heap.bigs.slots.len() + 2048, 2560)
+    let bu64s2: Vec<u64> = Vec.filled(nbigs2, 0u64)
+    let bisu642: Vec<u8> = Vec.filled(nbigs2, 0u8)
+    for i in 0..rt.vm.heap.bigs.slots.len() {
+        if rt.vm.heap.bigs.slots[i].gen & 1 == 1 {
+            let x = rt.vm.heap.bigs.slots[i].value.n
+            if x.bit_len() <= 64 && !x.is_neg() {
+                bu64s2[i] = x.to_u64_wrapping()
+                bisu642[i] = 1u8
+            }
+        }
+    }
+    rt.vm.heap.aot_big_u64s = move bu64s2
+    rt.vm.heap.aot_big_is_u64 = move bisu642
+    rt.vm.heap.aot_fast = true
+    rt.vm.heap.aot_ptrs_dirty = true
+    let _ = arrays_pristine(mut rt.vm)
+    refresh_aot_iter_epochs(mut rt.vm)
+
+    // Allocate GetProp (3-way) + SetProp (2-way) IC mirrors, JS/intrinsic call caches, and TextDecoder cache.
+    let nics = std.num.max(rt.vm.ics.len(), 1)
+    rt.vm.aot_ic_get_shapes = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_get_slots = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_get_pk = Vec.filled(nics, 0xFFFF_FFFFu64)
+    rt.vm.heap.aot_ic_proto_shapes = Vec.filled(nics, 0xFFFF_FFFFu32)
+    rt.vm.heap.aot_td_cache = [0u64, 0u64, 0u64, 0u64]
+    rt.vm.aot_ic_get_vals = Vec.filled(nics, WVAL_UNDEFINED)
+    rt.vm.aot_ic_get_epochs = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_get_shapes2 = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_get_slots2 = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_get_shapes3 = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_get_slots3 = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_set_shapes = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_set_slots = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_set_pk = Vec.filled(nics, 0xFFFF_FFFFu64)
+    rt.vm.aot_ic_set_shapes2 = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_set_slots2 = Vec.filled(nics, 0u32)
+    rt.vm.aot_ic_trans = Vec.filled(nics * 2, 0u64)
+    resync_all_aot_ics(mut rt.vm)
+    let ccount = std.num.max(call_sites, 1)
+    rt.vm.aot_call_cache = Vec.filled(ccount * 2, 0u64)
+    rt.vm.aot_call_intr = Vec.filled(ccount * 2, 0u64)
+    rt.vm.aot_lit_shapes = Vec.filled(nics, 0u32)
+    let npr = std.num.max(rt.code.protos.len(), 1)
+    rt.vm.aot_ctor_shapes = Vec.filled(npr, 0u32)
+    rt.vm.aot_ctor_offs = Vec.filled(npr, 0u32)
+    rt.vm.aot_ctor_lens = Vec.filled(npr, 0u32)
+    rt.vm.aot_ctor_vals = [WVAL_UNDEFINED]
+}
+
+/// aot_take_ptrs_dirty returns true once whenever any flat AOT table grew and needs its base pointer refreshed.
+@inline(always)
+pub fn AotRuntime.aot_take_ptrs_dirty(mut rt: AotRuntime) -> bool {
+    if !rt.vm.heap.aot_ptrs_dirty { return false }
+    rt.vm.heap.aot_ptrs_dirty = false
+    true
+}
+
+pub fn AotRuntime.aot_consts_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.aot_consts }
+pub fn AotRuntime.aot_cells_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.cell_vals }
+pub fn AotRuntime.aot_cells_len(rt: AotRuntime) -> u32 { rt.vm.heap.cell_vals.len().to_u32() }
+pub fn AotRuntime.aot_cell_young_slice(rt: AotRuntime) -> view Vec<u8> from { rt } { rt.vm.heap.cell_young }
+pub fn AotRuntime.aot_obj_shapes_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_obj_shapes }
+pub fn AotRuntime.aot_obj_shapes_len(rt: AotRuntime) -> u32 { rt.vm.heap.aot_obj_shapes.len().to_u32() }
+pub fn AotRuntime.aot_obj_slots_ptrs_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_obj_slots_ptrs }
+pub fn AotRuntime.aot_obj_meta_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_obj_meta }
+pub fn AotRuntime.aot_obj_wr_slice(rt: AotRuntime) -> view Vec<u8> from { rt } { rt.vm.heap.aot_obj_wr }
+pub fn AotRuntime.aot_arr_lens_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_arr_lens }
+pub fn AotRuntime.aot_arr_ptrs_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_arr_ptrs }
+pub fn AotRuntime.aot_arr_iter_epoch_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_arr_iter_epoch }
+pub fn AotRuntime.aot_array_shape(rt: AotRuntime) -> u32 { rt.vm.realm.array_shape }
+pub fn AotRuntime.aot_obj_call_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_obj_call }
+pub fn AotRuntime.aot_str_lens_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_str_lens }
+pub fn AotRuntime.aot_str_lens_len(rt: AotRuntime) -> u32 { rt.vm.heap.aot_str_lens.len().to_u32() }
+pub fn AotRuntime.aot_str_atoms_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_str_atoms }
+pub fn AotRuntime.aot_big_u64s_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_big_u64s }
+pub fn AotRuntime.aot_big_is_u64_slice(rt: AotRuntime) -> view Vec<u8> from { rt } { rt.vm.heap.aot_big_is_u64 }
+pub fn AotRuntime.aot_bigs_len(rt: AotRuntime) -> u32 { rt.vm.heap.aot_big_u64s.len().to_u32() }
+pub fn AotRuntime.aot_obj_mrow_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_obj_mrow }
+pub fn AotRuntime.aot_map_info_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_map_info }
+pub fn AotRuntime.aot_map_info_rows(rt: AotRuntime) -> u32 { (rt.vm.heap.aot_map_info.len() / 4).to_u32() }
+pub fn AotRuntime.aot_string_proto_row(rt: AotRuntime) -> u32 { rt.vm.heap.objs.index(rt.vm.realm.string) }
+pub fn AotRuntime.aot_ic_get_shapes_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_get_shapes }
+pub fn AotRuntime.aot_ic_get_slots_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_get_slots }
+pub fn AotRuntime.aot_ic_get_pk_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.aot_ic_get_pk }
+pub fn AotRuntime.aot_ic_get_vals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.aot_ic_get_vals }
+pub fn AotRuntime.aot_ic_get_epochs_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_get_epochs }
+pub fn AotRuntime.aot_ic_get_shapes2_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_get_shapes2 }
+pub fn AotRuntime.aot_ic_get_slots2_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_get_slots2 }
+pub fn AotRuntime.aot_ic_get_shapes3_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_get_shapes3 }
+pub fn AotRuntime.aot_ic_get_slots3_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_get_slots3 }
+pub fn AotRuntime.aot_ic_set_shapes_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_set_shapes }
+pub fn AotRuntime.aot_ic_set_slots_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_set_slots }
+pub fn AotRuntime.aot_ic_set_pk_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.aot_ic_set_pk }
+pub fn AotRuntime.aot_ic_set_shapes2_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_set_shapes2 }
+pub fn AotRuntime.aot_ic_set_slots2_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_ic_set_slots2 }
+pub fn AotRuntime.aot_u8_ptrs_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_u8_ptrs }
+pub fn AotRuntime.aot_u8_lens_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_u8_lens }
+pub fn AotRuntime.aot_dv_ptrs_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_dv_ptrs }
+pub fn AotRuntime.aot_dv_lens_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_dv_lens }
+pub fn AotRuntime.aot_typed_bufs_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_typed_bufs }
+pub fn AotRuntime.aot_typed_boffs_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_typed_boffs }
+pub fn AotRuntime.aot_typed_blens_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_typed_blens }
+pub fn AotRuntime.aot_perf_info_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_perf_info }
+pub fn AotRuntime.aot_small_bigs_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_small_bigs }
+pub fn AotRuntime.aot_small_bigs_len(rt: AotRuntime) -> u32 { rt.vm.heap.aot_small_bigs.len().to_u32() }
+pub fn AotRuntime.aot_ic_proto_shapes_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_ic_proto_shapes }
+pub fn AotRuntime.aot_call_intr_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.aot_call_intr }
+pub fn AotRuntime.aot_td_cache_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_td_cache }
+pub fn AotRuntime.aot_rem_cells_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_rem_cells }
+pub fn AotRuntime.aot_nursery_meta_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_nursery_meta }
+pub fn AotRuntime.aot_nobj_wvals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_nobj_wvals }
+pub fn AotRuntime.aot_nobj_sptr_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_nobj_sptr }
+pub fn AotRuntime.aot_narr_wvals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_narr_wvals }
+pub fn AotRuntime.aot_shape_dirty_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_shape_dirty }
+pub fn AotRuntime.aot_ic_trans_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.aot_ic_trans }
+pub fn AotRuntime.aot_lit_shapes_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.aot_lit_shapes }
+pub fn AotRuntime.aot_ctor_meta_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_ctor_meta }
+pub fn AotRuntime.aot_ctor_vals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.aot_ctor_vals }
+pub fn AotRuntime.aot_buf_ptrs_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_buf_ptrs }
+pub fn AotRuntime.aot_buf_lens_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_buf_lens }
+pub fn AotRuntime.aot_ctor_globals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_ctor_globals }
+pub fn AotRuntime.aot_ndv_wvals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_ndv_wvals }
+pub fn AotRuntime.aot_ndv_log_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_ndv_log }
+pub fn AotRuntime.aot_nu8_wvals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_nu8_wvals }
+pub fn AotRuntime.aot_nu8_log_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_nu8_log }
+pub fn AotRuntime.aot_nsu8_wvals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_nsu8_wvals }
+pub fn AotRuntime.aot_nsu8_meta_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_nsu8_meta }
+pub fn AotRuntime.aot_nsarr_wvals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_nsarr_wvals }
+pub fn AotRuntime.aot_nsarr_ptrs_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_nsarr_ptrs }
+pub fn AotRuntime.aot_nclos_wvals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_nclos_wvals }
+pub fn AotRuntime.aot_nclos_meta_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_nclos_meta }
+pub fn AotRuntime.aot_nclos_log_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_nclos_log }
+pub fn AotRuntime.aot_nbig_wvals_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_nbig_wvals }
+
+/// aot_set_export0 caches `(crow << 32) | (slot + 1)` for direct Wasm export-0 dispatch when not in stress mode.
+@inline(always)
+pub fn AotRuntime.aot_set_export0(mut rt: AotRuntime, slot: u32, crow: u32) {
+    if !rt.vm.limits.stress && rt.vm.heap.aot_fast && rt.vm.heap.aot_ctor_globals.len() >= 7 {
+        rt.vm.heap.aot_ctor_globals[6] = (crow.to_u64() << 32u64) | (slot + 1u32).to_u64()
+    }
+}
+
+/// aot_sync_nursery flushes any Wasm-allocated nursery objects/arrays and pure-Wasm shape transitions into `Heap`.
+@inline(always)
+pub fn AotRuntime.aot_sync_nursery(mut rt: AotRuntime) { sync_aot_nursery(mut rt.vm.heap) }
+
+/// aot_any_nursery_empty reports whether any eligible Wasm nursery has reached empty and should trigger a coalesced top-up.
+@inline(always)
+pub fn AotRuntime.aot_any_nursery_empty(rt: AotRuntime) -> bool {
+    if rt.vm.limits.stress || !rt.vm.heap.aot_fast || rt.vm.heap.aot_nursery_meta.len() < 26 { return false }
+    let m = rt.vm.heap.aot_nursery_meta
+    m[0] >= m[1] || m[3] >= m[4] || m[8] >= m[9] || m[11] >= m[12]
+        || (m[14] >= m[15] && rt.vm.heap.buffer_bytes + 2048 * 64 <= rt.vm.limits.memory)
+        || m[17] >= m[18] || m[20] >= m[21] || m[23] >= m[24]
+}
+
+/// aot_gc_minor_before_refill runs a generational minor GC (preserving `aot_roots[0..sp)` and `keep`) when young objects
+/// have accumulated, so coalesced nursery refills recycle dead slots and 64-byte buffers without growing `objs.slots`.
+pub fn AotRuntime.aot_gc_minor_before_refill(mut rt: AotRuntime, sp: u32, keep: u64) {
+    if rt.vm.limits.stress || !rt.vm.minor_ready || rt.vm.over { return }
+    sync_aot_nursery(mut rt.vm.heap)
+    if rt.vm.heap.young_objs.len() < 6144 && rt.vm.heap.young_bigs.len() < 1536 { return }
+    if rt.vm.heap.weak_refs.rows.len() != rt.vm.heap.weak_refs.free.len()
+        || rt.vm.heap.registries.rows.len() != rt.vm.heap.registries.free.len()
+    {
+        return
+    }
+    let old_sp = rt.vm.aot_roots_sp
+    rt.vm.aot_roots_sp = sp
+    let pushed = keep != WVAL_UNDEFINED && keep != WVAL_FAULT && keep != WVAL_MISS
+    if pushed { rt.vm.roots.push(wval_to_value(keep)) }
+    collect_minor(mut rt.vm, rt.code)
+    if pushed { let _ = rt.vm.roots.try_pop() }
+    rt.vm.aot_roots_sp = old_sp
+}
+
+/// aot_nobj_refill_begin tops up the 8192-entry plain-object nursery (shifting unused tail) and returns `(from, to)` for `sptr` registration.
+pub fn AotRuntime.aot_nobj_refill_begin(mut rt: AotRuntime, force: bool) -> (u32, u32) {
+    if rt.vm.limits.stress || !rt.vm.heap.aot_fast || rt.vm.heap.aot_nursery_meta.len() < 23 { return (0u32, 0u32) }
+    let cur = rt.vm.heap.aot_nursery_meta[0]
+    let len = rt.vm.heap.aot_nursery_meta[1]
+    if cur < len && (!force || cur == 0u32) { return (0u32, 0u32) }
+    sync_aot_nursery(mut rt.vm.heap)
+    let cap: u32 = 8192u32
+    let rem = if len > cur { len - cur } else { 0u32 }
+    if cur > 0u32 {
+        for j in 0..rem.to_u64() {
+            rt.vm.heap.aot_nobj_wvals[j] = rt.vm.heap.aot_nobj_wvals[cur.to_u64() + j]
+            rt.vm.heap.aot_nobj_sptr[j] = rt.vm.heap.aot_nobj_sptr[cur.to_u64() + j]
+        }
+    }
+    let sh = rt.vm.realm.object_shape
+    rt.vm.heap.aot_nursery_meta[6] = sh
+    let need = cap - rem
+    reserve_aot_objs(mut rt.vm.heap, need.to_u64())
+    for i in rem.to_u64()..cap.to_u64() {
+        let (_, oid) = add_nursery_plain(mut rt.vm.heap, sh)
+        let w = value_to_wval(.Object(oid))
+        if w == WVAL_FAULT {
+            rt.vm.heap.aot_nursery_meta[0] = 0u32
+            rt.vm.heap.aot_nursery_meta[1] = i.to_u32()
+            rt.vm.heap.aot_nursery_meta[2] = 0u32
+            return (rem, i.to_u32())
+        }
+        rt.vm.heap.aot_nobj_wvals[i] = w
+    }
+    rt.vm.heap.aot_nursery_meta[0] = 0u32
+    rt.vm.heap.aot_nursery_meta[1] = cap
+    rt.vm.heap.aot_nursery_meta[2] = 0u32
+    (rem, cap)
+}
+
+/// aot_nobj_row_at returns the arena row index of nursery plain object entry `idx`.
+@inline(always)
+pub fn AotRuntime.aot_nobj_row_at(rt: AotRuntime, idx: u32) -> u32 {
+    (rt.vm.heap.aot_nobj_wvals[idx] & WVAL_SLOT_MASK).to_u32()
+}
+
+/// aot_nobj_set_sptr caches linear-memory `slots` address `ptr` for nursery plain object entry `idx` and its `Heap` mirrors.
+@inline(always)
+pub fn AotRuntime.aot_nobj_set_sptr(mut rt: AotRuntime, idx: u32, row: u32, ptr: u32) {
+    rt.vm.heap.aot_nobj_sptr[idx] = ptr
+    rt.vm.heap.aot_obj_slots_ptrs[row] = ptr
+    rt.vm.heap.aot_obj_meta[row] = if ptr != 0u32 { (ptr.to_u64() << 32u64) | rt.vm.heap.aot_obj_shapes[row].to_u64() } else { 0u64 }
+}
+
+/// aot_refill_narr_nursery tops up the 4096-entry Wasm empty-Array nursery (shifting unused tail).
+pub fn AotRuntime.aot_refill_narr_nursery(mut rt: AotRuntime, force: bool) {
+    if rt.vm.limits.stress || !rt.vm.heap.aot_fast || rt.vm.heap.aot_nursery_meta.len() < 23 { return }
+    let cur = rt.vm.heap.aot_nursery_meta[3]
+    let len = rt.vm.heap.aot_nursery_meta[4]
+    if cur < len && (!force || cur == 0u32) { return }
+    sync_aot_nursery(mut rt.vm.heap)
+    let cap: u32 = 4096u32
+    let rem = if len > cur { len - cur } else { 0u32 }
+    if cur > 0u32 {
+        for j in 0..rem.to_u64() {
+            rt.vm.heap.aot_narr_wvals[j] = rt.vm.heap.aot_narr_wvals[cur.to_u64() + j]
+        }
+    }
+    let sh = rt.vm.realm.array_shape
+    let need = cap - rem
+    reserve_aot_objs(mut rt.vm.heap, need.to_u64())
+    for i in rem.to_u64()..cap.to_u64() {
+        let (_, oid) = add_nursery_array(mut rt.vm.heap, sh)
+        let w = value_to_wval(.Object(oid))
+        if w == WVAL_FAULT {
+            rt.vm.heap.aot_nursery_meta[3] = 0u32
+            rt.vm.heap.aot_nursery_meta[4] = i.to_u32()
+            rt.vm.heap.aot_nursery_meta[5] = 0u32
+            return
+        }
+        rt.vm.heap.aot_narr_wvals[i] = w
+    }
+    rt.vm.heap.aot_nursery_meta[3] = 0u32
+    rt.vm.heap.aot_nursery_meta[4] = cap
+    rt.vm.heap.aot_nursery_meta[5] = 0u32
+}
+
+/// aot_refill_ndv_nursery tops up the 2048-entry Wasm `DataView` nursery (shifting unused tail).
+pub fn AotRuntime.aot_refill_ndv_nursery(mut rt: AotRuntime, force: bool) {
+    if rt.vm.limits.stress || !rt.vm.heap.aot_fast || rt.vm.heap.aot_nursery_meta.len() < 23 { return }
+    let cur = rt.vm.heap.aot_nursery_meta[8]
+    let len = rt.vm.heap.aot_nursery_meta[9]
+    if cur < len && (!force || cur == 0u32) { return }
+    sync_aot_nursery(mut rt.vm.heap)
+    let cap: u32 = 2048u32
+    let rem = if len > cur { len - cur } else { 0u32 }
+    if cur > 0u32 {
+        for j in 0..rem.to_u64() {
+            rt.vm.heap.aot_ndv_wvals[j] = rt.vm.heap.aot_ndv_wvals[cur.to_u64() + j]
+        }
+    }
+    let sh = rt.vm.realm.data_view_shape
+    let need = cap - rem
+    reserve_aot_objs(mut rt.vm.heap, need.to_u64())
+    for i in rem.to_u64()..cap.to_u64() {
+        let vrow = rt.vm.heap.views.add(View { elem: .Uint8, row: 0, from: 0, len: 0 })
+        let (_, oid) = add_nursery_obj(mut rt.vm.heap, sh, .DataView(vrow), 1)
+        let w = value_to_wval(.Object(oid))
+        if w == WVAL_FAULT {
+            rt.vm.heap.aot_nursery_meta[8] = 0u32
+            rt.vm.heap.aot_nursery_meta[9] = i.to_u32()
+            rt.vm.heap.aot_nursery_meta[10] = 0u32
+            return
+        }
+        rt.vm.heap.aot_ndv_wvals[i] = w
+    }
+    rt.vm.heap.aot_nursery_meta[8] = 0u32
+    rt.vm.heap.aot_nursery_meta[9] = cap
+    rt.vm.heap.aot_nursery_meta[10] = 0u32
+}
+
+/// aot_refill_nu8_nursery tops up the 2048-entry Wasm `Uint8Array.subarray` nursery (shifting unused tail).
+pub fn AotRuntime.aot_refill_nu8_nursery(mut rt: AotRuntime, force: bool) {
+    if rt.vm.limits.stress || !rt.vm.heap.aot_fast || rt.vm.heap.aot_nursery_meta.len() < 23 { return }
+    let cur = rt.vm.heap.aot_nursery_meta[11]
+    let len = rt.vm.heap.aot_nursery_meta[12]
+    if cur < len && (!force || cur == 0u32) { return }
+    sync_aot_nursery(mut rt.vm.heap)
+    let cap: u32 = 2048u32
+    let rem = if len > cur { len - cur } else { 0u32 }
+    if cur > 0u32 {
+        for j in 0..rem.to_u64() {
+            rt.vm.heap.aot_nu8_wvals[j] = rt.vm.heap.aot_nu8_wvals[cur.to_u64() + j]
+        }
+    }
+    let sh = rt.vm.realm.typed_shapes[1]
+    let need = cap - rem
+    reserve_aot_objs(mut rt.vm.heap, need.to_u64())
+    for i in rem.to_u64()..cap.to_u64() {
+        let vrow = rt.vm.heap.views.add(View { elem: .Uint8, row: 0, from: 0, len: 0 })
+        let (_, oid) = add_nursery_obj(mut rt.vm.heap, sh, .TypedArray(vrow), 1)
+        let w = value_to_wval(.Object(oid))
+        if w == WVAL_FAULT {
+            rt.vm.heap.aot_nursery_meta[11] = 0u32
+            rt.vm.heap.aot_nursery_meta[12] = i.to_u32()
+            rt.vm.heap.aot_nursery_meta[13] = 0u32
+            return
+        }
+        rt.vm.heap.aot_nu8_wvals[i] = w
+    }
+    rt.vm.heap.aot_nursery_meta[11] = 0u32
+    rt.vm.heap.aot_nursery_meta[12] = cap
+    rt.vm.heap.aot_nursery_meta[13] = 0u32
+}
+
+/// aot_nsu8_refill_begin tops up the 2048-entry `Uint8Array(<=64)` nursery (recycling swept buffers) and returns `(from, to)` for `bptr` registration.
+pub fn AotRuntime.aot_nsu8_refill_begin(mut rt: AotRuntime, force: bool) -> (u32, u32) {
+    if rt.vm.limits.stress || !rt.vm.heap.aot_fast || rt.vm.heap.aot_nursery_meta.len() < 23 { return (0u32, 0u32) }
+    let cur = rt.vm.heap.aot_nursery_meta[14]
+    let len = rt.vm.heap.aot_nursery_meta[15]
+    if cur < len && (!force || cur == 0u32) { return (0u32, 0u32) }
+    let cap: u32 = 2048u32
+    let rem = if len > cur { len - cur } else { 0u32 }
+    let need = cap - rem
+    if rt.vm.heap.buffer_bytes + need.to_u64() * 64 > rt.vm.limits.memory { return (0u32, 0u32) }
+    sync_aot_nursery(mut rt.vm.heap)
+    if cur > 0u32 {
+        for j in 0..rem.to_u64() {
+            rt.vm.heap.aot_nsu8_wvals[j] = rt.vm.heap.aot_nsu8_wvals[cur.to_u64() + j]
+            rt.vm.heap.aot_nsu8_meta[j * 2] = rt.vm.heap.aot_nsu8_meta[(cur.to_u64() + j) * 2]
+            rt.vm.heap.aot_nsu8_meta[j * 2 + 1] = rt.vm.heap.aot_nsu8_meta[(cur.to_u64() + j) * 2 + 1]
+        }
+    }
+    let ab_sh = rt.vm.realm.array_buffer_shape
+    let u8_sh = rt.vm.realm.typed_shapes[1]
+    reserve_aot_objs(mut rt.vm.heap, need.to_u64() * 2)
+    for i in rem.to_u64()..cap.to_u64() {
+        rt.vm.heap.buffer_bytes += 64
+        let bytes: Vec<u8> = if rt.vm.heap.free_small_bufs.try_pop() is .Some(b) {
+            let bl = b.len()
+            for k in 0..bl { b[k] = 0u8 }
+            for _ in bl..64 { b.push(0u8) }
+            move b
+        } else {
+            Vec.filled(64, 0)
+        }
+        let brow = rt.vm.heap.buffers.add(ByteData { bytes: move bytes, max_len: .None, detached: false })
+        let (_, ab_oid) = add_nursery_obj(mut rt.vm.heap, ab_sh, .ArrayBuffer(brow), 0)
+        let ab_w = value_to_wval(.Object(ab_oid))
+        let vrow = rt.vm.heap.views.add(View { elem: .Uint8, row: brow, from: 0, len: 64 })
+        let (u8_row, u8_oid) = add_nursery_obj(mut rt.vm.heap, u8_sh, .TypedArray(vrow), 1)
+        rt.vm.heap.objs.slots[u8_row].value.items[0] = ab_w
+        let u8_w = value_to_wval(.Object(u8_oid))
+        if ab_w == WVAL_FAULT || u8_w == WVAL_FAULT {
+            rt.vm.heap.aot_nursery_meta[14] = 0u32
+            rt.vm.heap.aot_nursery_meta[15] = i.to_u32()
+            rt.vm.heap.aot_nursery_meta[16] = 0u32
+            return (rem, i.to_u32())
+        }
+        rt.vm.heap.aot_nsu8_wvals[i] = u8_w
+        rt.vm.heap.aot_nsu8_meta[i * 2] = ab_w
+        rt.vm.heap.aot_nsu8_meta[i * 2 + 1] = 0u64
+    }
+    rt.vm.heap.aot_nursery_meta[14] = 0u32
+    rt.vm.heap.aot_nursery_meta[15] = cap
+    rt.vm.heap.aot_nursery_meta[16] = 0u32
+    (rem, cap)
+}
+
+/// aot_nsu8_buf_row_at returns the `Heap.buffers` row index for `nsu8` nursery entry `idx`.
+@inline(always)
+pub fn AotRuntime.aot_nsu8_buf_row_at(rt: AotRuntime, idx: u32) -> u32 {
+    let ab_row = (rt.vm.heap.aot_nsu8_meta[idx.to_u64() * 2] & WVAL_SLOT_MASK).to_u32()
+    if rt.vm.heap.objs.slots[ab_row].value.kind is .ArrayBuffer(brow) { brow } else { 0u32 }
+}
+
+/// aot_nsu8_set_bptr records the linear-memory byte pointer for `nsu8` nursery entry `idx`.
+@inline(always)
+pub fn AotRuntime.aot_nsu8_set_bptr(mut rt: AotRuntime, idx: u32, bptr: u32) {
+    rt.vm.heap.aot_nsu8_meta[idx.to_u64() * 2 + 1] = bptr.to_u64()
+}
+
+/// aot_nsarr_refill_begin tops up the 1024-entry `Array.slice()` (`<=32` elems) nursery (shifting unused tail) and returns `(from, to)` for `ptr` registration.
+pub fn AotRuntime.aot_nsarr_refill_begin(mut rt: AotRuntime, force: bool) -> (u32, u32) {
+    if rt.vm.limits.stress || !rt.vm.heap.aot_fast || rt.vm.heap.aot_nursery_meta.len() < 23 { return (0u32, 0u32) }
+    let cur = rt.vm.heap.aot_nursery_meta[17]
+    let len = rt.vm.heap.aot_nursery_meta[18]
+    if cur < len && (!force || cur == 0u32) { return (0u32, 0u32) }
+    sync_aot_nursery(mut rt.vm.heap)
+    let cap: u32 = 1024u32
+    let rem = if len > cur { len - cur } else { 0u32 }
+    if cur > 0u32 {
+        for j in 0..rem.to_u64() {
+            rt.vm.heap.aot_nsarr_wvals[j] = rt.vm.heap.aot_nsarr_wvals[cur.to_u64() + j]
+            rt.vm.heap.aot_nsarr_ptrs[j] = rt.vm.heap.aot_nsarr_ptrs[cur.to_u64() + j]
+        }
+    }
+    let sh = rt.vm.realm.array_shape
+    let need = cap - rem
+    reserve_aot_objs(mut rt.vm.heap, need.to_u64())
+    for i in rem.to_u64()..cap.to_u64() {
+        let (_, oid) = add_nursery_obj(mut rt.vm.heap, sh, .Array, 32)
+        let w = value_to_wval(.Object(oid))
+        if w == WVAL_FAULT {
+            rt.vm.heap.aot_nursery_meta[17] = 0u32
+            rt.vm.heap.aot_nursery_meta[18] = i.to_u32()
+            rt.vm.heap.aot_nursery_meta[19] = 0u32
+            return (rem, i.to_u32())
+        }
+        rt.vm.heap.aot_nsarr_wvals[i] = w
+    }
+    rt.vm.heap.aot_nursery_meta[17] = 0u32
+    rt.vm.heap.aot_nursery_meta[18] = cap
+    rt.vm.heap.aot_nursery_meta[19] = 0u32
+    (rem, cap)
+}
+
+/// aot_nsarr_row_at returns the arena row index of `nsarr` nursery entry `idx`.
+@inline(always)
+pub fn AotRuntime.aot_nsarr_row_at(rt: AotRuntime, idx: u32) -> u32 {
+    (rt.vm.heap.aot_nsarr_wvals[idx] & WVAL_SLOT_MASK).to_u32()
+}
+
+/// aot_nsarr_set_ptr caches linear-memory `items` address `ptr` for `nsarr` nursery entry `idx`.
+@inline(always)
+pub fn AotRuntime.aot_nsarr_set_ptr(mut rt: AotRuntime, idx: u32, row: u32, ptr: u32) {
+    rt.vm.heap.aot_nsarr_ptrs[idx] = ptr
+    rt.vm.heap.aot_arr_ptrs[row] = ptr
+    rt.vm.heap.aot_arr_lens[row] = 0u32
+}
+
+/// aot_refill_nclos_nursery tops up the 1024-entry Wasm arrow closure nursery (`<= 4` captured cells each, shifting unused tail).
+pub fn AotRuntime.aot_refill_nclos_nursery(mut rt: AotRuntime, force: bool) {
+    if rt.vm.limits.stress || !rt.vm.heap.aot_fast || rt.vm.heap.aot_nursery_meta.len() < 23 { return }
+    let cur = rt.vm.heap.aot_nursery_meta[20]
+    let len = rt.vm.heap.aot_nursery_meta[21]
+    if cur < len && (!force || cur == 0u32) { return }
+    sync_aot_nursery(mut rt.vm.heap)
+    let cap: u32 = 1024u32
+    let rem = if len > cur { len - cur } else { 0u32 }
+    if cur > 0u32 {
+        for j in 0..rem.to_u64() {
+            rt.vm.heap.aot_nclos_wvals[j] = rt.vm.heap.aot_nclos_wvals[cur.to_u64() + j]
+            rt.vm.heap.aot_nclos_meta[j * 2] = rt.vm.heap.aot_nclos_meta[(cur.to_u64() + j) * 2]
+            rt.vm.heap.aot_nclos_meta[j * 2 + 1] = rt.vm.heap.aot_nclos_meta[(cur.to_u64() + j) * 2 + 1]
+        }
+    }
+    let sh = rt.vm.realm.function_shape
+    let need = cap - rem
+    reserve_aot_objs(mut rt.vm.heap, need.to_u64())
+    let old_cap = rt.vm.heap.aot_closure_cells.cap()
+    if rt.vm.heap.aot_closure_cells.len() + need.to_u64() * 4 > old_cap {
+        rt.vm.heap.aot_closure_cells.reserve(std.num.max(need.to_u64() * 4, old_cap + 256))
+    }
+    for i in rem.to_u64()..cap.to_u64() {
+        let coff = rt.vm.heap.aot_closure_cells.len().to_u32()
+        for _ in 0..4 { rt.vm.heap.aot_closure_cells.push(WVAL_UNDEFINED) }
+        let crow = rt.vm.heap.closures.add(Closure { proto: 0u32, cells: [], home: .None })
+        if crow.to_u64() >= rt.vm.heap.aot_closure_offs.len() {
+            let want = std.num.max(crow.to_u64() + 1, rt.vm.heap.aot_closure_offs.len() * 2 + 64)
+            let extra = want - rt.vm.heap.aot_closure_offs.len()
+            rt.vm.heap.aot_closure_offs.reserve(extra)
+            rt.vm.heap.aot_closure_lens.reserve(extra)
+            for _ in 0..extra {
+                rt.vm.heap.aot_closure_offs.push(0u32)
+                rt.vm.heap.aot_closure_lens.push(0u32)
+            }
+            rt.vm.heap.aot_ptrs_dirty = true
+        }
+        rt.vm.heap.aot_closure_offs[crow] = coff
+        rt.vm.heap.aot_closure_lens[crow] = 0u32
+        let (fn_row, fn_oid) = add_nursery_obj(mut rt.vm.heap, sh, .Function(crow), 0)
+        rt.vm.heap.objs.slots[fn_row].value.flags |= O_LAZY
+        let w = value_to_wval(.Object(fn_oid))
+        if w == WVAL_FAULT {
+            if rt.vm.heap.aot_closure_cells.cap() != old_cap { rt.vm.heap.aot_ptrs_dirty = true }
+            rt.vm.heap.aot_nursery_meta[20] = 0u32
+            rt.vm.heap.aot_nursery_meta[21] = i.to_u32()
+            rt.vm.heap.aot_nursery_meta[22] = 0u32
+            return
+        }
+        rt.vm.heap.aot_nclos_wvals[i] = w
+        rt.vm.heap.aot_nclos_meta[i * 2] = crow
+        rt.vm.heap.aot_nclos_meta[i * 2 + 1] = coff
+    }
+    if rt.vm.heap.aot_closure_cells.cap() != old_cap { rt.vm.heap.aot_ptrs_dirty = true }
+    rt.vm.heap.aot_nursery_meta[20] = 0u32
+    rt.vm.heap.aot_nursery_meta[21] = cap
+    rt.vm.heap.aot_nursery_meta[22] = 0u32
+}
+
+/// aot_refill_nbig_nursery tops up the 2048-entry Wasm `u64` `BigInt` nursery (shifting unused tail).
+pub fn AotRuntime.aot_refill_nbig_nursery(mut rt: AotRuntime, force: bool) {
+    if rt.vm.limits.stress || !rt.vm.heap.aot_fast || rt.vm.heap.aot_nursery_meta.len() < 26 { return }
+    let cur = rt.vm.heap.aot_nursery_meta[23]
+    let len = rt.vm.heap.aot_nursery_meta[24]
+    if cur < len && (!force || cur == 0u32) { return }
+    sync_aot_nursery(mut rt.vm.heap)
+    let cap: u32 = 2048u32
+    let rem = if len > cur { len - cur } else { 0u32 }
+    if cur > 0u32 {
+        for j in 0..rem.to_u64() {
+            rt.vm.heap.aot_nbig_wvals[j] = rt.vm.heap.aot_nbig_wvals[cur.to_u64() + j]
+        }
+    }
+    let need = cap - rem
+    reserve_aot_bigs(mut rt.vm.heap, need.to_u64())
+    for i in rem.to_u64()..cap.to_u64() {
+        let (_, bid) = add_nursery_big(mut rt.vm.heap)
+        let w = value_to_wval(.BigInt(bid))
+        if w == WVAL_FAULT {
+            rt.vm.heap.aot_nursery_meta[23] = 0u32
+            rt.vm.heap.aot_nursery_meta[24] = i.to_u32()
+            rt.vm.heap.aot_nursery_meta[25] = 0u32
+            return
+        }
+        rt.vm.heap.aot_nbig_wvals[i] = w
+    }
+    rt.vm.heap.aot_nursery_meta[23] = 0u32
+    rt.vm.heap.aot_nursery_meta[24] = cap
+    rt.vm.heap.aot_nursery_meta[25] = 0u32
+}
+
+/// gc_major runs one major collection after module initialization so startup objects tenure and minor GC is active before event 1.
+pub fn AotRuntime.gc_major(mut rt: AotRuntime) {
+    collect(mut rt.vm, rt.code)
+}
+
+/// aot_sync_perf_info records `performance` receiver `this_w` and its initialized `timeOrigin` bits for pure-Wasm `performance.now()`.
+@inline
+pub fn AotRuntime.aot_sync_perf_info(mut rt: AotRuntime, this_w: u64) needs { Host } {
+    if this_w >> 48 != 0xFFFAu64 || rt.vm.heap.aot_perf_info.len() < 2 { return }
+    let o = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    if kind_of(rt.vm.heap, o) is .Performance {
+        let origin = perf_origin(mut rt.vm, o)
+        rt.vm.heap.aot_perf_info[0] = this_w
+        rt.vm.heap.aot_perf_info[1] = origin.to_bits()
+    }
+}
+
+/// aot_dv_view_meta returns `(obj_row, buf_row, byte_from, byte_len)` when `obj_w` is an uncached fixed-length non-detached `DataView`.
+@inline(always)
+pub fn AotRuntime.aot_dv_view_meta(rt: AotRuntime, obj_w: u64) -> Option<(u32, u32, u32, u32)> {
+    if obj_w >> 48 != 0xFFFAu64 { return .None }
+    let row = (obj_w & WVAL_SLOT_MASK).to_u32()
+    if row.to_u64() >= rt.vm.heap.aot_dv_ptrs.len() || rt.vm.heap.aot_dv_ptrs[row] != 0u32 { return .None }
+    let o = ObjId { slot: row, gen: ((obj_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    let idx = rt.vm.heap.objs.index(o)
+    let .DataView(vi) = rt.vm.heap.objs.slots[idx].value.kind else { return .None }
+    let w = rt.vm.heap.views.rows[vi]
+    if view_is_auto(w) || buffer_detached(rt.vm.heap, w.row) || buffer_resizable(rt.vm.heap, w.row) { return .None }
+    let blen = rt.vm.heap.buffers.rows[w.row].bytes.len()
+    if w.len == 0 || w.from + w.len > blen { return .None }
+    .Some((idx, w.row, w.from.to_u32(), w.len.to_u32()))
+}
+
+/// aot_set_dv_cache records the linear-memory pointer and byte length for `DataView` object `obj_row` and its backing `ArrayBuffer`.
+@inline(always)
+pub fn AotRuntime.aot_set_dv_cache(mut rt: AotRuntime, obj_row: u32, baddr: u32, from: u32, len: u32) {
+    if obj_row.to_u64() < rt.vm.heap.aot_dv_ptrs.len() {
+        rt.vm.heap.aot_dv_ptrs[obj_row] = baddr + from
+        rt.vm.heap.aot_dv_lens[obj_row] = len
+        if baddr != 0u32 && !rt.vm.heap.objs.slots[obj_row].value.items.is_empty() {
+            let ab_w = rt.vm.heap.objs.slots[obj_row].value.items[0]
+            if ab_w >> 48 == 0xFFFAu64 {
+                let ab_row = (ab_w & WVAL_SLOT_MASK).to_u32()
+                if ab_row.to_u64() < rt.vm.heap.aot_buf_ptrs.len()
+                    && rt.vm.heap.objs.slots[ab_row].value.kind is .ArrayBuffer(brow)
+                {
+                    rt.vm.heap.aot_buf_ptrs[ab_row] = baddr
+                    rt.vm.heap.aot_buf_lens[ab_row] = rt.vm.heap.buffers.rows[brow].bytes.len().to_u32()
+                }
+            }
+        }
+    }
+}
+pub fn AotRuntime.aot_call_cache_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.aot_call_cache }
+pub fn AotRuntime.aot_closure_cells_slice(rt: AotRuntime) -> view Vec<u64> from { rt } { rt.vm.heap.aot_closure_cells }
+pub fn AotRuntime.aot_closure_offs_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_closure_offs }
+pub fn AotRuntime.aot_closure_lens_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_closure_lens }
+pub fn AotRuntime.aot_closure_cells_rows(rt: AotRuntime) -> u32 { rt.vm.heap.aot_closure_offs.len().to_u32() }
+pub fn AotRuntime.aot_epoch_slice(rt: AotRuntime) -> view Vec<u32> from { rt } { rt.vm.heap.aot_epoch }
+pub fn AotRuntime.aot_global_row(rt: AotRuntime) -> u32 { rt.vm.heap.aot_global_row }
+pub fn AotRuntime.aot_global_wval(rt: AotRuntime) -> u64 { value_to_wval(.Object(rt.vm.realm.global)) }
+
+/// aot_obj_slots_needs_ptr returns true when live object `row` has own slots whose base pointer is not yet cached.
+@inline(always)
+pub fn AotRuntime.aot_obj_slots_needs_ptr(rt: AotRuntime, row: u32) -> bool {
+    let idx = row.to_u64()
+    idx < rt.vm.heap.objs.slots.len()
+        && idx < rt.vm.heap.aot_obj_slots_ptrs.len()
+        && rt.vm.heap.aot_obj_slots_ptrs[idx] == 0u32
+        && rt.vm.heap.objs.slots[idx].gen & 1 == 1
+        && !rt.vm.heap.objs.slots[idx].value.slots.is_empty()
+}
+
+/// aot_obj_slots_slice returns a view of object `row`'s flat `WVal` property slot buffer.
+@inline(always)
+pub fn AotRuntime.aot_obj_slots_slice(rt: AotRuntime, row: u32) -> view Vec<u64> from { rt } {
+    rt.vm.heap.objs.slots[row].value.slots
+}
+
+/// aot_set_obj_slots_ptr caches linear-memory base address `ptr` for object `row`'s own property slots.
+@inline(always)
+pub fn AotRuntime.aot_set_obj_slots_ptr(mut rt: AotRuntime, row: u32, ptr: u32) {
+    let idx = row.to_u64()
+    if idx < rt.vm.heap.aot_obj_slots_ptrs.len() {
+        rt.vm.heap.aot_obj_slots_ptrs[idx] = ptr
+        rt.vm.heap.aot_obj_meta[idx] = if ptr != 0u32 { (ptr.to_u64() << 32u64) | rt.vm.heap.aot_obj_shapes[idx].to_u64() } else { 0u64 }
+    }
+}
+
+/// aot_live_objs_len returns `Heap.objs.slots.len()` for startup `aot_obj_slots_ptrs` population.
+pub fn AotRuntime.aot_live_objs_len(rt: AotRuntime) -> u32 { rt.vm.heap.objs.slots.len().to_u32() }
+
+/// aot_arr_items_needs_ptr returns true when live dense Array `row` has elements whose base pointer is not yet cached.
+@inline(always)
+pub fn AotRuntime.aot_arr_items_needs_ptr(rt: AotRuntime, row: u32) -> bool {
+    let idx = row.to_u64()
+    idx < rt.vm.heap.objs.slots.len()
+        && idx < rt.vm.heap.aot_arr_ptrs.len()
+        && rt.vm.heap.aot_arr_ptrs[idx] == 0u32
+        && rt.vm.heap.objs.slots[idx].gen & 1 == 1
+        && rt.vm.heap.objs.slots[idx].value.kind is .Array
+        && !rt.vm.heap.objs.slots[idx].value.items.is_empty()
+}
+
+/// aot_arr_items_slice returns a view of dense Array `row`'s flat `WVal` element buffer.
+@inline(always)
+pub fn AotRuntime.aot_arr_items_slice(rt: AotRuntime, row: u32) -> view Vec<u64> from { rt } {
+    rt.vm.heap.objs.slots[row].value.items
+}
+
+/// aot_set_arr_items_ptr caches linear-memory base address `ptr` for dense Array `row`'s items.
+@inline(always)
+pub fn AotRuntime.aot_set_arr_items_ptr(mut rt: AotRuntime, row: u32, ptr: u32) {
+    let idx = row.to_u64()
+    if idx < rt.vm.heap.aot_arr_ptrs.len() { rt.vm.heap.aot_arr_ptrs[idx] = ptr }
+}
+
+/// aot_sync_existing_obj_calls populates `Heap.aot_obj_call` for all compiled non-constructor functions created during startup.
+pub fn AotRuntime.aot_sync_existing_obj_calls(mut rt: AotRuntime) {
+    let n = std.num.min(rt.vm.heap.objs.slots.len(), rt.vm.heap.aot_obj_call.len())
+    for i in 0..n {
+        if rt.vm.heap.objs.slots[i].gen & 1 == 1 {
+            if rt.vm.heap.objs.slots[i].value.kind is .Function(crow) {
+                let pid = rt.vm.heap.closures.rows[crow].proto
+                if !is_dyn(pid) && pid.to_u64() < rt.vm.aot_proto_slots.len() && rt.code.protos[pid].kind != .Constructor {
+                    let entry = rt.vm.aot_proto_slots[pid]
+                    if entry != 0u32 {
+                        rt.vm.heap.aot_obj_call[i] = (crow.to_u64() << 32u64) | entry.to_u64()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// map_set_iter_plain reports whether `Map.prototype`, `Set.prototype`, `%MapIteratorPrototype%`, and `%SetIteratorPrototype%` use pristine native iteration with no `return` or `Proxy`.
+priv fn map_set_iter_plain(vm: Vm) -> bool {
+    if !set_iter_plain(vm) { return false }
+    if !is_same_obj(find_data(vm, vm.realm.map_iter, K_NEXT) ?? .Undefined, vm.realm.iter_next) { return false }
+    let self_it = find_data(vm, vm.realm.iterator, S_ITERATOR) ?? .Undefined
+    if !(self_it is .Object(io) && kind_of(vm.heap, io) is .Native(.ReturnThis)) { return false }
+    let map_it = find_data(vm, vm.realm.map, S_ITERATOR) ?? .Undefined
+    if !(map_it is .Object(mo) && kind_of(vm.heap, mo) is .Native(.MapEntries)) { return false }
+    let set_it = find_data(vm, vm.realm.set, S_ITERATOR) ?? .Undefined
+    if !(set_it is .Object(so) && kind_of(vm.heap, so) is .Native(.SetValues)) { return false }
+    if kind_of(vm.heap, vm.realm.map) is .Proxy { .. } || kind_of(vm.heap, vm.realm.set) is .Proxy { .. } { return false }
+    let at: Option<ObjId> = .Some(vm.realm.map_iter)
+    while at is .Some(p) {
+        if kind_of(vm.heap, p) is .Proxy { .. } { return false }
+        if shape_find(vm.heap.shapes[vm.heap.objs.get(p).shape], K_RETURN) is .Some(_) { return false }
+        if p != vm.realm.iterator && shape_find(vm.heap.shapes[vm.heap.objs.get(p).shape], S_ITERATOR) is .Some(_) { return false }
+        at = proto_of(vm.heap, p)
+    }
+    true
+}
+
+/// refresh_aot_iter_epochs updates `aot_arr_iter_epoch[1]` (`map_set_iter_plain`) and `[2]` (`array_species_plain`).
+@inline
+priv fn refresh_aot_iter_epochs(mut vm: Vm) {
+    if !vm.heap.aot_fast || vm.heap.aot_arr_iter_epoch.len() < 3 { return }
+    let ep = vm.heap.epoch
+    if vm.heap.aot_arr_iter_epoch[1] != ep {
+        vm.heap.aot_arr_iter_epoch[1] = if map_set_iter_plain(vm) { ep } else { 0u32 }
+    }
+    if vm.heap.aot_arr_iter_epoch[2] != ep {
+        vm.heap.aot_arr_iter_epoch[2] = if array_species_plain(mut vm) { ep } else { 0u32 }
+    }
+}
+
+/// aot_map_needs_sync returns `Some((mrow, is_empty))` when `this_w` is a Map or Set needing `aot_map_info` refresh.
+@inline
+pub fn AotRuntime.aot_map_needs_sync(mut rt: AotRuntime, this_w: u64) -> Option<(u32, bool)> {
+    refresh_aot_iter_epochs(mut rt.vm)
+    if this_w >> 48 != 0xFFFAu64 { return .None }
+    let row = (this_w & WVAL_SLOT_MASK).to_u32()
+    if row.to_u64() >= rt.vm.heap.objs.slots.len() || rt.vm.heap.objs.slots[row].gen & 1 == 0 { return .None }
+    let mrow: u32 = match rt.vm.heap.objs.slots[row].value.kind {
+        .Map(mr) => mr
+        .Set(mr) => mr
+        _ => return .None
+    }
+    let base = mrow.to_u64() * 4
+    if base + 3 >= rt.vm.heap.aot_map_info.len() {
+        let want = std.num.max(base + 4, rt.vm.heap.aot_map_info.len() * 2 + 128)
+        let extra = want - rt.vm.heap.aot_map_info.len()
+        rt.vm.heap.aot_map_info.reserve(extra)
+        for _ in 0..extra { rt.vm.heap.aot_map_info.push(0u32) }
+        rt.vm.heap.aot_ptrs_dirty = true
+    }
+    if rt.vm.heap.aot_map_info[base] != 0u32 || rt.vm.heap.aot_map_info[base + 3] != 0u32 { return .None }
+    let empty = rt.vm.heap.maps.rows[mrow].live == 0 || rt.vm.heap.maps.rows[mrow].table.is_empty()
+    if !empty {
+        // Ensure `aot_entries` matches `entries` (e.g. maps populated before `init_aot_protos`).
+        let ne = rt.vm.heap.maps.rows[mrow].entries.len()
+        if rt.vm.heap.maps.rows[mrow].aot_entries.len() != ne * 3 {
+            let ae: Vec<u64> = Vec.with_capacity(ne * 3 + 3)
+            for e in 0..ne {
+                ae.push(rt.vm.heap.maps.rows[mrow].entries[e].id.bits)
+                ae.push(rt.vm.heap.maps.rows[mrow].entries[e].id.kind.to_u64())
+                ae.push(value_to_wval(rt.vm.heap.maps.rows[mrow].entries[e].value))
+            }
+            rt.vm.heap.maps.rows[mrow].aot_entries = move ae
+        }
+        rt.vm.heap.maps.rows[mrow].aot_dirty = false
+    }
+    .Some((mrow, empty))
+}
+
+pub fn AotRuntime.aot_map_table_slice(rt: AotRuntime, mrow: u32) -> view Vec<u32> from { rt } { rt.vm.heap.maps.rows[mrow].table }
+pub fn AotRuntime.aot_map_entries_slice(rt: AotRuntime, mrow: u32) -> view Vec<u64> from { rt } { rt.vm.heap.maps.rows[mrow].aot_entries }
+
+@inline
+pub fn AotRuntime.aot_set_map_info(mut rt: AotRuntime, mrow: u32, tptr: u32, mask: u32, eptr: u32, empty_ok: u32) {
+    let base = mrow.to_u64() * 4
+    if base + 3 < rt.vm.heap.aot_map_info.len() {
+        rt.vm.heap.aot_map_info[base] = tptr
+        rt.vm.heap.aot_map_info[base + 1] = mask
+        rt.vm.heap.aot_map_info[base + 2] = eptr
+        rt.vm.heap.aot_map_info[base + 3] = empty_ok
+    }
+}
+
+/// aot_cache_call_site populates monomorphic JS-only `call_indirect` cache entry `cache_idx`.
+@inline
+pub fn AotRuntime.aot_cache_call_site(mut rt: AotRuntime, cache_idx: u32, callee_w: u64, slot: u32, crow: u32) {
+    let base = cache_idx.to_u64() * 2
+    if base + 1 < rt.vm.aot_call_cache.len() {
+        rt.vm.aot_call_cache[base] = callee_w
+        rt.vm.aot_call_cache[base + 1] = (crow.to_u64() << 32) | slot.to_u64()
+        rt.vm.aot_call_intr[base] = 0u64
+    }
+}
+
+/// aot_native_ic_tag returns a non-zero intrinsic tag (`1..27`) for built-ins inlined directly in `$w_call_ic`.
+@inline
+pub fn AotRuntime.aot_native_ic_tag(rt: AotRuntime, callee_w: u64) -> u32 {
+    if callee_w >> 48 != 0xFFFAu64 { return 0u32 }
+    let o = ObjId { slot: (callee_w & WVAL_SLOT_MASK).to_u32(), gen: ((callee_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    let .Native(nat) = kind_of(rt.vm.heap, o) else { return 0u32 }
+    match nat {
+        .MathAbs => 1u32
+        .MathFloor => 2u32
+        .MathCeil => 3u32
+        .MathTrunc => 4u32
+        .MathSqrt => 5u32
+        .MathMin => 6u32
+        .MathMax => 7u32
+        .MathRound => 8u32
+        .MapGet => 9u32
+        .MapHas => 10u32
+        .SetHas => 11u32
+        .PerfNow => 12u32
+        .NumberConstructor => 13u32
+        .ArrayIsArray => 14u32
+        .BigIntConstructor => 15u32
+        .DataViewGet => {
+            if item(rt.vm.heap, o, 2) is .Num(ei) {
+                match ei.to_u32() {
+                    9u32 => 16u32 // Float64
+                    8u32 => 17u32 // Float32
+                    6u32 => 18u32 // Uint32
+                    5u32 => 19u32 // Int32
+                    4u32 => 20u32 // Uint16
+                    3u32 => 21u32 // Int16
+                    1u32 => 22u32 // Uint8
+                    0u32 => 23u32 // Int8
+                    _ => 0u32
+                }
+            } else { 0u32 }
+        }
+        .DataViewSet => {
+            if item(rt.vm.heap, o, 2) is .Num(ei) {
+                match ei.to_u32() {
+                    9u32 => 24u32 // Float64
+                    8u32 => 25u32 // Float32
+                    6u32 => 26u32 // Uint32
+                    5u32 => 27u32 // Int32
+                    _ => 0u32
+                }
+            } else { 0u32 }
+        }
+        .TextDecoderDecode => 29u32
+        .MapValues | .MapKeys | .MapEntries => 30u32
+        .SetValues | .SetEntries => 31u32
+        .ArrayMap | .ArrayFilter => 32u32
+        .TypedSubarray => 33u32
+        .TypedSlice => 34u32
+        .ArraySlice => 35u32
+        .HostBytesCall => {
+            if !rt.vm.limits.stress && rt.vm.deadline is .None && item(rt.vm.heap, o, 2) is .Num(idx) && idx >= 0.0 && idx < 1024.0 {
+                64u32 + idx.to_u32()
+            } else { 0u32 }
+        }
+        _ => 0u32
+    }
+}
+
+/// aot_cache_native_site caches intrinsic native `tag` (`1..32`) in `aot_call_intr[cache_idx]`.
+@inline
+pub fn AotRuntime.aot_cache_native_site(mut rt: AotRuntime, cache_idx: u32, callee_w: u64, tag: u32) {
+    let base = cache_idx.to_u64() * 2
+    if base + 1 < rt.vm.aot_call_intr.len() {
+        rt.vm.aot_call_cache[base] = 0u64
+        rt.vm.aot_call_intr[base] = callee_w
+        rt.vm.aot_call_intr[base + 1] = tag.to_u64()
+    }
+    if tag == 30u32 || tag == 31u32 || tag == 32u32 { refresh_aot_iter_epochs(mut rt.vm) }
+}
+
+/// aot_hof_start inspects a call to a higher-order Array/Map/Set built-in with a compiled AOT callback.
+/// Returns `Some(HofState)` when the loop can be driven re-entrantly without entering the bytecode VM.
+pub fn AotRuntime.aot_hof_start(
+    mut rt: AotRuntime, sp: u32, callee_w: u64, this_w: u64, args_base: u32, argc: u32
+) -> Option<HofState> {
+    if callee_w >> 48 != 0xFFFAu64 || this_w >> 48 != 0xFFFAu64 || argc == 0u32 { return .None }
+    if sp.to_u64() + 10 >= AOT_ROOTS_CAPACITY { return .None }
+    let fo = ObjId { slot: (callee_w & WVAL_SLOT_MASK).to_u32(), gen: ((callee_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    let .Native(nat) = kind_of(rt.vm.heap, fo) else { return .None }
+    let kind: HofKind = match nat {
+        .ArrayForEach => .ArrayForEach
+        .ArrayMap => .ArrayMap
+        .ArrayFilter => .ArrayFilter
+        .ArrayFlatMap => .ArrayFlatMap
+        .ArrayFind => .ArrayFind
+        .ArrayFindIndex => .ArrayFindIndex
+        .ArraySome => .ArraySome
+        .ArrayEvery => .ArrayEvery
+        .ArrayReduce => .ArrayReduce
+        .ArraySort => .ArraySort
+        .MapForEach => .MapForEach
+        .SetForEach => .SetForEach
+        _ => return .None
+    }
+    let ab = args_base.to_u64()
+    let cb_w = rt.vm.aot_roots[ab]
+    let .Some((cb_slot, cb_crow)) = rt.aot_proto_lookup_wval(cb_w) else { return .None }
+    let cb_this_w = if argc >= 2u32 && kind != .ArrayReduce && kind != .ArraySort { rt.vm.aot_roots[ab + 1] } else { WVAL_UNDEFINED }
+    let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    let trow = rt.vm.heap.objs.index(to)
+    let bsp = sp.to_u64()
+
+    if kind == .MapForEach || kind == .SetForEach {
+        let mrow: u32 = match rt.vm.heap.objs.slots[trow].value.kind {
+            .Map(r) if kind == .MapForEach => r
+            .Set(r) if kind == .SetForEach => r
+            _ => return .None
+        }
+        rt.vm.heap.maps.rows[mrow].open += 1
+        rt.vm.aot_roots[bsp] = this_w
+        rt.vm.aot_roots[bsp + 1] = cb_this_w
+        rt.vm.aot_roots[bsp + 2] = WVAL_UNDEFINED
+        rt.vm.aot_roots[bsp + 3] = WVAL_UNDEFINED
+        rt.vm.aot_roots_sp = sp + 8u32
+        return .Some(HofState {
+            kind, cb_slot, cb_crow, cb_this_w, base_sp: sp, args_base: sp + 4u32, argc: 3u32
+            idx: 0u32, limit: mrow, sort_width: 0u32, sort_left: 0u32, sort_mid: 0u32, sort_right: 0u32, sort_i: 0u32, sort_j: 0u32, sort_dst: 0u32
+        })
+    }
+
+    if !(rt.vm.heap.objs.slots[trow].value.kind is .Array) { return .None }
+    let len = rt.vm.heap.objs.slots[trow].value.items.len()
+    if kind == .ArrayMap || kind == .ArrayFilter || kind == .ArrayFlatMap {
+        if rt.vm.heap.objs.slots[trow].value.shape != rt.vm.realm.array_shape || !array_species_plain(mut rt.vm) { return .None }
+    }
+    if kind == .ArraySort {
+        if !is_open(rt.vm, to) || len > 2048 { return .None }
+        for i in 0..len {
+            let x = rt.vm.heap.objs.slots[trow].value.items[i]
+            if x == WVAL_HOLE || x == WVAL_UNDEFINED { return .None }
+        }
+        rt.vm.aot_roots_sp = sp
+        let tmp = add_shaped(mut rt.vm.heap, rt.vm.realm.array_shape, .Array)
+        let tmr = rt.vm.heap.objs.index(tmp)
+        rt.vm.heap.objs.slots[tmr].value.items = Vec.filled(len, WVAL_UNDEFINED)
+        let lim = len.to_u32()
+        rt.vm.aot_roots[bsp] = this_w
+        rt.vm.aot_roots[bsp + 1] = WVAL_UNDEFINED
+        rt.vm.aot_roots[bsp + 2] = value_to_wval(.Object(tmp))
+        rt.vm.aot_roots[bsp + 3] = WVAL_UNDEFINED
+        rt.vm.aot_roots_sp = sp + 8u32
+        return .Some(HofState {
+            kind, cb_slot, cb_crow, cb_this_w: WVAL_UNDEFINED, base_sp: sp, args_base: sp + 4u32, argc: 2u32
+            idx: 0u32, limit: lim, sort_width: 1u32, sort_left: 0u32
+            sort_mid: std.num.min(1u32, lim), sort_right: std.num.min(2u32, lim)
+            sort_i: 0u32, sort_j: std.num.min(1u32, lim), sort_dst: 0u32
+        })
+    }
+
+    let start_idx: u32 = 0u32
+    let out_w: u64 = WVAL_UNDEFINED
+    let cb_argc: u32 = 3u32
+    if kind == .ArrayMap || kind == .ArrayFilter || kind == .ArrayFlatMap {
+        rt.vm.aot_roots_sp = sp
+        let out = add_shaped(mut rt.vm.heap, rt.vm.realm.array_shape, .Array)
+        if kind == .ArrayMap && len > 0 {
+            let cap = std.num.min(len, 256)
+            let orow = rt.vm.heap.objs.index(out)
+            if cap > rt.vm.heap.objs.slots[orow].value.items.cap() {
+                rt.vm.heap.objs.slots[orow].value.items.reserve(cap)
+            }
+        }
+        out_w = value_to_wval(.Object(out))
+    } else if kind == .ArrayReduce {
+        cb_argc = 4u32
+        if argc >= 2u32 {
+            out_w = rt.vm.aot_roots[ab + 1]
+        } else {
+            if len == 0 { return .None }
+            let first = rt.vm.heap.objs.slots[trow].value.items[0]
+            if first == WVAL_HOLE { return .None }
+            out_w = first
+            start_idx = 1u32
+        }
+    }
+    rt.vm.aot_roots[bsp] = this_w
+    rt.vm.aot_roots[bsp + 1] = cb_this_w
+    rt.vm.aot_roots[bsp + 2] = out_w
+    rt.vm.aot_roots[bsp + 3] = WVAL_UNDEFINED
+    rt.vm.aot_roots_sp = sp + 8u32
+    .Some(HofState {
+        kind, cb_slot, cb_crow, cb_this_w, base_sp: sp, args_base: sp + 4u32, argc: cb_argc
+        idx: start_idx, limit: len.to_u32(), sort_width: 0u32, sort_left: 0u32, sort_mid: 0u32, sort_right: 0u32, sort_i: 0u32, sort_j: 0u32, sort_dst: 0u32
+    })
+}
+
+/// aot_hof_step prepares the next callback invocation for `st` or returns `.Done(result_w)`.
+pub fn AotRuntime.aot_hof_step(mut rt: AotRuntime, mut st: HofState) -> HofStep needs { Host } {
+    let bsp = st.base_sp.to_u64()
+    let ab = st.args_base.to_u64()
+    let this_w = rt.vm.aot_roots[bsp]
+    let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+
+    if st.kind == .MapForEach || st.kind == .SetForEach {
+        let mrow = st.limit
+        let i = st.idx.to_u64()
+        while i < rt.vm.heap.maps.rows[mrow].entries.len() {
+            let e = rt.vm.heap.maps.rows[mrow].entries[i]
+            i += 1
+            if !e.live { continue }
+            st.idx = i.to_u32()
+            let kw = value_to_wval(e.key)
+            let vw = if st.kind == .MapForEach { value_to_wval(e.value) } else { kw }
+            rt.vm.aot_roots[ab] = vw
+            rt.vm.aot_roots[ab + 1] = kw
+            rt.vm.aot_roots[ab + 2] = this_w
+            rt.vm.aot_roots_sp = st.base_sp + 8u32
+            return .Call
+        }
+        if rt.vm.heap.maps.rows[mrow].open > 0 { rt.vm.heap.maps.rows[mrow].open -= 1 }
+        rt.vm.aot_roots_sp = st.base_sp
+        return .Done(WVAL_UNDEFINED)
+    }
+
+    if st.kind == .ArraySort {
+        let trow = rt.vm.heap.objs.index(to)
+        let tmp_w = rt.vm.aot_roots[bsp + 2]
+        let tmpo = ObjId { slot: (tmp_w & WVAL_SLOT_MASK).to_u32(), gen: ((tmp_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+        let tmr = rt.vm.heap.objs.index(tmpo)
+        while st.sort_width < st.limit {
+            while st.sort_left < st.limit {
+                if st.sort_mid >= st.sort_right {
+                    st.sort_left += st.sort_width * 2u32
+                    st.sort_mid = std.num.min(st.sort_left + st.sort_width, st.limit)
+                    st.sort_right = std.num.min(st.sort_left + st.sort_width * 2u32, st.limit)
+                    st.sort_i = st.sort_left
+                    st.sort_j = st.sort_mid
+                    st.sort_dst = st.sort_left
+                    continue
+                }
+                let ilen = rt.vm.heap.objs.slots[trow].value.items.len().to_u32()
+                if st.sort_i < st.sort_mid && st.sort_j < st.sort_right && st.sort_i < ilen && st.sort_j < ilen {
+                    rt.vm.aot_roots[ab] = rt.vm.heap.objs.slots[trow].value.items[st.sort_i]
+                    rt.vm.aot_roots[ab + 1] = rt.vm.heap.objs.slots[trow].value.items[st.sort_j]
+                    rt.vm.aot_roots_sp = st.base_sp + 8u32
+                    return .Call
+                }
+                while st.sort_i < st.sort_mid && st.sort_i < ilen && st.sort_dst < st.limit {
+                    rt.vm.heap.objs.slots[tmr].value.items[st.sort_dst] = rt.vm.heap.objs.slots[trow].value.items[st.sort_i]
+                    st.sort_i += 1u32
+                    st.sort_dst += 1u32
+                }
+                while st.sort_j < st.sort_right && st.sort_j < ilen && st.sort_dst < st.limit {
+                    rt.vm.heap.objs.slots[tmr].value.items[st.sort_dst] = rt.vm.heap.objs.slots[trow].value.items[st.sort_j]
+                    st.sort_j += 1u32
+                    st.sort_dst += 1u32
+                }
+                wb_obj_row(mut rt.vm.heap, trow)
+                let copy_end = std.num.min(st.sort_dst, ilen)
+                for ci in st.sort_left..copy_end {
+                    rt.vm.heap.objs.slots[trow].value.items[ci] = rt.vm.heap.objs.slots[tmr].value.items[ci]
+                }
+                st.sort_left += st.sort_width * 2u32
+                st.sort_mid = std.num.min(st.sort_left + st.sort_width, st.limit)
+                st.sort_right = std.num.min(st.sort_left + st.sort_width * 2u32, st.limit)
+                st.sort_i = st.sort_left
+                st.sort_j = st.sort_mid
+                st.sort_dst = st.sort_left
+            }
+            st.sort_width *= 2u32
+            st.sort_left = 0u32
+            st.sort_mid = std.num.min(st.sort_width, st.limit)
+            st.sort_right = std.num.min(st.sort_width * 2u32, st.limit)
+            st.sort_i = 0u32
+            st.sort_j = st.sort_mid
+            st.sort_dst = 0u32
+        }
+        rt.vm.aot_roots_sp = st.base_sp
+        return .Done(this_w)
+    }
+
+    let visits_holes = st.kind == .ArrayFind || st.kind == .ArrayFindIndex
+    while st.idx < st.limit {
+        let i = st.idx
+        let trow = rt.vm.heap.objs.index(to)
+        let elem_w: u64 = WVAL_HOLE
+        if rt.vm.heap.objs.slots[trow].value.kind is .Array && i.to_u64() < rt.vm.heap.objs.slots[trow].value.items.len() {
+            let w = rt.vm.heap.objs.slots[trow].value.items[i]
+            if w != WVAL_HOLE { elem_w = w }
+        }
+        if elem_w == WVAL_HOLE {
+            rt.vm.aot_roots_sp = st.base_sp + 8u32
+            let mark = rt.vm.roots.len()
+            let has_i: Result<bool, Fault> = if visits_holes { .Ok(true) } else { try has_index(mut rt.vm, rt.code, to, i.to_u64()) }
+            match has_i {
+                .Err(f) => { release(mut rt.vm, mark); rt.vm.aot_roots_sp = st.base_sp; return .Done(aot_fail(mut rt, f)) }
+                .Ok(false) => {
+                    release(mut rt.vm, mark)
+                    if st.kind == .ArrayMap {
+                        let out_w = rt.vm.aot_roots[bsp + 2]
+                        let oo = ObjId { slot: (out_w & WVAL_SLOT_MASK).to_u32(), gen: ((out_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                        rt.vm.heap.debt += 1
+                        push_item(mut rt.vm.heap, oo, .Hole)
+                    }
+                    st.idx += 1u32
+                    continue
+                }
+                .Ok(true) => {
+                    match try get_index(mut rt.vm, rt.code, to, i.to_u64()) {
+                        .Ok(v) => { release(mut rt.vm, mark); elem_w = value_to_wval(v) }
+                        .Err(f) => { release(mut rt.vm, mark); rt.vm.aot_roots_sp = st.base_sp; return .Done(aot_fail(mut rt, f)) }
+                    }
+                }
+            }
+        }
+        rt.vm.aot_roots[bsp + 3] = elem_w
+        if st.kind == .ArrayReduce {
+            rt.vm.aot_roots[ab] = rt.vm.aot_roots[bsp + 2]
+            rt.vm.aot_roots[ab + 1] = elem_w
+            rt.vm.aot_roots[ab + 2] = i.to_f64().to_bits()
+            rt.vm.aot_roots[ab + 3] = this_w
+        } else {
+            rt.vm.aot_roots[ab] = elem_w
+            rt.vm.aot_roots[ab + 1] = i.to_f64().to_bits()
+            rt.vm.aot_roots[ab + 2] = this_w
+        }
+        rt.vm.aot_roots_sp = st.base_sp + 8u32
+        return .Call
+    }
+
+    rt.vm.aot_roots_sp = st.base_sp
+    match st.kind {
+        .ArrayForEach | .ArrayFind => .Done(WVAL_UNDEFINED)
+        .ArrayMap | .ArrayFilter | .ArrayFlatMap | .ArrayReduce => .Done(rt.vm.aot_roots[bsp + 2])
+        .ArrayFindIndex => .Done((-1.0f64).to_bits())
+        .ArraySome => .Done(WVAL_FALSE)
+        .ArrayEvery => .Done(WVAL_TRUE)
+        _ => .Done(WVAL_UNDEFINED)
+    }
+}
+
+/// aot_hof_after processes callback return value `rv` for `st`, returning `Some(final_w)` when finished or faulted.
+pub fn AotRuntime.aot_hof_after(mut rt: AotRuntime, mut st: HofState, rv: u64) -> Option<u64> needs { Host } {
+    let bsp = st.base_sp.to_u64()
+    if rv == WVAL_FAULT {
+        if st.kind == .MapForEach || st.kind == .SetForEach {
+            if rt.vm.heap.maps.rows[st.limit].open > 0 { rt.vm.heap.maps.rows[st.limit].open -= 1 }
+        }
+        rt.vm.aot_roots_sp = st.base_sp
+        return .Some(WVAL_FAULT)
+    }
+    match st.kind {
+        .MapForEach | .SetForEach => return .None
+        .ArrayForEach => { st.idx += 1u32; return .None }
+        .ArrayMap => {
+            let out_w = rt.vm.aot_roots[bsp + 2]
+            let oo = ObjId { slot: (out_w & WVAL_SLOT_MASK).to_u32(), gen: ((out_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+            rt.vm.heap.debt += 1
+            push_item(mut rt.vm.heap, oo, wval_to_value(rv))
+            st.idx += 1u32
+            return .None
+        }
+        .ArrayFilter => {
+            if truthy(rt.vm, wval_to_value(rv)) {
+                let out_w = rt.vm.aot_roots[bsp + 2]
+                let oo = ObjId { slot: (out_w & WVAL_SLOT_MASK).to_u32(), gen: ((out_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                rt.vm.heap.debt += 1
+                push_item(mut rt.vm.heap, oo, wval_to_value(rt.vm.aot_roots[bsp + 3]))
+            }
+            st.idx += 1u32
+            return .None
+        }
+        .ArrayFlatMap => {
+            let out_w = rt.vm.aot_roots[bsp + 2]
+            let oo = ObjId { slot: (out_w & WVAL_SLOT_MASK).to_u32(), gen: ((out_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+            let r = wval_to_value(rv)
+            if r is .Object(x) && kind_of(rt.vm.heap, x) is .Array {
+                let xrow = rt.vm.heap.objs.index(x)
+                let xlen = rt.vm.heap.objs.slots[xrow].value.items.len()
+                let all_dense = for xi in 0..xlen {
+                    if rt.vm.heap.objs.slots[xrow].value.items[xi] == WVAL_HOLE { break false }
+                } else { true }
+                if all_dense {
+                    rt.vm.heap.debt += xlen
+                    for xi in 0..xlen {
+                        let xv = obj_item(rt.vm.heap, xrow, xi)
+                        push_item(mut rt.vm.heap, oo, xv)
+                    }
+                    st.idx += 1u32
+                    return .None
+                }
+            }
+            rt.vm.aot_roots_sp = st.base_sp + 8u32
+            let mark = rt.vm.roots.len()
+            let res: Result<(), Fault> = try {
+                if is_array(rt.vm, r) && r is .Object(x) {
+                    flatten_into(mut rt.vm, rt.code, oo, x, 0.0)?
+                } else {
+                    append_item(mut rt.vm, rt.code, oo, r)?
+                }
+            }
+            release(mut rt.vm, mark)
+            if res is .Err(f) {
+                rt.vm.aot_roots_sp = st.base_sp
+                return .Some(aot_fail(mut rt, f))
+            }
+            st.idx += 1u32
+            return .None
+        }
+        .ArrayFind => {
+            if truthy(rt.vm, wval_to_value(rv)) {
+                let found = rt.vm.aot_roots[bsp + 3]
+                rt.vm.aot_roots_sp = st.base_sp
+                return .Some(found)
+            }
+            st.idx += 1u32
+            return .None
+        }
+        .ArrayFindIndex => {
+            if truthy(rt.vm, wval_to_value(rv)) {
+                rt.vm.aot_roots_sp = st.base_sp
+                return .Some(st.idx.to_f64().to_bits())
+            }
+            st.idx += 1u32
+            return .None
+        }
+        .ArraySome => {
+            if truthy(rt.vm, wval_to_value(rv)) {
+                rt.vm.aot_roots_sp = st.base_sp
+                return .Some(WVAL_TRUE)
+            }
+            st.idx += 1u32
+            return .None
+        }
+        .ArrayEvery => {
+            if !truthy(rt.vm, wval_to_value(rv)) {
+                rt.vm.aot_roots_sp = st.base_sp
+                return .Some(WVAL_FALSE)
+            }
+            st.idx += 1u32
+            return .None
+        }
+        .ArrayReduce => {
+            rt.vm.aot_roots[bsp + 2] = rv
+            st.idx += 1u32
+            return .None
+        }
+        .ArraySort => {
+            let cmp_gt = if rv < WVAL_NUM_LIMIT {
+                std.f64.from_bits(rv) > 0.0
+            } else {
+                rt.vm.aot_roots_sp = st.base_sp + 8u32
+                let mark = rt.vm.roots.len()
+                match try to_number(mut rt.vm, rt.code, wval_to_value(rv)) {
+                    .Ok(n) => { release(mut rt.vm, mark); n > 0.0 }
+                    .Err(f) => { release(mut rt.vm, mark); rt.vm.aot_roots_sp = st.base_sp; return .Some(aot_fail(mut rt, f)) }
+                }
+            }
+            let this_w = rt.vm.aot_roots[bsp]
+            let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+            let trow = rt.vm.heap.objs.index(to)
+            let tmp_w = rt.vm.aot_roots[bsp + 2]
+            let tmpo = ObjId { slot: (tmp_w & WVAL_SLOT_MASK).to_u32(), gen: ((tmp_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+            let tmr = rt.vm.heap.objs.index(tmpo)
+            let ilen = rt.vm.heap.objs.slots[trow].value.items.len().to_u32()
+            wb_obj_row(mut rt.vm.heap, tmr)
+            if cmp_gt {
+                if st.sort_j < ilen && st.sort_dst < st.limit {
+                    rt.vm.heap.objs.slots[tmr].value.items[st.sort_dst] = rt.vm.heap.objs.slots[trow].value.items[st.sort_j]
+                }
+                st.sort_j += 1u32
+            } else {
+                if st.sort_i < ilen && st.sort_dst < st.limit {
+                    rt.vm.heap.objs.slots[tmr].value.items[st.sort_dst] = rt.vm.heap.objs.slots[trow].value.items[st.sort_i]
+                }
+                st.sort_i += 1u32
+            }
+            st.sort_dst += 1u32
+            return .None
+        }
+    }
+}
+
+/// aot_u8_view_meta returns `(obj_row, buf_row, byte_from, byte_len)` when `obj_w` is an uncached fixed-length `Uint8Array`.
+@inline(always)
+pub fn AotRuntime.aot_u8_view_meta(rt: AotRuntime, obj_w: u64) -> Option<(u32, u32, u32, u32)> {
+    if obj_w >> 48 != 0xFFFAu64 { return .None }
+    let row = (obj_w & WVAL_SLOT_MASK).to_u32()
+    if row.to_u64() >= rt.vm.heap.aot_u8_ptrs.len() || rt.vm.heap.aot_u8_ptrs[row] != 0u32 { return .None }
+    let o = ObjId { slot: row, gen: ((obj_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    let idx = rt.vm.heap.objs.index(o)
+    let .TypedArray(vi) = rt.vm.heap.objs.slots[idx].value.kind else { return .None }
+    let w = rt.vm.heap.views.rows[vi]
+    if w.elem != .Uint8 || view_is_auto(w) || buffer_detached(rt.vm.heap, w.row) || buffer_resizable(rt.vm.heap, w.row) { return .None }
+    let blen = rt.vm.heap.buffers.rows[w.row].bytes.len()
+    if w.len == 0 || w.from + w.len > blen { return .None }
+    .Some((idx, w.row, w.from.to_u32(), w.len.to_u32()))
+}
+
+/// aot_buf_bytes exposes the raw backing byte vector of buffer `buf_row` for address registration.
+pub fn AotRuntime.aot_buf_bytes(rt: AotRuntime, buf_row: u32) -> view Vec<u8> from { rt } {
+    rt.vm.heap.buffers.rows[buf_row].bytes
+}
+
+/// aot_set_u8_cache records the linear-memory pointer and length for `Uint8Array` object `obj_row` and its backing `ArrayBuffer`.
+@inline(always)
+pub fn AotRuntime.aot_set_u8_cache(mut rt: AotRuntime, obj_row: u32, baddr: u32, from: u32, len: u32) {
+    if obj_row.to_u64() < rt.vm.heap.aot_u8_ptrs.len() {
+        rt.vm.heap.aot_u8_ptrs[obj_row] = baddr + from
+        if rt.vm.heap.objs.slots[obj_row].value.kind is .TypedArray(vi) {
+            sync_aot_typed_len(mut rt.vm.heap, obj_row, vi)
+        } else {
+            rt.vm.heap.aot_u8_lens[obj_row] = len
+        }
+        if baddr != 0u32 && !rt.vm.heap.objs.slots[obj_row].value.items.is_empty() {
+            let ab_w = rt.vm.heap.objs.slots[obj_row].value.items[0]
+            if ab_w >> 48 == 0xFFFAu64 {
+                let ab_row = (ab_w & WVAL_SLOT_MASK).to_u32()
+                if ab_row.to_u64() < rt.vm.heap.aot_buf_ptrs.len()
+                    && rt.vm.heap.objs.slots[ab_row].value.kind is .ArrayBuffer(brow)
+                {
+                    rt.vm.heap.aot_buf_ptrs[ab_row] = baddr
+                    rt.vm.heap.aot_buf_lens[ab_row] = rt.vm.heap.buffers.rows[brow].bytes.len().to_u32()
+                }
+            }
+        }
+    }
+}
+
+/// bind_aot_proto binds static prototype `proto_id` to compiled Wasm dispatch slot `wasm_slot`.
+pub fn AotRuntime.bind_aot_proto(mut rt: AotRuntime, proto_id: u32, wasm_slot: u32) {
+    let idx = proto_id.to_u64()
+    if idx < rt.vm.aot_proto_slots.len() {
+        rt.vm.aot_proto_slots[idx] = wasm_slot + 1u32
+    }
+}
+
+/// aot_roots_slice exposes the fixed `aot_roots` backing vector so Wasm can cache its linear address once.
+pub fn AotRuntime.aot_roots_slice(rt: AotRuntime) -> view Vec<u64> from { rt } {
+    rt.vm.aot_roots
+}
+
+/// aot_write_root writes one `WVal` into `aot_roots[idx]` when within capacity.
+@inline
+pub fn AotRuntime.aot_write_root(mut rt: AotRuntime, idx: u32, w: u64) {
+    if idx.to_u64() < rt.vm.aot_roots.len() { rt.vm.aot_roots[idx.to_u64()] = w }
+}
+
+/// aot_set_roots_sp updates the active GC root watermark on `Vm.aot_roots`.
+@inline
+pub fn AotRuntime.aot_set_roots_sp(mut rt: AotRuntime, sp: u32) {
+    rt.vm.aot_roots_sp = sp
+}
+
+/// aot_roots_sp returns the current GC root watermark on `Vm.aot_roots`.
+@inline
+pub fn AotRuntime.aot_roots_sp(rt: AotRuntime) -> u32 {
+    rt.vm.aot_roots_sp
+}
+
+/// aot_proto_lookup returns `(wasm_slot, closure_row)` when `v` is a compiled direct-Wasm non-constructor function.
+@inline
+pub fn AotRuntime.aot_proto_lookup(rt: AotRuntime, v: Value) -> Option<(u32, u32)> {
+    let .Object(o) = v else { return .None }
+    let row = rt.vm.heap.objs.index(o)
+    let .Function(crow) = rt.vm.heap.objs.slots[row].value.kind else { return .None }
+    let pid = rt.vm.heap.closures.rows[crow].proto
+    if is_dyn(pid) || pid.to_u64() >= rt.vm.aot_proto_slots.len() { return .None }
+    if rt.code.protos[pid].kind == .Constructor { return .None }
+    let entry = rt.vm.aot_proto_slots[pid]
+    if entry == 0u32 { .None } else { .Some((entry - 1u32, crow)) }
+}
+
+/// aot_proto_lookup_wval returns `(wasm_slot, closure_row)` for a NaN-boxed `WVal` callee.
+@inline
+pub fn AotRuntime.aot_proto_lookup_wval(rt: AotRuntime, w: u64) -> Option<(u32, u32)> {
+    if w >> 48 != 0xFFFAu64 { return .None }
+    let slot = (w & WVAL_SLOT_MASK).to_u32()
+    let gen = ((w >> 24) & WVAL_SLOT_MASK).to_u32()
+    rt.aot_proto_lookup(.Object(ObjId { slot, gen }))
+}
+
+/// aot_clear_fault clears any pending AOT fault.
+pub fn AotRuntime.aot_clear_fault(mut rt: AotRuntime) { rt.vm.aot_fault = .None }
+
+/// aot_set_fault records `f` on `rt.vm` and returns `WVAL_FAULT`.
+@inline
+priv fn aot_fail(mut rt: AotRuntime, f: Fault) -> u64 {
+    rt.vm.aot_fault = .Some(f)
+    WVAL_FAULT
+}
+
+/// rt_closure_cell returns the `idx`th captured cell of closure row `closure_row` as a `WVal`.
+@inline
+pub fn AotRuntime.rt_closure_cell(rt: AotRuntime, closure_row: u32, idx: u32) -> u64 {
+    let c = rt.vm.heap.closures.rows[closure_row].cells[idx]
+    value_to_wval(.Cell(c))
+}
+
+/// rt_get_const returns linked static constant `idx` as a `WVal`.
+@inline
+pub fn AotRuntime.rt_get_const(rt: AotRuntime, idx: u32) -> u64 {
+    value_to_wval(rt.code.consts[idx])
+}
+
+/// rt_get_cell reads the current value stored in captured cell `cell_w`.
+@inline
+pub fn AotRuntime.rt_get_cell(rt: AotRuntime, cell_w: u64) -> u64 {
+    if cell_w >> 48 != 0xFFFCu64 { return WVAL_UNDEFINED }
+    let c = CellId { slot: (cell_w & WVAL_SLOT_MASK).to_u32(), gen: ((cell_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    rt.vm.heap.cell_vals[rt.vm.heap.cells.index(c)]
+}
+
+/// rt_set_cell writes `val_w` into captured cell `cell_w` with generational write barrier.
+@inline
+pub fn AotRuntime.rt_set_cell(mut rt: AotRuntime, cell_w: u64, val_w: u64) {
+    drain_aot_rem_cells(mut rt.vm.heap)
+    if cell_w >> 48 != 0xFFFCu64 { return }
+    let c = CellId { slot: (cell_w & WVAL_SLOT_MASK).to_u32(), gen: ((cell_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    set_cell(mut rt.vm, c, wval_to_value(val_w))
+}
+
+/// rt_box_cell allocates a new heap cell holding `val_w` (for `Box` / `Rebox`).
+pub fn AotRuntime.rt_box_cell(mut rt: AotRuntime, sp: u32, val_w: u64) -> u64 {
+    rt.vm.aot_roots_sp = sp
+    let v = wval_to_value(val_w)
+    charge(mut rt.vm.heap, 1)
+    value_to_wval(.Cell(add_cell(mut rt.vm.heap, v)))
+}
+
+/// rt_get_prop reads property `name` from `obj_w` using inline cache `ic`.
+pub fn AotRuntime.rt_get_prop(mut rt: AotRuntime, sp: u32, obj_w: u64, name: u32, ic: u32) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    if obj_w >> 48 == 0xFFFAu64 {
+        let o = ObjId { slot: (obj_w & WVAL_SLOT_MASK).to_u32(), gen: ((obj_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+        if ic_get(rt.vm, o, ic) is .Some(x) {
+            let row = rt.vm.heap.objs.index(o)
+            let osh = rt.vm.heap.objs.slots[row].value.shape
+            if ic.to_u64() < rt.vm.aot_ic_get_shapes.len()
+                && rt.vm.aot_ic_get_shapes[ic] != osh
+                && rt.vm.aot_ic_get_shapes2[ic] != osh
+                && rt.vm.aot_ic_get_shapes3[ic] != osh {
+                resync_aot_ic_one(mut rt.vm, ic)
+            }
+            if ic.to_u64() < rt.vm.ics.len() {
+                let islot = rt.vm.ics[ic].slot
+                if islot == IC_TYPED_LEN || islot == IC_TYPED_BUF || islot == IC_TYPED_BLEN || islot == IC_TYPED_BOFF {
+                    if rt.vm.heap.objs.slots[row].value.kind is .TypedArray(vi) {
+                        sync_aot_typed_len(mut rt.vm.heap, row, vi)
+                    }
+                }
+            }
+            return value_to_wval(x)
+        }
+    } else if obj_w >> 48 == 0xFFFBu64 && rt.code.names[name] == K_LENGTH {
+        let s = StrId { slot: (obj_w & WVAL_SLOT_MASK).to_u32(), gen: ((obj_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+        sync_aot_ic_get_str_len(mut rt.vm, ic)
+        return value_to_wval(.Num(str_len(rt.vm.heap, s).to_f64()))
+    }
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, wval_to_value(obj_w))
+    match try get_prop_slow(mut rt.vm, rt.code, name, ic) {
+        .Ok(_) => {
+            let r = pop(mut rt.vm)
+            release(mut rt.vm, mark)
+            value_to_wval(r)
+        }
+        .Err(f) => {
+            cut_stack(mut rt.vm, slen)
+            release(mut rt.vm, mark)
+            aot_fail(mut rt, f)
+        }
+    }
+}
+
+/// rt_set_prop writes `val_w` to property `name` of `obj_w` using inline cache `ic`, returning `0` or `WVAL_FAULT`.
+pub fn AotRuntime.rt_set_prop(mut rt: AotRuntime, sp: u32, obj_w: u64, name: u32, ic: u32, val_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    if obj_w >> 48 == 0xFFFAu64 {
+        let o = ObjId { slot: (obj_w & WVAL_SLOT_MASK).to_u32(), gen: ((obj_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+        if ic_set(mut rt.vm, o, ic, wval_to_value(val_w)) {
+            let osh = rt.vm.heap.objs.slots[rt.vm.heap.objs.index(o)].value.shape
+            if ic.to_u64() < rt.vm.aot_ic_set_shapes.len()
+                && rt.vm.aot_ic_set_shapes[ic] != osh
+                && rt.vm.aot_ic_set_shapes2[ic] != osh
+            {
+                resync_aot_ic_one(mut rt.vm, ic)
+            }
+            return 0u64
+        }
+    }
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, wval_to_value(obj_w))
+    push(mut rt.vm, wval_to_value(val_w))
+    match try {
+        set_prop_slow(mut rt.vm, rt.code, name, ic)?
+        stop_if_spent(mut rt.vm, rt.code)?
+    } {
+        .Ok(_) => {
+            resync_aot_ic_one(mut rt.vm, ic)
+            cut_stack(mut rt.vm, slen)
+            release(mut rt.vm, mark)
+            0u64
+        }
+        .Err(f) => {
+            cut_stack(mut rt.vm, slen)
+            release(mut rt.vm, mark)
+            aot_fail(mut rt, f)
+        }
+    }
+}
+
+/// rt_def_field defines data field `name = val_w` on freshly constructed object `obj_w` using IC `ic`.
+pub fn AotRuntime.rt_def_field(mut rt: AotRuntime, sp: u32, obj_w: u64, name: u32, ic: u32, val_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    if obj_w >> 48 == 0xFFFAu64 {
+        let o = ObjId { slot: (obj_w & WVAL_SLOT_MASK).to_u32(), gen: ((obj_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+        let row = rt.vm.heap.objs.index(o)
+        let c = rt.vm.ics[ic]
+        if rt.vm.heap.objs.slots[row].value.shape == c.shape && c.to != 0 && rt.vm.heap.objs.slots[row].value.flags & O_PROTO == 0 && rt.vm.heap.objs.slots[row].gc & GC_OLD == 0 {
+            rt.vm.heap.objs.slots[row].value.shape = c.to
+            charge(mut rt.vm.heap, 1)
+            let slot_idx = rt.vm.heap.shapes[c.to].props.len() - 1
+            obj_push_slot(mut rt.vm.heap, row, slot_idx, val_w)
+            sync_aot_obj_shape(mut rt.vm.heap, row, c.to)
+            return 0u64
+        }
+        let v = wval_to_value(val_w)
+        if ic_set(mut rt.vm, o, ic, v) { return 0u64 }
+        rt.vm.aot_roots_sp = sp
+        let mark = rt.vm.roots.len()
+        match try def_field_slow(mut rt.vm, rt.code, o, name, ic, v) {
+            .Ok(_) => { release(mut rt.vm, mark); return 0u64 }
+            .Err(f) => { release(mut rt.vm, mark); return aot_fail(mut rt, f) }
+        }
+    }
+    0u64
+}
+
+/// rt_get_global reads global `name` via inline cache `ic`.
+pub fn AotRuntime.rt_get_global(mut rt: AotRuntime, sp: u32, name: u32, ic: u32) -> u64 needs { Host } {
+    let g = rt.vm.realm.global
+    if ic_get(rt.vm, g, ic) is .Some(v) {
+        if ic.to_u64() < rt.vm.aot_ic_get_shapes.len() && rt.vm.aot_ic_get_shapes[ic] == 0u32 {
+            resync_aot_ic_one(mut rt.vm, ic)
+        }
+        return value_to_wval(v)
+    }
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, .Object(g))
+    match try global_slow(mut rt.vm, rt.code, name, ic) {
+        .Ok(_) => {
+            let r = pop(mut rt.vm)
+            release(mut rt.vm, mark)
+            value_to_wval(r)
+        }
+        .Err(f) => {
+            cut_stack(mut rt.vm, slen)
+            release(mut rt.vm, mark)
+            aot_fail(mut rt, f)
+        }
+    }
+}
+
+/// rt_set_global writes `val_w` to global `name`, returning `0` or `WVAL_FAULT`.
+pub fn AotRuntime.rt_set_global(mut rt: AotRuntime, sp: u32, name: u32, val_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, wval_to_value(val_w))
+    match try set_global(mut rt.vm, rt.code, name) {
+        .Ok(_) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); 0u64 }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_typeof_global evaluates `typeof <global name>`.
+pub fn AotRuntime.rt_typeof_global(mut rt: AotRuntime, sp: u32, name: u32) -> u64 needs { Host } {
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    match try typeof_global(mut rt.vm, rt.code, name) {
+        .Ok(_) => { let r = pop(mut rt.vm); release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_get_elem evaluates `obj_w[key_w]`, fast-pathing dense arrays, Uint8Arrays, and atom keys.
+pub fn AotRuntime.rt_get_elem(mut rt: AotRuntime, sp: u32, obj_w: u64, key_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    let ov = wval_to_value(obj_w)
+    let kv = wval_to_value(key_w)
+    if elem_fast(rt.vm, ov, kv) is .Some(v) { return value_to_wval(v) }
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, ov)
+    push(mut rt.vm, kv)
+    match try elem_slow(mut rt.vm, rt.code) {
+        .Ok(r) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_set_elem evaluates `obj_w[key_w] = val_w`, returning `0` or `WVAL_FAULT`.
+pub fn AotRuntime.rt_set_elem(mut rt: AotRuntime, sp: u32, obj_w: u64, key_w: u64, val_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    let ov = wval_to_value(obj_w)
+    let kv = wval_to_value(key_w)
+    let vv = wval_to_value(val_w)
+    if set_elem_fast(mut rt.vm, ov, kv, vv) { return 0u64 }
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, ov)
+    push(mut rt.vm, kv)
+    push(mut rt.vm, vv)
+    match try set_elem(mut rt.vm, rt.code) {
+        .Ok(_) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); 0u64 }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_def_elem defines computed property `obj_w[key_w] = val_w`, returning `0` or `WVAL_FAULT`.
+pub fn AotRuntime.rt_def_elem(mut rt: AotRuntime, sp: u32, obj_w: u64, key_w: u64, val_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let ov = wval_to_value(obj_w)
+    let kv = wval_to_value(key_w)
+    let vv = wval_to_value(val_w)
+    match try {
+        let key = to_key(mut rt.vm, rt.code, kv)?
+        if ov is .Object(o) { define_field(mut rt.vm, rt.code, o, key, vv)? }
+    } {
+        .Ok(_) => { release(mut rt.vm, mark); 0u64 }
+        .Err(f) => { release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_new_obj allocates a fresh plain JS object on the young heap.
+@inline
+pub fn AotRuntime.rt_new_obj(mut rt: AotRuntime, sp: u32) -> u64 {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    value_to_wval(.Object(new_object(mut rt.vm)))
+}
+
+/// rt_new_obj_lit allocates a fused object literal `{ k0: v0, ... }` with cached final shape at `ic`.
+/// Values live in `aot_roots[vals_base .. vals_base + count]` and key name indices in `aot_roots[vals_base + count .. +2*count]`.
+pub fn AotRuntime.rt_new_obj_lit(mut rt: AotRuntime, sp: u32, vals_base: u32, count: u32, ic: u32) -> u64 {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let n = count.to_u64()
+    let vb = vals_base.to_u64()
+    let shape: u32 = 0u32
+    if ic.to_u64() < rt.vm.aot_lit_shapes.len() {
+        let sh = rt.vm.aot_lit_shapes[ic]
+        if sh != 0u32 && sh.to_u64() < rt.vm.heap.shapes.len() && rt.vm.heap.shapes[sh].live && rt.vm.heap.shapes[sh].props.len() == n {
+            shape = sh
+        }
+    }
+    if shape == 0u32 {
+        shape = rt.vm.realm.object_shape
+        for i in 0..n {
+            let name = rt.vm.aot_roots[vb + n + i].to_u32()
+            let key = rt.code.names[name]
+            shape = shape_add(mut rt.vm.heap, shape, key, F_ALL)
+        }
+        if ic.to_u64() < rt.vm.aot_lit_shapes.len() {
+            rt.vm.aot_lit_shapes[ic] = shape
+        }
+    }
+    let o = add_shaped(mut rt.vm.heap, shape, .Plain)
+    let row = rt.vm.heap.objs.index(o)
+    if rt.vm.heap.objs.slots[row].value.slots.cap() < n {
+        rt.vm.heap.objs.slots[row].value.slots.reserve(n)
+    }
+    for i in 0..n {
+        rt.vm.heap.objs.slots[row].value.slots.push(rt.vm.aot_roots[vb + i])
+    }
+    charge(mut rt.vm.heap, n)
+    value_to_wval(.Object(o))
+}
+
+/// rt_new_array allocates a dense JS Array populated from `aot_roots[base..base+count]`.
+pub fn AotRuntime.rt_new_array(mut rt: AotRuntime, sp: u32, base: u32, count: u32) -> u64 {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let n = count.to_u64()
+    let out = add_shaped(mut rt.vm.heap, rt.vm.realm.array_shape, .Array)
+    let dst = rt.vm.heap.objs.index(out)
+    if rt.vm.heap.objs.slots[dst].value.items.cap() < n {
+        rt.vm.heap.objs.slots[dst].value.items.reserve(n)
+    }
+    let b = base.to_u64()
+    for i in 0..n {
+        rt.vm.heap.objs.slots[dst].value.items.push(rt.vm.aot_roots[b + i])
+    }
+    aot_sync_arr_len(mut rt.vm.heap, dst)
+    charge(mut rt.vm.heap, n)
+    value_to_wval(.Object(out))
+}
+
+/// rt_array_push appends `val_w` to array `arr_w`.
+pub fn AotRuntime.rt_array_push(mut rt: AotRuntime, sp: u32, arr_w: u64, val_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    if wval_to_value(arr_w) is .Object(a) {
+        match try append_item(mut rt.vm, rt.code, a, wval_to_value(val_w)) {
+            .Ok(_) => { release(mut rt.vm, mark); return 0u64 }
+            .Err(f) => { release(mut rt.vm, mark); return aot_fail(mut rt, f) }
+        }
+    }
+    release(mut rt.vm, mark)
+    0u64
+}
+
+/// rt_closure constructs a JS closure for `proto_id`, capturing cell slots from `aot_roots[frame_base + slot]`.
+pub fn AotRuntime.rt_closure(mut rt: AotRuntime, sp: u32, proto_id: u32, frame_base: u32, caller_row: u32) -> u64 {
+    rt.vm.aot_roots_sp = sp
+    let cells: Vec<CellId> = []
+    let fb = frame_base.to_u64()
+    for slot in rt.code.protos[proto_id].captures {
+        if wval_to_value(rt.vm.aot_roots[fb + slot.to_u64()]) is .Cell(c) { cells.push(c) }
+    }
+    let kind = rt.code.protos[proto_id].kind
+    let home: Option<ObjId> = if (kind == .Arrow || kind == .FieldInit) && caller_row.to_u64() < rt.vm.heap.closures.rows.len() {
+        rt.vm.heap.closures.rows[caller_row].home
+    } else {
+        .None
+    }
+    let row = add_closure(mut rt.vm.heap, proto_id, move cells, home)
+    let parent = if rt.code.protos[proto_id].is_generator {
+        if rt.code.protos[proto_id].is_async { rt.vm.realm.async_generator_function } else { rt.vm.realm.generator_function }
+    } else if rt.code.protos[proto_id].is_async {
+        rt.vm.realm.async_function
+    } else {
+        rt.vm.realm.function
+    }
+    let obj_kind: Kind = if proto_id.to_u64() < rt.vm.aot_slots.len() && rt.vm.aot_slots[proto_id] != 0u32 {
+        .AotFunction { row, entry: rt.vm.aot_slots[proto_id] }
+    } else {
+        .Function(row)
+    }
+    let o = if parent == vm_function_proto(rt.vm) {
+        add_shaped(mut rt.vm.heap, rt.vm.realm.function_shape, obj_kind)
+    } else {
+        add_obj(mut rt.vm.heap, .Some(parent), obj_kind)
+    }
+    let at = rt.vm.heap.objs.index(o)
+    rt.vm.heap.objs.slots[at].value.flags |= O_LAZY
+    if kind != .Constructor && proto_id.to_u64() < rt.vm.aot_proto_slots.len() && obj_kind is .Function(_) {
+        let entry = rt.vm.aot_proto_slots[proto_id]
+        if entry != 0u32 { aot_set_obj_call(mut rt.vm.heap, at, row, entry - 1u32) }
+    }
+    value_to_wval(.Object(o))
+}
+
+@inline
+priv fn vm_function_proto(vm: Vm) -> ObjId { vm.realm.function }
+
+/// binary_op_from_tag decodes a compact integer tag into a [[BinaryOp]].
+priv fn binary_op_from_tag(tag: u32) -> BinaryOp {
+    match tag {
+        0u32 => .Add
+        1u32 => .Sub
+        2u32 => .Mul
+        3u32 => .Div
+        4u32 => .Mod
+        5u32 => .Pow
+        6u32 => .BitAnd
+        7u32 => .BitOr
+        8u32 => .BitXor
+        9u32 => .Shl
+        10u32 => .Shr
+        11u32 => .UShr
+        12u32 => .Eq
+        13u32 => .Ne
+        14u32 => .StrictEq
+        15u32 => .StrictNe
+        16u32 => .Lt
+        17u32 => .Le
+        18u32 => .Gt
+        19u32 => .Ge
+        20u32 => .In
+        _ => .InstanceOf
+    }
+}
+
+/// rt_add_slow evaluates non-numeric `a_w + b_w`.
+pub fn AotRuntime.rt_add_slow(mut rt: AotRuntime, sp: u32, a_w: u64, b_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, wval_to_value(a_w))
+    push(mut rt.vm, wval_to_value(b_w))
+    match try add_slow(mut rt.vm, rt.code) {
+        .Ok(_) => { let r = pop(mut rt.vm); release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_bin_slow evaluates binary operator `op_tag` on `(a_w, b_w)`.
+pub fn AotRuntime.rt_bin_slow(mut rt: AotRuntime, sp: u32, op_tag: u32, a_w: u64, b_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, wval_to_value(a_w))
+    push(mut rt.vm, wval_to_value(b_w))
+    let op = binary_op_from_tag(op_tag)
+    match try binary_slow(mut rt.vm, rt.code, op) {
+        .Ok(_) => { let r = pop(mut rt.vm); release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_unary_slow evaluates unary operations (`0=Neg, 1=Plus, 2=BitNot, 3=Typeof, 4=ToNumeric, 5=Inc, 6=Dec`).
+pub fn AotRuntime.rt_unary_slow(mut rt: AotRuntime, sp: u32, kind: u32, a_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    let v = wval_to_value(a_w)
+    if kind == 3u32 { return value_to_wval(word(type_name(rt.vm, v))) }
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, v)
+    let res: Result<(), Fault> = try {
+        match kind {
+            0u32 => negate(mut rt.vm, rt.code)?
+            1u32 => {
+                let n = to_number(mut rt.vm, rt.code, v)?
+                set_top(mut rt.vm, .Num(n))
+            }
+            2u32 => bit_not_slow(mut rt.vm, rt.code)?
+            4u32 => {
+                let r = to_numeric(mut rt.vm, rt.code, v)?
+                set_top(mut rt.vm, r)
+            }
+            5u32 => step_slow(mut rt.vm, rt.code, 1)?
+            _ => step_slow(mut rt.vm, rt.code, -1)?
+        }
+    }
+    match res {
+        .Ok(_) => { let r = pop(mut rt.vm); release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_strict_eq_slow evaluates `a_w === b_w`, returning `1` if equal else `0`.
+pub fn AotRuntime.rt_strict_eq_slow(mut rt: AotRuntime, a_w: u64, b_w: u64) -> u32 {
+    sync_aot_nursery(mut rt.vm.heap)
+    if strict_equal(mut rt.vm, wval_to_value(a_w), wval_to_value(b_w)) { 1u32 } else { 0u32 }
+}
+
+/// rt_truthy returns `1` if `v_w` is ECMAScript truthy, else `0`.
+@inline
+pub fn AotRuntime.rt_truthy(rt: AotRuntime, v_w: u64) -> u32 {
+    if truthy(rt.vm, wval_to_value(v_w)) { 1u32 } else { 0u32 }
+}
+
+/// rt_concat concatenates `count` values from `aot_roots[base..base+count]` into a JS string.
+pub fn AotRuntime.rt_concat(mut rt: AotRuntime, sp: u32, base: u32, count: u32) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let n = count.to_u64()
+    let b = base.to_u64()
+    if n >= 2 {
+        let est: u64 = 0
+        let all_prim = for i in 0..n {
+            match wval_to_value(rt.vm.aot_roots[b + i]) {
+                .Str(s) => est += str_len(rt.vm.heap, s)
+                .Num(_) => est += 24
+                .Bool(_) => est += 5
+                .Null => est += 4
+                .Undefined | .Hole => est += 9
+                _ => break false
+            }
+            if est >= 256 { break false }
+        } else { true }
+        if all_prim {
+            let out = TextBuilder.new()
+            for i in 0..n {
+                match wval_to_value(rt.vm.aot_roots[b + i]) {
+                    .Str(s) => out.push_text(flat_text(mut rt.vm, s))
+                    .Num(x) => out.push_number(x)
+                    .Bool(bv) => out.push_str(if bv { "true" } else { "false" })
+                    .Null => out.push_str("null")
+                    _ => out.push_str("undefined")
+                }
+            }
+            let r = add_str(mut rt.vm.heap, out.finish())
+            return value_to_wval(.Str(r))
+        }
+    }
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    for i in 0..n { push(mut rt.vm, wval_to_value(rt.vm.aot_roots[b + i])) }
+    match try join_parts(mut rt.vm, rt.code, n) {
+        .Ok(_) => { let r = pop(mut rt.vm); release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_throw records a JS exception for `v_w` and returns `WVAL_FAULT`.
+pub fn AotRuntime.rt_throw(mut rt: AotRuntime, v_w: u64) -> u64 {
+    aot_fail(mut rt, .Throw(wval_to_value(v_w)))
+}
+
+/// rt_throw_uninit records a ReferenceError for uninitialized binding `name` and returns `WVAL_FAULT`.
+pub fn AotRuntime.rt_throw_uninit(mut rt: AotRuntime, name: u32) -> u64 {
+    let f = uninitialized(mut rt.vm, rt.code, name)
+    aot_fail(mut rt, f)
+}
+
+/// rt_throw_const records a TypeError for assignment to const binding `name` and returns `WVAL_FAULT`.
+pub fn AotRuntime.rt_throw_const(mut rt: AotRuntime, name: u32) -> u64 {
+    let f = assigned_const(mut rt.vm, rt.code, name)
+    aot_fail(mut rt, f)
+}
+
+/// rt_require_object records a TypeError for destructuring null/undefined `v_w` and returns `WVAL_FAULT`.
+pub fn AotRuntime.rt_require_object(mut rt: AotRuntime, v_w: u64) -> u64 {
+    let v = wval_to_value(v_w)
+    let f = type_error(mut rt.vm, rt.code, "Cannot destructure ${describe(rt.vm, v)} as it is ${describe(rt.vm, v)}.")
+    aot_fail(mut rt, f)
+}
+
+/// rt_catch_fault consumes a catchable JS `.Throw(v)` fault for a compiled `try` block, returning its `WVal`
+/// or `WVAL_FAULT` if the pending fault is an uncatchable `.Halt(_)`.
+pub fn AotRuntime.rt_catch_fault(mut rt: AotRuntime) -> u64 {
+    if rt.vm.aot_fault is .Some(.Throw(tv)) {
+        rt.vm.aot_fault = .None
+        let w = value_to_wval(tv)
+        if w != WVAL_FAULT { return w }
+        rt.vm.aot_fault = .Some(.Throw(tv))
+    }
+    WVAL_FAULT
+}
+
+/// rt_iter_init opens a `for..of` (`kind=0`), pattern (`kind=1`), or `for..in` (`kind=2`) iterator over `val_w`
+/// into `aot_roots[dst_slot]` and `aot_roots[dst_slot + 1]`.
+pub fn AotRuntime.rt_iter_init(mut rt: AotRuntime, sp: u32, kind: u32, val_w: u64, dst_slot: u32) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    let ds = dst_slot.to_u64()
+    if kind != 2u32 {
+        let v = wval_to_value(val_w)
+        if plain_array(mut rt.vm, v) is .Some(_) {
+            rt.vm.aot_roots[ds] = val_w
+            rt.vm.aot_roots[ds + 1] = 0.0f64.to_bits()
+            return 0u64
+        }
+    }
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let at = slen.to_u32()
+    push(mut rt.vm, .Undefined)
+    push(mut rt.vm, .Undefined)
+    push(mut rt.vm, wval_to_value(val_w))
+    let res: Result<(), Fault> = try {
+        if kind == 2u32 {
+            for_in_init(mut rt.vm, rt.code, at)?
+        } else {
+            iter_init(mut rt.vm, rt.code, at, if kind == 1u32 { .Pattern } else { .Loop })?
+        }
+    }
+    rt.vm.aot_roots[ds] = value_to_wval(rt.vm.stack[at])
+    rt.vm.aot_roots[ds + 1] = value_to_wval(rt.vm.stack[at + 1])
+    cut_stack(mut rt.vm, slen)
+    release(mut rt.vm, mark)
+    match res {
+        .Ok(_) => 0u64
+        .Err(f) => aot_fail(mut rt, f)
+    }
+}
+
+/// rt_iter_next advances the iterator in `aot_roots[dst_slot..+2]` (`kind=0` for `IterNext`, `kind=1` for `ForInNext`).
+/// Returns the next `WVal`, `WVAL_HOLE` when exhausted, or `WVAL_FAULT` on exception.
+pub fn AotRuntime.rt_iter_next(mut rt: AotRuntime, sp: u32, kind: u32, dst_slot: u32) -> u64 needs { Host } {
+    let ds = dst_slot.to_u64()
+    if kind == 0u32 {
+        let w1 = rt.vm.aot_roots[ds + 1]
+        if w1 < WVAL_NUM_LIMIT {
+            let w0 = rt.vm.aot_roots[ds]
+            if w0 >> 48 == 0xFFFAu64 {
+                let o = ObjId { slot: (w0 & WVAL_SLOT_MASK).to_u32(), gen: ((w0 >> 24) & WVAL_SLOT_MASK).to_u32() }
+                let row = rt.vm.heap.objs.index(o)
+                let i = std.f64.from_bits(w1)
+                let n = i.to_u64()
+                if n < rt.vm.heap.objs.slots[row].value.items.len() {
+                    let w = rt.vm.heap.objs.slots[row].value.items[n]
+                    if w != WVAL_HOLE {
+                        rt.vm.aot_roots[ds + 1] = (i + 1.0).to_bits()
+                        return w
+                    }
+                } else if !(rt.vm.heap.objs.slots[row].value.kind is .Sparse { .. }) {
+                    rt.vm.aot_roots[ds] = WVAL_UNDEFINED
+                    return WVAL_HOLE
+                }
+            }
+        }
+    }
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let at = slen.to_u32()
+    push(mut rt.vm, wval_to_value(rt.vm.aot_roots[ds]))
+    push(mut rt.vm, wval_to_value(rt.vm.aot_roots[ds + 1]))
+    let res: Result<Option<Value>, Fault> = try {
+        if kind == 1u32 { for_in_next(mut rt.vm, rt.code, at)? } else { iter_next(mut rt.vm, rt.code, at)? }
+    }
+    rt.vm.aot_roots[ds] = value_to_wval(rt.vm.stack[at])
+    rt.vm.aot_roots[ds + 1] = value_to_wval(rt.vm.stack[at + 1])
+    cut_stack(mut rt.vm, slen)
+    release(mut rt.vm, mark)
+    match res {
+        .Ok(.Some(v)) => value_to_wval(v)
+        .Ok(.None) => WVAL_HOLE
+        .Err(f) => aot_fail(mut rt, f)
+    }
+}
+
+/// rt_iter_rest drains the remaining items from `aot_roots[dst_slot..+2]` into a new JS Array.
+pub fn AotRuntime.rt_iter_rest(mut rt: AotRuntime, sp: u32, dst_slot: u32) -> u64 needs { Host } {
+    let ds = dst_slot.to_u64()
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let at = slen.to_u32()
+    push(mut rt.vm, wval_to_value(rt.vm.aot_roots[ds]))
+    push(mut rt.vm, wval_to_value(rt.vm.aot_roots[ds + 1]))
+    let res: Result<Value, Fault> = try {
+        iter_rest(mut rt.vm, rt.code, at)?
+        pop(mut rt.vm)
+    }
+    rt.vm.aot_roots[ds] = value_to_wval(rt.vm.stack[at])
+    rt.vm.aot_roots[ds + 1] = value_to_wval(rt.vm.stack[at + 1])
+    cut_stack(mut rt.vm, slen)
+    release(mut rt.vm, mark)
+    match res {
+        .Ok(r) => value_to_wval(r)
+        .Err(f) => aot_fail(mut rt, f)
+    }
+}
+
+/// rt_iter_close closes the iterator in `aot_roots[dst_slot..+2]` (`quiet=1` suppresses throw errors).
+pub fn AotRuntime.rt_iter_close(mut rt: AotRuntime, sp: u32, quiet: u32, dst_slot: u32) -> u64 needs { Host } {
+    let ds = dst_slot.to_u64()
+    let w0 = rt.vm.aot_roots[ds]
+    if w0 == WVAL_UNDEFINED { return 0u64 }
+    let w1 = rt.vm.aot_roots[ds + 1]
+    if w1 < WVAL_NUM_LIMIT {
+        rt.vm.aot_roots[ds] = WVAL_UNDEFINED
+        return 0u64
+    }
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let at = slen.to_u32()
+    push(mut rt.vm, wval_to_value(w0))
+    push(mut rt.vm, wval_to_value(w1))
+    let res: Result<(), Fault> = try {
+        if quiet != 0u32 { iter_close_quiet(mut rt.vm, rt.code, at)? } else { iter_close(mut rt.vm, rt.code, at)? }
+    }
+    rt.vm.aot_roots[ds] = value_to_wval(rt.vm.stack[at])
+    rt.vm.aot_roots[ds + 1] = value_to_wval(rt.vm.stack[at + 1])
+    cut_stack(mut rt.vm, slen)
+    release(mut rt.vm, mark)
+    match res {
+        .Ok(_) => 0u64
+        .Err(f) => aot_fail(mut rt, f)
+    }
+}
+
+/// rt_def_spread copies own enumerable properties from `src_w` into object `obj_w` (`{ ...src }`).
+pub fn AotRuntime.rt_def_spread(mut rt: AotRuntime, sp: u32, obj_w: u64, src_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let ov = wval_to_value(obj_w)
+    let sv = wval_to_value(src_w)
+    if ov is .Object(o) {
+        match try copy_props(mut rt.vm, rt.code, o, sv, []) {
+            .Ok(_) => { release(mut rt.vm, mark); return 0u64 }
+            .Err(f) => { release(mut rt.vm, mark); return aot_fail(mut rt, f) }
+        }
+    }
+    release(mut rt.vm, mark)
+    0u64
+}
+
+/// rt_array_spread appends all elements of iterable `iter_w` into array `arr_w` (`[...iter]`).
+pub fn AotRuntime.rt_array_spread(mut rt: AotRuntime, sp: u32, arr_w: u64, iter_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, wval_to_value(arr_w))
+    push(mut rt.vm, wval_to_value(iter_w))
+    match try array_spread(mut rt.vm, rt.code) {
+        .Ok(_) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); 0u64 }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_object_rest creates a new object copying own enumerable properties of `src_w` excluding `keys_w`.
+pub fn AotRuntime.rt_object_rest(mut rt: AotRuntime, sp: u32, src_w: u64, keys_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, wval_to_value(src_w))
+    push(mut rt.vm, wval_to_value(keys_w))
+    match try object_rest(mut rt.vm, rt.code) {
+        .Ok(_) => { let r = pop(mut rt.vm); cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_del_prop evaluates `delete obj_w.<name>`.
+pub fn AotRuntime.rt_del_prop(mut rt: AotRuntime, sp: u32, obj_w: u64, name: u32) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, wval_to_value(obj_w))
+    match try delete_slow(mut rt.vm, rt.code, rt.code.names[name]) {
+        .Ok(_) => { let r = pop(mut rt.vm); release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_del_elem evaluates `delete obj_w[key_w]`.
+pub fn AotRuntime.rt_del_elem(mut rt: AotRuntime, sp: u32, obj_w: u64, key_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let ov = wval_to_value(obj_w)
+    let kv = wval_to_value(key_w)
+    push(mut rt.vm, ov)
+    push(mut rt.vm, kv)
+    let res: Result<Value, Fault> = try {
+        if is_nullish(ov) {
+            let what = key_text(mut rt.vm, kv)
+            fail type_error(mut rt.vm, rt.code, "Cannot read properties of ${describe(rt.vm, ov)} (reading '$what').")
+        }
+        let key = to_key(mut rt.vm, rt.code, kv)?
+        let _ = pop(mut rt.vm)
+        delete_slow(mut rt.vm, rt.code, key)?
+        pop(mut rt.vm)
+    }
+    cut_stack(mut rt.vm, slen)
+    release(mut rt.vm, mark)
+    match res {
+        .Ok(r) => value_to_wval(r)
+        .Err(f) => aot_fail(mut rt, f)
+    }
+}
+
+/// rt_tick charges one execution step and runs GC / limit checks when fuel expires.
+pub fn AotRuntime.rt_tick(mut rt: AotRuntime, sp: u32) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    match try tick(mut rt.vm, rt.code) {
+        .Ok(_) => 0u64
+        .Err(f) => aot_fail(mut rt, f)
+    }
+}
+
+/// rt_call_fallback_step invokes a native, bound, proxy, or uncompiled bytecode callable with args
+/// from `aot_roots[args_base..args_base+argc]`, keeping the AOT trampoline active so uncompiled
+/// bytecode callees re-enter compiled Wasm prototypes seamlessly.
+pub fn AotRuntime.rt_call_fallback_step(
+    mut rt: AotRuntime, sp: u32, callee_w: u64, this_w: u64, args_base: u32, argc: u32
+) -> TrampolineStep needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let callee = wval_to_value(callee_w)
+    let this_v = wval_to_value(this_w)
+    let ab = args_base.to_u64()
+    let n = argc.to_u64()
+
+    // Fast-path hot built-in natives directly on `WVal`s without touching `vm.stack` or `enter_native`.
+    if callee is .Object(fo) && kind_of(rt.vm.heap, fo) is .Native(nat) {
+        if this_w >> 48 == 0xFFFAu64 {
+            let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+            let trow = rt.vm.heap.objs.index(to)
+            match nat {
+                .MapGet => {
+                    if rt.vm.heap.objs.slots[trow].value.kind is .Map(row) {
+                        let k: Value = if n > 0 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                        return .Done(value_to_wval(table_get(mut rt.vm, row, k) ?? .Undefined))
+                    }
+                }
+                .MapHas => {
+                    if rt.vm.heap.objs.slots[trow].value.kind is .Map(row) {
+                        let k: Value = if n > 0 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                        return .Done(if table_get(mut rt.vm, row, k) is .Some(_) { WVAL_TRUE } else { WVAL_FALSE })
+                    }
+                }
+                .MapSet => {
+                    if rt.vm.heap.objs.slots[trow].value.kind is .Map(row) {
+                        let k: Value = if n > 0 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                        let v: Value = if n > 1 { wval_to_value(rt.vm.aot_roots[ab + 1]) } else { .Undefined }
+                        table_put(mut rt.vm, row, k, v)
+                        return .Done(this_w)
+                    }
+                }
+                .MapDelete => {
+                    if rt.vm.heap.objs.slots[trow].value.kind is .Map(row) {
+                        let k: Value = if n > 0 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                        return .Done(if table_delete(mut rt.vm, row, k) { WVAL_TRUE } else { WVAL_FALSE })
+                    }
+                }
+                .SetHas => {
+                    if rt.vm.heap.objs.slots[trow].value.kind is .Set(row) {
+                        let k: Value = if n > 0 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                        return .Done(if table_get(mut rt.vm, row, k) is .Some(_) { WVAL_TRUE } else { WVAL_FALSE })
+                    }
+                }
+                .SetAdd => {
+                    if rt.vm.heap.objs.slots[trow].value.kind is .Set(row) {
+                        let k: Value = if n > 0 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                        table_put(mut rt.vm, row, k, .Undefined)
+                        return .Done(this_w)
+                    }
+                }
+                .SetDelete => {
+                    if rt.vm.heap.objs.slots[trow].value.kind is .Set(row) {
+                        let k: Value = if n > 0 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                        return .Done(if table_delete(mut rt.vm, row, k) { WVAL_TRUE } else { WVAL_FALSE })
+                    }
+                }
+                .ArrayPush => {
+                    if n == 1 && rt.vm.heap.objs.slots[trow].value.kind is .Array && is_open(rt.vm, to) {
+                        let cur_len = rt.vm.heap.objs.slots[trow].value.items.len()
+                        if cur_len < rt.vm.limits.array && appends_plainly(mut rt.vm, to) {
+                            let vw = rt.vm.aot_roots[ab]
+                            let vv = wval_to_value(vw)
+                            charge(mut rt.vm.heap, 1)
+                            wb_obj_val(mut rt.vm.heap, trow, vv)
+                            charge_old_obj(mut rt.vm.heap, trow, 1)
+                            let old_cap = rt.vm.heap.objs.slots[trow].value.items.cap()
+                            rt.vm.heap.objs.slots[trow].value.items.push(vw)
+                            if rt.vm.heap.objs.slots[trow].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut rt.vm.heap, trow) }
+                            aot_sync_arr_len(mut rt.vm.heap, trow)
+                            return .Done((cur_len + 1).to_f64().to_bits())
+                        }
+                    }
+                }
+                .ArrayPop => {
+                    if rt.vm.heap.objs.slots[trow].value.kind is .Array && is_open(rt.vm, to) {
+                        let cur_len = rt.vm.heap.objs.slots[trow].value.items.len()
+                        if cur_len > 0 {
+                            let last = rt.vm.heap.objs.slots[trow].value.items[cur_len - 1]
+                            if last != WVAL_HOLE {
+                                let _ = rt.vm.heap.objs.slots[trow].value.items.try_pop()
+                                aot_sync_arr_len(mut rt.vm.heap, trow)
+                                return .Done(last)
+                            }
+                        } else {
+                            return .Done(WVAL_UNDEFINED)
+                        }
+                    }
+                }
+                .ArrayIncludes => {
+                    if n == 1 && rt.vm.heap.objs.slots[trow].value.kind is .Array {
+                        let target = wval_to_value(rt.vm.aot_roots[ab])
+                        let len = rt.vm.heap.objs.slots[trow].value.items.len()
+                        let all_dense = for i in 0..len {
+                            let xw = rt.vm.heap.objs.slots[trow].value.items[i]
+                            if xw == WVAL_HOLE { break false }
+                            let x = wval_to_value(xw)
+                            if target is .Num(nv) && nv.is_nan() {
+                                if x is .Num(nx) && nx.is_nan() { return .Done(WVAL_TRUE) }
+                            } else if same_fast(mut rt.vm, x, target) {
+                                return .Done(WVAL_TRUE)
+                            }
+                        } else {
+                            true
+                        }
+                        if all_dense { return .Done(WVAL_FALSE) }
+                    }
+                }
+                .PerfNow => {
+                    if rt.vm.heap.objs.slots[trow].value.kind is .Performance {
+                        return .Done(perf_now_ms(mut rt.vm, to).to_bits())
+                    }
+                }
+                _ => {}
+            }
+        }
+        if nat == .DateNow { return .Done(Host.now_ms().to_bits()) }
+        if nat == .BigIntConstructor && n >= 1 {
+            let aw = rt.vm.aot_roots[ab]
+            if aw < WVAL_NUM_LIMIT {
+                let x = std.f64.from_bits(aw)
+                if x >= 0.0 && x <= 4_294_967_295.0 && x.trunc() == x {
+                    return .Done(value_to_wval(add_big(mut rt.vm, std.bigint.BigInt.from_u64(x.to_u64()))))
+                }
+            } else if aw >> 48 == 0xFFFEu64 {
+                return .Done(aw)
+            }
+        }
+        if nat == .NumberConstructor {
+            if n == 0 { return .Done(0.0f64.to_bits()) }
+            let aw = rt.vm.aot_roots[ab]
+            if aw < WVAL_NUM_LIMIT { return .Done(aw) }
+            if aw >> 48 == 0xFFFEu64 {
+                let bid = BigId { slot: (aw & WVAL_SLOT_MASK).to_u32(), gen: ((aw >> 24) & WVAL_SLOT_MASK).to_u32() }
+                return .Done(big_of(rt.vm.heap, bid).to_f64().to_bits())
+            }
+        }
+        push(mut rt.vm, callee)
+        push(mut rt.vm, this_v)
+        for i in 0..n { push(mut rt.vm, wval_to_value(rt.vm.aot_roots[ab + i])) }
+        match try enter_native(mut rt.vm, rt.code, nat, n, .Undefined) {
+            .Ok(_) => {
+                let r = pop(mut rt.vm)
+                release(mut rt.vm, mark)
+                return .Done(value_to_wval(r))
+            }
+            .Err(f) => {
+                cut_stack(mut rt.vm, slen)
+                release(mut rt.vm, mark)
+                return .Done(aot_fail(mut rt, f))
+            }
+        }
+    }
+
+    // Enter uncompiled bytecode/bound/proxy callable with trampoline enabled.
+    let floor = rt.vm.frames.len()
+    push(mut rt.vm, callee)
+    push(mut rt.vm, this_v)
+    for i in 0..n { push(mut rt.vm, wval_to_value(rt.vm.aot_roots[ab + i])) }
+    let prev_tramp = rt.vm.aot_trampoline_ok
+    rt.vm.aot_trampoline_ok = true
+    match try enter_call(mut rt.vm, rt.code, n) {
+        .Ok(.Value) => {
+            rt.vm.aot_trampoline_ok = prev_tramp
+            let r = pop(mut rt.vm)
+            release(mut rt.vm, mark)
+            .Done(value_to_wval(r))
+        }
+        .Ok(.Frame) => {
+            rt.vm.frames[floor].entry = true
+            rt.exec_trampoline_run(floor, slen, prev_tramp, .None)
+        }
+        .Err(err) => {
+            rt.vm.aot_trampoline_ok = prev_tramp
+            cut_stack(mut rt.vm, slen)
+            release(mut rt.vm, mark)
+            .Done(aot_fail(mut rt, err))
+        }
+    }
+}
+
+/// rt_call_fast_native directly executes the hottest heap-touching built-in natives from `aot_roots`
+/// without `vm.stack` push/pop or `exec_trampoline` overhead, returning `WVAL_MISS` on any fallback condition.
+pub fn AotRuntime.rt_call_fast_native(
+    mut rt: AotRuntime, sp: u32, callee_w: u64, this_w: u64, args_base: u32, argc: u32
+) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    if callee_w >> 48 != 0xFFFAu64 { return WVAL_MISS }
+    let fo = ObjId { slot: (callee_w & WVAL_SLOT_MASK).to_u32(), gen: ((callee_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    let .Native(nat) = kind_of(rt.vm.heap, fo) else { return WVAL_MISS }
+    let ab = args_base.to_u64()
+    match nat {
+        .ArrayPush => {
+            if argc == 1u32 && this_w >> 48 == 0xFFFAu64 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                let row = rt.vm.heap.objs.index(to)
+                if rt.vm.heap.objs.slots[row].value.kind is .Array && is_open(rt.vm, to) && appends_plainly(mut rt.vm, to) {
+                    let len = rt.vm.heap.objs.slots[row].value.items.len()
+                    if len < rt.vm.limits.array {
+                        charge(mut rt.vm.heap, 1)
+                        let vw = rt.vm.aot_roots[ab]
+                        wb_obj_val(mut rt.vm.heap, row, wval_to_value(vw))
+                        charge_old_obj(mut rt.vm.heap, row, 1)
+                        let old_cap = rt.vm.heap.objs.slots[row].value.items.cap()
+                        rt.vm.heap.objs.slots[row].value.items.push(vw)
+                        if rt.vm.heap.objs.slots[row].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut rt.vm.heap, row) }
+                        aot_sync_arr_len(mut rt.vm.heap, row)
+                        return ((len + 1).to_f64()).to_bits()
+                    }
+                }
+            }
+        }
+        .ArrayIncludes => {
+            if this_w >> 48 == 0xFFFAu64 && argc <= 2u32 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                let row = rt.vm.heap.objs.index(to)
+                if rt.vm.heap.objs.slots[row].value.kind is .Array {
+                    let len = rt.vm.heap.objs.slots[row].value.items.len()
+                    let start: u64 = 0
+                    let ok = true
+                    if argc == 2u32 {
+                        let fw = rt.vm.aot_roots[ab + 1]
+                        if fw == WVAL_UNDEFINED {
+                            start = 0
+                        } else if fw < WVAL_NUM_LIMIT {
+                            let fi = to_integer(f64.from_bits(fw))
+                            let lf = len.to_f64()
+                            if fi >= lf { return WVAL_FALSE }
+                            let adj = if fi < 0.0 { std.f64.max(lf + fi, 0.0) } else { fi }
+                            start = adj.to_u64()
+                        } else {
+                            ok = false
+                        }
+                    }
+                    if ok {
+                        let want_w = if argc >= 1u32 { rt.vm.aot_roots[ab] } else { WVAL_UNDEFINED }
+                        let want_v = wval_to_value(want_w)
+                        for i in start..len {
+                            let ew = rt.vm.heap.objs.slots[row].value.items[i]
+                            if ew == WVAL_HOLE {
+                                if want_w == WVAL_UNDEFINED { return WVAL_TRUE }
+                                // Prototype could have an element at a hole; fall back safely.
+                                return WVAL_MISS
+                            }
+                            if ew == want_w { return WVAL_TRUE }
+                            if same_zero(mut rt.vm, wval_to_value(ew), want_v) { return WVAL_TRUE }
+                        }
+                        return WVAL_FALSE
+                    }
+                }
+            }
+        }
+        .ArraySlice => {
+            if !rt.vm.limits.stress && this_w >> 48 == 0xFFFAu64 && argc <= 2u32 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                let row = rt.vm.heap.objs.index(to)
+                if rt.vm.heap.objs.slots[row].value.kind is .Array
+                    && rt.vm.heap.objs.slots[row].value.shape == rt.vm.realm.array_shape
+                    && array_species_plain(mut rt.vm)
+                {
+                    let a0_ok = argc == 0u32 || rt.vm.aot_roots[ab] == WVAL_UNDEFINED || rt.vm.aot_roots[ab] < WVAL_NUM_LIMIT
+                    let a1_ok = argc <= 1u32 || rt.vm.aot_roots[ab + 1] == WVAL_UNDEFINED || rt.vm.aot_roots[ab + 1] < WVAL_NUM_LIMIT
+                    if a0_ok && a1_ok {
+                        let len = rt.vm.heap.objs.slots[row].value.items.len()
+                        let lf = len.to_f64()
+                        let from_f = if argc >= 1u32 && rt.vm.aot_roots[ab] < WVAL_NUM_LIMIT {
+                            let ix = to_integer(f64.from_bits(rt.vm.aot_roots[ab]))
+                            if ix < 0.0 { std.f64.max(lf + ix, 0.0) } else { std.f64.min(ix, lf) }
+                        } else { 0.0 }
+                        let to_f = if argc >= 2u32 && rt.vm.aot_roots[ab + 1] < WVAL_NUM_LIMIT {
+                            let iy = to_integer(f64.from_bits(rt.vm.aot_roots[ab + 1]))
+                            let cl = if iy < 0.0 { std.f64.max(lf + iy, 0.0) } else { std.f64.min(iy, lf) }
+                            std.f64.max(cl, from_f)
+                        } else { lf }
+                        let s0 = from_f.to_u64()
+                        let s1 = to_f.to_u64()
+                        let has_hole = for i in s0..s1 { if rt.vm.heap.objs.slots[row].value.items[i] == WVAL_HOLE { break true } } else { false }
+                        if !has_hole {
+                            rt.vm.aot_roots_sp = sp
+                            let cnt = s1 - s0
+                            let out = add_shaped(mut rt.vm.heap, rt.vm.realm.array_shape, .Array)
+                            let drow = rt.vm.heap.objs.index(out)
+                            if cnt > 0 {
+                                if rt.vm.heap.objs.slots[drow].value.items.cap() < cnt {
+                                    rt.vm.heap.objs.slots[drow].value.items.reserve(cnt)
+                                }
+                                for i in s0..s1 {
+                                    rt.vm.heap.objs.slots[drow].value.items.push(rt.vm.heap.objs.slots[row].value.items[i])
+                                }
+                                aot_sync_arr_len(mut rt.vm.heap, drow)
+                                charge(mut rt.vm.heap, cnt)
+                            }
+                            return value_to_wval(.Object(out))
+                        }
+                    }
+                }
+            }
+        }
+        .MapSet => {
+            if this_w >> 48 == 0xFFFAu64 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                if kind_of(rt.vm.heap, to) is .Map(mrow) {
+                    rt.vm.aot_roots_sp = sp
+                    let k: Value = if argc >= 1u32 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                    let v: Value = if argc >= 2u32 { wval_to_value(rt.vm.aot_roots[ab + 1]) } else { .Undefined }
+                    let nk: Value = if k is .Num(n) && n == 0.0 { .Num(0.0) } else { k }
+                    let id = ident(mut rt.vm.heap, nk)
+                    wb_map_row(mut rt.vm.heap, mrow, nk, v)
+                    let prev_live = rt.vm.heap.maps.rows[mrow].live
+                    map_put(mut rt.vm.heap.maps.rows[mrow], id, nk, v)
+                    if rt.vm.heap.maps.rows[mrow].live > prev_live {
+                        charge(mut rt.vm.heap, 1)
+                        if rt.vm.heap.maps.rows[mrow].gc & MAP_OLD != 0 { rt.vm.heap.old_debt += 4 }
+                    }
+                    aot_invalidate_map_row(mut rt.vm.heap, mrow)
+                    return this_w
+                }
+            }
+        }
+        .MapDelete => {
+            if this_w >> 48 == 0xFFFAu64 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                if kind_of(rt.vm.heap, to) is .Map(mrow) {
+                    rt.vm.aot_roots_sp = sp
+                    let k: Value = if argc >= 1u32 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                    let deleted = if lookup_ident(mut rt.vm.heap, k) is .Some(id) {
+                        map_remove(mut rt.vm.heap.maps.rows[mrow], id)
+                    } else { false }
+                    aot_invalidate_map_row(mut rt.vm.heap, mrow)
+                    return if deleted { WVAL_TRUE } else { WVAL_FALSE }
+                }
+            }
+        }
+        .SetAdd => {
+            if this_w >> 48 == 0xFFFAu64 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                if kind_of(rt.vm.heap, to) is .Set(mrow) {
+                    rt.vm.aot_roots_sp = sp
+                    let v: Value = if argc >= 1u32 { wval_to_value(rt.vm.aot_roots[ab]) } else { .Undefined }
+                    let nv: Value = if v is .Num(n) && n == 0.0 { .Num(0.0) } else { v }
+                    let id = ident(mut rt.vm.heap, nv)
+                    wb_map_row(mut rt.vm.heap, mrow, nv, nv)
+                    let prev_live = rt.vm.heap.maps.rows[mrow].live
+                    map_put(mut rt.vm.heap.maps.rows[mrow], id, nv, nv)
+                    if rt.vm.heap.maps.rows[mrow].live > prev_live {
+                        charge(mut rt.vm.heap, 1)
+                        if rt.vm.heap.maps.rows[mrow].gc & MAP_OLD != 0 { rt.vm.heap.old_debt += 4 }
+                    }
+                    aot_invalidate_map_row(mut rt.vm.heap, mrow)
+                    return this_w
+                }
+            }
+        }
+        .TypedSlice => {
+            if !rt.vm.limits.stress && this_w >> 48 == 0xFFFAu64 && argc <= 2u32 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                let trow = rt.vm.heap.objs.index(to)
+                if rt.vm.heap.objs.slots[trow].value.kind is .TypedArray(vi) {
+                    let w = rt.vm.heap.views.rows[vi]
+                    let a0_ok = argc == 0u32 || rt.vm.aot_roots[ab] == WVAL_UNDEFINED || rt.vm.aot_roots[ab] < WVAL_NUM_LIMIT
+                    let a1_ok = argc <= 1u32 || rt.vm.aot_roots[ab + 1] == WVAL_UNDEFINED || rt.vm.aot_roots[ab + 1] < WVAL_NUM_LIMIT
+                    if rt.vm.heap.objs.slots[trow].value.shape == rt.vm.realm.typed_shapes[elem_index(w.elem)]
+                        && !view_oob(rt.vm.heap, w) && a0_ok && a1_ok
+                    {
+                        let len = view_len(rt.vm.heap, w)
+                        let nf = len.to_f64()
+                        let from_f = if argc >= 1u32 && rt.vm.aot_roots[ab] < WVAL_NUM_LIMIT {
+                            let ix = to_integer(f64.from_bits(rt.vm.aot_roots[ab]))
+                            if ix < 0.0 { std.f64.max(nf + ix, 0.0) } else { std.f64.min(ix, nf) }
+                        } else { 0.0 }
+                        let to_f = if argc >= 2u32 && rt.vm.aot_roots[ab + 1] < WVAL_NUM_LIMIT {
+                            let iy = to_integer(f64.from_bits(rt.vm.aot_roots[ab + 1]))
+                            let cl = if iy < 0.0 { std.f64.max(nf + iy, 0.0) } else { std.f64.min(iy, nf) }
+                            std.f64.max(cl, from_f)
+                        } else { nf }
+                        let cnt = (to_f - from_f).to_u64()
+                        let es = elem_size(w.elem)
+                        let byte_len = cnt * es
+                        let start = w.from + from_f.to_u64() * es
+                        if byte_len.to_f64() <= MAX_BUFFER && rt.vm.heap.buffer_bytes + byte_len <= rt.vm.limits.memory
+                            && start + byte_len <= rt.vm.heap.buffers.rows[w.row].bytes.len()
+                        {
+                            rt.vm.aot_roots_sp = sp
+                            let copied: Vec<u8> = if byte_len == 0 { [] } else { rt.vm.heap.buffers.rows[w.row].bytes[start..start + byte_len].to_vec() }
+                            charge(mut rt.vm.heap, byte_len / 16)
+                            rt.vm.heap.buffer_bytes += byte_len
+                            let brow = rt.vm.heap.buffers.add(ByteData { bytes: move copied, max_len: .None, detached: false })
+                            let ab_obj = add_shaped(mut rt.vm.heap, rt.vm.realm.array_buffer_shape, .ArrayBuffer(brow))
+                            let at = rt.vm.heap.views.add(View { elem: w.elem, row: brow, from: 0, len: cnt })
+                            let out = add_shaped(mut rt.vm.heap, rt.vm.realm.typed_shapes[elem_index(w.elem)], .TypedArray(at))
+                            push_item(mut rt.vm.heap, out, .Object(ab_obj))
+                            sync_aot_typed_len(mut rt.vm.heap, rt.vm.heap.objs.index(out), at)
+                            return value_to_wval(.Object(out))
+                        }
+                    }
+                }
+            }
+        }
+        .TypedSubarray => {
+            if this_w >> 48 == 0xFFFAu64 && argc <= 2u32 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                if kind_of(rt.vm.heap, to) is .TypedArray(vi) {
+                    let w = rt.vm.heap.views.rows[vi]
+                    let a0_ok = argc == 0u32 || rt.vm.aot_roots[ab] < WVAL_NUM_LIMIT
+                    let a1_ok = argc <= 1u32 || rt.vm.aot_roots[ab + 1] == WVAL_UNDEFINED || rt.vm.aot_roots[ab + 1] < WVAL_NUM_LIMIT
+                    if !buffer_detached(rt.vm.heap, w.row) && !view_is_auto(w) && a0_ok && a1_ok {
+                        let len = view_len(rt.vm.heap, w)
+                        let nf = len.to_f64()
+                        let from_f = if argc >= 1u32 {
+                            let ix = to_integer(f64.from_bits(rt.vm.aot_roots[ab]))
+                            if ix < 0.0 { std.f64.max(nf + ix, 0.0) } else { std.f64.min(ix, nf) }
+                        } else { 0.0 }
+                        let to_f = if argc >= 2u32 && rt.vm.aot_roots[ab + 1] < WVAL_NUM_LIMIT {
+                            let iy = to_integer(f64.from_bits(rt.vm.aot_roots[ab + 1]))
+                            let cl = if iy < 0.0 { std.f64.max(nf + iy, 0.0) } else { std.f64.min(iy, nf) }
+                            std.f64.max(cl, from_f)
+                        } else { nf }
+                        let es = elem_size(w.elem)
+                        let sub_from = w.from + from_f.to_u64() * es
+                        let cnt = (to_f - from_f).to_u64()
+                        let cur_all = rt.vm.heap.buffers.rows[w.row].bytes.len()
+                        if sub_from <= cur_all && cnt * es <= cur_all - sub_from {
+                            rt.vm.aot_roots_sp = sp
+                            let buf_v = item(rt.vm.heap, to, 0)
+                            let at = rt.vm.heap.views.add(View { elem: w.elem, row: w.row, from: sub_from, len: cnt })
+                            let sub = add_shaped(mut rt.vm.heap, rt.vm.realm.typed_shapes[elem_index(w.elem)], .TypedArray(at))
+                            push_item(mut rt.vm.heap, sub, buf_v)
+                            sync_aot_typed_len(mut rt.vm.heap, rt.vm.heap.objs.index(sub), at)
+                            return value_to_wval(.Object(sub))
+                        }
+                    }
+                }
+            }
+        }
+        .TextDecoderDecode => {
+            if this_w >> 48 == 0xFFFAu64 && argc == 1u32 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                if kind_of(rt.vm.heap, to) is .TextDecoder { bits, held } && held == 0u32 {
+                    let sw = rt.vm.aot_roots[ab]
+                    if sw >> 48 == 0xFFFAu64 {
+                        let bo = ObjId { slot: (sw & WVAL_SLOT_MASK).to_u32(), gen: ((sw >> 24) & WVAL_SLOT_MASK).to_u32() }
+                        let span: Option<(u32, u64, u64)> = match kind_of(rt.vm.heap, bo) {
+                            .TypedArray(at) | .DataView(at) => {
+                                let w = rt.vm.heap.views.rows[at]
+                                .Some((w.row, w.from, view_byte_len(rt.vm.heap, w)))
+                            }
+                            .ArrayBuffer(row) => .Some((row, 0, buffer_byte_len(rt.vm.heap, row)))
+                            _ => .None
+                        }
+                        if span is .Some((row, from, n)) && n <= MAX_STRING {
+                            let slice: [u8] = rt.vm.heap.buffers.rows[row].bytes[from..from + n]
+                            if is_ascii(slice) {
+                                charge(mut rt.vm.heap, n / 16)
+                                if bits & D_STARTED != 0 { set_kind(mut rt.vm.heap, to, .TextDecoder { bits: bits & ~D_STARTED, held: 0 }) }
+                                if n == 0 { return value_to_wval(word(K_EMPTY)) }
+                                if n == 1 { return value_to_wval(.Str(rt.vm.heap.units[slice[0].to_u64()])) }
+                                if n <= 64 {
+                                    if find_atom_ascii(rt.vm.heap, slice) is .Some(atom_id) {
+                                        let res_w = value_to_wval(.Str(atom_id))
+                                        if n <= 8 && bits & D_STARTED == 0 && rt.vm.heap.aot_fast && rt.vm.heap.aot_td_cache.len() >= 4 {
+                                            let packed: u64 = 0u64
+                                            for bi in 0..n { packed |= slice[bi].to_u64() << (bi * 8) }
+                                            rt.vm.heap.aot_td_cache[0] = this_w
+                                            rt.vm.heap.aot_td_cache[1] = n
+                                            rt.vm.heap.aot_td_cache[2] = packed
+                                            rt.vm.heap.aot_td_cache[3] = res_w
+                                        }
+                                        return res_w
+                                    }
+                                }
+                                rt.vm.aot_roots_sp = sp
+                                let s = ""
+                                for i in 0..n { s.push_byte(slice[i] & 127) }
+                                return value_to_wval(.Str(add_str(mut rt.vm.heap, .Ascii(move s))))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .ArrayMap | .ArrayFilter => {
+            if this_w >> 48 == 0xFFFAu64 && argc >= 1u32 {
+                let to = ObjId { slot: (this_w & WVAL_SLOT_MASK).to_u32(), gen: ((this_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+                if kind_of(rt.vm.heap, to) is .Array {
+                    let trow = rt.vm.heap.objs.index(to)
+                    if rt.vm.heap.objs.slots[trow].value.items.is_empty()
+                        && rt.vm.heap.objs.slots[trow].value.shape == rt.vm.realm.array_shape
+                        && is_callable(rt.vm, wval_to_value(rt.vm.aot_roots[ab]))
+                        && array_species_plain(mut rt.vm)
+                    {
+                        rt.vm.aot_roots_sp = sp
+                        let out = add_shaped(mut rt.vm.heap, rt.vm.realm.array_shape, .Array)
+                        return value_to_wval(.Object(out))
+                    }
+                }
+            }
+        }
+        .BigIntConstructor => {
+            if argc >= 1u32 {
+                let aw = rt.vm.aot_roots[ab]
+                if aw < WVAL_NUM_LIMIT {
+                    let x = f64.from_bits(aw)
+                    if x >= 0.0 && x <= 9_007_199_254_740_991.0 {
+                        let xi = x.to_u64()
+                        if xi.to_f64() == x {
+                            if xi < rt.vm.heap.aot_small_bigs.len() {
+                                return rt.vm.heap.aot_small_bigs[xi]
+                            }
+                            rt.vm.aot_roots_sp = sp
+                            return value_to_wval(add_big(mut rt.vm, std.bigint.BigInt.from_u64(xi)))
+                        }
+                    }
+                }
+            }
+        }
+        .HostBytesCall => {
+            if rt.vm.deadline is .None && rt.vm.heap.fuel > 0 {
+                let hname: str = if item(rt.vm.heap, fo, 0) is .Str(s) {
+                    flatten(mut rt.vm.heap, s)
+                    match text_of(rt.vm.heap, s) {
+                        .Ascii(raw) => raw.clone()
+                        other => other.to_utf8()
+                    }
+                } else { "" }
+                if argc > 0u32 && rt.vm.aot_roots[ab] >> 48 == 0xFFFAu64 {
+                    let ao = ObjId { slot: (rt.vm.aot_roots[ab] & WVAL_SLOT_MASK).to_u32(), gen: ((rt.vm.aot_roots[ab] >> 24) & WVAL_SLOT_MASK).to_u32() }
+                    let arow = rt.vm.heap.objs.index(ao)
+                    if rt.vm.heap.objs.slots[arow].value.kind is .TypedArray(vi) {
+                        let w = rt.vm.heap.views.rows[vi]
+                        let len = view_len(rt.vm.heap, w)
+                        let start = w.from
+                        let end = start + len * elem_size(w.elem)
+                        if end <= rt.vm.heap.buffers.rows[w.row].bytes.len() {
+                            let res = Host.call_bytes(hname, mut rt.vm.heap.buffers.rows[w.row].bytes[start..end])
+                            return (res.to_f64()).to_bits()
+                        }
+                    }
+                }
+                let empty: Vec<u8> = []
+                return (Host.call_bytes(hname, mut empty[0..0]).to_f64()).to_bits()
+            }
+        }
+        _ => {}
+    }
+    WVAL_MISS
+}
+
+/// rt_call_fallback invokes a native, bound, proxy, or uncompiled bytecode callable with args from `aot_roots[args_base..args_base+argc]`.
+pub fn AotRuntime.rt_call_fallback(mut rt: AotRuntime, sp: u32, callee_w: u64, this_w: u64, args_base: u32, argc: u32) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let callee = wval_to_value(callee_w)
+    let this_v = wval_to_value(this_w)
+    let ab = args_base.to_u64()
+    let n = argc.to_u64()
+
+    // Fast-path native calls directly on `vm.stack` without copying into a temporary `Vec<Value>`.
+    if callee is .Object(fo) && kind_of(rt.vm.heap, fo) is .Native(nat) {
+        push(mut rt.vm, callee)
+        push(mut rt.vm, this_v)
+        for i in 0..n { push(mut rt.vm, wval_to_value(rt.vm.aot_roots[ab + i])) }
+        match try enter_native(mut rt.vm, rt.code, nat, n, .Undefined) {
+            .Ok(_) => {
+                let r = pop(mut rt.vm)
+                release(mut rt.vm, mark)
+                return value_to_wval(r)
+            }
+            .Err(f) => {
+                cut_stack(mut rt.vm, slen)
+                release(mut rt.vm, mark)
+                return aot_fail(mut rt, f)
+            }
+        }
+    }
+
+    // General call fallback (bytecode functions, bound functions, proxies, hybrid TIR natives).
+    let prev_tramp = rt.vm.aot_trampoline_ok
+    rt.vm.aot_trampoline_ok = false
+    let args: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n { args.push(wval_to_value(rt.vm.aot_roots[ab + i])) }
+    let res = try call(mut rt.vm, rt.code, callee, this_v, args)
+    rt.vm.aot_trampoline_ok = prev_tramp
+    match res {
+        .Ok(r) => { release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_rest_array builds a JS Array from `aot_roots[args_base + params .. args_base + argc]` for rest params.
+pub fn AotRuntime.rt_rest_array(mut rt: AotRuntime, sp: u32, args_base: u32, argc: u32, params: u32) -> u64 {
+    rt.vm.aot_roots_sp = sp
+    let out = add_shaped(mut rt.vm.heap, rt.vm.realm.array_shape, .Array)
+    if argc > params {
+        let count = (argc - params).to_u64()
+        let dst = rt.vm.heap.objs.index(out)
+        if rt.vm.heap.objs.slots[dst].value.items.cap() < count {
+            rt.vm.heap.objs.slots[dst].value.items.reserve(count)
+        }
+        let b = (args_base + params).to_u64()
+        for i in 0..count {
+            rt.vm.heap.objs.slots[dst].value.items.push(rt.vm.aot_roots[b + i])
+        }
+        aot_sync_arr_len(mut rt.vm.heap, dst)
+        charge(mut rt.vm.heap, count)
+    }
+    value_to_wval(.Object(out))
+}
+
+/// rt_regex constructs a JS RegExp from static constant indices `pattern` and `flags`.
+pub fn AotRuntime.rt_regex(mut rt: AotRuntime, sp: u32, pattern: u32, flags: u32) -> u64 needs { Host } {
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let usual = rt.vm.realm.regexp
+    match try make_regexp(mut rt.vm, rt.code, usual, rt.code.consts[pattern], rt.code.consts[flags]) {
+        .Ok(r) => { release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_to_key converts `v_w` via ECMAScript `ToPropertyKey` for `ToKey` and `GetElemKeep`.
+pub fn AotRuntime.rt_to_key(mut rt: AotRuntime, sp: u32, v_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    match try to_key(mut rt.vm, rt.code, wval_to_value(v_w)) {
+        .Ok(k) => { release(mut rt.vm, mark); value_to_wval(key_value(mut rt.vm.heap, k)) }
+        .Err(f) => { release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// rt_def_proto sets object `obj_w`'s prototype to `proto_w` when `proto_w` is an object or `null`.
+pub fn AotRuntime.rt_def_proto(mut rt: AotRuntime, obj_w: u64, proto_w: u64) {
+    sync_aot_nursery(mut rt.vm.heap)
+    if wval_to_value(obj_w) is .Object(o) {
+        let pv = wval_to_value(proto_w)
+        if pv is .Object(p) { set_proto(mut rt.vm.heap, o, .Some(p)) } else if pv is .Null { set_proto(mut rt.vm.heap, o, .None) }
+    }
+}
+
+/// rt_call_spread_step invokes `callee_w.apply(this_w, arr_w)` with trampoline support for compiled AOT callees.
+pub fn AotRuntime.rt_call_spread_step(
+    mut rt: AotRuntime, sp: u32, callee_w: u64, this_w: u64, arr_w: u64
+) -> TrampolineStep needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let floor = rt.vm.frames.len()
+    push(mut rt.vm, wval_to_value(callee_w))
+    push(mut rt.vm, wval_to_value(this_w))
+    push(mut rt.vm, wval_to_value(arr_w))
+    let n = match try spread_args(mut rt.vm, rt.code) {
+        .Ok(cnt) => cnt
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); return .Done(aot_fail(mut rt, f)) }
+    }
+    let prev_tramp = rt.vm.aot_trampoline_ok
+    rt.vm.aot_trampoline_ok = true
+    match try enter_call(mut rt.vm, rt.code, n) {
+        .Ok(.Value) => {
+            rt.vm.aot_trampoline_ok = prev_tramp
+            let r = pop(mut rt.vm)
+            release(mut rt.vm, mark)
+            .Done(value_to_wval(r))
+        }
+        .Ok(.Frame) => {
+            rt.vm.frames[floor].entry = true
+            rt.exec_trampoline_run(floor, slen, prev_tramp, .None)
+        }
+        .Err(err) => {
+            rt.vm.aot_trampoline_ok = prev_tramp
+            cut_stack(mut rt.vm, slen)
+            release(mut rt.vm, mark)
+            .Done(aot_fail(mut rt, err))
+        }
+    }
+}
+
+/// rt_new_spread invokes `new callee_w(...arr_w)`.
+pub fn AotRuntime.rt_new_spread(mut rt: AotRuntime, sp: u32, callee_w: u64, arr_w: u64) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let callee = wval_to_value(callee_w)
+    let args: Vec<Value> = []
+    if wval_to_value(arr_w) is .Object(a) {
+        let items = rt.vm.heap.objs.get(a).items.clone()
+        for w in items { args.push(if w == WVAL_HOLE { .Undefined } else { wval_to_value(w) }) }
+    }
+    let prev_tramp = rt.vm.aot_trampoline_ok
+    rt.vm.aot_trampoline_ok = false
+    let res = try construct(mut rt.vm, rt.code, callee, args, callee)
+    rt.vm.aot_trampoline_ok = prev_tramp
+    match res {
+        .Ok(r) => { release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// aot_const_field_init extracts a constant `WVal` from a simple `.FieldInit` closure (`[const_op, Return]`).
+@inline
+priv fn aot_const_field_init(vm: Vm, code: Code, init: Value) -> Option<u64> {
+    if init is .Undefined { return .Some(WVAL_UNDEFINED) }
+    let .Object(io) = init else { return .None }
+    let .Function(icrow) = kind_of(vm.heap, io) else { return .None }
+    let ipid = vm.heap.closures.rows[icrow].proto
+    if is_dyn(ipid) || !vm.heap.closures.rows[icrow].cells.is_empty() { return .None }
+    let p = code.protos[ipid]
+    if p.kind != .FieldInit || p.ops.len() != 2 || !(p.ops[1] is .Return) { return .None }
+    match p.ops[0] {
+        .Undefined => .Some(WVAL_UNDEFINED)
+        .Null => .Some(WVAL_NULL)
+        .Bool(b) => .Some(if b { WVAL_TRUE } else { WVAL_FALSE })
+        .Num(x) => .Some(if x.is_nan() { WVAL_CANON_NAN } else { x.to_bits() })
+        .Const(c) => .Some(vm.aot_consts[c])
+        _ => .None
+    }
+}
+
+/// aot_new_start fast-paths common native constructors (`Uint8Array`, `DataView`, `Map`, `Set`)
+/// and compiled JS/class constructors (including constant/empty public field initializers) without entering the bytecode VM.
+pub fn AotRuntime.aot_new_start(mut rt: AotRuntime, sp: u32, callee_w: u64, args_base: u32, argc: u32) -> AotNewStart needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    if callee_w >> 48 != 0xFFFAu64 || sp.to_u64() + 1 >= AOT_ROOTS_CAPACITY { return .Fallback }
+    let fo = ObjId { slot: (callee_w & WVAL_SLOT_MASK).to_u32(), gen: ((callee_w >> 24) & WVAL_SLOT_MASK).to_u32() }
+    let frow = rt.vm.heap.objs.index(fo)
+    let ab = args_base.to_u64()
+
+    // Fast-path hot native constructors (`new Uint8Array(n)`, `new DataView(buf, off, len)`, `new Map()`, `new Set()`).
+    if rt.vm.heap.objs.slots[frow].value.kind is .Native(nat) {
+        match nat {
+            .TypedConstructor => {
+                if !rt.vm.limits.stress && argc <= 1u32
+                    && item(rt.vm.heap, fo, 2) is .Num(ei) && ei == 1.0
+                    && find_own_data(rt.vm, fo, K_PROTOTYPE) is .Some(.Object(tp)) && tp == rt.vm.realm.typed_protos[1]
+                {
+                    if rt.vm.heap.aot_fast && rt.vm.heap.aot_ctor_globals.len() >= 2 && rt.vm.heap.aot_ctor_globals[1] == 0u64 {
+                        aot_clear_obj_wr(mut rt.vm.heap, frow)
+                        rt.vm.heap.aot_ctor_globals[1] = callee_w
+                    }
+                    let n_opt: Option<u64> = if argc == 0u32 || rt.vm.aot_roots[ab] == WVAL_UNDEFINED {
+                        .Some(0)
+                    } else if rt.vm.aot_roots[ab] < WVAL_NUM_LIMIT {
+                        let x = f64.from_bits(rt.vm.aot_roots[ab])
+                        let xi = x.to_u64()
+                        if x >= 0.0 && xi.to_f64() == x && x <= MAX_BUFFER { .Some(xi) } else { .None }
+                    } else { .None }
+                    if n_opt is .Some(size) && rt.vm.heap.buffer_bytes + size <= rt.vm.limits.memory {
+                        rt.vm.aot_roots_sp = sp
+                        charge(mut rt.vm.heap, size / 16)
+                        rt.vm.heap.buffer_bytes += size
+                        let brow = rt.vm.heap.buffers.add(ByteData { bytes: Vec.filled(size, 0), max_len: .None, detached: false })
+                        let buf = add_shaped(mut rt.vm.heap, rt.vm.realm.array_buffer_shape, .ArrayBuffer(brow))
+                        let vrow = rt.vm.heap.views.add(View { elem: .Uint8, row: brow, from: 0, len: size })
+                        let out = add_shaped(mut rt.vm.heap, rt.vm.realm.typed_shapes[1], .TypedArray(vrow))
+                        push_item(mut rt.vm.heap, out, .Object(buf))
+                        sync_aot_typed_len(mut rt.vm.heap, rt.vm.heap.objs.index(out), vrow)
+                        return .Done(value_to_wval(.Object(out)))
+                    }
+                }
+            }
+            .DataViewConstructor => {
+                if argc >= 1u32 && argc <= 3u32
+                    && rt.vm.aot_roots[ab] >> 48 == 0xFFFAu64
+                    && find_own_data(rt.vm, fo, K_PROTOTYPE) is .Some(.Object(dp)) && dp == rt.vm.realm.data_view
+                {
+                    if !rt.vm.limits.stress && rt.vm.heap.aot_fast && rt.vm.heap.aot_ctor_globals.len() >= 2 && rt.vm.heap.aot_ctor_globals[0] == 0u64 {
+                        aot_clear_obj_wr(mut rt.vm.heap, frow)
+                        rt.vm.heap.aot_ctor_globals[0] = callee_w
+                    }
+                    let bo = ObjId { slot: (rt.vm.aot_roots[ab] & WVAL_SLOT_MASK).to_u32(), gen: ((rt.vm.aot_roots[ab] >> 24) & WVAL_SLOT_MASK).to_u32() }
+                    if kind_of(rt.vm.heap, bo) is .ArrayBuffer(brow)
+                        && !buffer_detached(rt.vm.heap, brow) && !buffer_resizable(rt.vm.heap, brow)
+                    {
+                        let blen = rt.vm.heap.buffers.rows[brow].bytes.len()
+                        let from_opt: Option<u64> = if argc < 2u32 || rt.vm.aot_roots[ab + 1] == WVAL_UNDEFINED {
+                            .Some(0)
+                        } else if rt.vm.aot_roots[ab + 1] < WVAL_NUM_LIMIT {
+                            let xf = f64.from_bits(rt.vm.aot_roots[ab + 1])
+                            let fi = xf.to_u64()
+                            if xf >= 0.0 && fi.to_f64() == xf && fi <= blen { .Some(fi) } else { .None }
+                        } else { .None }
+                        if from_opt is .Some(from) {
+                            let len_opt: Option<u64> = if argc < 3u32 || rt.vm.aot_roots[ab + 2] == WVAL_UNDEFINED {
+                                .Some(blen - from)
+                            } else if rt.vm.aot_roots[ab + 2] < WVAL_NUM_LIMIT {
+                                let lf = f64.from_bits(rt.vm.aot_roots[ab + 2])
+                                let li = lf.to_u64()
+                                if lf >= 0.0 && li.to_f64() == lf && li <= blen - from { .Some(li) } else { .None }
+                            } else { .None }
+                            if len_opt is .Some(vlen) {
+                                rt.vm.aot_roots_sp = sp
+                                let vrow = rt.vm.heap.views.add(View { elem: .Uint8, row: brow, from, len: vlen })
+                                let out = add_shaped(mut rt.vm.heap, rt.vm.realm.data_view_shape, .DataView(vrow))
+                                push_item(mut rt.vm.heap, out, .Object(bo))
+                                return .Done(value_to_wval(.Object(out)))
+                            }
+                        }
+                    }
+                }
+            }
+            .MapConstructor => {
+                if argc == 0u32 && find_own_data(rt.vm, fo, K_PROTOTYPE) is .Some(.Object(mp)) && mp == rt.vm.realm.map {
+                    rt.vm.aot_roots_sp = sp
+                    let mrow = rt.vm.heap.maps.add(std.Default.default())
+                    let out = add_obj(mut rt.vm.heap, .Some(rt.vm.realm.map), .Map(mrow))
+                    return .Done(value_to_wval(.Object(out)))
+                }
+            }
+            .SetConstructor => {
+                if argc == 0u32 && find_own_data(rt.vm, fo, K_PROTOTYPE) is .Some(.Object(sp_o)) && sp_o == rt.vm.realm.set {
+                    rt.vm.aot_roots_sp = sp
+                    let mrow = rt.vm.heap.maps.add(std.Default.default())
+                    let out = add_obj(mut rt.vm.heap, .Some(rt.vm.realm.set), .Set(mrow))
+                    return .Done(value_to_wval(.Object(out)))
+                }
+            }
+            _ => {}
+        }
+        return .Fallback
+    }
+
+    let .Function(crow) = rt.vm.heap.objs.slots[frow].value.kind else { return .Fallback }
+    let pid = rt.vm.heap.closures.rows[crow].proto
+    if is_dyn(pid) || pid.to_u64() >= rt.vm.aot_proto_slots.len() { return .Fallback }
+    let entry = rt.vm.aot_proto_slots[pid]
+    if entry == 0u32 { return .Fallback }
+    let pk = rt.code.protos[pid].kind
+    let ok = pk == .Constructor
+        || (rt.vm.limits.function_constructors && pk == .Normal
+            && !rt.code.protos[pid].is_async && !rt.code.protos[pid].is_generator)
+    if !ok { return .Fallback }
+
+    // Fast cached constructor path: zero Vec allocation, zero field-init scan, single `add_shaped`.
+    if pid.to_u64() < rt.vm.aot_ctor_shapes.len() {
+        let csh = rt.vm.aot_ctor_shapes[pid]
+        if csh != 0u32 && csh.to_u64() < rt.vm.heap.shapes.len() && rt.vm.heap.shapes[csh].live {
+            if find_own_data(rt.vm, fo, K_PROTOTYPE) is .Some(.Object(cp))
+                && rt.vm.heap.shapes[csh].proto is .Some(sp_p) && cp == sp_p
+            {
+                rt.vm.aot_roots_sp = sp
+                let o = add_shaped(mut rt.vm.heap, csh, .Plain)
+                let nf = rt.vm.aot_ctor_lens[pid].to_u64()
+                if nf > 0 {
+                    let orow = rt.vm.heap.objs.index(o)
+                    if rt.vm.heap.objs.slots[orow].value.slots.cap() < nf {
+                        rt.vm.heap.objs.slots[orow].value.slots.reserve(nf)
+                    }
+                    let off = rt.vm.aot_ctor_offs[pid].to_u64()
+                    for fi in 0..nf {
+                        rt.vm.heap.objs.slots[orow].value.slots.push(rt.vm.aot_ctor_vals[off + fi])
+                    }
+                    charge(mut rt.vm.heap, nf)
+                }
+                let this_w = value_to_wval(.Object(o))
+                rt.vm.aot_roots[sp.to_u64()] = this_w
+                rt.vm.aot_roots_sp = sp + 1u32
+                if rt.vm.heap.aot_fast && (frow.to_u64() * 2 + 1) < rt.vm.heap.aot_ctor_meta.len()
+                    && rt.vm.heap.aot_ctor_meta[frow.to_u64() * 2] == 0u64 && nf <= 8
+                {
+                    let off = rt.vm.aot_ctor_offs[pid]
+                    let all_prim = for fi in 0..nf { if rt.vm.aot_ctor_vals[off.to_u64() + fi] >= WVAL_TAG_OBJ { break false } } else { true }
+                    if all_prim && off < 0x00FF_FFFFu32 {
+                        aot_clear_obj_wr(mut rt.vm.heap, frow)
+                        rt.vm.heap.aot_ctor_meta[frow.to_u64() * 2] = (crow.to_u64() << 32u64) | entry.to_u64()
+                        rt.vm.heap.aot_ctor_meta[frow.to_u64() * 2 + 1] = (csh.to_u64() << 32u64) | (off.to_u64() << 8u64) | nf
+                    }
+                }
+                return .Direct { slot: entry - 1u32, crow, this_w }
+            }
+        }
+    }
+
+    // Validate optional class field initializers (constant primitives or compiled `.FieldInit` closures).
+    let n_items = rt.vm.heap.objs.slots[frow].value.items.len()
+    let field_keys: Vec<Key> = []
+    let field_vals: Vec<u64> = []
+    let field_is_call: Vec<bool> = []
+    let field_key_ws: Vec<u64> = []
+    let has_call = false
+    if n_items > 0 {
+        if n_items % 2 != 0 { return .Fallback }
+        let i: u64 = 0
+        while i < n_items {
+            let kw = rt.vm.heap.objs.slots[frow].value.items[i]
+            let kv = wval_to_value(kw)
+            let iv = wval_to_value(rt.vm.heap.objs.slots[frow].value.items[i + 1])
+            i += 2
+            let .Str(ks) = kv else { return .Fallback }
+            let key = str_key(mut rt.vm.heap, ks)
+            if key_index(key) is .Some(_) || field_keys.contains(key) { return .Fallback }
+            if aot_const_field_init(rt.vm, rt.code, iv) is .Some(vw) {
+                field_keys.push(key)
+                field_vals.push(vw)
+                field_is_call.push(false)
+                field_key_ws.push(kw)
+            } else if iv is .Object(io) && kind_of(rt.vm.heap, io) is .Function(icrow) {
+                let ipid = rt.vm.heap.closures.rows[icrow].proto
+                if is_dyn(ipid) || ipid.to_u64() >= rt.vm.aot_proto_slots.len() { return .Fallback }
+                let ientry = rt.vm.aot_proto_slots[ipid]
+                if ientry == 0u32 || rt.code.protos[ipid].kind != .FieldInit { return .Fallback }
+                has_call = true
+                field_keys.push(key)
+                field_vals.push((icrow.to_u64() << 32u64) | (ientry - 1u32).to_u64())
+                field_is_call.push(true)
+                field_key_ws.push(kw)
+            } else {
+                return .Fallback
+            }
+        }
+    }
+
+    // For constructors with compiled `.FieldInit` calls (`nf <= 8`), register pure-Wasm metadata in `aot_ctor_meta`
+    // and let `rt_new_fallback_step` execute this first call; subsequent calls run 100% in `$w_new_ic`.
+    if has_call {
+        let nf = field_keys.len()
+        if !rt.vm.limits.stress && nf <= 8 && rt.vm.heap.aot_fast
+            && (frow.to_u64() * 2 + 1) < rt.vm.heap.aot_ctor_meta.len()
+            && rt.vm.heap.aot_ctor_meta[frow.to_u64() * 2] == 0u64
+            && find_own_data(rt.vm, fo, K_PROTOTYPE) is .Some(.Object(cp))
+        {
+            let all_const_prim = for fi in 0..nf {
+                if !field_is_call[fi] && field_vals[fi] >= WVAL_TAG_OBJ { break false }
+            } else { true }
+            if all_const_prim {
+                let sh_root = root_shape(mut rt.vm.heap, .Some(cp), .Plain)
+                let sh = sh_root
+                let step_shapes: Vec<u32> = Vec.with_capacity(nf)
+                for fi in 0..nf {
+                    sh = shape_add(mut rt.vm.heap, sh, field_keys[fi], F_ALL)
+                    step_shapes.push(sh)
+                }
+                if rt.vm.heap.shapes[sh].shared {
+                    let off = rt.vm.aot_ctor_vals.len().to_u32()
+                    if off < 0x00FF_FFFFu32 {
+                        let old_cap = rt.vm.aot_ctor_vals.cap()
+                        rt.vm.aot_ctor_vals.push(sh_root.to_u64())
+                        for fi in 0..nf {
+                            let tag_bits = if field_is_call[fi] { 1u64 << 32u64 } else { 0u64 }
+                            rt.vm.aot_ctor_vals.push(tag_bits | step_shapes[fi].to_u64())
+                            rt.vm.aot_ctor_vals.push(field_vals[fi])
+                            rt.vm.aot_ctor_vals.push(field_key_ws[fi])
+                        }
+                        if rt.vm.aot_ctor_vals.cap() != old_cap { rt.vm.heap.aot_ptrs_dirty = true }
+                        aot_clear_obj_wr(mut rt.vm.heap, frow)
+                        rt.vm.heap.aot_ctor_meta[frow.to_u64() * 2] = (crow.to_u64() << 32u64) | entry.to_u64()
+                        rt.vm.heap.aot_ctor_meta[frow.to_u64() * 2 + 1] = (sh.to_u64() << 32u64) | (off.to_u64() << 8u64) | 0x80u64 | nf
+                    }
+                }
+            }
+        }
+        return .Fallback
+    }
+
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let usual = rt.vm.realm.object
+    let proto = match try target_proto(mut rt.vm, rt.code, .Object(fo), usual) {
+        .Ok(p) => p
+        .Err(f) => { release(mut rt.vm, mark); let _ = aot_fail(mut rt, f); return .Fault }
+    }
+    let prow = rt.vm.heap.objs.index(proto)
+    let root = rt.vm.heap.objs.slots[prow].value.root
+    let o = if root != 0u32 && rt.vm.heap.shapes[root].reads == .Plain {
+        add_shaped(mut rt.vm.heap, root, .Plain)
+    } else {
+        add_obj(mut rt.vm.heap, .Some(proto), .Plain)
+    }
+    let orow = rt.vm.heap.objs.index(o)
+    let sh = rt.vm.heap.objs.slots[orow].value.shape
+    if !field_keys.is_empty() {
+        let nf = field_keys.len()
+        if rt.vm.heap.objs.slots[orow].value.slots.cap() < nf {
+            rt.vm.heap.objs.slots[orow].value.slots.reserve(nf)
+        }
+        for fi in 0..nf {
+            sh = shape_add(mut rt.vm.heap, sh, field_keys[fi], F_ALL)
+            rt.vm.heap.objs.slots[orow].value.slots.push(field_vals[fi])
+        }
+        rt.vm.heap.objs.slots[orow].value.shape = sh
+        sync_aot_obj_shape(mut rt.vm.heap, orow, sh)
+        charge(mut rt.vm.heap, nf)
+    }
+    // Cache post-field-init shape and constant field values for zero-alloc subsequent constructions.
+    if pid.to_u64() < rt.vm.aot_ctor_shapes.len() && rt.vm.heap.shapes[sh].shared {
+        let off = rt.vm.aot_ctor_vals.len().to_u32()
+        let old_cap = rt.vm.aot_ctor_vals.cap()
+        let all_prim = true
+        for fv in field_vals {
+            if fv >= WVAL_TAG_OBJ { all_prim = false }
+            rt.vm.aot_ctor_vals.push(fv)
+        }
+        if rt.vm.aot_ctor_vals.cap() != old_cap { rt.vm.heap.aot_ptrs_dirty = true }
+        rt.vm.aot_ctor_offs[pid] = off
+        rt.vm.aot_ctor_lens[pid] = field_vals.len().to_u32()
+        rt.vm.aot_ctor_shapes[pid] = sh
+        if all_prim && field_vals.len() <= 8 && off < 0x00FF_FFFFu32
+            && rt.vm.heap.aot_fast && (frow.to_u64() * 2 + 1) < rt.vm.heap.aot_ctor_meta.len()
+            && find_own_data(rt.vm, fo, K_PROTOTYPE) is .Some(.Object(cp))
+            && rt.vm.heap.shapes[sh].proto is .Some(sp_p) && cp == sp_p
+        {
+            aot_clear_obj_wr(mut rt.vm.heap, frow)
+            rt.vm.heap.aot_ctor_meta[frow.to_u64() * 2] = (crow.to_u64() << 32u64) | entry.to_u64()
+            rt.vm.heap.aot_ctor_meta[frow.to_u64() * 2 + 1] = (sh.to_u64() << 32u64) | (off.to_u64() << 8u64) | field_vals.len()
+        }
+    }
+    let this_w = value_to_wval(.Object(o))
+    rt.vm.aot_roots[sp.to_u64()] = this_w
+    rt.vm.aot_roots_sp = sp + 1u32
+    release(mut rt.vm, mark)
+    .Direct { slot: entry - 1u32, crow, this_w }
+}
+
+/// rt_new_fallback_step invokes `new callee(...args)` for natives, derived classes, or uncompiled constructors,
+/// avoiding temporary `Vec<Value>` allocations and keeping the AOT trampoline active for nested compiled calls.
+pub fn AotRuntime.rt_new_fallback_step(
+    mut rt: AotRuntime, sp: u32, callee_w: u64, args_base: u32, argc: u32
+) -> TrampolineStep needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let callee = wval_to_value(callee_w)
+    let ab = args_base.to_u64()
+    let n = argc.to_u64()
+    let floor = rt.vm.frames.len()
+    push(mut rt.vm, callee)
+    push(mut rt.vm, .Hole)
+    for i in 0..n { push(mut rt.vm, wval_to_value(rt.vm.aot_roots[ab + i])) }
+    let prev_tramp = rt.vm.aot_trampoline_ok
+    rt.vm.aot_trampoline_ok = true
+    match try enter_new(mut rt.vm, rt.code, n, callee) {
+        .Ok(.Value) => {
+            rt.vm.aot_trampoline_ok = prev_tramp
+            let r = pop(mut rt.vm)
+            release(mut rt.vm, mark)
+            .Done(value_to_wval(r))
+        }
+        .Ok(.Frame) => {
+            rt.vm.frames[floor].entry = true
+            rt.exec_trampoline_run(floor, slen, prev_tramp, .None)
+        }
+        .Err(err) => {
+            rt.vm.aot_trampoline_ok = prev_tramp
+            cut_stack(mut rt.vm, slen)
+            release(mut rt.vm, mark)
+            .Done(aot_fail(mut rt, err))
+        }
+    }
+}
+
+/// rt_new_fallback invokes `new callee(...args)` with args from `aot_roots[args_base..args_base+argc]`.
+pub fn AotRuntime.rt_new_fallback(mut rt: AotRuntime, sp: u32, callee_w: u64, args_base: u32, argc: u32) -> u64 needs { Host } {
+    sync_aot_nursery(mut rt.vm.heap)
+    rt.vm.aot_roots_sp = sp
+    let mark = rt.vm.roots.len()
+    let slen = rt.vm.stack.len()
+    let callee = wval_to_value(callee_w)
+    let ab = args_base.to_u64()
+    let n = argc.to_u64()
+    let prev_tramp = rt.vm.aot_trampoline_ok
+    rt.vm.aot_trampoline_ok = false
+    let args: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n { args.push(wval_to_value(rt.vm.aot_roots[ab + i])) }
+    let res = try construct(mut rt.vm, rt.code, callee, args, callee)
+    rt.vm.aot_trampoline_ok = prev_tramp
+    match res {
+        .Ok(r) => { release(mut rt.vm, mark); value_to_wval(r) }
+        .Err(f) => { cut_stack(mut rt.vm, slen); release(mut rt.vm, mark); aot_fail(mut rt, f) }
+    }
+}
+
+/// exec_trampoline_start begins executing JS callable `f` with `args` in bytecode with the AOT trampoline enabled.
+/// Callers should check [[AotRuntime.aot_proto_lookup]] on `f` first for zero-overhead direct Wasm entry.
+pub fn AotRuntime.exec_trampoline_start(mut rt: AotRuntime, f: Value, args: [Value]) -> TrampolineStep needs { Host } {
+    // Push entry frame for bytecode execution with trampoline enabled.
+    let floor = rt.vm.frames.len()
+    let slen = rt.vm.stack.len()
+    push(mut rt.vm, f)
+    push(mut rt.vm, .Undefined)
+    for a in args { push(mut rt.vm, a) }
+    let prev_tramp = rt.vm.aot_trampoline_ok
+    rt.vm.aot_trampoline_ok = true
+    match try enter_call(mut rt.vm, rt.code, args.len()) {
+        .Ok(.Value) => {
+            rt.vm.aot_trampoline_ok = prev_tramp
+            let r = pop(mut rt.vm)
+            .Done(value_to_wval(r))
+        }
+        .Ok(.Frame) => {
+            rt.vm.frames[floor].entry = true
+            rt.exec_trampoline_run(floor, slen, prev_tramp, .None)
+        }
+        .Err(err) => {
+            rt.vm.aot_trampoline_ok = prev_tramp
+            cut_stack(mut rt.vm, slen)
+            .Done(aot_fail(mut rt, err))
+        }
+    }
+}
+
+/// exec_trampoline_resume delivers `wres` from a yielded `.InvokeAot(call)` back into the suspended
+/// bytecode frame at `call.floor` and continues running until completion or the next `.InvokeAot`.
+pub fn AotRuntime.exec_trampoline_resume(mut rt: AotRuntime, call: AotProtoCall, wres: u64) -> TrampolineStep needs { Host } {
+    rt.vm.aot_roots_sp = call.restore_sp
+    if wres == WVAL_FAULT {
+        let f = rt.vm.aot_fault ?? .Throw(.Undefined)
+        rt.vm.aot_fault = .None
+        return match f {
+            .Throw(tv) => rt.exec_trampoline_run(call.floor, call.slen, false, .Some(tv))
+            .Halt(_) => {
+                unwind_to(mut rt.vm, call.floor)
+                cut_stack(mut rt.vm, call.slen)
+                .Done(aot_fail(mut rt, f))
+            }
+        }
+    }
+    rt.vm.stack[call.dst_stack] = wval_to_value(wres)
+    cut_stack(mut rt.vm, call.dst_stack + 1)
+    rt.exec_trampoline_run(call.floor, call.slen, false, .None)
+}
+
+/// exec_trampoline_run steps `run()` at `floor` with `aot_trampoline_ok = true`.
+priv fn AotRuntime.exec_trampoline_run(mut rt: AotRuntime, floor: u64, slen: u64, prev_tramp: bool, thrown: Option<Value>) -> TrampolineStep needs { Host } {
+    rt.vm.aot_trampoline_ok = true
+    let res = try run(mut rt.vm, rt.code, floor, thrown)
+    rt.vm.aot_trampoline_ok = prev_tramp
+    match res {
+        .Ok(.EnterAot) => {
+            if rt.vm.aot_pending_call is .Some(c) {
+                rt.vm.aot_pending_call = .None
+                return .InvokeAot(AotProtoCall { floor, slen, ..c })
+            }
+            .Done(WVAL_UNDEFINED)
+        }
+        .Ok(_) => {
+            let r = pop(mut rt.vm)
+            .Done(value_to_wval(r))
+        }
+        .Err(f) => {
+            unwind_to(mut rt.vm, floor)
+            cut_stack(mut rt.vm, slen)
+            .Done(aot_fail(mut rt, f))
+        }
+    }
+}

@@ -117,7 +117,7 @@ priv fn list_entries(mut vm: Vm, code: Code, a: Args, mode: IterMode) -> Value n
                 push_item(mut vm.heap, out, s)
                 continue
             }
-            let x = vm.heap.objs.get(o).slots[i]
+            let x = wval_to_value(vm.heap.objs.get(o).slots[i])
             if mode == .Entries {
                 let _ = hold(mut vm, x)
                 let s = hold(mut vm, key_value(mut vm.heap, prop.key))

@@ -51,6 +51,19 @@ priv fn intern_callee_name(name: str, mut pool: Vec<str>, mut index: Map<str, u3
     id
 }
 
+/// assign_module_ics normalizes inline-cache indices across `m.protos` in the exact dense order
+/// restored by [[unpack_module]], so direct Wasm proto emission and unpacked runtime bytecode share
+/// identical IC slot indices.
+pub fn assign_module_ics(mut m: Module) {
+    let next_ic: u32 = 0u32
+    for pi in 0..m.protos.len() {
+        for oi in 0..m.protos[pi].ops.len() {
+            m.protos[pi].ops[oi] = assign_op_ic(m.protos[pi].ops[oi], mut next_ic)
+        }
+    }
+    m.ics = next_ic
+}
+
 /// Serializes a compiled [[Module]] into a compact byte vector for ahead-of-time embedding.
 pub fn pack_module(m: Module) -> Vec<u8> {
     // Write format magic and module link/export/cell metadata.

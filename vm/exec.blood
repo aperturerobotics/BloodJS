@@ -2,9 +2,10 @@
 /// are calls to functions that work on the machine's stack.
 namespace js
 
-/// Why the loop stopped: the entry frame has left the stack, with its value on top.
+/// Why the loop stopped: the entry frame has left the stack, with its value on top,
+/// or a bytecode frame yielded to invoke a direct-Wasm AOT prototype via the reactor trampoline.
 @derive(Copy, Eq)
-priv enum Outcome { Return, Yield, Await }
+priv enum Outcome { Return, Yield, Await, EnterAot }
 
 /// run_thrown delivers an exception `v` across frames down to `floor` and resumes execution if caught.
 @cold
@@ -197,20 +198,20 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .Rebox(s) => {
                     if vm.stack[base + s] is .Cell(c) {
-                        let v: Value = vm.heap.cells.slots[c.slot].value
+                        let v: Value = cell_get_row(vm.heap, c.slot)
                         charge(mut vm.heap, 1)
                         vm.stack[base + s] = .Cell(add_cell(mut vm.heap, v))
                     }
                 }
                 .GetCell(s) => {
                     if vm.stack[base + s] is .Cell(c) {
-                        let v = vm.heap.cells.get(c)
+                        let v = cell_get(vm.heap, c)
                         push(mut vm, v)
                     }
                 }
                 .GetCellChecked { slot, name } => {
                     if vm.stack[base + slot] is .Cell(c) {
-                        let v = vm.heap.cells.get(c)
+                        let v = cell_get(vm.heap, c)
                         if v is .Hole { fail uninitialized(mut vm, code, name) }
                         push(mut vm, v)
                     }
@@ -221,7 +222,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .SetCellChecked { slot, name } => {
                     if vm.stack[base + slot] is .Cell(c) {
-                        if vm.heap.cells.get(c) is .Hole { fail uninitialized(mut vm, code, name) }
+                        if cell_get(vm.heap, c) is .Hole { fail uninitialized(mut vm, code, name) }
                         let v = pop(mut vm)
                         set_cell(mut vm, c, v)
                     }
@@ -624,7 +625,10 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                         if vm.heap.objs.slots[row].value.shape == c.shape && c.to != 0 && vm.heap.objs.slots[row].value.flags & O_PROTO == 0 && vm.heap.objs.slots[row].gc & GC_OLD == 0 {
                             vm.heap.objs.slots[row].value.shape = c.to
                             charge(mut vm.heap, 1)
-                            vm.heap.objs.slots[row].value.slots.push(in_parts(v))
+                            let pv = in_parts(v)
+                            let slot_idx = vm.heap.shapes[c.to].props.len() - 1
+                            obj_push_slot(mut vm.heap, row, slot_idx, value_to_wval(pv))
+                            sync_aot_obj_shape(mut vm.heap, row, c.to)
                             continue
                         }
                         if !ic_set(mut vm, o, ic, v) { def_field_slow(mut vm, code, o, name, ic, v)? }
@@ -699,7 +703,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .GetCellProp { slot, name, ic } => {
                     if vm.stack[base + slot] is .Cell(c) {
-                        let sv: Value = in_parts(vm.heap.cells.get(c))
+                        let sv: Value = in_parts(cell_get(vm.heap, c))
                         if sv is .Object(o) {
                             if ic_get(vm, o, ic) is .Some(x) {
                                 push(mut vm, x)
@@ -715,7 +719,7 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                 }
                 .GetCellMethod { slot, name, ic } => {
                     if vm.stack[base + slot] is .Cell(c) {
-                        let v: Value = in_parts(vm.heap.cells.get(c))
+                        let v: Value = in_parts(cell_get(vm.heap, c))
                         push_method(mut vm, code, v, name, ic)?
                     }
                 }
@@ -851,6 +855,31 @@ priv fn exec(mut vm: Vm, code: Code, roots: u64) -> Outcome needs { Host } fails
                         match vm.heap.objs.slots[frow].value.kind {
                             .Function(row) => {
                                 let p = vm.heap.closures.rows[row].proto
+                                if vm.aot_trampoline_ok && !is_dyn(p) && p.to_u64() < vm.aot_proto_slots.len() && vm.aot_proto_slots[p] != 0u32 {
+                                    let args_base = vm.aot_roots_sp
+                                    if args_base.to_u64() + argc < vm.aot_roots.len() {
+                                        let slot = vm.aot_proto_slots[p] - 1u32
+                                        let new_base = slen - argc
+                                        let this_w = value_to_wval(vm.stack[new_base - 1])
+                                        let ok_args = this_w != WVAL_FAULT
+                                        if ok_args {
+                                            for ai in 0..argc {
+                                                let aw = value_to_wval(vm.stack[new_base + ai])
+                                                if aw == WVAL_FAULT { ok_args = false; break }
+                                                vm.aot_roots[args_base.to_u64() + ai] = aw
+                                            }
+                                        }
+                                        if ok_args {
+                                            vm.frames[top].pc = pc
+                                            vm.aot_roots_sp = args_base + argc.to_u32()
+                                            vm.aot_pending_call = .Some(AotProtoCall {
+                                                slot, this_w, closure_row: row, args_base, argc: argc.to_u32()
+                                                restore_sp: args_base, dst_stack: new_base - 2, floor: 0, slen: 0
+                                            })
+                                            return .EnterAot
+                                        }
+                                    }
+                                }
                                 if !is_dyn(p) && !(code.protos[p].kind is .Constructor | .DerivedConstructor) && code.protos[p].arguments is .None && code.protos[p].rest is .None {
                                     let slots = code.protos[p].slots.to_u64()
                                     if vm.heap.fuel > 1 && !vm.limits.stress && vm.deadline is .None && vm.frames.len() < MAX_FRAMES && slen + slots <= MAX_STACK {
@@ -1087,7 +1116,7 @@ priv fn rotate(mut vm: Vm, n: u64) {
 priv fn set_cell(mut vm: Vm, c: CellId, v: Value) {
     let at = vm.heap.cells.index(c)
     wb_cell_val(mut vm.heap, at, v)
-    vm.heap.cells.slots[at].value = v
+    vm.heap.cell_vals[at] = value_to_wval(v)
 }
 
 @inline(always)
@@ -1334,7 +1363,7 @@ priv fn ic_get(vm: Vm, o: ObjId, ic: u32) -> Option<Value> {
     let shape = vm.heap.objs.slots[row].value.shape
     let c = vm.ics[ic]
     if shape == c.shape && c.slot < IC_SENTINEL && c.holder is .None {
-        return .Some(vm.heap.objs.slots[row].value.slots[c.slot])
+        return .Some(obj_slot(vm.heap, row, c.slot.to_u64()))
     }
     ic_get_extra(vm, row, shape, c)
 }
@@ -1347,7 +1376,7 @@ priv fn ic_get_extra(vm: Vm, row: u32, shape: u32, c: Ic) -> Option<Value> {
                 if c.epoch != vm.heap.epoch { return .None }
                 return .Some(slot_value(vm, h, c.slot))
             }
-            return .Some(vm.heap.objs.slots[row].value.slots[c.slot])
+            return .Some(obj_slot(vm.heap, row, c.slot.to_u64()))
         }
         if c.slot == IC_MISSING {
             return if c.epoch == vm.heap.epoch { .Some(.Undefined) } else { .None }
@@ -1365,7 +1394,7 @@ priv fn ic_get_extra(vm: Vm, row: u32, shape: u32, c: Ic) -> Option<Value> {
         }
         if c.slot == IC_TYPED_BUF && c.epoch == vm.heap.epoch {
             if vm.heap.objs.slots[row].value.kind is .TypedArray(_) && !vm.heap.objs.slots[row].value.items.is_empty() {
-                return .Some(vm.heap.objs.slots[row].value.items[0])
+                return .Some(obj_item(vm.heap, row, 0))
             }
         }
         if c.slot == IC_TYPED_BLEN && c.epoch == vm.heap.epoch {
@@ -1383,7 +1412,7 @@ priv fn ic_get_extra(vm: Vm, row: u32, shape: u32, c: Ic) -> Option<Value> {
 
     // Check secondary shape for 2-entry polymorphic own-data and missing reads.
     if shape == c.shape2 && c.shape2 != 0 {
-        if c.slot2 < IC_SENTINEL { return .Some(vm.heap.objs.slots[row].value.slots[c.slot2]) }
+        if c.slot2 < IC_SENTINEL { return .Some(obj_slot(vm.heap, row, c.slot2.to_u64())) }
         if c.slot2 == IC_MISSING && c.epoch == vm.heap.epoch { return .Some(.Undefined) }
     }
     .None
@@ -1398,7 +1427,7 @@ priv fn ic_set(mut vm: Vm, o: ObjId, ic: u32, v: Value) -> bool {
     if shape == c.shape && c.to == 0 {
         let pv = in_parts(v)
         wb_obj_val(mut vm.heap, row, pv)
-        vm.heap.objs.slots[row].value.slots[c.slot] = pv
+        obj_set_slot(mut vm.heap, row, c.slot.to_u64(), pv)
         return true
     }
     ic_set_extra(mut vm, row, shape, c, v)
@@ -1414,7 +1443,9 @@ priv fn ic_set_extra(mut vm: Vm, row: u32, shape: u32, c: Ic, v: Value) -> bool 
         let pv = in_parts(v)
         wb_obj_val(mut vm.heap, row, pv)
         charge_old_obj(mut vm.heap, row, 1)
-        vm.heap.objs.slots[row].value.slots.push(pv)
+        let slot_idx = vm.heap.shapes[c.to].props.len() - 1
+        obj_push_slot(mut vm.heap, row, slot_idx, value_to_wval(pv))
+        sync_aot_obj_shape(mut vm.heap, row, c.to)
         return true
     }
 
@@ -1422,7 +1453,7 @@ priv fn ic_set_extra(mut vm: Vm, row: u32, shape: u32, c: Ic, v: Value) -> bool 
     if shape == c.shape2 && c.shape2 != 0 {
         let pv = in_parts(v)
         wb_obj_val(mut vm.heap, row, pv)
-        vm.heap.objs.slots[row].value.slots[c.slot2] = pv
+        obj_set_slot(mut vm.heap, row, c.slot2.to_u64(), pv)
         return true
     }
     false
@@ -1455,6 +1486,296 @@ priv fn ic_secondary(prev: Ic, shape: u32, epoch: u32) -> (u32, u32) {
     (0, 0)
 }
 
+/// AOT_IC_SLOT_TYPED_BUF marks a cached epoch-guarded `TypedArray.prototype.buffer` read.
+priv const AOT_IC_SLOT_TYPED_BUF: u32 = 0xFFFF_FFF9u32
+/// AOT_IC_SLOT_TYPED_BLEN marks a cached epoch-guarded `TypedArray.prototype.byteLength` read.
+priv const AOT_IC_SLOT_TYPED_BLEN: u32 = 0xFFFF_FFFAu32
+/// AOT_IC_SLOT_TYPED_BOFF marks a cached epoch-guarded `TypedArray.prototype.byteOffset` read.
+priv const AOT_IC_SLOT_TYPED_BOFF: u32 = 0xFFFF_FFFBu32
+/// AOT_IC_SLOT_ARR_LEN marks a dense `Array.length` read via `aot_arr_lens[row]`.
+priv const AOT_IC_SLOT_ARR_LEN: u32 = 0xFFFF_FFFCu32
+/// AOT_IC_SLOT_U8_LEN marks a cached fixed-length `TypedArray.length` read via `aot_u8_lens[row]` (guarded by `epoch`).
+priv const AOT_IC_SLOT_U8_LEN: u32 = 0xFFFF_FFFDu32
+/// AOT_IC_SLOT_MISSING marks a cached missing property (`undefined`, guarded by `epoch`).
+priv const AOT_IC_SLOT_MISSING: u32 = 0xFFFF_FFFEu32
+/// AOT_IC_SLOT_PROTO marks a cached prototype-chain property in `aot_ic_get_vals[ic]` (guarded by `epoch`).
+priv const AOT_IC_SLOT_PROTO: u32 = 0xFFFF_FFFFu32
+/// AOT_SHAPE_STR_LEN marks a `String.length` read in `aot_ic_get_shapes[ic]` when no array shape was seen first.
+priv const AOT_SHAPE_STR_LEN: u32 = 0xFFFF_FFFEu32
+
+/// sync_aot_ic_get mirrors a monomorphic own-data IC entry (uncapped slot index).
+@inline
+priv fn sync_aot_ic_get(mut vm: Vm, ic: u32, shape: u32, slot: u32) {
+    let idx = ic.to_u64()
+    if idx < vm.aot_ic_get_shapes.len() {
+        if shape != 0u32 && slot < AOT_IC_SLOT_TYPED_BUF {
+            vm.aot_ic_get_shapes[idx] = shape
+            vm.aot_ic_get_slots[idx] = slot
+            vm.aot_ic_get_pk[idx] = (slot.to_u64() << 32u64) | shape.to_u64()
+            if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = 0xFFFF_FFFFu32 }
+        } else {
+            vm.aot_ic_get_shapes[idx] = 0u32
+            vm.aot_ic_get_pk[idx] = 0xFFFF_FFFFu64
+            if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = 0xFFFF_FFFFu32 }
+        }
+    }
+}
+
+/// sync_aot_ic_get2 mirrors a bimorphic secondary own-data or missing IC entry.
+@inline
+priv fn sync_aot_ic_get2(mut vm: Vm, ic: u32, shape2: u32, slot2: u32) {
+    let idx = ic.to_u64()
+    if idx < vm.aot_ic_get_shapes2.len() {
+        if shape2 != 0u32 && slot2 < AOT_IC_SLOT_TYPED_BUF {
+            vm.aot_ic_get_shapes2[idx] = shape2
+            vm.aot_ic_get_slots2[idx] = slot2
+        } else if shape2 != 0u32 && slot2 == IC_MISSING {
+            vm.aot_ic_get_shapes2[idx] = shape2
+            vm.aot_ic_get_slots2[idx] = AOT_IC_SLOT_MISSING
+            vm.aot_ic_get_epochs[idx] = vm.heap.epoch
+        } else {
+            vm.aot_ic_get_shapes2[idx] = 0u32
+        }
+    }
+}
+
+/// sync_aot_ic_get3 mirrors a 3-way polymorphic own-data or missing IC entry.
+@inline
+priv fn sync_aot_ic_get3(mut vm: Vm, ic: u32, shape3: u32, slot3: u32) {
+    let idx = ic.to_u64()
+    if idx < vm.aot_ic_get_shapes3.len() && shape3 != 0u32 {
+        if slot3 < AOT_IC_SLOT_TYPED_BUF {
+            vm.aot_ic_get_shapes3[idx] = shape3
+            vm.aot_ic_get_slots3[idx] = slot3
+        } else if slot3 == IC_MISSING {
+            vm.aot_ic_get_shapes3[idx] = shape3
+            vm.aot_ic_get_slots3[idx] = AOT_IC_SLOT_MISSING
+            vm.aot_ic_get_epochs[idx] = vm.heap.epoch
+        }
+    }
+}
+
+/// sync_aot_ic_set mirrors a monomorphic or bimorphic writable own-data SetProp IC entry.
+@inline
+priv fn sync_aot_ic_set(mut vm: Vm, ic: u32, shape: u32, slot: u32, is_second: bool) {
+    let idx = ic.to_u64()
+    if shape == 0u32 || slot >= AOT_IC_SLOT_TYPED_BUF { return }
+    if is_second {
+        if idx < vm.aot_ic_set_shapes2.len() {
+            vm.aot_ic_set_shapes2[idx] = shape
+            vm.aot_ic_set_slots2[idx] = slot
+        }
+    } else if idx < vm.aot_ic_set_shapes.len() {
+        vm.aot_ic_set_shapes[idx] = shape
+        vm.aot_ic_set_slots[idx] = slot
+        vm.aot_ic_set_pk[idx] = (slot.to_u64() << 32u64) | shape.to_u64()
+    }
+}
+
+/// sync_aot_ic_get_arr_len mirrors a dense `Array.length` IC entry (also enables `String.length`).
+@inline
+priv fn sync_aot_ic_get_arr_len(mut vm: Vm, ic: u32, shape: u32) {
+    let idx = ic.to_u64()
+    if idx < vm.aot_ic_get_shapes.len() && shape != 0u32 {
+        vm.aot_ic_get_shapes[idx] = shape
+        vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_ARR_LEN
+        vm.aot_ic_get_pk[idx] = 0xFFFF_FFFFu64
+        if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = 0xFFFF_FFFFu32 }
+    }
+}
+
+/// sync_aot_ic_get_str_len marks `ic` as reading `.length` on a `String` when not already caching `Array.length`.
+@inline
+priv fn sync_aot_ic_get_str_len(mut vm: Vm, ic: u32) {
+    let idx = ic.to_u64()
+    if idx < vm.aot_ic_get_shapes.len() && vm.aot_ic_get_slots[idx] != AOT_IC_SLOT_ARR_LEN {
+        vm.aot_ic_get_shapes[idx] = AOT_SHAPE_STR_LEN
+        vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_ARR_LEN
+        vm.aot_ic_get_pk[idx] = 0xFFFF_FFFFu64
+        if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = 0xFFFF_FFFFu32 }
+    }
+}
+
+/// sync_aot_ic_get_u8_len mirrors a `TypedArray.length` IC entry guarded by `epoch`.
+@inline
+priv fn sync_aot_ic_get_u8_len(mut vm: Vm, ic: u32, shape: u32, epoch: u32) {
+    let idx = ic.to_u64()
+    if idx < vm.aot_ic_get_shapes.len() && shape != 0u32 {
+        vm.aot_ic_get_shapes[idx] = shape
+        vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_U8_LEN
+        vm.aot_ic_get_epochs[idx] = epoch
+        vm.aot_ic_get_pk[idx] = 0xFFFF_FFFFu64
+        if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = 0xFFFF_FFFFu32 }
+    }
+}
+
+/// sync_aot_ic_get_proto mirrors a monomorphic prototype-chain IC hit guarded by `epoch`.
+@inline
+priv fn sync_aot_ic_get_proto(mut vm: Vm, ic: u32, shape: u32, v: Value, epoch: u32) {
+    let idx = ic.to_u64()
+    if idx < vm.aot_ic_get_shapes.len() {
+        let w = value_to_wval(v)
+        if shape != 0u32 && w != WVAL_FAULT {
+            vm.aot_ic_get_shapes[idx] = shape
+            vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_PROTO
+            vm.aot_ic_get_vals[idx] = w
+            vm.aot_ic_get_epochs[idx] = epoch
+            vm.aot_ic_get_pk[idx] = 0xFFFF_FFFFu64
+            if idx < vm.heap.aot_ic_proto_shapes.len() && epoch == vm.heap.epoch {
+                vm.heap.aot_ic_proto_shapes[idx] = shape
+            }
+        } else {
+            vm.aot_ic_get_shapes[idx] = 0u32
+            vm.aot_ic_get_pk[idx] = 0xFFFF_FFFFu64
+            if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = 0xFFFF_FFFFu32 }
+        }
+    }
+}
+
+/// sync_aot_ic_get_missing mirrors a monomorphic missing-property IC hit guarded by `epoch`.
+@inline
+priv fn sync_aot_ic_get_missing(mut vm: Vm, ic: u32, shape: u32, epoch: u32) {
+    let idx = ic.to_u64()
+    if idx < vm.aot_ic_get_shapes.len() {
+        if shape != 0u32 {
+            vm.aot_ic_get_shapes[idx] = shape
+            vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_MISSING
+            vm.aot_ic_get_vals[idx] = WVAL_UNDEFINED
+            vm.aot_ic_get_epochs[idx] = epoch
+            vm.aot_ic_get_pk[idx] = 0xFFFF_FFFFu64
+            if idx < vm.heap.aot_ic_proto_shapes.len() {
+                vm.heap.aot_ic_proto_shapes[idx] = if epoch == vm.heap.epoch { shape } else { 0xFFFF_FFFFu32 }
+            }
+        } else {
+            vm.aot_ic_get_shapes[idx] = 0u32
+            vm.aot_ic_get_pk[idx] = 0xFFFF_FFFFu64
+            if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = 0xFFFF_FFFFu32 }
+        }
+    }
+}
+
+/// shape_slot_writable reports whether `(shape, slot)` is a live writable own data property.
+@inline
+priv fn shape_slot_writable(h: Heap, shape: u32, slot: u32) -> bool {
+    if shape == 0u32 || shape.to_u64() >= h.shapes.len() || !h.shapes[shape].live { return false }
+    if slot.to_u64() >= h.shapes[shape].props.len() { return false }
+    let f = h.shapes[shape].props[slot].flags
+    !has(f, ACCESSOR) && has(f, WRITABLE)
+}
+
+/// resync_aot_ic_one mirrors live `vm.ics[ic]` into the flat AOT GetProp and SetProp IC tables.
+@inline
+priv fn resync_aot_ic_one(mut vm: Vm, ic: u32) {
+    let idx = ic.to_u64()
+    if idx >= vm.aot_ic_get_shapes.len() || idx >= vm.ics.len() { return }
+    let c = vm.ics[idx]
+    vm.aot_ic_get_shapes[idx] = 0u32
+    vm.aot_ic_get_pk[idx] = 0xFFFF_FFFFu64
+    if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = 0xFFFF_FFFFu32 }
+    vm.aot_ic_get_shapes2[idx] = 0u32
+    vm.aot_ic_get_shapes3[idx] = 0u32
+    vm.aot_ic_set_shapes[idx] = 0u32
+    vm.aot_ic_set_pk[idx] = 0xFFFF_FFFFu64
+    vm.aot_ic_set_shapes2[idx] = 0u32
+    if idx * 2 + 1 < vm.aot_ic_trans.len() {
+        vm.aot_ic_trans[idx * 2] = 0u64
+        vm.aot_ic_trans[idx * 2 + 1] = 0u64
+    }
+    if c.shape != 0u32 && c.to != 0u32 && c.epoch == vm.heap.epoch && c.slot < 8u32
+        && c.to.to_u64() < vm.heap.shapes.len() && vm.heap.shapes[c.to].shared
+        && c.slot.to_u64() + 1 == vm.heap.shapes[c.to].props.len()
+        && idx * 2 + 1 < vm.aot_ic_trans.len()
+    {
+        vm.aot_ic_trans[idx * 2] = (c.to.to_u64() << 32u64) | c.shape.to_u64()
+        vm.aot_ic_trans[idx * 2 + 1] = (c.epoch.to_u64() << 32u64) | c.slot.to_u64()
+    }
+    if c.shape != 0u32 && c.to == 0u32 {
+        if c.holder is .None && c.slot < IC_SENTINEL {
+            vm.aot_ic_get_shapes[idx] = c.shape
+            vm.aot_ic_get_slots[idx] = c.slot
+            vm.aot_ic_get_pk[idx] = (c.slot.to_u64() << 32u64) | c.shape.to_u64()
+            if shape_slot_writable(vm.heap, c.shape, c.slot) {
+                vm.aot_ic_set_shapes[idx] = c.shape
+                vm.aot_ic_set_slots[idx] = c.slot
+                vm.aot_ic_set_pk[idx] = (c.slot.to_u64() << 32u64) | c.shape.to_u64()
+            }
+        } else if c.holder is .Some(h) && c.epoch == vm.heap.epoch {
+            let w = value_to_wval(slot_value(vm, h, c.slot))
+            if w != WVAL_FAULT {
+                vm.aot_ic_get_shapes[idx] = c.shape
+                vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_PROTO
+                vm.aot_ic_get_vals[idx] = w
+                vm.aot_ic_get_epochs[idx] = c.epoch
+                if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = c.shape }
+            }
+        } else if c.holder is .None && c.slot == IC_MISSING && c.epoch == vm.heap.epoch {
+            vm.aot_ic_get_shapes[idx] = c.shape
+            vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_MISSING
+            vm.aot_ic_get_vals[idx] = WVAL_UNDEFINED
+            vm.aot_ic_get_epochs[idx] = c.epoch
+            if idx < vm.heap.aot_ic_proto_shapes.len() { vm.heap.aot_ic_proto_shapes[idx] = c.shape }
+        } else if c.holder is .None && c.slot == IC_ARRAY_LEN {
+            vm.aot_ic_get_shapes[idx] = c.shape
+            vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_ARR_LEN
+        } else if c.holder is .None && c.slot == IC_TYPED_LEN && c.epoch == vm.heap.epoch {
+            vm.aot_ic_get_shapes[idx] = c.shape
+            vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_U8_LEN
+            vm.aot_ic_get_epochs[idx] = c.epoch
+        } else if c.holder is .None && c.slot == IC_TYPED_BUF && c.epoch == vm.heap.epoch {
+            vm.aot_ic_get_shapes[idx] = c.shape
+            vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_TYPED_BUF
+            vm.aot_ic_get_epochs[idx] = c.epoch
+        } else if c.holder is .None && c.slot == IC_TYPED_BLEN && c.epoch == vm.heap.epoch {
+            vm.aot_ic_get_shapes[idx] = c.shape
+            vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_TYPED_BLEN
+            vm.aot_ic_get_epochs[idx] = c.epoch
+        } else if c.holder is .None && c.slot == IC_TYPED_BOFF && c.epoch == vm.heap.epoch {
+            vm.aot_ic_get_shapes[idx] = c.shape
+            vm.aot_ic_get_slots[idx] = AOT_IC_SLOT_TYPED_BOFF
+            vm.aot_ic_get_epochs[idx] = c.epoch
+        }
+        if c.shape2 != 0u32 {
+            if c.slot2 < IC_SENTINEL {
+                vm.aot_ic_get_shapes2[idx] = c.shape2
+                vm.aot_ic_get_slots2[idx] = c.slot2
+                if shape_slot_writable(vm.heap, c.shape2, c.slot2) {
+                    vm.aot_ic_set_shapes2[idx] = c.shape2
+                    vm.aot_ic_set_slots2[idx] = c.slot2
+                }
+            } else if c.slot2 == IC_MISSING && c.epoch == vm.heap.epoch {
+                vm.aot_ic_get_shapes2[idx] = c.shape2
+                vm.aot_ic_get_slots2[idx] = AOT_IC_SLOT_MISSING
+                vm.aot_ic_get_epochs[idx] = c.epoch
+            }
+        }
+    }
+}
+
+/// resync_all_aot_ics rebuilds all flat AOT GetProp IC mirror entries from `vm.ics`.
+priv fn resync_all_aot_ics(mut vm: Vm) {
+    let lim = std.num.min(vm.ics.len(), vm.aot_ic_get_shapes.len())
+    for i in 0..lim { resync_aot_ic_one(mut vm, i.to_u32()) }
+}
+
+/// sync_aot_typed_len caches fixed element length, buffer `WVal`, `byteOffset`, and `byteLength` for non-resizable TypedArrays.
+@inline(always)
+priv fn sync_aot_typed_len(mut h: Heap, row: u32, vi: u32) {
+    if !h.aot_fast || row.to_u64() >= h.aot_u8_lens.len() || h.aot_u8_lens[row] != 0xFFFF_FFFFu32 { return }
+    let w = h.views.rows[vi]
+    if view_is_auto(w) || buffer_detached(h, w.row) || buffer_resizable(h, w.row) { return }
+    let es = elem_size(w.elem)
+    let blen = h.buffers.rows[w.row].bytes.len()
+    let byte_len = w.len * es
+    if w.from + byte_len <= blen {
+        h.aot_u8_lens[row] = w.len.to_u32()
+        h.aot_typed_boffs[row] = w.from.to_u32()
+        h.aot_typed_blens[row] = byte_len.to_u32()
+        if !h.objs.slots[row].value.items.is_empty() {
+            h.aot_typed_bufs[row] = h.objs.slots[row].value.items[0]
+        }
+    }
+}
+
 /// Finds data property `key` from `o`, remembering where in cache `ic` and the VM-wide `prop_cache`.
 priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: u32) -> Value needs { Host } fails { Fault } {
     // Check own data slot, prototype holder, or cacheable missing property when `o` stores `key` in slots.
@@ -1468,14 +1789,21 @@ priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: 
                 let prev = vm.ics[ic]
                 if prev.shape == 0 {
                     vm.ics[ic] = Ic { shape, to: 0, slot: pe.slot, epoch: 0, holder: .None, shape2: 0, slot2: 0 }
+                    sync_aot_ic_get(mut vm, ic, shape, pe.slot)
+                    sync_aot_ic_get2(mut vm, ic, 0u32, 0u32)
                 } else if prev.shape != shape && prev.to == 0 && prev.shape2 == 0 {
                     vm.ics[ic] = Ic { shape: prev.shape, to: 0, slot: prev.slot, epoch: prev.epoch, holder: prev.holder, shape2: shape, slot2: pe.slot }
+                    sync_aot_ic_get2(mut vm, ic, shape, pe.slot)
+                } else if prev.shape != shape && prev.shape2 != shape && prev.to == 0 {
+                    sync_aot_ic_get3(mut vm, ic, shape, pe.slot)
                 }
-                return vm.heap.objs.slots[row].value.slots[pe.slot]
+                return obj_slot(vm.heap, row, pe.slot.to_u64())
             }
             if pe.slot == IC_MISSING && pe.epoch == vm.heap.epoch {
                 let (s2, sl2) = ic_secondary(vm.ics[ic], shape, vm.heap.epoch)
                 vm.ics[ic] = Ic { shape, to: 0, slot: IC_MISSING, epoch: vm.heap.epoch, holder: .None, shape2: s2, slot2: sl2 }
+                sync_aot_ic_get_missing(mut vm, ic, shape, vm.heap.epoch)
+                sync_aot_ic_get2(mut vm, ic, s2, sl2)
                 return .Undefined
             }
         }
@@ -1486,24 +1814,36 @@ priv fn cached_get(mut vm: Vm, code: Code, recv: Value, o: ObjId, key: Key, ic: 
                 }
                 let prev = vm.ics[ic]
                 if prev.shape != 0 && prev.shape != shape && prev.to == 0 {
-                    vm.ics[ic] = Ic { shape: prev.shape, to: 0, slot: prev.slot, epoch: prev.epoch, holder: prev.holder, shape2: shape, slot2: i }
+                    if prev.shape2 == 0 || prev.shape2 == shape {
+                        vm.ics[ic] = Ic { shape: prev.shape, to: 0, slot: prev.slot, epoch: prev.epoch, holder: prev.holder, shape2: shape, slot2: i }
+                        sync_aot_ic_get2(mut vm, ic, shape, i)
+                    } else {
+                        sync_aot_ic_get3(mut vm, ic, shape, i)
+                    }
                 } else {
                     let (s2, sl2): (u32, u32) = if prev.shape2 != 0 && prev.shape2 != shape && prev.slot2 < IC_SENTINEL { (prev.shape2, prev.slot2) } else { (0, 0) }
                     vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: 0, holder: .None, shape2: s2, slot2: sl2 }
+                    sync_aot_ic_get(mut vm, ic, shape, i)
+                    sync_aot_ic_get2(mut vm, ic, s2, sl2)
                 }
-                return vm.heap.objs.slots[row].value.slots[i]
+                return obj_slot(vm.heap, row, i.to_u64())
             }
         } else if vm.heap.shapes[shape].shared {
             match find_holder(mut vm, code, o, key) {
                 .Found { holder: h, slot: i } => {
                     let (s2, sl2) = ic_secondary(vm.ics[ic], shape, vm.heap.epoch)
                     vm.ics[ic] = Ic { shape, to: 0, slot: i, epoch: vm.heap.epoch, holder: .Some(h), shape2: s2, slot2: sl2 }
-                    return slot_value(vm, h, i)
+                    let val = slot_value(vm, h, i)
+                    sync_aot_ic_get_proto(mut vm, ic, shape, val, vm.heap.epoch)
+                    sync_aot_ic_get2(mut vm, ic, s2, sl2)
+                    return val
                 }
                 .Absent => {
                     vm.prop_cache[pslot] = PropCacheEntry { shape, slot: IC_MISSING, key: key.bits, epoch: vm.heap.epoch }
                     let (s2, sl2) = ic_secondary(vm.ics[ic], shape, vm.heap.epoch)
                     vm.ics[ic] = Ic { shape, to: 0, slot: IC_MISSING, epoch: vm.heap.epoch, holder: .None, shape2: s2, slot2: sl2 }
+                    sync_aot_ic_get_missing(mut vm, ic, shape, vm.heap.epoch)
+                    sync_aot_ic_get2(mut vm, ic, s2, sl2)
                     return .Undefined
                 }
                 .Uncacheable => {}
@@ -1578,10 +1918,12 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
             let pe = vm.prop_cache[prop_cache_index(shape, key)]
             if pe.shape == shape && pe.key == key.bits {
                 if pe.slot < IC_SENTINEL {
-                    set_top(mut vm, vm.heap.objs.slots[row].value.slots[pe.slot])
+                    sync_aot_ic_get3(mut vm, ic, shape, pe.slot)
+                    set_top(mut vm, obj_slot(vm.heap, row, pe.slot.to_u64()))
                     return
                 }
                 if pe.slot == IC_MISSING && pe.epoch == vm.heap.epoch {
+                    sync_aot_ic_get3(mut vm, ic, shape, IC_MISSING)
                     set_top(mut vm, .Undefined)
                     return
                 }
@@ -1598,6 +1940,7 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
                     .Array => {
                         let shape = vm.heap.objs.slots[row].value.shape
                         vm.ics[ic] = Ic { shape, to: 0, slot: IC_ARRAY_LEN, epoch: 0, holder: .None, shape2: 0, slot2: 0 }
+                        sync_aot_ic_get_arr_len(mut vm, ic, shape)
                         Value.Num(vm.heap.objs.slots[row].value.items.len().to_f64())
                     }
                     .Sparse { length } => Value.Num(length.to_f64())
@@ -1605,6 +1948,8 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
                         if typed_getter_plain(mut vm, code, o, K_LENGTH, .TypedLength) {
                             let shape = vm.heap.objs.slots[row].value.shape
                             vm.ics[ic] = Ic { shape, to: 0, slot: IC_TYPED_LEN, epoch: vm.heap.epoch, holder: .None, shape2: 0, slot2: 0 }
+                            sync_aot_ic_get_u8_len(mut vm, ic, shape, vm.heap.epoch)
+                            sync_aot_typed_len(mut vm.heap, row, vi)
                             Value.Num(view_len(vm.heap, vm.heap.views.rows[vi]).to_f64())
                         } else {
                             cached_get(mut vm, code, v, o, key, ic)?
@@ -1620,6 +1965,8 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
                         let shape = vm.heap.objs.slots[row].value.shape
                         let tag = if key == K_BUFFER { IC_TYPED_BUF } else if key == K_BYTE_LENGTH { IC_TYPED_BLEN } else { IC_TYPED_BOFF }
                         vm.ics[ic] = Ic { shape, to: 0, slot: tag, epoch: vm.heap.epoch, holder: .None, shape2: 0, slot2: 0 }
+                        sync_aot_typed_len(mut vm.heap, row, vi)
+                        resync_aot_ic_one(mut vm, ic)
                         if key == K_BUFFER {
                             item(vm.heap, o, 0)
                         } else if key == K_BYTE_LENGTH {
@@ -1639,7 +1986,10 @@ priv fn get_prop_slow(mut vm: Vm, code: Code, name: u32, ic: u32) needs { Host }
         }
         .Str(s) => {
             let proto = vm.realm.string
-            if key == K_LENGTH { Value.Num(str_len(vm.heap, s).to_f64()) } else if key_index(key) is .Some(_) { get_value(mut vm, code, v, key)? } else { cached_get(mut vm, code, v, proto, key, ic)? }
+            if key == K_LENGTH {
+                sync_aot_ic_get_str_len(mut vm, ic)
+                Value.Num(str_len(vm.heap, s).to_f64())
+            } else if key_index(key) is .Some(_) { get_value(mut vm, code, v, key)? } else { cached_get(mut vm, code, v, proto, key, ic)? }
         }
         _ => get_value(mut vm, code, v, key)?
     }
@@ -1689,8 +2039,10 @@ priv fn remember_write(mut vm: Vm, code: Code, o: ObjId, from: u32, key: Key, ic
         let prev = vm.ics[ic]
         if prev.shape != 0 && prev.shape != now && prev.to == 0 {
             vm.ics[ic] = Ic { shape: prev.shape, to: 0, slot: prev.slot, epoch: 0, holder: .None, shape2: now, slot2: i }
+            sync_aot_ic_set(mut vm, ic, now, i, true)
         } else {
             vm.ics[ic] = Ic { shape: now, to: 0, slot: i, epoch: 0, holder: .None, shape2: prev.shape2, slot2: prev.slot2 }
+            sync_aot_ic_set(mut vm, ic, now, i, false)
         }
         return
     }
@@ -1734,8 +2086,8 @@ priv fn elem_fast(vm: Vm, v: Value, k: Value) -> Option<Value> {
                 .Array => {
                     let i = n.to_u64()
                     if i.to_f64() == n && i < vm.heap.objs.slots[row].value.items.len() {
-                        let x = vm.heap.objs.slots[row].value.items[i]
-                        if !(x is .Hole) { return .Some(x) }
+                        let w = vm.heap.objs.slots[row].value.items[i]
+                        if w != WVAL_HOLE { return .Some(wval_to_value(w)) }
                     }
                 }
                 .TypedArray(vi) => {
@@ -1765,7 +2117,7 @@ priv fn elem_fast(vm: Vm, v: Value, k: Value) -> Option<Value> {
                     let shape = vm.heap.objs.slots[row].value.shape
                     let pe = vm.prop_cache[prop_cache_index(shape, key)]
                     if pe.shape == shape && pe.key == key.bits {
-                        if pe.slot < IC_SENTINEL { return .Some(vm.heap.objs.slots[row].value.slots[pe.slot]) }
+                        if pe.slot < IC_SENTINEL { return .Some(obj_slot(vm.heap, row, pe.slot.to_u64())) }
                         if pe.slot == IC_MISSING && pe.epoch == vm.heap.epoch { return .Some(.Undefined) }
                     }
                 }
@@ -1787,8 +2139,8 @@ priv fn elem_slow(mut vm: Vm, code: Code) -> Value needs { Host } fails { Fault 
             if vm.heap.objs.slots[row].value.kind is .Array {
                 let i = n.to_u64()
                 if i.to_f64() == n && i < vm.heap.objs.slots[row].value.items.len() {
-                    let x = vm.heap.objs.slots[row].value.items[i]
-                    if !(x is .Hole) { return x }
+                    let w = vm.heap.objs.slots[row].value.items[i]
+                    if w != WVAL_HOLE { return wval_to_value(w) }
                 }
             } else if typed_view(vm.heap, o) is .Some(w) {
                 let i = n.to_u64()
@@ -1807,7 +2159,7 @@ priv fn elem_slow(mut vm: Vm, code: Code) -> Value needs { Host } fails { Fault 
                                 if vm.heap.shapes[shape].shared {
                                     vm.prop_cache[pslot] = PropCacheEntry { shape, slot: i, key: key.bits, epoch: 0 }
                                 }
-                                return vm.heap.objs.slots[row].value.slots[i]
+                                return obj_slot(vm.heap, row, i.to_u64())
                             }
                         } else if vm.heap.shapes[shape].shared {
                             match find_holder(mut vm, code, o, key) {
@@ -1858,9 +2210,9 @@ priv fn set_elem_fast(mut vm: Vm, target: Value, k: Value, v: Value) -> bool {
             .Array => {
                 let i = n.to_u64()
                 if i.to_f64() == n && vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) == 0 && vm.heap.objs.slots[row].value.flags & O_EXTENSIBLE != 0 {
-                    if i < vm.heap.objs.slots[row].value.items.len() && !(vm.heap.objs.slots[row].value.items[i] is .Hole) {
+                    if i < vm.heap.objs.slots[row].value.items.len() && vm.heap.objs.slots[row].value.items[i] != WVAL_HOLE {
                         wb_obj_val(mut vm.heap, row, v)
-                        vm.heap.objs.slots[row].value.items[i] = v
+                        vm.heap.objs.slots[row].value.items[i] = value_to_wval(v)
                         return true
                     }
                 }
@@ -1905,16 +2257,19 @@ priv fn set_elem(mut vm: Vm, code: Code) needs { Host } fails { Fault } {
                 if i.to_f64() == n && vm.heap.objs.slots[row].value.flags & (O_FROZEN | O_SEALED | O_FIXED_LENGTH) == 0 && vm.heap.objs.slots[row].value.flags & O_EXTENSIBLE != 0 {
                     let len = vm.heap.objs.slots[row].value.items.len()
                     if i < len {
-                        if !(vm.heap.objs.slots[row].value.items[i] is .Hole) {
+                        if vm.heap.objs.slots[row].value.items[i] != WVAL_HOLE {
                             wb_obj_val(mut vm.heap, row, v)
-                            vm.heap.objs.slots[row].value.items[i] = v
+                            vm.heap.objs.slots[row].value.items[i] = value_to_wval(v)
                             return
                         }
                     } else if i == len && i < vm.limits.array && appends_plainly(mut vm, o) {
                         charge(mut vm.heap, 1)
                         wb_obj_val(mut vm.heap, row, v)
                         charge_old_obj(mut vm.heap, row, 1)
-                        vm.heap.objs.slots[row].value.items.push(v)
+                        let old_cap = vm.heap.objs.slots[row].value.items.cap()
+                        vm.heap.objs.slots[row].value.items.push(value_to_wval(v))
+                        if vm.heap.objs.slots[row].value.items.cap() != old_cap { aot_invalidate_arr_ptr(mut vm.heap, row) }
+                        aot_sync_arr_len(mut vm.heap, row)
                         return
                     }
                 }
@@ -2026,7 +2381,7 @@ priv fn spread_args(mut vm: Vm, code: Code) -> u64 fails { Fault } {
         if vm.stack.len() + vm.heap.objs.get(a).items.len() > MAX_STACK { fail too_deep(mut vm, code) }
         let items = vm.heap.objs.get(a).items.clone()
         spend(mut vm.heap, items.len() / 16)
-        for v in items { push(mut vm, if v is .Hole { .Undefined } else { v }) }
+        for w in items { push(mut vm, if w == WVAL_HOLE { .Undefined } else { wval_to_value(w) }) }
         return items.len()
     }
     0

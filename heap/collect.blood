@@ -49,7 +49,7 @@ priv fn mark_maybe(mut h: Heap, mut m: Marker, o: Option<ObjId>) {
 priv fn mark_cell(mut h: Heap, mut m: Marker, c: CellId) {
     if arena_mark(mut h.cells, c) {
         // A cell never holds a cell, so this goes one deep.
-        let v: Value = h.cells.slots[c.slot].value
+        let v: Value = cell_get_row(h, c.slot)
         mark(mut h, mut m, v)
     }
 }
@@ -187,8 +187,10 @@ priv fn scan(mut h: Heap, mut m: Marker, id: ObjId) {
         mark_shape(mut h, mut m, root)
         root = h.shapes[root].sibling
     }
-    for i in 0..h.objs.slots[at].value.slots.len() { mark(mut h, mut m, h.objs.slots[at].value.slots[i]) }
-    for i in 0..h.objs.slots[at].value.items.len() { mark(mut h, mut m, h.objs.slots[at].value.items[i]) }
+    let sh = h.objs.slots[at].value.shape
+    let nslots = if sh != 0 { std.num.min(h.objs.slots[at].value.slots.len(), h.shapes[sh].props.len()) } else { h.objs.slots[at].value.slots.len() }
+    for i in 0..nslots { mark(mut h, mut m, wval_to_value(h.objs.slots[at].value.slots[i])) }
+    for i in 0..h.objs.slots[at].value.items.len() { mark(mut h, mut m, wval_to_value(h.objs.slots[at].value.items[i])) }
     match h.objs.slots[at].value.kind {
         .Function(row) | .AotFunction { row, .. } => {
             mark_maybe(mut h, mut m, h.closures.rows[row].home)
@@ -272,6 +274,7 @@ priv fn prune_ics(h: Heap, mut ics: Vec<Ic>) {
 
 /// Frees what was not marked and returns the estimated live heap bytes. The engine's own names and one-unit strings always stay.
 priv fn sweep(mut h: Heap, has_weak_tables: bool) -> u64 {
+    if h.aot_fast && h.aot_td_cache.len() > 0 { h.aot_td_cache[0] = 0u64 }
     // Keep one-unit ASCII strings and engine keywords rooted.
     for i in 0..h.units.len() { let _ = arena_mark(mut h.strs, h.units[i]) }
     for i in 0..WORDS.len() { h.strs.slots[128 + i].gc |= GC_MARKED }
@@ -347,10 +350,19 @@ priv fn sweep(mut h: Heap, has_weak_tables: bool) -> u64 {
     // Fused single pass over objects: release dead rows, recycle small buffers, rebuild free list, and tally live bytes.
     live_bytes += sweep_objs_fused(mut h)
     arena_sweep(mut h.cells)
+    for i in 0..h.cell_young.len() { h.cell_young[i] = 0u8 }
+    for i in 0..h.cells.slots.len() {
+        if h.cells.slots[i].gen & 1 == 0 && i < h.cell_vals.len() { h.cell_vals[i] = WVAL_UNDEFINED }
+    }
     live_bytes += h.cells.live() * 32
+    for i in 0..h.aot_small_big_ids.len() { let _ = arena_mark(mut h.bigs, h.aot_small_big_ids[i]) }
     arena_sweep(mut h.bigs)
     for i in 0..h.bigs.slots.len() {
-        if h.bigs.slots[i].gen & 1 == 1 { live_bytes += big_bytes(h.bigs.slots[i].value.n) }
+        if h.bigs.slots[i].gen & 1 == 1 {
+            live_bytes += big_bytes(h.bigs.slots[i].value.n)
+        } else if h.aot_fast && i < h.aot_big_is_u64.len() {
+            h.aot_big_is_u64[i] = 0u8
+        }
     }
 
     // Rebuild the atom table only when at least one interned string died, then sweep strings and tally live string bytes.
@@ -403,6 +415,27 @@ priv fn sweep_objs_fused(mut h: Heap) -> u64 {
                 h.objs.slots[i].gen = (gen + 1) & GEN_MASK
                 h.objs.slots[i].gc = 0
                 h.objs.slots[i].value.shape = 0
+                if h.aot_fast && i < h.aot_obj_shapes.len() {
+                    h.aot_obj_shapes[i] = 0u32
+                    h.aot_obj_slots_ptrs[i] = 0u32
+                    h.aot_obj_meta[i] = 0u64
+                    h.aot_obj_wr[i] = 0u8
+                    h.aot_arr_lens[i] = 0xFFFF_FFFFu32
+                    h.aot_arr_ptrs[i] = 0u32
+                    h.aot_obj_call[i] = 0u64
+                    h.aot_ctor_meta[i * 2] = 0u64
+                    h.aot_ctor_meta[i * 2 + 1] = 0u64
+                    h.aot_obj_mrow[i] = 0u32
+                    h.aot_u8_ptrs[i] = 0u32
+                    h.aot_u8_lens[i] = 0xFFFF_FFFFu32
+                    h.aot_dv_ptrs[i] = 0u32
+                    h.aot_dv_lens[i] = 0u32
+                    h.aot_typed_bufs[i] = 0u64
+                    h.aot_typed_boffs[i] = 0xFFFF_FFFFu32
+                    h.aot_typed_blens[i] = 0xFFFF_FFFFu32
+                    h.aot_buf_ptrs[i] = 0u32
+                    h.aot_buf_lens[i] = 0xFFFF_FFFFu32
+                }
                 h.objs.slots[i].value.root = 0
                 h.objs.slots[i].value.flags = 0
                 h.objs.slots[i].value.kind = .Plain
@@ -411,7 +444,7 @@ priv fn sweep_objs_fused(mut h: Heap) -> u64 {
                 } else {
                     h.objs.slots[i].value.slots = []
                 }
-                if h.objs.slots[i].value.items.cap() <= 16 {
+                if h.objs.slots[i].value.items.cap() <= 32 {
                     h.objs.slots[i].value.items.clear()
                 } else {
                     h.objs.slots[i].value.items = []
@@ -419,12 +452,19 @@ priv fn sweep_objs_fused(mut h: Heap) -> u64 {
                 h.objs.free.push(i.to_u32())
             } else {
                 h.objs.slots[i].gc = GC_OLD
+                if h.aot_fast && i < h.aot_obj_wr.len() {
+                    let f = h.objs.slots[i].value.flags
+                    h.aot_obj_wr[i] = if f & (O_PROTO | O_FROZEN | O_SEALED | O_FIXED_LENGTH) != 0 || f & O_EXTENSIBLE == 0 { 0u8 } else { 2u8 }
+                    h.aot_ctor_meta[i * 2] = 0u64
+                }
                 let kind = h.objs.slots[i].value.kind
                 if kind is .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) {
                     h.maps.rows[row].gc = (h.maps.rows[row].gc & MAP_WEAK) | MAP_OLD
                 }
+                let sh = h.objs.slots[i].value.shape
+                let nslots = if sh != 0 { std.num.min(h.objs.slots[i].value.slots.len(), h.shapes[sh].props.len()) } else { h.objs.slots[i].value.slots.len() }
                 obj_bytes += OBJ_BYTES
-                    + (h.objs.slots[i].value.slots.len() + h.objs.slots[i].value.items.len()) * 16
+                    + (nslots + h.objs.slots[i].value.items.len()) * 16
                     + own_bytes(kind) + row_bytes(h, kind)
             }
         } else {
@@ -471,7 +511,7 @@ priv fn sweep_strs_fused(mut a: Arena<StrId, Str>) -> u64 {
 priv fn release_row_fused(mut h: Heap, at: u64, mut closed_iters: Vec<ObjId>) {
     match h.objs.slots[at].value.kind {
         .Function(row) | .AotFunction { row, .. } => h.closures.release(row)
-        .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => h.maps.release(row)
+        .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) => { aot_clear_map_row(mut h, row); h.maps.release(row) }
         .WeakRef(row) => h.weak_refs.release(row)
         .FinalizationRegistry(row) => h.registries.release(row)
         .Generator(row) | .AsyncGenerator(row) | .Coroutine(row) => h.coroutines.release(row)
@@ -480,12 +520,16 @@ priv fn release_row_fused(mut h: Heap, at: u64, mut closed_iters: Vec<ObjId>) {
         .IntlFormat(row) => h.formats.release(row)
         .ArrayBuffer(row) => {
             h.buffer_bytes -= h.buffers.rows[row].bytes.len()
+            if h.aot_fast && h.buffers.rows[row].bytes.cap() == 64 && h.free_small_bufs.len() < 2048 {
+                let buf = std.mem.take(mut h.buffers.rows[row].bytes)
+                h.free_small_bufs.push(move buf)
+            }
             h.buffers.release(row)
         }
         .TypedArray(row) | .DataView(row) => h.views.release(row)
         .MapIter { .. } | .SetIter { .. } => {
             if h.objs.slots[at].value.items.len() == 0 { return }
-            if h.objs.slots[at].value.items[0] is .Object(o) { closed_iters.push(o) }
+            if wval_to_value(h.objs.slots[at].value.items[0]) is .Object(o) { closed_iters.push(o) }
         }
         _ => {}
     }
@@ -583,7 +627,9 @@ priv fn heap_bytes(h: Heap) -> u64 {
     let n = h.objs.live() * OBJ_BYTES + h.cells.live() * 32 + h.buffer_bytes + h.atoms.table.len() * 8
     for i in 0..h.objs.slots.len() {
         if h.objs.slots[i].gen & 1 == 0 { continue }
-        n += (h.objs.slots[i].value.slots.len() + h.objs.slots[i].value.items.len()) * 16
+        let sh = h.objs.slots[i].value.shape
+        let nslots = if sh != 0 { std.num.min(h.objs.slots[i].value.slots.len(), h.shapes[sh].props.len()) } else { h.objs.slots[i].value.slots.len() }
+        n += (nslots + h.objs.slots[i].value.items.len()) * 16
         n += own_bytes(h.objs.slots[i].value.kind) + row_bytes(h, h.objs.slots[i].value.kind)
     }
     for i in 0..h.strs.slots.len() {
@@ -614,9 +660,11 @@ priv fn sweep_weak_table(mut h: Heap, row: u32) {
         if h.maps.rows[row].live == 0 {
             h.maps.rows[row].entries.clear()
             h.maps.rows[row].table.clear()
+            h.maps.rows[row].aot_entries.clear()
         } else {
             map_grow(mut h.maps.rows[row])
         }
+        aot_clear_map_row(mut h, row)
     }
 }
 
@@ -714,7 +762,7 @@ priv fn mark_young_cell(mut h: Heap, mut m: Marker, c: CellId) -> bool {
     if gc & GC_OLD != 0 { return false }
     if gc & GC_MARKED == 0 {
         h.cells.slots[at].gc = gc | GC_MARKED
-        let v: Value = h.cells.slots[at].value
+        let v: Value = cell_get_row(h, at)
         let _ = mark_young(mut h, mut m, v)
     }
     true
@@ -743,11 +791,13 @@ priv fn mark_young_all(mut h: Heap, mut m: Marker, list: [Value]) {
 priv fn scan_young_slot(mut h: Heap, mut m: Marker, at: u32, is_rem: bool) -> bool {
     // Scan own property slots and dense items, tracking whether any non-tenured reference exists.
     let saw_young = false
-    for i in 0..h.objs.slots[at].value.slots.len() {
-        if mark_young(mut h, mut m, h.objs.slots[at].value.slots[i]) { saw_young = true }
+    let sh = h.objs.slots[at].value.shape
+    let nslots = if sh != 0 { std.num.min(h.objs.slots[at].value.slots.len(), h.shapes[sh].props.len()) } else { h.objs.slots[at].value.slots.len() }
+    for i in 0..nslots {
+        if mark_young(mut h, mut m, wval_to_value(h.objs.slots[at].value.slots[i])) { saw_young = true }
     }
     for i in 0..h.objs.slots[at].value.items.len() {
-        if mark_young(mut h, mut m, h.objs.slots[at].value.items[i]) { saw_young = true }
+        if mark_young(mut h, mut m, wval_to_value(h.objs.slots[at].value.items[i])) { saw_young = true }
     }
 
     // Scan kind-specific payloads; skip map/set entries when `is_rem` because `rem_maps` covers them.
@@ -822,7 +872,7 @@ priv fn scan_remembered(mut h: Heap, mut m: Marker) {
     for at in rc {
         h.cells.slots[at].gc &= ~GC_REM
         if h.cells.slots[at].gen & 1 == 1 {
-            let v: Value = h.cells.slots[at].value
+            let v: Value = cell_get_row(h, at)
             if mark_young(mut h, mut m, v) {
                 h.cells.slots[at].gc |= GC_REM
                 keep_rc.push(at)
@@ -944,19 +994,22 @@ priv fn sweep_weak_table_minor(mut h: Heap, row: u32) {
         if h.maps.rows[row].live == 0 {
             h.maps.rows[row].entries.clear()
             h.maps.rows[row].table.clear()
+            h.maps.rows[row].aot_entries.clear()
         } else {
             map_grow(mut h.maps.rows[row])
         }
+        aot_clear_map_row(mut h, row)
     }
 }
 
 /// obj_has_young reports whether promoted object `at` may reference any non-tenured heap slot.
 priv fn obj_has_young(h: Heap, at: u32) -> bool {
     // Check own property slots, dense items, and kind-specific payloads for young references.
-    let slots: [Value] = h.objs.slots[at].value.slots
-    for v in slots { if has_young_val(h, v) { return true } }
-    let items: [Value] = h.objs.slots[at].value.items
-    for v in items { if has_young_val(h, v) { return true } }
+    let sh = h.objs.slots[at].value.shape
+    let nslots = if sh != 0 { std.num.min(h.objs.slots[at].value.slots.len(), h.shapes[sh].props.len()) } else { h.objs.slots[at].value.slots.len() }
+    for i in 0..nslots { if has_young_val(h, wval_to_value(h.objs.slots[at].value.slots[i])) { return true } }
+    let items: [u64] = h.objs.slots[at].value.items
+    for w in items { if has_young_val(h, wval_to_value(w)) { return true } }
     match h.objs.slots[at].value.kind {
         .Plain | .Array | .Sparse { .. } | .Arguments | .Boolean(_) | .Number(_) | .Symbol(_) | .Date(_)
         | .Error | .DomException | .Event | .EventTarget | .AbortSignal | .AbortController
@@ -970,6 +1023,7 @@ priv fn obj_has_young(h: Heap, at: u32) -> bool {
 
 /// sweep_minor sweeps young-generation slots in place with 2-cycle nursery aging and returns `(promoted_bytes, survived_bytes, freed_bytes)`.
 priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64, u64) {
+    if h.aot_fast && h.aot_td_cache.len() > 0 { h.aot_td_cache[0] = 0u64 }
     // Prune dead young keys from any young or remembered weak tables first.
     for row in weak_tables { sweep_weak_table_minor(mut h, row) }
 
@@ -987,8 +1041,10 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64, u64) {
         let gc = h.objs.slots[at].gc
         if gc & GC_OLD != 0 { continue }
         let kind = h.objs.slots[at].value.kind
+        let sh = h.objs.slots[at].value.shape
+        let nslots = if sh != 0 { std.num.min(h.objs.slots[at].value.slots.len(), h.shapes[sh].props.len()) } else { h.objs.slots[at].value.slots.len() }
         let size = OBJ_BYTES
-            + (h.objs.slots[at].value.slots.len() + h.objs.slots[at].value.items.len()) * 16
+            + (nslots + h.objs.slots[at].value.items.len()) * 16
             + own_bytes(kind) + row_bytes(h, kind)
             + (if kind is .ArrayBuffer(r) { h.buffers.rows[r].bytes.len() } else { 0 })
         if gc & GC_MARKED == 0 {
@@ -997,6 +1053,27 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64, u64) {
             h.objs.slots[at].gen = (gen + 1) & GEN_MASK
             h.objs.slots[at].gc = 0
             h.objs.slots[at].value.shape = 0
+            if h.aot_fast && at.to_u64() < h.aot_obj_shapes.len() {
+                h.aot_obj_shapes[at.to_u64()] = 0u32
+                h.aot_obj_slots_ptrs[at.to_u64()] = 0u32
+                h.aot_obj_meta[at.to_u64()] = 0u64
+                h.aot_obj_wr[at.to_u64()] = 0u8
+                h.aot_arr_lens[at.to_u64()] = 0xFFFF_FFFFu32
+                h.aot_arr_ptrs[at.to_u64()] = 0u32
+                h.aot_obj_call[at.to_u64()] = 0u64
+                h.aot_ctor_meta[at.to_u64() * 2] = 0u64
+                h.aot_ctor_meta[at.to_u64() * 2 + 1] = 0u64
+                h.aot_obj_mrow[at.to_u64()] = 0u32
+                h.aot_u8_ptrs[at.to_u64()] = 0u32
+                h.aot_u8_lens[at.to_u64()] = 0xFFFF_FFFFu32
+                h.aot_dv_ptrs[at.to_u64()] = 0u32
+                h.aot_dv_lens[at.to_u64()] = 0u32
+                h.aot_typed_bufs[at.to_u64()] = 0u64
+                h.aot_typed_boffs[at.to_u64()] = 0xFFFF_FFFFu32
+                h.aot_typed_blens[at.to_u64()] = 0xFFFF_FFFFu32
+                h.aot_buf_ptrs[at.to_u64()] = 0u32
+                h.aot_buf_lens[at.to_u64()] = 0xFFFF_FFFFu32
+            }
             h.objs.slots[at].value.root = 0
             h.objs.slots[at].value.flags = 0
             h.objs.slots[at].value.kind = .Plain
@@ -1005,7 +1082,7 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64, u64) {
             } else {
                 h.objs.slots[at].value.slots = []
             }
-            if h.objs.slots[at].value.items.cap() <= 16 {
+            if h.objs.slots[at].value.items.cap() <= 32 {
                 h.objs.slots[at].value.items.clear()
             } else {
                 h.objs.slots[at].value.items = []
@@ -1022,6 +1099,10 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64, u64) {
                 h.rem_objs.push(at)
             } else {
                 h.objs.slots[at].gc = GC_OLD
+            }
+            if h.aot_fast && at.to_u64() < h.aot_obj_wr.len() {
+                let f = h.objs.slots[at].value.flags
+                h.aot_obj_wr[at.to_u64()] = if f & (O_PROTO | O_FROZEN | O_SEALED | O_FIXED_LENGTH) != 0 || f & O_EXTENSIBLE == 0 { 0u8 } else { 2u8 }
             }
             if kind is .Map(row) | .Set(row) | .WeakMap(row) | .WeakSet(row) {
                 if !h.maps.rows[row].entries.is_empty() {
@@ -1096,7 +1177,8 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64, u64) {
             freed += 32
             h.cells.slots[at].gen = (gen + 1) & GEN_MASK
             h.cells.slots[at].gc = 0
-            h.cells.slots[at].value = .Undefined
+            h.cell_vals[at] = WVAL_UNDEFINED
+            h.cell_young[at] = 0u8
             h.cells.free.push(at)
         } else if gc & GC_SURVIVED == 0 {
             h.cells.slots[at].gc = GC_SURVIVED
@@ -1104,12 +1186,13 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64, u64) {
             kept += 1
             survived += 32
         } else {
-            if has_young_val(h, h.cells.slots[at].value) {
+            if has_young_val(h, cell_get_row(h, at)) {
                 h.cells.slots[at].gc = GC_OLD | GC_REM
                 h.rem_cells.push(at)
             } else {
                 h.cells.slots[at].gc = GC_OLD
             }
+            h.cell_young[at] = 0u8
             promoted += 32
         }
     }
@@ -1131,6 +1214,7 @@ priv fn sweep_minor(mut h: Heap, weak_tables: [u32]) -> (u64, u64, u64) {
             h.bigs.slots[at].gen = (gen + 1) & GEN_MASK
             h.bigs.slots[at].gc = 0
             h.bigs.slots[at].value = std.Default.default()
+            if h.aot_fast && at.to_u64() < h.aot_big_is_u64.len() { h.aot_big_is_u64[at.to_u64()] = 0u8 }
             h.bigs.free.push(at)
         } else if gc & GC_SURVIVED == 0 {
             h.bigs.slots[at].gc = GC_SURVIVED

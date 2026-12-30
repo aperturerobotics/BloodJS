@@ -214,7 +214,7 @@ priv fn url_to_string(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } 
 /// Spends what reading all the parts of URL `o` takes.
 priv fn spend_url(mut vm: Vm, o: ObjId) {
     let n: u64 = 0
-    for v in vm.heap.objs.get(o).items { if v is .Str(s) { n += str_len(vm.heap, s) } }
+    for w in vm.heap.objs.get(o).items { if wval_to_value(w) is .Str(s) { n += str_len(vm.heap, s) } }
     spend(mut vm.heap, n / 16)
 }
 
@@ -621,7 +621,7 @@ priv fn header_end(vm: Vm, o: ObjId, at: u64, k: str) -> u64 {
 
 /// Replaces items `from` up to `to` of list `o`.
 priv fn splice_list(mut vm: Vm, o: ObjId, from: u64, to: u64, with: [Value]) {
-    let items = spliced(vm.heap.objs.get(o).items, from, to - from, with)
+    let items = spliced(clone_items(vm.heap, o), from, to - from, with)
     spend(mut vm.heap, items.len() / 16)
     set_items(mut vm.heap, o, move items)
 }
@@ -1269,7 +1269,7 @@ priv fn dispatch_event_inner(mut vm: Vm, code: Code, target: ObjId, ev: ObjId, d
     let _ = hold(mut vm, .Str(kind))
     let snap: Vec<Value> = []
     if target_listeners(vm, target) is .Some(list) {
-        let items = vm.heap.objs.get(list).items.clone()
+        let items = clone_items(vm.heap, list)
         for x in items {
             tick(mut vm, code)?
             if x is .Object(entry) {
@@ -1378,8 +1378,7 @@ priv fn abort_signal_run(mut vm: Vm, code: Code, root_sig: ObjId, raw_reason: Va
         set_item(mut vm.heap, sig, 2, reason)
         push_item(mut vm.heap, to_fire, .Object(sig))
         if item(vm.heap, sig, 4) is .Object(deps) {
-            let drow = vm.heap.objs.index(deps)
-            let moved = std.mem.take(mut vm.heap.objs.slots[drow].value.items)
+            let moved = take_items_values(mut vm.heap, deps)
             let moved_arr = hold_obj(mut vm, new_array(mut vm, moved))
             let mn = vm.heap.objs.get(moved_arr).items.len()
             for mi in 0..mn {

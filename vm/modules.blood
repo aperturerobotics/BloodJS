@@ -88,6 +88,7 @@ priv fn module_namespace(mut vm: Vm, code: Code, specifier: str) -> ObjId needs 
     tag(mut vm, ns, "Module")
     let row = vm.heap.objs.index(ns)
     vm.heap.objs.slots[row].value.flags &= ~O_EXTENSIBLE
+    aot_clear_obj_wr(mut vm.heap, row)
     set_items(mut vm.heap, m, [v, .Object(ns)])
     ns
 }
@@ -534,6 +535,7 @@ priv fn fill_namespace(mut vm: Vm, code: Code, m: u32, ns: ObjId) needs { Host }
     tag(mut vm, ns, "Module")
     let row = vm.heap.objs.index(ns)
     vm.heap.objs.slots[row].value.flags &= ~O_EXTENSIBLE
+    aot_clear_obj_wr(mut vm.heap, row)
 }
 
 /// Every name importing host module `m` could find.
@@ -566,7 +568,7 @@ priv fn export_keys(mut vm: Vm, code: Code, m: u32) -> Vec<Key> needs { Host } f
 priv fn module_value(mut vm: Vm, code: Code, a: Args) -> Value fails { Fault } {
     let v = captured(vm, a, 0)
     let .Cell(c) = v else { return v }
-    let x: Value = vm.heap.cells.slots[vm.heap.cells.index(c)].value
+    let x: Value = cell_get(vm.heap, c)
     if x is .Hole { fail throw_error(mut vm, code, .ReferenceError, "Cannot access '${key_text(mut vm, captured_name(vm, a))}' before initialization.") }
     x
 }

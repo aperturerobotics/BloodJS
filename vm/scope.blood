@@ -32,7 +32,7 @@ priv fn find_binding(vm: Vm, key: Key) -> Option<Binding> {
 @inline
 priv fn bound_value(vm: Vm, key: Key) -> Option<Value> {
     let b = find_binding(vm, key) ?? return .None
-    let v: Value = vm.heap.cells.slots[vm.heap.cells.index(b.cell)].value
+    let v: Value = cell_get(vm.heap, b.cell)
     .Some(v)
 }
 
@@ -41,7 +41,7 @@ priv fn bound_value(vm: Vm, key: Key) -> Option<Value> {
 priv fn publish_staged(mut vm: Vm) {
     if vm.staged.is_empty() { return }
     for b in std.mem.take(mut vm.staged) {
-        if !(vm.heap.cells.get(b.cell) is .Hole) { vm.scope.insert(b.key.bits, b) }
+        if !(cell_get(vm.heap, b.cell) is .Hole) { vm.scope.insert(b.key.bits, b) }
     }
 
     // A cache may still answer for a global that a binding now hides.
